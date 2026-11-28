@@ -7,6 +7,71 @@ edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
 publish = false
+description = "Standalone fuzzing harness workspace excluded from the main workspace lockfile."
+
+[dependencies]
+orion-auth = { path = "../crates/auth", features = ["std"] }
+orion-codec = { path = "../crates/codec", features = ["std", "json", "toml", "sse-decode", "compression"] }
+orion-crypto = { path = "../crates/crypto", features = ["alloc"] }
+orion-facade = { path = "../crates/facade" }
+orion-runtime = { path = "../crates/runtime" }
+orion-security = { path = "../crates/security", features = ["std"] }
+orion-transport-grpc = { path = "../crates/transport-grpc" }
+orion-transport-rest = { path = "../crates/transport-rest" }
+orion-transport-wss = { path = "../crates/transport-wss" }
+orion-wire = { path = "../crates/wire", features = ["alloc"] }
+
+[[bin]]
+name = "fuzz_json_parser"
+path = "fuzz_targets/fuzz_json_parser.rs"
+
+[[bin]]
+name = "fuzz_toml_parser"
+path = "fuzz_targets/fuzz_toml_parser.rs"
+
+[[bin]]
+name = "fuzz_gzip_inflate"
+path = "fuzz_targets/fuzz_gzip_inflate.rs"
+
+[[bin]]
+name = "fuzz_sse_decoder"
+path = "fuzz_targets/fuzz_sse_decoder.rs"
+
+[[bin]]
+name = "fuzz_wire_reassembler"
+path = "fuzz_targets/fuzz_wire_reassembler.rs"
+
+[[bin]]
+name = "fuzz_aead_blob"
+path = "fuzz_targets/fuzz_aead_blob.rs"
+
+[[bin]]
+name = "fuzz_jwt_verify"
+path = "fuzz_targets/fuzz_jwt_verify.rs"
+
+[[bin]]
+name = "fuzz_ssrf_url"
+path = "fuzz_targets/fuzz_ssrf_url.rs"
+
+[[bin]]
+name = "fuzz_rest_extractors"
+path = "fuzz_targets/fuzz_rest_extractors.rs"
+
+[[bin]]
+name = "fuzz_wss_frames"
+path = "fuzz_targets/fuzz_wss_frames.rs"
+
+[[bin]]
+name = "fuzz_grpc_frames"
+path = "fuzz_targets/fuzz_grpc_frames.rs"
+
+[[bin]]
+name = "fuzz_mux_preface"
+path = "fuzz_targets/fuzz_mux_preface.rs"
+
+[[bin]]
+name = "fuzz_cron_expr"
+path = "fuzz_targets/fuzz_cron_expr.rs"
 
 [lints.rust]
 unsafe_code = "forbid"

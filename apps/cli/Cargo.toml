@@ -1,0 +1,17 @@
+[package]
+name = "orion-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Operational inspection, code generation, and diagnostics CLI for Orion."
+
+[[bin]]
+name = "orion"
+path = "src/main.rs"
+
+[dependencies]
+orion-gen = { path = "../../crates/gen" }
+
+[lints]
+workspace = true

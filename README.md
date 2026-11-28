@@ -18,9 +18,9 @@ Orion is a sovereign, protocol-agnostic universal framework and modular runtime 
 
 ### What is inside
 
-Orion implements a layered six-file modular domain layout (`entity`, `dto`, `repository`, `service`, `controller`, `mod`) atop a pure-Cargo workspace (`crates/core` and `crates/xtask`). Pluggable transport adapters and compatibility layers decouple core business contracts from specific device or network targets, governed by eight native validation gates and a 3-day dependency cooldown.
+Orion implements a hexagonal multi-crate microkernel (`contracts`, `crypto`, `codec`, `wire`, `auth`, `security`, `resilience`, `runtime`, `embedded`, `transport-{rest,wss,grpc}`, `facade`, `gen`, `xtask`, `apps/cli`) governed by eight native validation gates, offline corpus replay, and a 3-day dependency cooldown.
 
-> **Current scope:** This release ships the native validation harness, the six-file modular reference domain (`modules/math`), and the crate contracts. Transports, sandboxes, domain engines and protocol integrations described throughout this document are planned milestones, not shipped capabilities.
+> **Current scope:** Phases 1–4 are implemented: core contracts, `#![no_std]` crypto/wire/embedded, Sans-IO auth/security/resilience/codec, runtime lifecycle, REST/WSS/gRPC transports, `wire-gateway`, `ProtocolMux`, `orion-gen`, `apps/cli`, and 13 active `fuzz/` targets. Phase 5 (`orion-data`) and Phase 6 (`transport-h3`) remain queued.
 
 ## 2. Why Orion?
 
@@ -94,10 +94,11 @@ Requests from any target device or client enter through a transport `controller`
 
 ## 7. Status and Roadmap
 
-- **Status**: Initial foundation — validation harness and modular reference skeleton in place; domain implementation in progress.
-- **Milestone 1**: Code-first routing, validation, and multi-device compatibility trait layers.
-- **Milestone 2**: Embedded multi-microcontroller `no_std`-friendly core contracts and multi-transport adapters.
-- **Milestone 3**: Full wire-protocol interoperability (REST, WSS, gRPC) with Andromeda, Pulsar, and Pleaides.
+- **Status**: Phases 1–4 complete (`TOTAL PASS=8 FAIL=0`).
+- **Phase 1–2**: Core contracts, `crypto`, `codec`, `security`, `resilience`, `auth`, `runtime`, `transport-rest`, `transport-wss`, `transport-grpc`, `ProtocolMux`, and `TestHarness`.
+- **Phase 3**: Portable `#![no_std]` `orion-wire`, `orion-embedded`, and `wire-gateway`.
+- **Phase 4**: `orion-gen` 6-file generator, `apps/cli`, and 13 active `fuzz/` targets with offline corpus replay.
+- **Phase 5–6**: Sovereign `orion-data` port layer and opt-in `transport-h3` QUIC adapter.
 
 ## 8. Repository Layout & Validation Gates
 
@@ -106,14 +107,13 @@ Requests from any target device or client enter through a transport `controller`
 ├── .cargo/                  # Cargo configuration and 3-day cooldown resolver
 ├── .githooks/               # Versioned commit-msg, pre-commit, and pre-push hooks
 ├── .github/                 # Issue templates, dependabot config, and CI workflows
-├── crates/
-│   ├── core/                # Core domain library (modules/math reference domain, lib.rs)
-│   │   └── tests/           # integration.rs and immutable architecture.rs tripwires
-│   └── xtask/               # Pure-Rust automation CLI (cargo xtask <cmd>)
+├── apps/cli/                # Operational CLI (`start`, `routes`, `openapi`, `proto`, `graph`, `doctor`, `gen`)
+├── crates/                  # Hexagonal microkernel crates (`contracts`..`facade`, `gen`, `xtask`, `lint-fixture`)
+├── fuzz/                    # Excluded fuzzing workspace (13 active targets + corpus replay)
 ├── .env.example             # Environment contract template (copy to git-ignored .env)
 ├── Cargo.toml               # Workspace manifest (rust-version = "1.85", [workspace.lints])
 ├── clippy.toml              # Strict Clippy policy (max-fn-params-bools = 0)
-├── ARCHITECTURE.md          # Modular domain architecture specifications
+├── ARCHITECTURE.md          # Hexagonal multi-crate architecture specifications
 ├── AGENTS.md                # Autonomous AI agent operating guidelines
 ├── CONTRIBUTING.md          # Contribution workflow and commit grammar
 ├── SECURITY.md              # Supply-chain policies and vulnerability reporting

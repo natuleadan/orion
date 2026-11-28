@@ -223,6 +223,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "orion-cli"
+version = "0.2.0"
+dependencies = [
+ "orion-gen",
+]
+
+[[package]]
 name = "orion-codec"
 version = "0.2.0"
 dependencies = [
@@ -266,6 +273,10 @@ dependencies = [
  "tokio",
  "tokio-rustls",
 ]
+
+[[package]]
+name = "orion-gen"
+version = "0.2.0"
 
 [[package]]
 name = "orion-resilience"
