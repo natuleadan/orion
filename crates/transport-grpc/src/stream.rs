@@ -2,10 +2,11 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "outbound-grpc")]
 use orion_contracts::{
-    BoxFuture, CallContext, CancellationToken, DomainError, OperationCall, OperationOutput,
-    OutboundGrpcPort,
+    BoxFuture, CallContext, DomainError, OperationCall, OperationOutput, OutboundGrpcPort,
 };
+use orion_contracts::CancellationToken;
 use orion_resilience::{CallOutcome, TripGate};
 
 use crate::status::GrpcStatus;

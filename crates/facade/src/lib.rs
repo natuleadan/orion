@@ -1,6 +1,8 @@
 //! Ergonomic facade, `ProtocolMux`, SSRF-guarded outbound clients, UDS peer credentials, and isolated `TestHarness`.
 
 pub mod client;
+#[cfg(feature = "http3")]
+pub mod h3_adapter;
 pub mod harness;
 pub mod mcp;
 pub mod mux;
@@ -10,6 +12,8 @@ pub use client::extract_unix_peer_credentials;
 #[cfg(feature = "outbound-sse")]
 pub use client::SseClient;
 pub use client::{ClientTarget, ClientTlsConfig, OutboundHttpClient, PinConfig};
+#[cfg(feature = "http3")]
+pub use h3_adapter::H3ProtocolAdapter;
 pub use harness::{
     EventRecorder, HarnessRedirectPolicy, HarnessResponse, PolicyMatrix, TestHarness, TestMesh,
     TokenForger,

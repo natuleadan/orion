@@ -423,6 +423,10 @@ impl HttpPipeline {
         response
     }
 
+    #[cfg_attr(
+        not(feature = "compression"),
+        expect(unused_variables, unused_mut, reason = "used by compression branch")
+    )]
     fn success_response(
         &self,
         request: &HttpRequest,

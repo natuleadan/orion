@@ -130,8 +130,14 @@ impl InMemoryDriver {
                 }
             }
         }
+        if count == 0 {
+            return Err(DomainError::new(
+                ErrorKind::NotFound,
+                "ORION_DATA_NOT_FOUND",
+                "no matching row to delete",
+            ));
+        }
         if table.audit_log
-            && count > 0
             && let Ok(mut log) = self.audit_entries.lock()
         {
             log.push(format!("soft_delete:{}:{count}", table.table_name));
@@ -173,6 +179,7 @@ impl DriverPort for InMemoryDriver {
                 ));
             }
             table.crud_policy.ensure_allowed(CrudOperation::Read)?;
+            let _consistency = ctx.consistency();
             let allow_deleted = spec.include_deleted && ctx.role() == ProjectionRole::Admin;
 
             let guard = self.tables.lock().map_err(|_poison| {

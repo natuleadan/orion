@@ -17,7 +17,7 @@ orion-facade = { path = "../crates/facade" }
 orion-runtime = { path = "../crates/runtime" }
 orion-security = { path = "../crates/security", features = ["std"] }
 orion-transport-grpc = { path = "../crates/transport-grpc", features = ["wire-gateway"] }
-orion-transport-h3 = { path = "../crates/transport-h3" }
+orion-transport-h3 = { path = "../crates/transport-h3", features = ["http3"] }
 orion-transport-rest = { path = "../crates/transport-rest", features = ["assets"] }
 orion-transport-wss = { path = "../crates/transport-wss" }
 orion-wire = { path = "../crates/wire", features = ["alloc", "hmac"] }

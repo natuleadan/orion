@@ -181,7 +181,7 @@ fn run_integration_and_corpus_gate(root: &Path) -> bool {
         "integration and architecture tests",
         &[Step {
             cmd: "cargo",
-            args: &["test", "--workspace", "--test", "*"],
+            args: &["test", "--workspace", "--test", "*", "--all-features"],
             envs: &[],
         }],
         root,

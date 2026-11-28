@@ -91,6 +91,13 @@ impl InMemoryLedger {
         to: &str,
         amount: u64,
     ) -> Result<(), DomainError> {
+        if amount == 0 {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "ORION_DATA_ZERO_AMOUNT",
+                "transfer amount must be positive",
+            ));
+        }
         let mut guard = self.balances.lock().map_err(|_p| lock_err())?;
         let Some(&src_bal) = guard.get(from) else {
             return Err(DomainError::new(
