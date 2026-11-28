@@ -457,6 +457,7 @@ dependencies = [
  "hyper",
  "orion-codec",
  "orion-contracts",
+ "orion-data",
  "orion-facade",
  "orion-resilience",
  "orion-runtime",
