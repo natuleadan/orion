@@ -198,3 +198,26 @@ fn test_harness_pipeline_mesh_and_matrix() {
     matrix.expect("guest", "/admin", 403);
     matrix.verify("guest", "/admin", 403).expect("matrix");
 }
+
+#[test]
+#[cfg(feature = "http3")]
+fn protocol_mux_registers_h3_adapter_and_emits_goaway() {
+    use orion_facade::H3ProtocolAdapter;
+    use orion_transport_h3::HandshakePhase;
+
+    let adapter = H3ProtocolAdapter::new(8443);
+    assert_eq!(adapter.alt_svc_header(), "h3=\":8443\"; ma=86400");
+    assert!(adapter.check_qpack_size(128).is_ok());
+    assert!(adapter.check_qpack_size(32_768).is_err());
+    assert_eq!(
+        format!("{:?}", adapter.check_zero_rtt("POST", HandshakePhase::EarlyData0Rtt)),
+        "RejectTooEarly425"
+    );
+    let goaway = adapter.drain_goaway(4, 1_000, 10).expect("goaway");
+    assert_eq!(goaway, vec![0x07, 0x01, 0x04]);
+
+    let mut mux = ProtocolMux::new();
+    mux.register_http(Box::new(adapter));
+    assert_eq!(mux.route_http("GET", "/h3/ping", None), Some("http3"));
+    assert_eq!(mux.route_http("GET", "/any", Some("h3")), Some("http3"));
+}

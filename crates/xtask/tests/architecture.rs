@@ -445,3 +445,18 @@ fn fuzz_targets_and_corpora_are_in_sync() {
         );
     }
 }
+
+#[test]
+fn h3_default_features_isolate_ring_and_quinn() {
+    let h3_toml = fs::read_to_string(workspace_root().join("crates/transport-h3/Cargo.toml"))
+        .expect("transport-h3 Cargo.toml");
+    assert!(h3_toml.contains("default = []"), "transport-h3 must keep default = []");
+    for (dep, _optional, spec) in parse_dependencies(&h3_toml) {
+        if matches!(dep.as_str(), "quinn" | "h3" | "h3-quinn") {
+            assert!(
+                spec.contains("optional = true"),
+                "transport-h3 dependency {dep} must be optional = true"
+            );
+        }
+    }
+}

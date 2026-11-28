@@ -207,6 +207,13 @@ fn query_rls_role_projection_soft_delete_sorting_and_405_policy() {
         .soft_delete_row(&auth_ctx, &table, "order_id", &DataValue::I64(20), 5_000)
         .expect("soft delete");
     assert_eq!(deleted, 1);
+    assert_eq!(
+        driver
+            .soft_delete_row(&auth_ctx, &table, "order_id", &DataValue::I64(999), 5_000)
+            .expect_err("missing row must 404")
+            .kind(),
+        ErrorKind::NotFound
+    );
     assert_eq!(driver.audit_snapshot().len(), 1);
     assert_eq!(poll_once(driver.execute_query(&auth_ctx, &table, &spec)).expect("q2").len(), 1);
 
@@ -284,7 +291,11 @@ fn monetary_ledger_conservation_and_self_transfer_property_1000_cases() {
         assert_eq!(ledger.total_balance().expect("sum"), expected_total);
     }
 
-    // Explicit self-transfer check must not double-debit or alter balance.
+    // Explicit self-transfer check must not double-debit or alter balance; zero amount rejected.
+    assert_eq!(
+        ledger.transfer_balance("acc-a", "acc-b", 0).expect_err("zero").kind(),
+        ErrorKind::InvalidInput
+    );
     ledger.transfer_balance("acc-a", "acc-a", 100).expect("self transfer");
     assert_eq!(ledger.total_balance().expect("sum"), expected_total);
 }
