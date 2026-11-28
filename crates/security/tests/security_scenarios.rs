@@ -27,7 +27,7 @@ fn cors_csrf_csp_referrer_permissions_and_hsts() {
     );
 
     let csrf = CsrfGuard::new(16);
- // Bearer token bypasses CSRF, cookie auth enforces matching header token.
+ //: Bearer token bypasses CSRF, cookie auth enforces matching header token.
     csrf.verify("POST", AuthTransport::HeaderToken, None, None)
         .expect("bearer bypass");
     assert_eq!(

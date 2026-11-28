@@ -40,7 +40,7 @@ fn ssrf_blocks_loopback_link_local_mapped_ipv6_ula_and_obfuscated_literals() {
 
     assert!(policy.validate_url("https://api.example.com/v1/items").is_ok());
 
-    // Uniform rejection across IPv4 and IPv6-mapped IPv4 (to_ipv4_mapped / to_ipv4).
+ // Uniform rejection across IPv4 and IPv6-mapped IPv4 (to_ipv4_mapped / to_ipv4).
     for o in [0_u8, 10, 127, 169, 172, 192] {
         let second = match o {
             169 => 254,

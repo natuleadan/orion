@@ -34,7 +34,7 @@ fn dynamic_bandwidth_quota_and_o1_stream_memory_budget() {
         Err(ResilienceError::BandwidthExceeded)
     );
 
-    // Dynamically scale up for high-throughput telemetry (1 GiB/s).
+ // Dynamically scale up for high-throughput telemetry (1 GiB/s).
     quota.set_bytes_per_sec(1_073_741_824);
     quota.try_consume(500_000_000, 1_200).expect("scaled quota");
 

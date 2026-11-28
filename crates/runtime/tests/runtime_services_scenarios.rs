@@ -80,13 +80,13 @@ impl OutboundHttpPort for MockWebhookHttp {
 #[test]
 fn job_queue_ssrf_reaper_ttl_delete_and_hmac_callback() {
     let mut jq = JobQueue::new(SsrfPolicy::default(), 1, 1);
-    // Rejects IPv6 loopback and RFC 1918 callbacks via real SsrfPolicy.
+ // Rejects IPv6 loopback and RFC 1918 callbacks via real SsrfPolicy.
     assert!(jq.enqueue("bad1", JobLane::Standard, Some(String::from("https://[::1]/cb")), 10).is_err());
     assert!(jq.enqueue("bad2", JobLane::Standard, Some(String::from("https://10.0.0.5/cb")), 10).is_err());
 
     jq.enqueue("j1", JobLane::Vip, Some(String::from("https://hooks.example.test/cb")), 100)
         .expect("enqueue");
-    // Deduplicate pending job.
+ // Deduplicate pending job.
     jq.enqueue("j1", JobLane::Vip, None, 101).expect("dedup");
     assert_eq!(jq.pop_next(200).expect("lease").id, "j1");
     assert_eq!(jq.delete("j1").unwrap_err().kind(), ErrorKind::Conflict);
@@ -127,7 +127,7 @@ fn event_bus_policies_panic_isolation_and_scheduler() {
         poll_ready(sched.tick_with_clock("sync", &clock, OverlapPolicy::SkipIfRunning, &OkLock))
             .expect("tick 1")
     );
-    // SkipIfRunning blocks overlap until mark_finished.
+ // SkipIfRunning blocks overlap until mark_finished.
     assert!(
         !poll_ready(sched.tick_with_clock("sync", &clock, OverlapPolicy::SkipIfRunning, &OkLock))
             .expect("overlap skipped")
@@ -176,7 +176,7 @@ fn tiered_cache_defenses_and_properties() {
     );
     assert_eq!(poll_ready(cache.invalidate_prefix("t1|", None)).expect("inv"), 1);
 
- // 1,000-case deterministic ±5% TTL jitter property.
+ //: 1,000-case deterministic ±5% TTL jitter property.
     for _ in 0..1_000 {
         let j = apply_ttl_jitter(10_000, &mut entropy);
         assert!((9_500..=10_500).contains(&j));

@@ -19,7 +19,7 @@ fn rfc6455_accept_key_unmasked_rejection_and_fragmentation_roundtrip() {
     let server = WssFrameCodec::new(WssRole::Server, 4_096);
     let client = WssFrameCodec::new(WssRole::Client, 4_096);
 
-    // Unmasked client frame must be rejected with 1002 ProtocolError.
+ // Unmasked client frame must be rejected with 1002 ProtocolError.
     let unmasked = client.encode(
         &WssFrame {
             fin: true,
@@ -30,7 +30,7 @@ fn rfc6455_accept_key_unmasked_rejection_and_fragmentation_roundtrip() {
     );
     assert_eq!(server.decode(&unmasked), Err(WssError::ProtocolError));
 
-    // Masked client frame decodes cleanly.
+ // Masked client frame decodes cleanly.
     let masked = client.encode(
         &WssFrame {
             fin: true,

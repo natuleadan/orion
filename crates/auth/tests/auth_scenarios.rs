@@ -50,33 +50,33 @@ fn auth_router_refresh_family_and_bulk_revocation() {
     router.add_internal_token("svc-secret").expect("internal");
     router.add_api_key("sk-live-1", "tenant-b2b").expect("apikey");
 
- // short-circuits to first valid scheme.
+ //: short-circuits to first valid scheme.
     let p_internal = router
         .authenticate(Some(&access_jwt), None, Some("sk-live-1"), Some("svc-secret"), 1_100)
         .expect("internal wins");
     assert_eq!(p_internal.source, CredentialSource::InternalToken);
     assert!(!p_internal.requires_csrf);
 
- // magic_link purpose rejected for API access.
+ //: magic_link purpose rejected for API access.
     assert_eq!(
         router.authenticate(Some(&magic_jwt), None, None, None, 1_100),
         Err(AccessFailure::Forbidden)
     );
 
-    // Cookie sets requires_csrf = true.
+ // Cookie sets requires_csrf = true.
     let p_cookie = router
         .authenticate(None, Some(&access_jwt), None, None, 1_100)
         .expect("cookie auth");
     assert!(p_cookie.requires_csrf);
 
- // bulk revocation via tokens_valid_after.
+ //: bulk revocation via tokens_valid_after.
     router.revoke_tokens_before("user-1", 1_050);
     assert_eq!(
         router.authenticate(Some(&access_jwt), None, None, None, 1_100),
         Err(AccessFailure::TokenExpired)
     );
 
- // refresh token rotation and family revocation on reuse.
+ //: refresh token rotation and family revocation on reuse.
     let mut refresh = RefreshFamilyStore::default();
     refresh.create_family("fam-1", "user-1", "jti-1");
     assert_eq!(refresh.rotate("fam-1", "jti-1", "jti-2").expect("rot1"), "user-1");
@@ -105,7 +105,7 @@ fn totp_cas_backup_codes_password_hasher_and_roles() {
     assert_eq!(hasher.verify("correct-horse", "v1$hash"), (true, true));
     hasher.dummy_verify("unknown-account");
 
- // cycle detection and wildcard boundary (`orders:*` != `orders_admin:*`).
+ //: cycle detection and wildcard boundary (`orders:*` != `orders_admin:*`).
     let mut roles = RoleHierarchy::default();
     roles.add_inheritance("admin", "editor").expect("edge 1");
     assert_eq!(

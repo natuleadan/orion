@@ -50,14 +50,14 @@ fn all_17_statuses_trailers_only_compression_and_proto() {
         Err(GrpcStatus::InvalidArgument)
     );
 
-    // Bounded gzip compression roundtrip.
+ // Bounded gzip compression roundtrip.
     let gz_frame = encode_grpc_gzip_frame(b"hello grpc compression", 4_096).expect("gz");
     assert_eq!(
         decode_grpc_gzip_frame(&gz_frame, 4_096).expect("ungz"),
         b"hello grpc compression"
     );
 
-    // *-bin > 8 KiB rejected, H1 rejected, Trailers-Only built.
+ // *-bin > 8 KiB rejected, H1 rejected, Trailers-Only built.
     let big_bin = vec![0_u8; MAX_BIN_METADATA_BYTES + 1];
     assert_eq!(
         validate_grpc_metadata(&[("trace-bin", &big_bin)]),

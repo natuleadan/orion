@@ -32,7 +32,7 @@ fn router_precedence_and_strict_owasp_extractors() {
     assert_eq!(w.handler, &"wildcard");
     assert_eq!(w.params.get("rest").map(String::as_str), Some("a/b/c"));
 
-    // ValueTransformer 400 + HPP 400 + 415 strict + Accept q=0 + CSV formula neutralization
+ // ValueTransformer 400 + HPP 400 + 415 strict + Accept q=0 + CSV formula neutralization
     assert!(parse_uuid_param("not-a-uuid").is_err());
     assert!(parse_constrained_param("  ", MaxBytes::new(32), &[Constraint::NonBlank]).is_err());
     assert_eq!(

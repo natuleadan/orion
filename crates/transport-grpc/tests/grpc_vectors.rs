@@ -27,14 +27,14 @@ fn grpc_frame_4mib_cap_and_per_method_breaker_4xx_isolation() {
     );
 
     let mut client = GrpcClient::new(2, 1_000);
-    // 4xx-class InvalidArgument never trips per-method breaker.
+ // 4xx-class InvalidArgument never trips per-method breaker.
     for t in [10_u64, 20, 30] {
         client.allow_method("/orion.v1.Auth/Verify", t).expect("allowed");
         client.record_status("/orion.v1.Auth/Verify", GrpcStatus::InvalidArgument, t);
     }
     client.allow_method("/orion.v1.Auth/Verify", 40).expect("still closed");
 
-    // 5xx-class Unavailable opens only that method's breaker, leaving other methods healthy.
+ // 5xx-class Unavailable opens only that method's breaker, leaving other methods healthy.
     client.record_status("/orion.v1.Auth/Verify", GrpcStatus::Unavailable, 100);
     client.record_status("/orion.v1.Auth/Verify", GrpcStatus::Unavailable, 110);
     assert_eq!(

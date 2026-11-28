@@ -26,11 +26,11 @@ fn h1_101_h2_200_and_origin_fail_closed() {
     assert_eq!(resp.subprotocol.as_deref(), Some("orion.v1"));
     assert!(String::from_utf8_lossy(&resp.to_http_bytes()).starts_with("HTTP/1.1 101"));
 
- // missing or untrusted Origin rejected fail-closed.
+ //: missing or untrusted Origin rejected fail-closed.
     let no_origin = "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
     assert_eq!(parse_h1_upgrade_request(no_origin, &policy), Err(WssError::ProtocolError));
 
- // RFC 8441 HTTP/2 Extended CONNECT returns 200 without Sec-WebSocket-Accept.
+ //: RFC 8441 HTTP/2 Extended CONNECT returns 200 without Sec-WebSocket-Accept.
     let h2 = parse_h2_connect_request(
         "CONNECT",
         "websocket",
@@ -47,11 +47,11 @@ fn h1_101_h2_200_and_origin_fail_closed() {
 fn control_limits_utf8_1007_and_interleaved_ping_reassembly() {
     let server = WssFrameCodec::new(WssRole::Server, 4_096);
 
- // fragmented Ping or control > 125B rejected with 1002.
+ //: fragmented Ping or control > 125B rejected with 1002.
     let frag_ping = [0x09_u8, 0x80, 1, 2, 3, 4];
     assert_eq!(server.decode(&frag_ping), Err(WssError::ProtocolError));
 
- // invalid UTF-8 in Text frame rejected with 1007.
+ //: invalid UTF-8 in Text frame rejected with 1007.
     let bad_utf8 = WssFrame {
         fin: true,
         opcode: WssOpcode::Text,
@@ -60,7 +60,7 @@ fn control_limits_utf8_1007_and_interleaved_ping_reassembly() {
     let wire = WssFrameCodec::new(WssRole::Client, 4_096).encode(&bad_utf8, Some([1, 2, 3, 4]));
     assert_eq!(server.decode(&wire), Err(WssError::InvalidPayloadData));
 
- // FIN=0 Text -> interleaved Ping -> Continuation FIN=1.
+ //: FIN=0 Text -> interleaved Ping -> Continuation FIN=1.
     let client = WssFrameCodec::new(WssRole::Client, 4_096);
     let f1 = client.encode(
         &WssFrame {
@@ -105,7 +105,7 @@ fn room_hub_revocation_slow_consumer_and_wss_client() {
     hub.bind_session("c1", "user-a", 100);
     hub.bind_session("c2", "user-b", 200);
 
-    // Slow consumer eviction after inbox capacity (2) exceeded.
+ // Slow consumer eviction after inbox capacity (2) exceeded.
     assert_eq!(hub.broadcast("room-1", b"m1"), 2);
     assert_eq!(hub.broadcast("room-1", b"m2"), 2);
     assert_eq!(hub.broadcast("room-1", b"m3"), 0);

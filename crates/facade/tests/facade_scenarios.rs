@@ -84,7 +84,7 @@ fn outbound_fetch_strips_fragment_separates_header_cap_and_blocks_redirects() {
         },
         ClientTlsConfig::default(),
     );
-    // Body cap = 4 bytes even though headers are > 40 bytes.
+ // Body cap = 4 bytes even though headers are > 40 bytes.
     let body = client
         .fetch(
             &ClientTarget::Url(format!("http://{addr}/items?q=1#secret-fragment")),

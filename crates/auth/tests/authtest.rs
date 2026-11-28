@@ -40,20 +40,20 @@ fn jwt_rejects_alg_none_jku_payload_tampering_purpose_confusion_and_recent_auth(
     let verified = issuer.verify(&token, "access", 1_500).expect("verify");
     assert_eq!(verified.sub, "user-1");
 
-    // Purpose isolation
+ // Purpose isolation
     assert_eq!(
         issuer.verify(&token, "refresh", 1_500),
         Err(AccessFailure::Forbidden)
     );
 
-    // RequireRecentAuth
+ // RequireRecentAuth
     require_recent_auth(&verified, 1_100, 300).expect("fresh auth");
     assert_eq!(
         require_recent_auth(&verified, 1_500, 300),
         Err(AccessFailure::RecentAuthRequired)
     );
 
-    // alg:none rejected
+ // alg:none rejected
     let alg_none = format!(
         "{}.{}.",
         b64url_encode(br#"{"alg":"none","kid":"k1"}"#),
@@ -64,7 +64,7 @@ fn jwt_rejects_alg_none_jku_payload_tampering_purpose_confusion_and_recent_auth(
         Err(AccessFailure::TokenAlgorithmRejected)
     );
 
-    // jku header rejected
+ // jku header rejected
     let jku_hdr = format!(
         "{}.{}.sig",
         b64url_encode(br#"{"alg":"HS256","kid":"k1","jku":"https://evil.test/jwks.json"}"#),
@@ -75,7 +75,7 @@ fn jwt_rejects_alg_none_jku_payload_tampering_purpose_confusion_and_recent_auth(
         Err(AccessFailure::TokenAlgorithmRejected)
     );
 
-    // x5u header rejected
+ // x5u header rejected
     let x5u_hdr = format!(
         "{}.{}.sig",
         b64url_encode(br#"{"alg":"HS256","kid":"k1","x5u":"https://evil.test/cert.pem"}"#),
@@ -86,7 +86,7 @@ fn jwt_rejects_alg_none_jku_payload_tampering_purpose_confusion_and_recent_auth(
         Err(AccessFailure::TokenAlgorithmRejected)
     );
 
-    // Tampered payload with original signature rejected
+ // Tampered payload with original signature rejected
     let mut parts: Vec<&str> = token.split('.').collect();
     let tampered_pay = b64url_encode(br#"{"sub":"admin","purpose":"access","exp":2000}"#);
     parts[1] = &tampered_pay;
@@ -151,8 +151,8 @@ fn m2m_signatures_asymmetric_port_sessions_cookies_totp_and_roles() {
     totp.verify(code, 1_000).expect("totp first");
     assert_eq!(totp.verify(code, 1_005), Err(AccessFailure::ReplayDetected));
 
-    // RFC 6238 Appendix B test vector (SHA-1, secret "12345678901234567890"):
-    // T(59) uses counter 1 and must yield 94287082 (6-digit form 287082).
+ // RFC 6238 Appendix B test vector (SHA-1, secret "12345678901234567890"):
+ // T(59) uses counter 1 and must yield 94287082 (6-digit form 287082).
     let rfc_totp = TotpVerifier::new(b"12345678901234567890".to_vec());
     assert_eq!(rfc_totp.code_for_step(1), 287_082);
 
