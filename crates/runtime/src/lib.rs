@@ -1,18 +1,35 @@
 //! Core runtime lifecycle, 15 hooks, DI scopes, plugins, bounded channels, and cron scheduling.
 
+#[cfg(feature = "cache")]
+pub mod bloom;
+#[cfg(feature = "cache")]
+pub mod cache;
 pub mod channels;
 pub mod error;
+#[cfg(feature = "events")]
+pub mod events;
 pub mod hooks;
+#[cfg(feature = "work")]
+pub mod jobs;
 pub mod lifecycle;
-pub mod services;
+#[cfg(feature = "scheduler")]
+pub mod scheduler;
 
+#[cfg(feature = "cache")]
+pub use cache::{
+    BloomFilter, CacheRead, HttpCacheKey, HttpCacheMetadata, InMemoryCacheStore, TieredCache,
+    apply_ttl_jitter, is_http_response_cacheable,
+};
 pub use channels::{CronExpr, LatestValueChannel, SeqReconciler, TwoLaneQueue, fuzz_parse_cron};
 pub use error::RuntimeError;
+#[cfg(feature = "events")]
+pub use events::{BusEvent, TopicBus, SlowConsumerPolicy};
 pub use hooks::{ALL_HOOKS, HookRegistry, ExtensionDescriptor, STARTUP_HOOKS, SHUTDOWN_HOOKS};
+#[cfg(feature = "work")]
+pub use jobs::{JobLane, JobQueue, JobRecord, JobStatus, JobStatusEvent};
 pub use lifecycle::{
     LifecycleHook, ModuleCondition, ModuleGraph, OrionPlugin, PipelineStage, ExtensionFault, Scope,
     ProviderCatalog,
 };
-pub use services::{
-    TopicBus, InMemoryCacheStore, JobLane, JobQueue, JobRecord, JobStatus, Scheduler, TieredCache,
-};
+#[cfg(feature = "scheduler")]
+pub use scheduler::{OverlapPolicy, Scheduler, cron_matches_utc};

@@ -149,18 +149,31 @@ fn validate_cron_field(field: &str, min: u32, max: u32) -> Result<Option<u32>, R
     if field == "*" {
         return Ok(None);
     }
-    if let Some(step) = field.strip_prefix("*/") {
-        let s: u32 = step.parse().map_err(|_e| RuntimeError::InvalidCronExpr)?;
-        if s == 0 || s > max {
-            return Err(RuntimeError::InvalidCronExpr);
+    let mut single = None;
+    let parts: Vec<&str> = field.split(',').collect();
+    for part in &parts {
+        if let Some(step) = part.strip_prefix("*/") {
+            let s: u32 = step.parse().map_err(|_e| RuntimeError::InvalidCronExpr)?;
+            if s == 0 || s > max {
+                return Err(RuntimeError::InvalidCronExpr);
+            }
+        } else if let Some((start_s, end_s)) = part.split_once('-') {
+            let start: u32 = start_s.parse().map_err(|_e| RuntimeError::InvalidCronExpr)?;
+            let end: u32 = end_s.parse().map_err(|_e| RuntimeError::InvalidCronExpr)?;
+            if start < min || end > max || start > end {
+                return Err(RuntimeError::InvalidCronExpr);
+            }
+        } else {
+            let val: u32 = part.parse().map_err(|_e| RuntimeError::InvalidCronExpr)?;
+            if val < min || val > max {
+                return Err(RuntimeError::InvalidCronExpr);
+            }
+            if parts.len() == 1 {
+                single = Some(val);
+            }
         }
-        return Ok(None);
     }
-    let val: u32 = field.parse().map_err(|_e| RuntimeError::InvalidCronExpr)?;
-    if val < min || val > max {
-        return Err(RuntimeError::InvalidCronExpr);
-    }
-    Ok(Some(val))
+    Ok(single)
 }
 
 /// Fuzz-target entry helper for `fuzz_cron_expr`.

@@ -9,17 +9,21 @@ description = "Core runtime lifecycle, 15 hooks, DI scopes, plugins, bounded cha
 [features]
 default = []
 toml-config = []
-cache = []
+cache = ["dep:orion-resilience"]
 events = []
-work = []
+work = ["dep:orion-security", "dep:orion-resilience", "dep:orion-crypto"]
 scheduler = []
 parallel = []
 
 [dependencies]
 orion-contracts = { path = "../contracts", features = ["std"] }
+orion-crypto = { path = "../crypto", optional = true, features = ["alloc"] }
+orion-resilience = { path = "../resilience", optional = true, features = ["std"] }
+orion-security = { path = "../security", optional = true, features = ["std"] }
 
 [dev-dependencies]
 orion-contracts = { path = "../contracts", features = ["std", "test-util"] }
+orion-runtime = { path = ".", features = ["work", "events", "scheduler", "cache", "parallel"] }
 
 [lints]
 workspace = true

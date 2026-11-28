@@ -10,10 +10,10 @@ use std::sync::Mutex;
 use orion_contracts::test_util::Xoshiro256StarStar;
 use orion_contracts::{BoxFuture, DistributedLockPort, DomainError, Priority};
 use orion_runtime::{
-    ALL_HOOKS, CronExpr, TopicBus, HookRegistry, JobLane, JobQueue, LatestValueChannel, LifecycleHook,
-    ModuleCondition, ModuleGraph, OrionPlugin, PipelineStage, ExtensionFault, ExtensionDescriptor,
-    RuntimeError, Scheduler, Scope, SeqReconciler, ProviderCatalog, TieredCache, TwoLaneQueue,
-    fuzz_parse_cron,
+    ALL_HOOKS, CronExpr, TopicBus, HookRegistry, InMemoryCacheStore, JobLane, JobQueue,
+    LatestValueChannel, LifecycleHook, ModuleCondition, ModuleGraph, OrionPlugin, PipelineStage,
+    ExtensionFault, ExtensionDescriptor, RuntimeError, Scheduler, Scope, SeqReconciler, ProviderCatalog,
+    TieredCache, TwoLaneQueue, fuzz_parse_cron,
 };
 
 #[derive(Debug)]
@@ -131,30 +131,30 @@ fn poll_ready_once<F: std::future::Future>(fut: F) -> F::Output {
 
 #[test]
 fn job_queue_event_bus_scheduler_and_l1_tiered_cache() {
-    let mut jq = JobQueue::new();
-    jq.enqueue("j1", JobLane::Standard, b"std".to_vec(), None)
+    let mut jq = JobQueue::default();
+    jq.enqueue("j1", JobLane::Standard, None, 100)
         .expect("std");
-    jq.enqueue("j2", JobLane::Vip, b"vip".to_vec(), None)
+    jq.enqueue("j2", JobLane::Vip, None, 100)
         .expect("vip");
-    assert_eq!(jq.pop_next().expect("vip first").id, "j2");
+    assert_eq!(jq.pop_next(101).expect("vip first").id, "j2");
     assert!(
-        jq.enqueue("j2", JobLane::Vip, b"dup".to_vec(), None)
+        jq.enqueue("j2", JobLane::Vip, None, 102)
             .is_err()
     );
     assert!(
         jq.enqueue(
             "j3",
             JobLane::Standard,
-            b"bad".to_vec(),
-            Some(String::from("http://127.0.0.1/cb"))
+            Some(String::from("http://127.0.0.1/cb")),
+            102,
         )
         .is_err()
     );
-    jq.move_to_dlq("j2");
-    assert_eq!(jq.dlq(), ["j2"]);
+    jq.move_to_dlq("j2", 103);
+    assert_eq!(jq.dlq(), &["j2"]);
 
-    let mut bus = TopicBus::new();
-    bus.publish("orders.created", b"{}".to_vec());
+    let mut bus = TopicBus::default();
+    bus.publish("orders.created", b"{}").expect("publish");
     bus.push_dlq("orders.failed", b"{}".to_vec());
     assert_eq!(bus.dlq().len(), 1);
 
@@ -166,7 +166,7 @@ fn job_queue_event_bus_scheduler_and_l1_tiered_cache() {
         !poll_ready_once(sched.trigger_no_catchup("cleanup", 10, &StubLock)).expect("dedup slot 10")
     );
 
-    let cache = TieredCache::l1_only();
+    let cache = TieredCache::l1_only(InMemoryCacheStore::new());
     poll_ready_once(cache.set("k", b"v", 60_000)).expect("set");
     assert_eq!(
         poll_ready_once(cache.get("k")).expect("get"),

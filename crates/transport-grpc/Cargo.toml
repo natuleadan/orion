@@ -4,19 +4,25 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "HTTP/2 gRPC transport adapter with length-prefixed framing, per-method breaker, and GrpcClient."
+description = "HTTP/2 gRPC transport adapter with 17 status codes, streaming, interceptors, reflection, and GrpcClient."
 
 [features]
 default = []
 wire-gateway = ["dep:orion-wire"]
+compression = ["dep:orion-codec"]
+reflection = []
+outbound-grpc = []
+tls = []
 
 [dependencies]
+orion-codec = { path = "../codec", optional = true, features = ["compression"] }
 orion-contracts = { path = "../contracts", features = ["std"] }
 orion-resilience = { path = "../resilience", features = ["std"] }
 orion-wire = { path = "../wire", optional = true }
 
 [dev-dependencies]
-orion-transport-grpc = { path = ".", features = ["wire-gateway"] }
+orion-contracts = { path = "../contracts", features = ["std", "test-util"] }
+orion-transport-grpc = { path = ".", features = ["wire-gateway", "compression", "reflection", "outbound-grpc", "tls"] }
 
 [lints]
 workspace = true

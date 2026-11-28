@@ -117,5 +117,7 @@ pub fn fuzz_parse_rest(data: &[u8]) {
         let _ = check_header_block_limits([("k", s)], 64, 8_192);
         let _ = etag_matches(Some(s), "\"etag\"");
         let _ = negotiate_accept(Some(s), &["application/json"]);
+        #[cfg(feature = "assets")]
+        crate::assets::fuzz_parse_assets(data);
     }
 }

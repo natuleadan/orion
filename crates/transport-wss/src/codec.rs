@@ -15,8 +15,10 @@ const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 pub enum WssError {
     /// Incomplete frame; more bytes required.
     Incomplete,
-    /// Protocol violation (`1002` — e.g. unmasked client frame or invalid opcode).
+    /// Protocol violation (`1002` — e.g. unmasked client frame, control >125B, or invalid opcode).
     ProtocolError,
+    /// Invalid UTF-8 payload in text or close frame (`1007`).
+    InvalidPayloadData,
     /// Payload exceeds configured maximum frame size (`1009`).
     MessageTooBig,
 }
@@ -26,6 +28,7 @@ impl fmt::Display for WssError {
         match self {
             Self::Incomplete => f.write_str("incomplete websocket frame"),
             Self::ProtocolError => f.write_str("websocket protocol error (1002)"),
+            Self::InvalidPayloadData => f.write_str("invalid utf-8 payload data (1007)"),
             Self::MessageTooBig => f.write_str("websocket frame exceeds max size (1009)"),
         }
     }
@@ -43,6 +46,11 @@ impl From<WssError> for DomainError {
                 ErrorKind::InvalidInput,
                 "WSS_PROTOCOL",
                 "websocket protocol error",
+            ),
+            WssError::InvalidPayloadData => (
+                ErrorKind::InvalidInput,
+                "WSS_INVALID_PAYLOAD_DATA",
+                "invalid utf-8 websocket payload",
             ),
             WssError::MessageTooBig => (
                 ErrorKind::InvalidInput,
@@ -182,8 +190,12 @@ impl WssFrameCodec {
         }
         let fin = (b0 & 0x80) != 0;
         let opcode = WssOpcode::from_u8(b0 & 0x0f)?;
+        let is_control = matches!(opcode, WssOpcode::Close | WssOpcode::Ping | WssOpcode::Pong);
+        if is_control && !fin {
+            return Err(WssError::ProtocolError);
+        }
         let masked = (b1 & 0x80) != 0;
-        if self.role == WssRole::Server && !masked {
+        if (self.role == WssRole::Server && !masked) || (self.role == WssRole::Client && masked) {
             return Err(WssError::ProtocolError);
         }
 
@@ -213,25 +225,40 @@ impl WssFrameCodec {
                     buf[pos + 6],
                     buf[pos + 7],
                 ]);
+                if (raw_u64 >> 63) != 0 {
+                    return Err(WssError::ProtocolError);
+                }
                 pos += 8;
                 usize::try_from(raw_u64).map_err(|_e| WssError::MessageTooBig)?
             }
         };
 
+        if is_control && payload_len > 125 {
+            return Err(WssError::ProtocolError);
+        }
         if payload_len > self.max_frame_bytes {
             return Err(WssError::MessageTooBig);
         }
-        let mask_len = if masked { 4 } else { 0 };
-        if buf.len() < pos + mask_len + payload_len {
+        let mask_len = if masked { 4_usize } else { 0_usize };
+        let payload_start = pos.checked_add(mask_len).ok_or(WssError::MessageTooBig)?;
+        let total_len = payload_start
+            .checked_add(payload_len)
+            .ok_or(WssError::MessageTooBig)?;
+        if buf.len() < total_len {
             return Err(WssError::Incomplete);
         }
 
-        let mut payload = buf[pos + mask_len..pos + mask_len + payload_len].to_vec();
+        let mut payload = buf[payload_start..total_len].to_vec();
         if masked {
             let mask = [buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]];
             for (idx, byte) in payload.iter_mut().enumerate() {
                 *byte ^= mask[idx % 4];
             }
+        }
+        if opcode == WssOpcode::Close {
+            validate_close_payload(&payload)?;
+        } else if opcode == WssOpcode::Text && fin && core::str::from_utf8(&payload).is_err() {
+            return Err(WssError::InvalidPayloadData);
         }
         Ok((
             WssFrame {
@@ -239,8 +266,104 @@ impl WssFrameCodec {
                 opcode,
                 payload,
             },
-            pos + mask_len + payload_len,
+            total_len,
         ))
+    }
+}
+
+fn validate_close_payload(payload: &[u8]) -> Result<(), WssError> {
+    if payload.len() == 1 {
+        return Err(WssError::ProtocolError);
+    }
+    if payload.len() >= 2 {
+        let code = u16::from_be_bytes([payload[0], payload[1]]);
+        let forbidden = code < 1000
+            || matches!(code, 1004 | 1005 | 1006 | 1015)
+            || (1016..3000).contains(&code);
+        if forbidden {
+            return Err(WssError::ProtocolError);
+        }
+        if core::str::from_utf8(&payload[2..]).is_err() {
+            return Err(WssError::InvalidPayloadData);
+        }
+    }
+    Ok(())
+}
+
+/// Stateful RFC 6455 message reassembler handling `FIN=0` + `Continuation` and interleaved control frames.
+#[derive(Debug, Clone)]
+pub struct WssMessageReassembler {
+    max_message_bytes: usize,
+    pending_opcode: Option<WssOpcode>,
+    buffer: Vec<u8>,
+}
+
+impl WssMessageReassembler {
+    /// Creates a [`WssMessageReassembler`] bounded to `max_message_bytes`.
+    pub const fn new(max_message_bytes: usize) -> Self {
+        Self {
+            max_message_bytes,
+            pending_opcode: None,
+            buffer: Vec::new(),
+        }
+    }
+
+    /// Feeds one decoded [`WssFrame`], returning `Some(complete_message)` when ready.
+    ///
+    /// Control frames (`Ping`/`Pong`/`Close`) interleaved inside a fragmented message are returned
+    /// immediately without disturbing the in-progress fragment buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WssError::ProtocolError`] on unexpected continuation/interleaved data frames,
+    /// [`WssError::MessageTooBig`] over `max_message_bytes`, or [`WssError::InvalidPayloadData`].
+    pub fn push(&mut self, frame: WssFrame) -> Result<Option<WssFrame>, WssError> {
+        if matches!(
+            frame.opcode,
+            WssOpcode::Ping | WssOpcode::Pong | WssOpcode::Close
+        ) {
+            return Ok(Some(frame));
+        }
+        if frame.opcode == WssOpcode::Continuation {
+            let Some(opcode) = self.pending_opcode else {
+                return Err(WssError::ProtocolError);
+            };
+            let next_len = self
+                .buffer
+                .len()
+                .checked_add(frame.payload.len())
+                .ok_or(WssError::MessageTooBig)?;
+            if next_len > self.max_message_bytes {
+                return Err(WssError::MessageTooBig);
+            }
+            self.buffer.extend_from_slice(&frame.payload);
+            if frame.fin {
+                self.pending_opcode = None;
+                let assembled = core::mem::take(&mut self.buffer);
+                if opcode == WssOpcode::Text && core::str::from_utf8(&assembled).is_err() {
+                    return Err(WssError::InvalidPayloadData);
+                }
+                return Ok(Some(WssFrame {
+                    fin: true,
+                    opcode,
+                    payload: assembled,
+                }));
+            }
+            return Ok(None);
+        }
+
+        if self.pending_opcode.is_some() {
+            return Err(WssError::ProtocolError);
+        }
+        if frame.payload.len() > self.max_message_bytes {
+            return Err(WssError::MessageTooBig);
+        }
+        if frame.fin {
+            return Ok(Some(frame));
+        }
+        self.pending_opcode = Some(frame.opcode);
+        self.buffer.extend_from_slice(&frame.payload);
+        Ok(None)
     }
 }
 

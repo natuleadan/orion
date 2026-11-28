@@ -2,13 +2,13 @@
 
 use std::collections::BTreeMap;
 
-use orion_contracts::{Priority, ProtocolVersion};
+use orion_contracts::ProtocolVersion;
 use orion_wire::{
     Envelope, FeedOutcome, FrameClass, FramingMode, Reassembler, WireStatus, cobs_decode,
     cobs_encode, crc32c,
 };
 
-use crate::{GrpcCompression, GrpcStatus, decode_grpc_frame, encode_grpc_frame};
+use crate::GrpcStatus;
 
 /// Gateway operation descriptor registered in [`WireGateway`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,17 +46,26 @@ impl WireGateway {
         self.routes.insert((service_id, method_id), op);
     }
 
-    /// Maps all 17 [`WireStatus`] codes (`0..=16`) to [`GrpcStatus`].
+    /// Maps all 17 [`WireStatus`] codes (`0..=16`) to [`GrpcStatus`] without lossy collapse.
     pub const fn map_wire_to_grpc(status: WireStatus) -> GrpcStatus {
         match status {
             WireStatus::Ok => GrpcStatus::Ok,
+            WireStatus::Cancelled => GrpcStatus::Cancelled,
             WireStatus::InvalidArgument => GrpcStatus::InvalidArgument,
+            WireStatus::DeadlineExceeded => GrpcStatus::DeadlineExceeded,
+            WireStatus::NotFound => GrpcStatus::NotFound,
+            WireStatus::AlreadyExists => GrpcStatus::AlreadyExists,
             WireStatus::PermissionDenied => GrpcStatus::PermissionDenied,
             WireStatus::ResourceExhausted => GrpcStatus::ResourceExhausted,
-            WireStatus::Unavailable | WireStatus::DeadlineExceeded | WireStatus::Cancelled => {
-                GrpcStatus::Unavailable
-            }
-            _ => GrpcStatus::Internal,
+            WireStatus::FailedPrecondition => GrpcStatus::FailedPrecondition,
+            WireStatus::Aborted => GrpcStatus::Aborted,
+            WireStatus::OutOfRange => GrpcStatus::OutOfRange,
+            WireStatus::Unimplemented => GrpcStatus::Unimplemented,
+            WireStatus::Internal => GrpcStatus::Internal,
+            WireStatus::Unavailable => GrpcStatus::Unavailable,
+            WireStatus::DataLoss => GrpcStatus::DataLoss,
+            WireStatus::Unauthenticated => GrpcStatus::Unauthenticated,
+            _ => GrpcStatus::Unknown,
         }
     }
 
@@ -130,10 +139,10 @@ impl WireGateway {
             .map_err(|_e| GrpcStatus::InvalidArgument)?;
 
         if env.class == FrameClass::Cancel {
-            return Err(GrpcStatus::Unavailable);
+            return Err(GrpcStatus::Cancelled);
         }
         if env.deadline_ms > 0 && elapsed_ms >= env.deadline_ms {
-            return Err(GrpcStatus::Unavailable);
+            return Err(GrpcStatus::DeadlineExceeded);
         }
 
         let op = self
@@ -141,18 +150,19 @@ impl WireGateway {
             .get(&(env.service_id, env.method_id))
             .ok_or(GrpcStatus::InvalidArgument)?;
 
-        let grpc_req = encode_grpc_frame(GrpcCompression::Uncompressed, env.payload, 4 * 1024 * 1024)?;
-        let (_, req_body) = decode_grpc_frame(&grpc_req, 4 * 1024 * 1024)?;
-        let resp_body = handler(&op.grpc_path, req_body)?;
+        if env.payload.len() > crate::DEFAULT_MAX_GRPC_MESSAGE_BYTES {
+            return Err(GrpcStatus::ResourceExhausted);
+        }
+        let resp_body = handler(&op.grpc_path, env.payload)?;
         if resp_body.len() > op.device_mtu {
             return Err(GrpcStatus::ResourceExhausted);
         }
 
-        // Re-encapsulate downlink response into COBS+CRC wire frame.
+        // Re-encapsulate downlink response into COBS+CRC wire frame preserving priority.
         let resp_env = Envelope {
             version: Envelope::VERSION_1,
             class: FrameClass::Response,
-            priority: Priority::Normal,
+            priority: env.priority,
             status: WireStatus::Ok,
             correlation_id: env.correlation_id,
             service_id: env.service_id,

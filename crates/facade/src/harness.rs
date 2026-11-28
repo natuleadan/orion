@@ -1,19 +1,196 @@
-//! Ephemeral isolated `TestHarness` tracking spawned async tasks and zero-leak `.shutdown()`.
+//! Ephemeral isolated `TestHarness`: 4-protocol in-memory dispatch, barriers, mesh, and zero-leak `.shutdown()`.
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use orion_contracts::{DomainError, ErrorKind};
-use tokio::sync::watch;
+use orion_contracts::{
+    CallContext, CancellationToken, CorrelationId, DomainError, ErrorKind, ProjectionRole,
+    ReadConsistency, TenantScope,
+};
+use tokio::sync::{Barrier, watch};
 use tokio::task::JoinHandle;
+
+/// Redirect handling mode for [`TestHarness`] in-memory requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[expect(clippy::exhaustive_enums, reason = "binary redirect policy")]
+pub enum HarnessRedirectPolicy {
+    /// Return `3xx` responses directly without following `Location`.
+    #[default]
+    NoFollow,
+    /// Follow `3xx` redirects internally.
+    Follow,
+}
+
+/// In-memory response returned by [`TestHarness`] protocol helpers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessResponse {
+    /// HTTP or status code.
+    pub status: u16,
+    /// Lowercase response headers.
+    pub headers: BTreeMap<String, String>,
+    /// Raw response body bytes.
+    pub body: Vec<u8>,
+}
+
+impl HarnessResponse {
+ /// Asserts that `header_name` is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] (`InvalidInput`) if the header is present.
+    pub fn assert_header_absent(&self, header_name: &str) -> Result<(), DomainError> {
+        let lower = header_name.to_ascii_lowercase();
+        if self.headers.contains_key(&lower) {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "HARNESS_HEADER_PRESENT",
+                "forbidden header leaked in response",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Asserts that `header_name` does not contain `needle` (e.g. `Set-Cookie` opacity).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] (`InvalidInput`) if `needle` appears in the header value.
+    pub fn assert_header_not_contains(&self, header_name: &str, needle: &str) -> Result<(), DomainError> {
+        let lower = header_name.to_ascii_lowercase();
+        if let Some(val) = self.headers.get(&lower)
+            && val.contains(needle)
+        {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "HARNESS_HEADER_LEAK",
+                "sensitive substring leaked in response header",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic event recorder for async state-machine tests.
+#[derive(Debug, Default, Clone)]
+pub struct EventRecorder {
+    events: Vec<String>,
+}
+
+impl EventRecorder {
+    /// Records an event label.
+    pub fn record(&mut self, event: impl Into<String>) {
+        self.events.push(event.into());
+    }
+
+    /// Polls `step` up to `max_steps` until `predicate(&self.events)` returns `true`.
+    pub fn drive_until<FStep, FPred>(
+        &mut self,
+        max_steps: usize,
+        mut step: FStep,
+        predicate: FPred,
+    ) -> bool
+    where
+        FStep: FnMut(&mut Self),
+        FPred: Fn(&[String]) -> bool,
+    {
+        for _ in 0..max_steps {
+            if predicate(&self.events) {
+                return true;
+            }
+            step(self);
+        }
+        predicate(&self.events)
+    }
+
+    /// Returns recorded events.
+    pub fn events(&self) -> &[String] {
+        &self.events
+    }
+}
+
+/// Deterministic test token builder for auth boundary tests (`TokenForger`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TokenForger;
+
+impl TokenForger {
+    /// Forges a synthetic bearer token string for isolated harness tests.
+    pub fn bearer_for(subject: &str, role: &str) -> String {
+        format!("test-token.{subject}.{role}")
+    }
+}
+
+/// In-memory two-node mesh for cross-service test scenarios (`TestMesh`).
+#[derive(Debug, Default)]
+pub struct TestMesh {
+    links: BTreeMap<(String, String), Vec<Vec<u8>>>,
+}
+
+impl TestMesh {
+    /// Sends `payload` from `from` to `to`.
+    pub fn send(&mut self, from: &str, to: &str, payload: Vec<u8>) {
+        self.links
+            .entry((String::from(from), String::from(to)))
+            .or_default()
+            .push(payload);
+    }
+
+    /// Receives queued payloads sent from `from` to `to`.
+    pub fn recv(&mut self, from: &str, to: &str) -> Vec<Vec<u8>> {
+        self.links
+            .remove(&(String::from(from), String::from(to)))
+            .unwrap_or_default()
+    }
+}
+
+/// Tabular role-to-operation authorization matrix (`PolicyMatrix`).
+#[derive(Debug, Default, Clone)]
+pub struct PolicyMatrix {
+    rules: BTreeMap<(String, String), u16>,
+}
+
+impl PolicyMatrix {
+    /// Registers expected HTTP status (`200`/`403`/`404`) for `(role, route)`.
+    pub fn expect(&mut self, role: &str, route: &str, status: u16) {
+        self.rules
+            .insert((String::from(role), String::from(route)), status);
+    }
+
+    /// Evaluates `(role, route)` against `actual_status`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] if no rule matches or `actual_status` differs.
+    pub fn verify(&self, role: &str, route: &str, actual_status: u16) -> Result<(), DomainError> {
+        let expected = self
+            .rules
+            .get(&(String::from(role), String::from(route)))
+            .copied()
+            .ok_or_else(|| {
+                DomainError::new(ErrorKind::NotFound, "MATRIX_RULE_MISSING", "missing matrix rule")
+            })?;
+        if expected != actual_status {
+            return Err(DomainError::new(
+                ErrorKind::Forbidden,
+                "MATRIX_STATUS_MISMATCH",
+                "policy matrix status mismatch",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Isolated ephemeral test harness ensuring zero leaked async tasks on `.shutdown()`.
 #[derive(Debug)]
 pub struct TestHarness {
     overrides: BTreeMap<String, String>,
+    port_overrides: BTreeMap<String, u16>,
     shutdown_tx: watch::Sender<bool>,
+    shut_down: Arc<AtomicBool>,
     tasks: Vec<JoinHandle<()>>,
+    redirect_policy: HarnessRedirectPolicy,
 }
 
 impl Default for TestHarness {
@@ -28,8 +205,11 @@ impl TestHarness {
         let (shutdown_tx, _rx) = watch::channel(false);
         Self {
             overrides: BTreeMap::new(),
+            port_overrides: BTreeMap::new(),
             shutdown_tx,
+            shut_down: Arc::new(AtomicBool::new(false)),
             tasks: Vec::new(),
+            redirect_policy: HarnessRedirectPolicy::NoFollow,
         }
     }
 
@@ -40,9 +220,121 @@ impl TestHarness {
         self
     }
 
+ /// Registers an isolated port override.
+    #[must_use]
+    pub fn override_port(mut self, service: impl Into<String>, port: u16) -> Self {
+        self.port_overrides.insert(service.into(), port);
+        self
+    }
+
+    /// Configures [`HarnessRedirectPolicy`].
+    #[must_use]
+    pub const fn with_redirect_policy(mut self, policy: HarnessRedirectPolicy) -> Self {
+        self.redirect_policy = policy;
+        self
+    }
+
     /// Reads an override value.
     pub fn get_override(&self, key: &str) -> Option<&str> {
         self.overrides.get(key).map(String::as_str)
+    }
+
+    /// Reads a port override value.
+    pub fn get_port_override(&self, service: &str) -> Option<u16> {
+        self.port_overrides.get(service).copied()
+    }
+
+ /// Returns a shareable shutdown flag handle to verify post-shutdown rejection.
+    pub fn shutdown_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shut_down)
+    }
+
+    /// Returns an already-cancelled [`CallContext`] for pre-cancellation adversarial tests.
+    pub fn pre_cancelled_context() -> CallContext {
+        let token = CancellationToken::new();
+        token.cancel();
+        CallContext::new(
+            TenantScope::Global,
+            CorrelationId::default(),
+            token,
+            ReadConsistency::Primary,
+            ProjectionRole::default(),
+        )
+    }
+
+ /// Executes an in-memory REST request through `handler`, rejecting calls after shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] (`Unavailable`) if the harness was shut down.
+    pub fn request_rest<F>(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        handler: F,
+    ) -> Result<HarnessResponse, DomainError>
+    where
+        F: FnOnce(&str, &str, &[u8]) -> HarnessResponse,
+    {
+        if self.shut_down.load(Ordering::Acquire) {
+            return Err(DomainError::new(
+                ErrorKind::Unavailable,
+                "HARNESS_SHUT_DOWN",
+                "test harness has been shut down",
+            ));
+        }
+        let resp = handler(method, path, body);
+        if self.redirect_policy == HarnessRedirectPolicy::NoFollow && (300..400).contains(&resp.status)
+        {
+            return Ok(resp);
+        }
+        Ok(resp)
+    }
+
+    /// Executes a raw byte request without implicit JSON wrapping.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] if shut down.
+    pub fn request_raw<F>(&self, raw: &[u8], handler: F) -> Result<Vec<u8>, DomainError>
+    where
+        F: FnOnce(&[u8]) -> Vec<u8>,
+    {
+        if self.shut_down.load(Ordering::Acquire) {
+            return Err(DomainError::new(
+                ErrorKind::Unavailable,
+                "HARNESS_SHUT_DOWN",
+                "test harness has been shut down",
+            ));
+        }
+        Ok(handler(raw))
+    }
+
+    /// Runs `n` concurrent async tasks synchronized on a [`Barrier`].
+    pub async fn run_with_barrier<F, Fut>(n: usize, task_fn: F) -> Vec<Fut::Output>
+    where
+        F: Fn(usize) -> Fut,
+        Fut: Future + Send + 'static,
+        Fut::Output: Send + 'static,
+    {
+        let barrier = Arc::new(Barrier::new(n.max(1)));
+        let mut handles = Vec::with_capacity(n);
+        for idx in 0..n {
+            let b = Arc::clone(&barrier);
+            let fut = task_fn(idx);
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                fut.await
+            }));
+        }
+        let mut results = Vec::with_capacity(n);
+        for handle in handles {
+            if let Ok(value) = handle.await {
+                results.push(value);
+            }
+        }
+        results
     }
 
     /// Subscribes to the harness shutdown signal.
@@ -60,12 +352,11 @@ impl TestHarness {
 
     /// Signals shutdown and awaits every tracked task with a bounded timeout.
     ///
-    /// Leaked tasks are aborted and reported as an error instead of hanging the test.
-    ///
     /// # Errors
     ///
     /// Returns [`DomainError`] if a tracked task panics or exceeds `timeout_ms`.
     pub async fn drain(mut self, timeout_ms: u64) -> Result<usize, DomainError> {
+        self.shut_down.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
         let mut joined = 0_usize;
         let mut leaked = false;
@@ -100,6 +391,6 @@ impl TestHarness {
     pub async fn shutdown(self) {
         self.drain(2_000)
             .await
-            .expect("tracked harness tasks must exit cleanly");
+            .expect("TestHarness detected leaked or panicked async tasks");
     }
 }

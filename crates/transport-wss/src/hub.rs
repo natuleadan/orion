@@ -1,24 +1,49 @@
-//! Broadcast `RoomHub` and `WssClient` with `ReconnectStateMachine`.
+//! Broadcast `RoomHub` (bounded, `PubSubPort`, live revocation) and `WssClient`.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use orion_contracts::{DomainError, PubSubPort};
 use orion_resilience::ReconnectStateMachine;
 
-use crate::codec::{WssFrame, WssFrameCodec, WssOpcode, WssRole};
+use crate::codec::{WssError, WssFrame, WssFrameCodec, WssOpcode, WssRole};
 
-/// In-memory pub/sub room hub for WebSocket fan-out.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone)]
+struct ClientSession {
+    subject_id: String,
+    issued_at_unix: u64,
+}
+
+/// In-memory pub/sub room hub with bounded per-client inboxes, slow-consumer eviction, and live revocation.
+#[derive(Debug)]
 pub struct RoomHub {
     rooms: BTreeMap<String, BTreeSet<String>>,
-    inbox: BTreeMap<String, Vec<Vec<u8>>>,
+    inbox: BTreeMap<String, VecDeque<Vec<u8>>>,
+    sessions: BTreeMap<String, ClientSession>,
+    max_inbox_per_client: usize,
+}
+
+impl Default for RoomHub {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RoomHub {
-    /// Creates an empty [`RoomHub`].
+    /// Creates a [`RoomHub`] with a 128-message bounded inbox per client.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_capacity(128)
+    }
+
+    /// Creates a [`RoomHub`] with an explicit per-client inbox capacity.
+    pub fn with_capacity(max_inbox_per_client: usize) -> Self {
+        Self {
+            rooms: BTreeMap::new(),
+            inbox: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            max_inbox_per_client: max_inbox_per_client.max(1),
+        }
     }
 
     /// Joins `client_id` to `room`.
@@ -29,6 +54,17 @@ impl RoomHub {
             .insert(String::from(client_id));
     }
 
+ /// Registers authenticated session metadata for live revocation.
+    pub fn bind_session(&mut self, client_id: &str, subject_id: &str, issued_at_unix: u64) {
+        self.sessions.insert(
+            String::from(client_id),
+            ClientSession {
+                subject_id: String::from(subject_id),
+                issued_at_unix,
+            },
+        );
+    }
+
     /// Leaves `room`.
     pub fn leave(&mut self, room: &str, client_id: &str) {
         if let Some(members) = self.rooms.get_mut(room) {
@@ -36,29 +72,119 @@ impl RoomHub {
         }
     }
 
-    /// Broadcasts `payload` to every member of `room`, returning recipient count.
+    /// Broadcasts `payload` to every member of `room`, evicting slow consumers whose inbox overflows.
     pub fn broadcast(&mut self, room: &str, payload: &[u8]) -> usize {
         let Some(members) = self.rooms.get(room) else {
             return 0;
         };
         let mut delivered = 0_usize;
+        let mut evicted = Vec::new();
         for member in members {
-            self.inbox
-                .entry(member.clone())
-                .or_default()
-                .push(payload.to_vec());
+            let queue = self.inbox.entry(member.clone()).or_default();
+            if queue.len() >= self.max_inbox_per_client {
+                evicted.push(member.clone());
+                continue;
+            }
+            queue.push_back(payload.to_vec());
             delivered += 1;
+        }
+        for slow_id in evicted {
+            self.remove_client(&slow_id);
         }
         delivered
     }
 
+    /// Broadcasts locally and publishes onto an external [`PubSubPort`] for multi-node fanout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] if `pubsub.publish` fails.
+    pub async fn broadcast_distributed(
+        &mut self,
+        room: &str,
+        payload: &[u8],
+        pubsub: &dyn PubSubPort,
+    ) -> Result<usize, DomainError> {
+        let count = self.broadcast(room, payload);
+        pubsub.publish(room, payload).await?;
+        Ok(count)
+    }
+
+ /// Revokes active connections belonging to `subject_id` issued before `valid_after_unix`.
+    ///
+    /// Returns the evicted `(client_id, close_frame_bytes)` pairs.
+    pub fn revoke_subject(
+        &mut self,
+        subject_id: &str,
+        valid_after_unix: u64,
+    ) -> Vec<(String, Vec<u8>)> {
+        let codec = WssFrameCodec::new(WssRole::Server, 125);
+        let targets: Vec<String> = self
+            .sessions
+            .iter()
+            .filter_map(|(cid, sess)| {
+                if sess.subject_id == subject_id && sess.issued_at_unix < valid_after_unix {
+                    Some(cid.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut closed = Vec::with_capacity(targets.len());
+        for cid in targets {
+            self.remove_client(&cid);
+            let frame = codec.encode(&close_frame(1008, b"session revoked"), None);
+            closed.push((cid, frame));
+        }
+        closed
+    }
+
+    /// Emits `1001 Going Away` close frames for all active sessions during graceful shutdown.
+    pub fn shutdown_drain(&mut self) -> Vec<(String, Vec<u8>)> {
+        let codec = WssFrameCodec::new(WssRole::Server, 125);
+        let mut all_clients: BTreeSet<String> = self.sessions.keys().cloned().collect();
+        for members in self.rooms.values() {
+            for m in members {
+                all_clients.insert(m.clone());
+            }
+        }
+        let mut frames = Vec::with_capacity(all_clients.len());
+        for cid in all_clients {
+            self.remove_client(&cid);
+            frames.push((cid, codec.encode(&close_frame(1001, b"going away"), None)));
+        }
+        frames
+    }
+
     /// Drains queued messages for `client_id`.
     pub fn drain_client(&mut self, client_id: &str) -> Vec<Vec<u8>> {
-        self.inbox.remove(client_id).unwrap_or_default()
+        self.inbox
+            .remove(client_id)
+            .map(|q| q.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    fn remove_client(&mut self, client_id: &str) {
+        self.sessions.remove(client_id);
+        self.inbox.remove(client_id);
+        for members in self.rooms.values_mut() {
+            members.remove(client_id);
+        }
     }
 }
 
-/// Outbound WebSocket client framing and reconnect state machine.
+fn close_frame(code: u16, reason: &[u8]) -> WssFrame {
+    let mut payload = Vec::with_capacity(2 + reason.len());
+    payload.extend_from_slice(&code.to_be_bytes());
+    payload.extend_from_slice(reason);
+    WssFrame {
+        fin: true,
+        opcode: WssOpcode::Close,
+        payload,
+    }
+}
+
+/// Outbound WebSocket client framing, keepalive `Pong`, `1001` close, and reconnect state machine.
 #[derive(Debug, Clone, Copy)]
 pub struct WssClient {
     codec: WssFrameCodec,
@@ -91,8 +217,39 @@ impl WssClient {
         )
     }
 
+    /// Encodes a masked `Pong` response echoing a server `Ping` payload.
+    pub fn encode_pong(&self, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
+        self.codec.encode(
+            &WssFrame {
+                fin: true,
+                opcode: WssOpcode::Pong,
+                payload: payload.to_vec(),
+            },
+            Some(mask),
+        )
+    }
+
+    /// Encodes a masked `1001 Going Away` close frame.
+    pub fn encode_close_going_away(&self, mask: [u8; 4]) -> Vec<u8> {
+        self.codec.encode(&close_frame(1001, b"closing"), Some(mask))
+    }
+
+    /// Decodes an unmasked server frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WssError`] on malformed, masked server, or oversized frames.
+    pub fn decode_server_frame(&self, bytes: &[u8]) -> Result<(WssFrame, usize), WssError> {
+        self.codec.decode(bytes)
+    }
+
     /// Advances reconnect backoff.
     pub const fn next_reconnect_delay_ms(&mut self) -> Option<u64> {
         self.reconnect.next_delay_ms()
+    }
+
+    /// Resets reconnect backoff after a healthy connection.
+    pub const fn reset_reconnect(&mut self) {
+        self.reconnect.reset();
     }
 }

@@ -461,8 +461,10 @@ dependencies = [
  "orion-resilience",
  "orion-runtime",
  "orion-security",
+ "orion-transport-grpc",
  "orion-transport-h3",
  "orion-transport-rest",
+ "orion-transport-wss",
  "tokio",
 ]
 
@@ -482,6 +484,10 @@ name = "orion-runtime"
 version = "0.2.0"
 dependencies = [
  "orion-contracts",
+ "orion-crypto",
+ "orion-resilience",
+ "orion-runtime",
+ "orion-security",
 ]
 
 [[package]]
@@ -496,6 +502,7 @@ dependencies = [
 name = "orion-transport-grpc"
 version = "0.2.0"
 dependencies = [
+ "orion-codec",
  "orion-contracts",
  "orion-resilience",
  "orion-transport-grpc",

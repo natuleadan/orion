@@ -84,7 +84,7 @@ fn gateway_matrix_drip_noise_mtu_cancel_and_utf8_truncation() {
  // expired relative deadline
     assert_eq!(
         gw.process_uplink_chunk(&wire_req, 600, |_p, _b| Ok(vec![])),
-        Err(GrpcStatus::Unavailable)
+        Err(GrpcStatus::DeadlineExceeded)
     );
 
  // cross cancellation
@@ -94,7 +94,7 @@ fn gateway_matrix_drip_noise_mtu_cancel_and_utf8_truncation() {
     });
     assert_eq!(
         gw.process_uplink_chunk(&cancel, 10, |_p, _b| Ok(vec![])),
-        Err(GrpcStatus::Unavailable)
+        Err(GrpcStatus::Cancelled)
     );
 
  // 17-status map, header whitelist, UTF-8 safe truncation
