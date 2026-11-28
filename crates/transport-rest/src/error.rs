@@ -1,0 +1,83 @@
+//! Error taxonomy and RFC 9457 `ProblemDetails` response builder for `orion-transport-rest`.
+
+use core::fmt;
+
+use orion_contracts::{DomainError, ErrorKind};
+
+/// REST transport and extractor errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RestError {
+    /// Route does not exist (`404`).
+    NotFound,
+    /// Invalid extractor, HPP duplicate, or `ValueTransformer` validation failure (`400`).
+    BadRequest(&'static str),
+    /// Missing or mismatched `Content-Type` (`415`).
+    UnsupportedMediaType,
+    /// `Accept` negotiation rejected all available formats (`406`).
+    NotAcceptable,
+    /// Header block or continuation exceeded limits (`431`).
+    HeadersTooLarge,
+    /// Request or response exceeded configured byte limits (`413` / `500`).
+    PayloadLimitExceeded,
+    /// Rate limit exceeded (`429`).
+    RateLimited,
+    /// TLS configuration or handshake error.
+    TlsConfigError,
+    /// Underlying domain error.
+    Domain(DomainError),
+}
+
+impl RestError {
+    /// Maps the error to an HTTP status code.
+    pub const fn status_code(&self) -> u16 {
+        match self {
+            Self::NotFound => 404,
+            Self::BadRequest(_) => 400,
+            Self::UnsupportedMediaType => 415,
+            Self::NotAcceptable => 406,
+            Self::HeadersTooLarge => 431,
+            Self::PayloadLimitExceeded => 413,
+            Self::RateLimited => 429,
+            Self::TlsConfigError => 500,
+            Self::Domain(d) => d.kind().http_status(),
+        }
+    }
+
+    /// Renders an RFC 9457 `application/problem+json` body without leaking internal backtraces.
+    pub fn to_problem_json(&self) -> String {
+        let status = self.status_code();
+        let (title, detail) = match self {
+            Self::NotFound => ("Not Found", "route not found"),
+            Self::BadRequest(msg) => ("Bad Request", *msg),
+            Self::UnsupportedMediaType => ("Unsupported Media Type", "unsupported content-type"),
+            Self::NotAcceptable => ("Not Acceptable", "no acceptable media type"),
+            Self::HeadersTooLarge => ("Request Header Fields Too Large", "headers exceed limit"),
+            Self::PayloadLimitExceeded => ("Payload Too Large", "payload or response exceeds cap"),
+            Self::RateLimited => ("Too Many Requests", "rate limit exceeded"),
+            Self::TlsConfigError => ("Internal Server Error", "internal server error"),
+            Self::Domain(d) => {
+                if d.kind() == ErrorKind::Internal {
+                    ("Internal Server Error", "internal server error")
+                } else {
+                    ("Domain Error", d.message())
+                }
+            }
+        };
+        format!(r#"{{"type":"about:blank","title":"{title}","status":{status},"detail":"{detail}"}}"#)
+    }
+}
+
+impl fmt::Display for RestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "rest error ({})", self.status_code())
+    }
+}
+
+impl std::error::Error for RestError {}
+
+impl From<DomainError> for RestError {
+    fn from(value: DomainError) -> Self {
+        Self::Domain(value)
+    }
+}

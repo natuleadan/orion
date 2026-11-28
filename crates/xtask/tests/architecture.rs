@@ -150,26 +150,16 @@ fn whitelist_dependencies_and_anti_olla_rest_profile() {
     let allowed_external = [
         "tokio",
         "hyper",
-        "hyper-util",
         "http",
         "http-body",
-        "http-body-util",
         "bytes",
         "rustls",
         "tokio-rustls",
-        "rustls-pemfile",
+        "rustls-pki-types",
+        "miniz_oxide",
         "quinn",
         "h3",
         "h3-quinn",
-        "miniz_oxide",
-        "tower",
-        "pin-project-lite",
-        "futures-core",
-        "futures-util",
-        "tonic",
-        "prost",
-        "socket2",
-        "libc",
     ];
 
     let crates_dir = workspace_root().join("crates");

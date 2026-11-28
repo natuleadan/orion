@@ -1,0 +1,185 @@
+//! Bounded HTTP body helpers, HTTP/1+2 `hyper` adapter, and opt-in `rustls` TLS/mTLS config.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use bytes::Bytes;
+use http_body::{Body, Frame};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+use crate::error::RestError;
+
+/// Minimal zero-copy full body implementing `http_body::Body`.
+#[derive(Debug, Clone, Default)]
+pub struct FullBody {
+    data: Option<Bytes>,
+}
+
+impl FullBody {
+    /// Creates an empty [`FullBody`].
+    pub const fn empty() -> Self {
+        Self { data: None }
+    }
+
+    /// Creates a [`FullBody`] from [`Bytes`].
+    pub fn from_bytes(bytes: Bytes) -> Self {
+        if bytes.is_empty() {
+            Self { data: None }
+        } else {
+            Self { data: Some(bytes) }
+        }
+    }
+}
+
+impl Body for FullBody {
+    type Data = Bytes;
+    type Error = RestError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.data.take() {
+            Some(b) => Poll::Ready(Some(Ok(Frame::data(b)))),
+            None => Poll::Ready(None),
+        }
+    }
+}
+
+/// Collects an `http_body::Body` up to `max_bytes`, rejecting oversized payloads.
+///
+/// # Errors
+///
+/// Returns [`RestError::PayloadLimitExceeded`] if body exceeds `max_bytes`.
+pub async fn collect_limited<B>(mut body: B, max_bytes: usize) -> Result<Bytes, RestError>
+where
+    B: Body<Data = Bytes> + Unpin,
+{
+    let mut out = Vec::new();
+    while let Some(frame_res) = poll_next_frame(&mut body).await {
+        let Ok(frame) = frame_res else {
+            return Err(RestError::BadRequest("malformed request body"));
+        };
+        if let Ok(chunk) = frame.into_data() {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(RestError::PayloadLimitExceeded);
+            }
+            out.extend_from_slice(&chunk);
+        }
+    }
+    Ok(Bytes::from(out))
+}
+
+async fn poll_next_frame<B>(body: &mut B) -> Option<Result<Frame<Bytes>, B::Error>>
+where
+    B: Body<Data = Bytes> + Unpin,
+{
+    struct NextFrame<'a, B>(&'a mut B);
+    impl<B: Body<Data = Bytes> + Unpin> Future for NextFrame<'_, B> {
+        type Output = Option<Result<Frame<Bytes>, B::Error>>;
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            Pin::new(&mut *self.0).poll_frame(cx)
+        }
+    }
+    NextFrame(body).await
+}
+
+/// Sovereign `hyper::rt` IO adapter wrapping `tokio::io::{AsyncRead, AsyncWrite}` without `hyper-util`.
+#[derive(Debug)]
+pub struct TokioIo<T>(pub T);
+
+impl<T: AsyncRead + Unpin> hyper::rt::Read for TokioIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        let mut tmp = [0_u8; 4096];
+        let max = buf.remaining().min(tmp.len());
+        let mut rbuf = ReadBuf::new(&mut tmp[..max]);
+        match Pin::new(&mut self.0).poll_read(cx, &mut rbuf) {
+            Poll::Ready(Ok(())) => {
+                let filled = rbuf.filled();
+                if !filled.is_empty() {
+                    buf.put_slice(filled);
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<T: AsyncWrite + Unpin> hyper::rt::Write for TokioIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize, std::io::Error>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), std::io::Error>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// Sovereign server TLS/mTLS configuration (never leaks `rustls` types).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerTlsConfig {
+    /// PEM-encoded certificate chain bytes.
+    pub cert_chain_pem: Vec<u8>,
+    /// PEM-encoded private key bytes.
+    pub private_key_pem: Vec<u8>,
+    /// Optional PEM-encoded client CA bundle enabling mTLS verification.
+    pub client_ca_pem: Option<Vec<u8>>,
+}
+
+/// Validates and builds an internal TLS acceptor under `feature = "tls"`.
+///
+/// # Errors
+///
+/// Returns [`RestError::TlsConfigError`] if PEM certificates, keys, or client CA fail to parse.
+#[cfg(feature = "tls")]
+pub fn build_tls_acceptor(cfg: &ServerTlsConfig) -> Result<tokio_rustls::TlsAcceptor, RestError> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use std::sync::Arc;
+
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cfg.cert_chain_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_e| RestError::TlsConfigError)?;
+    let key = PrivateKeyDer::from_pem_slice(&cfg.private_key_pem)
+        .map_err(|_e| RestError::TlsConfigError)?;
+
+    let mut server_cfg = if let Some(ref ca_pem) = cfg.client_ca_pem {
+        let mut roots = rustls::RootCertStore::empty();
+        for ca in CertificateDer::pem_slice_iter(ca_pem) {
+            let der = ca.map_err(|_e| RestError::TlsConfigError)?;
+            roots.add(der).map_err(|_e| RestError::TlsConfigError)?;
+        }
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(|_e| RestError::TlsConfigError)?;
+        rustls::ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+            .map_err(|_e| RestError::TlsConfigError)?
+    } else {
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|_e| RestError::TlsConfigError)?
+    };
+    server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg)))
+}
