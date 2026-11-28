@@ -225,6 +225,7 @@ dependencies = [
  "orion-runtime",
  "orion-security",
  "orion-transport-grpc",
+ "orion-transport-h3",
  "orion-transport-rest",
  "orion-transport-wss",
  "orion-wire",
@@ -257,6 +258,15 @@ version = "0.2.0"
 dependencies = [
  "orion-contracts",
  "orion-resilience",
+]
+
+[[package]]
+name = "orion-transport-h3"
+version = "0.2.0"
+dependencies = [
+ "bytes",
+ "http",
+ "orion-contracts",
 ]
 
 [[package]]

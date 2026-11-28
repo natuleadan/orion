@@ -3,8 +3,8 @@
 /// Expected number of fuzz targets across all protocol and parser domains (13 active + 1 Phase 6).
 pub const EXPECTED_TARGET_COUNT: usize = 14;
 
-/// Active fuzz target names for Phases 1 through 4.
-pub const ACTIVE_TARGETS: [&str; 13] = [
+/// Active fuzz target names across all 14 domains (Phases 1 through 6).
+pub const ACTIVE_TARGETS: [&str; 14] = [
     "fuzz_json_parser",
     "fuzz_toml_parser",
     "fuzz_gzip_inflate",
@@ -18,6 +18,7 @@ pub const ACTIVE_TARGETS: [&str; 13] = [
     "fuzz_grpc_frames",
     "fuzz_mux_preface",
     "fuzz_cron_expr",
+    "fuzz_h3_frames",
 ];
 
 /// Returns the expected number of fuzz targets for harness verification.

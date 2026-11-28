@@ -20,7 +20,7 @@ Orion is a sovereign, protocol-agnostic universal framework and modular runtime 
 
 Orion implements a hexagonal multi-crate microkernel (`contracts`, `crypto`, `codec`, `wire`, `auth`, `security`, `resilience`, `runtime`, `embedded`, `transport-{rest,wss,grpc}`, `facade`, `gen`, `xtask`, `apps/cli`) governed by eight native validation gates, offline corpus replay, and a 3-day dependency cooldown.
 
-> **Current scope:** Phases 1–4 are implemented: core contracts, `#![no_std]` crypto/wire/embedded, Sans-IO auth/security/resilience/codec, runtime lifecycle, REST/WSS/gRPC transports, `wire-gateway`, `ProtocolMux`, `orion-gen`, `apps/cli`, and 13 active `fuzz/` targets. Phase 5 (`orion-data`) and Phase 6 (`transport-h3`) remain queued.
+> **Current scope:** Phases 1–6 are complete: core contracts, `#![no_std]` crypto/wire/embedded, Sans-IO auth/security/resilience/codec, runtime lifecycle, REST/WSS/gRPC/`http3` (QUIC) transports, `wire-gateway`, `ProtocolMux`, `orion-gen`, `apps/cli`, `orion-data`, and 14 active `fuzz/` targets.
 
 ## 2. Why Orion?
 
@@ -94,11 +94,11 @@ Requests from any target device or client enter through a transport `controller`
 
 ## 7. Status and Roadmap
 
-- **Status**: Phases 1–4 complete (`TOTAL PASS=8 FAIL=0`).
+- **Status**: Phases 1–6 complete (`TOTAL PASS=8 FAIL=0`).
 - **Phase 1–2**: Core contracts, `crypto`, `codec`, `security`, `resilience`, `auth`, `runtime`, `transport-rest`, `transport-wss`, `transport-grpc`, `ProtocolMux`, and `TestHarness`.
 - **Phase 3**: Portable `#![no_std]` `orion-wire`, `orion-embedded`, and `wire-gateway`.
-- **Phase 4**: `orion-gen` 6-file generator, `apps/cli`, and 13 active `fuzz/` targets with offline corpus replay.
-- **Phase 5–6**: Sovereign `orion-data` port layer and opt-in `transport-h3` QUIC adapter.
+- **Phase 4**: `orion-gen` 6-file generator, `apps/cli`, and active `fuzz/` targets with offline corpus replay.
+- **Phase 5–6**: Sovereign `orion-data` port layer and opt-in `transport-h3` QUIC adapter (`fuzz_h3_frames`).
 
 ## 8. Repository Layout & Validation Gates
 

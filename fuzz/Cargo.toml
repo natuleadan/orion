@@ -17,6 +17,7 @@ orion-facade = { path = "../crates/facade" }
 orion-runtime = { path = "../crates/runtime" }
 orion-security = { path = "../crates/security", features = ["std"] }
 orion-transport-grpc = { path = "../crates/transport-grpc" }
+orion-transport-h3 = { path = "../crates/transport-h3" }
 orion-transport-rest = { path = "../crates/transport-rest" }
 orion-transport-wss = { path = "../crates/transport-wss" }
 orion-wire = { path = "../crates/wire", features = ["alloc"] }
@@ -72,6 +73,10 @@ path = "fuzz_targets/fuzz_mux_preface.rs"
 [[bin]]
 name = "fuzz_cron_expr"
 path = "fuzz_targets/fuzz_cron_expr.rs"
+
+[[bin]]
+name = "fuzz_h3_frames"
+path = "fuzz_targets/fuzz_h3_frames.rs"
 
 [lints.rust]
 unsafe_code = "forbid"
