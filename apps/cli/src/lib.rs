@@ -9,9 +9,18 @@ use std::path::PathBuf;
 use orion_gen::{DomainSpec, GenError, generate_to_dir};
 
 pub use render::{
-    DoctorFinding, ModuleNode, RouteEntry, render_doctor, render_graph, render_openapi,
-    render_proto, render_routes,
+    DoctorFinding, ModuleNode, RouteEntry, escape_json_str, render_doctor, render_graph,
+    render_openapi, render_proto, render_routes,
 };
+
+const SECRET_PATTERNS: &[&str] = &[
+    "password=",
+    "secret=",
+    "token=",
+    "api_key=",
+    "AKIA",
+    "-----BEGIN",
+];
 
 /// Supported CLI output formats.
 #[non_exhaustive]
@@ -61,9 +70,9 @@ pub enum CliCommand {
     Proto,
     /// Emits module and route dependency graph.
     Graph,
-    /// Runs security posture diagnostics (auth vs anonymous).
+    /// Runs security posture diagnostics (auth vs anonymous and secret scan).
     Doctor,
-    /// Generates a 6-file hexagonal domain module.
+    /// Generates a compilable hexagonal domain module.
     Gen {
         /// Domain `snake_case` name.
         domain: String,
@@ -83,6 +92,49 @@ pub struct InspectionSnapshot {
     pub modules: Vec<ModuleNode>,
 }
 
+/// Returns the default operational [`InspectionSnapshot`] representing Orion's built-in
+/// control probes and hexagonal crate topology.
+#[must_use]
+pub fn default_workspace_snapshot() -> InspectionSnapshot {
+    InspectionSnapshot {
+        routes: vec![
+            RouteEntry {
+                method: String::from("GET"),
+                path: String::from("/_live"),
+                auth_posture: Some(String::from("AllowAnonymous")),
+            },
+            RouteEntry {
+                method: String::from("GET"),
+                path: String::from("/_ready"),
+                auth_posture: Some(String::from("AllowAnonymous")),
+            },
+            RouteEntry {
+                method: String::from("POST"),
+                path: String::from("/v1/operations"),
+                auth_posture: Some(String::from("Auth")),
+            },
+        ],
+        modules: vec![
+            ModuleNode {
+                name: String::from("facade"),
+                deps: vec![
+                    String::from("contracts"),
+                    String::from("runtime"),
+                    String::from("security"),
+                ],
+            },
+            ModuleNode {
+                name: String::from("runtime"),
+                deps: vec![String::from("contracts"), String::from("resilience")],
+            },
+            ModuleNode {
+                name: String::from("contracts"),
+                deps: vec![],
+            },
+        ],
+    }
+}
+
 /// Errors produced by CLI parsing or execution.
 #[non_exhaustive]
 #[derive(Debug)]
@@ -91,6 +143,8 @@ pub enum CommandFailure {
     UnknownCommand(String),
     /// Invalid CLI flag or argument.
     InvalidFlag(String),
+    /// `doctor` reported security/posture findings.
+    DoctorFindings(usize),
     /// Domain generator failure.
     Gen(GenError),
     /// Writer I/O failure.
@@ -102,6 +156,7 @@ impl fmt::Display for CommandFailure {
         match self {
             Self::UnknownCommand(cmd) => write!(f, "unknown command: {cmd}"),
             Self::InvalidFlag(msg) => write!(f, "invalid argument: {msg}"),
+            Self::DoctorFindings(n) => write!(f, "doctor reported {n} finding(s)"),
             Self::Gen(err) => write!(f, "{err}"),
             Self::Io(err) => write!(f, "output error: {err}"),
         }
@@ -181,7 +236,7 @@ pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFa
 /// Executes a parsed CLI command, writing formatted output to `writer`.
 ///
 /// # Errors
-/// Returns [`CommandFailure`] if generation or writing fails.
+/// Returns [`CommandFailure`] if generation, writing, or `doctor` posture checks fail.
 pub fn execute<W: Write>(
     cmd: &CliCommand,
     format: OutputFormat,
@@ -190,7 +245,7 @@ pub fn execute<W: Write>(
 ) -> Result<(), CommandFailure> {
     match cmd {
         CliCommand::Version => {
-            let ver = env!("CARGO_PKG_VERSION");
+            let ver = escape_json_str(env!("CARGO_PKG_VERSION"));
             match format {
                 OutputFormat::Json => writeln!(writer, "{{\"version\":\"{ver}\"}}")?,
                 OutputFormat::Text | OutputFormat::Table | OutputFormat::Dot => {
@@ -200,27 +255,32 @@ pub fn execute<W: Write>(
         }
         CliCommand::Start { bind } => match format {
             OutputFormat::Json => {
-                writeln!(writer, "{{\"status\":\"ready\",\"bind\":\"{bind}\"}}")?;
+                let esc_bind = escape_json_str(bind);
+                writeln!(writer, "{{\"status\":\"dry-run\",\"bind\":\"{esc_bind}\"}}")?;
             }
             OutputFormat::Text | OutputFormat::Table | OutputFormat::Dot => {
-                writeln!(writer, "orion server ready on {bind}")?;
+                writeln!(writer, "orion dry-run plan for {bind}")?;
             }
         },
         CliCommand::Routes => render_routes(&snapshot.routes, format, writer)?,
-        CliCommand::OpenApi => render_openapi(&snapshot.routes, writer)?,
-        CliCommand::Proto => render_proto(&snapshot.routes, writer)?,
+        CliCommand::OpenApi => render_openapi(&snapshot.routes, format, writer)?,
+        CliCommand::Proto => render_proto(&snapshot.routes, format, writer)?,
         CliCommand::Graph => render_graph(&snapshot.modules, format, writer)?,
         CliCommand::Doctor => {
             let findings = audit_routes(&snapshot.routes);
             render_doctor(&findings, format, writer)?;
+            if !findings.is_empty() {
+                return Err(CommandFailure::DoctorFindings(findings.len()));
+            }
         }
         CliCommand::Gen { domain, out_dir } => {
             let written = generate_to_dir(&DomainSpec::new(domain), out_dir)?;
             match format {
                 OutputFormat::Json => {
+                    let esc_domain = escape_json_str(domain);
                     writeln!(
                         writer,
-                        "{{\"domain\":\"{domain}\",\"files\":{}}}",
+                        "{{\"domain\":\"{esc_domain}\",\"files\":{}}}",
                         written.len()
                     )?;
                 }
@@ -233,15 +293,30 @@ pub fn execute<W: Write>(
     Ok(())
 }
 
-/// Audits routes for missing explicit `Auth` or `AllowAnonymous` posture.
+/// Audits routes for missing explicit `Auth` or `AllowAnonymous` posture and secret leaks.
 #[must_use]
 pub fn audit_routes(routes: &[RouteEntry]) -> Vec<DoctorFinding> {
-    routes
-        .iter()
-        .filter(|r| r.auth_posture.is_none())
-        .map(|r| DoctorFinding {
-            route: format!("{} {}", r.method, r.path),
-            message: "missing explicit Auth or AllowAnonymous posture".to_owned(),
-        })
-        .collect()
+    let mut findings = Vec::new();
+    for r in routes {
+        let label = format!("{} {}", r.method, r.path);
+        if r.auth_posture.is_none() {
+            findings.push(DoctorFinding {
+                route: label.clone(),
+                message: "missing explicit Auth or AllowAnonymous posture".to_owned(),
+            });
+        }
+        let has_secret = SECRET_PATTERNS.iter().any(|p| {
+            r.path.contains(p)
+                || r.auth_posture
+                    .as_deref()
+                    .is_some_and(|a| a.contains(p))
+        });
+        if has_secret {
+            findings.push(DoctorFinding {
+                route: label,
+                message: "potential secret literal detected in route metadata".to_owned(),
+            });
+        }
+    }
+    findings
 }

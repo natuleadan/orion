@@ -31,7 +31,13 @@ pub(crate) fn run(root: &Path, mode: ReleaseMode, notes_out: Option<&Path>) -> b
     };
 
     let last_tag = latest_v_tag(root);
-    let commits = commits_since(root, last_tag.as_deref());
+    let commits = match commits_since(root, last_tag.as_deref()) {
+        Ok(c) => c,
+        Err(err) => {
+            println!("FAIL release: {err}");
+            return false;
+        }
+    };
     if let Some(out_path) = notes_out {
         let notes = build_release_notes(&current_ver, &commits);
         if fs::write(out_path, notes).is_err() {
@@ -156,19 +162,23 @@ fn latest_v_tag(root: &Path) -> Option<String> {
     if tag.is_empty() { None } else { Some(tag) }
 }
 
-fn commits_since(root: &Path, tag: Option<&str>) -> Vec<String> {
+fn commits_since(root: &Path, tag: Option<&str>) -> Result<Vec<String>, String> {
     let range = tag.map_or_else(|| "HEAD".to_string(), |t| format!("{t}..HEAD"));
-    let Ok(out) = Command::new("git")
+    let out = Command::new("git")
         .args(["log", &range, "--format=%s"])
         .current_dir(root)
         .output()
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
+        .map_err(|e| format!("git log failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git log {range} exited with {}",
+            out.status
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .map(str::to_string)
-        .collect()
+        .collect())
 }
 
 fn compute_bump(subjects: &[String]) -> Option<Bump> {

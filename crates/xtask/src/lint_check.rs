@@ -10,11 +10,11 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
-fn collect_codes(cmd: &str, args: &[&str], root: &Path) -> Result<collections::BTreeSet<String>, String> {
+fn collect_codes(cmd: &str, args: &[&str], root: &Path) -> Result<collections::BTreeMap<String, usize>, String> {
     let out = Command::new(cmd).args(args).current_dir(root).output();
     let out = out.map_err(|err| format!("lint-check: failed to run {cmd}: {err}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut codes = collections::BTreeSet::new();
+    let mut codes = collections::BTreeMap::new();
     for line in stdout.lines() {
         let Ok(value) = serde_json_lite::parse_line(line) else {
             continue;
@@ -29,7 +29,7 @@ fn collect_codes(cmd: &str, args: &[&str], root: &Path) -> Result<collections::B
         if let Some((_, rest)) = code.split_once("::") {
             code = rest.to_owned();
         }
-        codes.insert(code.replace('-', "_"));
+        *codes.entry(code.replace('-', "_")).or_insert(0) += 1;
     }
     Ok(codes)
 }
@@ -240,7 +240,7 @@ pub(crate) fn check_inner(root: &Path) -> Result<(), String> {
         ],
         root,
     )?;
-    for code in collect_codes(
+    for (code, count) in collect_codes(
         "cargo",
         &[
             "doc",
@@ -251,7 +251,7 @@ pub(crate) fn check_inner(root: &Path) -> Result<(), String> {
         ],
         root,
     )? {
-        fired.insert(code);
+        *fired.entry(code).or_insert(0) += count;
     }
     if fired.is_empty() {
         return Err(String::from(
@@ -261,7 +261,7 @@ pub(crate) fn check_inner(root: &Path) -> Result<(), String> {
     let mut missing: Vec<&str> = EXPECTED_FIRES
         .iter()
         .copied()
-        .filter(|lint| !fired.contains(*lint))
+        .filter(|lint| fired.get(*lint).copied().unwrap_or(0) == 0)
         .collect();
     missing.sort_unstable();
     if !missing.is_empty() {
@@ -271,7 +271,7 @@ pub(crate) fn check_inner(root: &Path) -> Result<(), String> {
         ));
     }
     let mut unexpected: Vec<&String> = fired
-        .iter()
+        .keys()
         .filter(|lint| {
             !EXPECTED_FIRES.contains(&lint.as_str())
                 && !TOLERATED_COMPANIONS.contains(&lint.as_str())
@@ -302,8 +302,9 @@ pub(crate) fn check_inner(root: &Path) -> Result<(), String> {
             uncovered.join(", ")
         ));
     }
+    let total_firings: usize = fired.values().sum();
     println!(
-        "  lint-check: {} distinct lints verified against lints.toml",
+        "  lint-check: {} distinct lints ({total_firings} firings) verified against lints.toml",
         fired.len()
     );
     Ok(())

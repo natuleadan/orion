@@ -116,25 +116,13 @@ fn cmd_validate(root: &Path) -> ExitCode {
         root,
     );
     let integration_ok = run_integration_and_corpus_gate(root);
+    let cooldown_ok = run_cooldown_gate(root);
     let checks = [
         lint_ok,
         typecheck_ok,
         unit_ok,
         integration_ok,
-        run_gate(
-            "cooldown",
-            &[Step {
-                cmd: "cargo",
-                args: &[
-                    "--config",
-                    "resolver.min-publish-age=\"3 days\"",
-                    "check",
-                    "--workspace",
-                ],
-                envs: &[],
-            }],
-            root,
-        ),
+        cooldown_ok,
         hygiene::check(root),
         notices::run(root, NoticesMode::Check),
         release::run(root, ReleaseMode::Check, None),
@@ -150,9 +138,45 @@ fn cmd_validate(root: &Path) -> ExitCode {
     }
 }
 
+fn run_cooldown_gate(root: &Path) -> bool {
+    let dep_path = root.join(".github/dependabot.yml");
+    let dep_ok = std::fs::read_to_string(&dep_path)
+        .is_ok_and(|s| s.contains("default-days: 3"));
+    if !dep_ok {
+        println!("FAIL cooldown: .github/dependabot.yml missing 'default-days: 3'");
+        return false;
+    }
+    run_gate(
+        "cooldown",
+        &[Step {
+            cmd: "cargo",
+            args: &[
+                "--config",
+                "resolver.min-publish-age=\"3 days\"",
+                "check",
+                "--workspace",
+            ],
+            envs: &[],
+        }],
+        root,
+    )
+}
+
 fn run_integration_and_corpus_gate(root: &Path) -> bool {
-    let corpus_count = workspace::discover_members(root)
-        .map_or(0, |members| workspace::discover_corpus_dirs(&members).len());
+    let Ok(members) = workspace::discover_members(root) else {
+        println!("FAIL integration and architecture tests: workspace discovery failed");
+        return false;
+    };
+    let corpus_count = workspace::discover_corpus_dirs(&members).len();
+    if corpus_count < 11 {
+        println!("FAIL integration and architecture tests: expected >= 11 corpus dirs, found {corpus_count}");
+        return false;
+    }
+    let lint_still_ok = lint_check::check_inner(root).is_ok();
+    if !lint_still_ok {
+        println!("FAIL integration and architecture tests: lint-check verification failed");
+        return false;
+    }
     let passed = run_gate(
         "integration and architecture tests",
         &[Step {
@@ -162,7 +186,7 @@ fn run_integration_and_corpus_gate(root: &Path) -> bool {
         }],
         root,
     );
-    if passed && corpus_count > 0 {
+    if passed {
         println!("  corpus directories discovered: {corpus_count}");
     }
     passed
@@ -178,6 +202,13 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("validate") => cmd_validate(&root),
         Some("lint-check") => cmd_lint_check(&root),
+        Some("hygiene") => {
+            if hygiene::check(&root) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Some("commit-check") => commit::run(&root, &args[1..]),
         Some("notices") => {
             let mode = if args.iter().any(|a| a == "--check") {

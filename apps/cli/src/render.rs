@@ -1,5 +1,7 @@
-//! Output formatters for CLI inspection commands.
+//! Output formatters for CLI inspection commands with safe JSON/DOT/proto escaping.
 
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{self, Write};
 
 use crate::OutputFormat;
@@ -33,6 +35,36 @@ pub struct DoctorFinding {
     pub message: String,
 }
 
+/// Escapes a string for safe embedding inside a JSON string literal.
+#[must_use]
+pub fn escape_json_str(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn escape_dot_str(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(['\r', '\n'], " ")
+}
+
+fn sanitize_comment(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ")
+}
+
 /// Renders routes in the requested output format.
 ///
 /// # Errors
@@ -49,11 +81,12 @@ pub fn render_routes<W: Write>(
                 if idx > 0 {
                     write!(writer, ",")?;
                 }
-                let auth = r.auth_posture.as_deref().unwrap_or("unspecified");
+                let auth = escape_json_str(r.auth_posture.as_deref().unwrap_or("unspecified"));
+                let method = escape_json_str(&r.method);
+                let path = escape_json_str(&r.path);
                 write!(
                     writer,
-                    "{{\"method\":\"{}\",\"path\":\"{}\",\"auth\":\"{auth}\"}}",
-                    r.method, r.path
+                    "{{\"method\":\"{method}\",\"path\":\"{path}\",\"auth\":\"{auth}\"}}"
                 )?;
             }
             writeln!(writer, "]")
@@ -76,45 +109,89 @@ pub fn render_routes<W: Write>(
     }
 }
 
-/// Renders an `OpenAPI` 3.1 JSON skeleton for the inspected routes.
+/// Renders an `OpenAPI` 3.1 specification in JSON or summary text/table format.
 ///
 /// # Errors
 /// Returns an I/O error if writing fails.
-pub fn render_openapi<W: Write>(routes: &[RouteEntry], writer: &mut W) -> io::Result<()> {
+pub fn render_openapi<W: Write>(
+    routes: &[RouteEntry],
+    format: OutputFormat,
+    writer: &mut W,
+) -> io::Result<()> {
+    if matches!(format, OutputFormat::Text | OutputFormat::Table) {
+        writeln!(writer, "OpenAPI 3.1.0 ({} routes)", routes.len())?;
+        for r in routes {
+            writeln!(writer, "  {} {}", r.method.to_ascii_uppercase(), r.path)?;
+        }
+        return Ok(());
+    }
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for r in routes {
+        grouped
+            .entry(r.path.clone())
+            .or_default()
+            .push(r.method.to_ascii_lowercase());
+    }
+    let ver = escape_json_str(env!("CARGO_PKG_VERSION"));
     write!(
         writer,
-        "{{\"openapi\":\"3.1.0\",\"info\":{{\"title\":\"Orion API\",\"version\":\"0.2.0\"}},\"paths\":{{"
+        "{{\"openapi\":\"3.1.0\",\"info\":{{\"title\":\"Orion API\",\"version\":\"{ver}\"}},\"paths\":{{"
     )?;
-    for (idx, r) in routes.iter().enumerate() {
-        if idx > 0 {
+    for (p_idx, (path, methods)) in grouped.iter().enumerate() {
+        if p_idx > 0 {
             write!(writer, ",")?;
         }
-        let method = r.method.to_ascii_lowercase();
-        write!(
-            writer,
-            "\"{}\":{{\"{method}\":{{\"responses\":{{\"200\":{{\"description\":\"OK\"}}}}}}}}",
-            r.path
-        )?;
+        let esc_path = escape_json_str(path);
+        write!(writer, "\"{esc_path}\":{{")?;
+        for (m_idx, method) in methods.iter().enumerate() {
+            if m_idx > 0 {
+                write!(writer, ",")?;
+            }
+            let esc_method = escape_json_str(method);
+            write!(
+                writer,
+                "\"{esc_method}\":{{\"responses\":{{\"200\":{{\"description\":\"OK\"}}}}}}"
+            )?;
+        }
+        write!(writer, "}}")?;
     }
     writeln!(writer, "}}}}")
 }
 
-/// Renders a `.proto` service descriptor for the inspected routes.
+/// Renders a valid `.proto` service descriptor (or JSON wrapper when `--output json`).
 ///
 /// # Errors
 /// Returns an I/O error if writing fails.
-pub fn render_proto<W: Write>(routes: &[RouteEntry], writer: &mut W) -> io::Result<()> {
-    writeln!(writer, "syntax = \"proto3\";")?;
-    writeln!(writer, "package orion.v1;")?;
-    writeln!(writer, "service OrionService {{")?;
+pub fn render_proto<W: Write>(
+    routes: &[RouteEntry],
+    format: OutputFormat,
+    writer: &mut W,
+) -> io::Result<()> {
+    let mut proto = String::from(
+        "syntax = \"proto3\";\npackage orion.v1;\n\n\
+         message OrionRequest {\n  bytes payload = 1;\n}\n\n\
+         message OrionResponse {\n  bytes payload = 1;\n}\n\n\
+         service OrionService {\n",
+    );
     for (idx, r) in routes.iter().enumerate() {
-        writeln!(
-            writer,
-            "  rpc Call{idx} (OrionRequest) returns (OrionResponse); // {} {}",
-            r.method, r.path
-        )?;
+        let method = sanitize_comment(&r.method);
+        let path = sanitize_comment(&r.path);
+        let _ = writeln!(
+            proto,
+            "  rpc Call{idx} (OrionRequest) returns (OrionResponse); // {method} {path}"
+        );
     }
-    writeln!(writer, "}}")
+    proto.push_str("}\n");
+
+    match format {
+        OutputFormat::Json => {
+            let esc = escape_json_str(&proto);
+            writeln!(writer, "{{\"syntax\":\"proto3\",\"proto\":\"{esc}\"}}")
+        }
+        OutputFormat::Text | OutputFormat::Table | OutputFormat::Dot => {
+            writer.write_all(proto.as_bytes())
+        }
+    }
 }
 
 /// Renders the module graph in the requested output format.
@@ -130,8 +207,14 @@ pub fn render_graph<W: Write>(
         OutputFormat::Dot => {
             writeln!(writer, "digraph orion {{")?;
             for m in modules {
-                for dep in &m.deps {
-                    writeln!(writer, "  \"{}\" -> \"{dep}\";", m.name)?;
+                let src = escape_dot_str(&m.name);
+                if m.deps.is_empty() {
+                    writeln!(writer, "  \"{src}\";")?;
+                } else {
+                    for dep in &m.deps {
+                        let dst = escape_dot_str(dep);
+                        writeln!(writer, "  \"{src}\" -> \"{dst}\";")?;
+                    }
                 }
             }
             writeln!(writer, "}}")
@@ -142,7 +225,16 @@ pub fn render_graph<W: Write>(
                 if idx > 0 {
                     write!(writer, ",")?;
                 }
-                write!(writer, "{{\"name\":\"{}\",\"deps\":{}}}", m.name, m.deps.len())?;
+                let name = escape_json_str(&m.name);
+                write!(writer, "{{\"name\":\"{name}\",\"deps\":[")?;
+                for (d_idx, dep) in m.deps.iter().enumerate() {
+                    if d_idx > 0 {
+                        write!(writer, ",")?;
+                    }
+                    let esc_dep = escape_json_str(dep);
+                    write!(writer, "\"{esc_dep}\"")?;
+                }
+                write!(writer, "]}}")?;
             }
             writeln!(writer, "]")
         }
@@ -171,11 +263,9 @@ pub fn render_doctor<W: Write>(
                 if idx > 0 {
                     write!(writer, ",")?;
                 }
-                write!(
-                    writer,
-                    "{{\"route\":\"{}\",\"message\":\"{}\"}}",
-                    f.route, f.message
-                )?;
+                let route = escape_json_str(&f.route);
+                let msg = escape_json_str(&f.message);
+                write!(writer, "{{\"route\":\"{route}\",\"message\":\"{msg}\"}}")?;
             }
             writeln!(writer, "]")
         }

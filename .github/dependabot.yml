@@ -11,4 +11,6 @@ updates:
     target-branch: "dev"
     schedule:
       interval: "monthly"
+    cooldown:
+      default-days: 3
     open-pull-requests-limit: 3

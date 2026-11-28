@@ -8,7 +8,7 @@ Thank you for contributing to this repository.
    ```sh
    git config core.hooksPath .githooks
    ```
-2. Verify your toolchain and strict checks (`clippy.toml`, `[workspace.lints]`, and immutable tripwires in `crates/core/tests/architecture.rs`):
+2. Verify your toolchain and strict checks (`clippy.toml`, `[workspace.lints]`, and immutable tripwires in `crates/xtask/tests/architecture.rs`):
    ```sh
    cargo xtask validate
    ```
@@ -39,7 +39,7 @@ If you encounter a bug, have an enhancement request, or want to propose an archi
 
 For authorized maintainers:
 - Branch from `dev` and target `dev` for feature work.
-- `main` accepts rebase-only pull requests from `dev` after all CI and CodeQL checks pass.
+- `main` accepts rebase-only pull requests from `dev` after all CI (`validate`, `security`) checks pass.
 - Update `ThirdPartyNotices.txt` with `cargo xtask notices` if you add or update any crate dependency.
 
 ## Branch Protection & Governance

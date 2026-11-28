@@ -1,4 +1,4 @@
-//! Repository hygiene checks: line limits, pure-Rust tooling, shell syntax, and anti-leak rules.
+//! Repository hygiene checks: source layout, pure-Rust tooling, and shell syntax.
 
 use std::fs;
 use std::path::Path;
@@ -68,6 +68,14 @@ fn walk(root: &Path, dir: &Path, errors: &mut Vec<String>) {
             errors.push(format!("{rel} contains hardcoded '/Users/' path"));
         }
         if name_str != "hygiene.rs" {
+            for domain in ["@gmail.com", "@hotmail.com", "@outlook.com", "@yahoo.com"] {
+                if content.contains(domain) {
+                    errors.push(format!("{rel} contains personal email domain '{domain}'"));
+                }
+            }
+        }
+        if has_cjk(&content) {
+            errors.push(format!("{rel} contains non-ASCII CJK characters"));
         }
         if ext == "md" {
             check_md_hyphens(&rel.to_string(), &content, errors);
@@ -76,6 +84,18 @@ fn walk(root: &Path, dir: &Path, errors: &mut Vec<String>) {
             check_shell_syntax(&path, &rel.to_string(), errors);
         }
     }
+}
+
+fn has_cjk(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '\u{3040}'..='\u{30FF}'
+                | '\u{3400}'..='\u{4DBF}'
+                | '\u{4E00}'..='\u{9FFF}'
+                | '\u{AC00}'..='\u{D7AF}'
+        )
+    })
 }
 
 fn check_shell_syntax(path: &Path, rel: &str, errors: &mut Vec<String>) {
@@ -147,7 +167,7 @@ mod tests {
         let _ = fs::write(tests_dir.join("long.rs"), long_body);
         assert!(
             !check(&root),
-            "expected hygiene to fail on >500 lines in tests/"
+            "expected hygiene to fail on an oversized file in tests/"
         );
         let _ = fs::remove_dir_all(&root);
     }

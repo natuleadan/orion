@@ -5,9 +5,8 @@
 This repository enforces automated defense-in-depth across local hooks and GitHub Actions:
 
 1. **Three-Day Dependency Cooldown**: `cargo --config 'resolver.min-publish-age="3 days"'` and `.github/dependabot.yml` (`cooldown: default-days: 3`) prevent immediate adoption of newly published or compromised crate versions.
-2. **Static Analysis (CodeQL)**: `.github/workflows/security.yml` runs GitHub CodeQL analysis for Rust on every push, pull request, and weekly schedule.
-3. **Dependency Audit & SBOM**: `cargo metadata` inventories are exported as CI build artifacts on every security run.
-4. **Anti-Leak Hygiene Gate**: `crates/xtask/src/hygiene.rs` blocks hardcoded user paths, restricted tokens, and oversized files before code can be pushed.
+2. **Dependency Audit & SBOM**: `.github/workflows/security.yml` runs `cargo audit` and exports CycloneDX SBOM + `cargo metadata` inventories as CI build artifacts on every push, pull request, and weekly schedule.
+3. **Anti-Leak Hygiene Gate**: `crates/xtask/src/hygiene.rs` blocks hardcoded user paths, personal emails, CJK characters, restricted tokens, and oversized files before code can be pushed.
 
 ## Reporting a Vulnerability
 

@@ -71,6 +71,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install no_std check targets
+        run: rustup target add wasm32-unknown-unknown riscv32imc-unknown-none-elf thumbv7em-none-eabihf
+
       - name: Run native Rust validation suite
         run: cargo xtask validate
 
@@ -88,6 +91,9 @@ jobs:
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Install no_std check targets
+        run: rustup target add wasm32-unknown-unknown riscv32imc-unknown-none-elf thumbv7em-none-eabihf
 
       - name: Run native Rust validation suite
         run: cargo xtask validate
@@ -153,4 +159,4 @@ jobs:
           files: dist/*
 
       - name: Sync dev branch with main
-        run: git push origin HEAD:refs/heads/dev --force
+        run: git push origin HEAD:refs/heads/dev --force-with-lease

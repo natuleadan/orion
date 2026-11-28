@@ -16,7 +16,7 @@ Technical operating rules for this Rust repository.
 
 ## 3. Code Layout & Architecture
 
-- Organize each crate as a focused single-purpose unit with unidirectional dependencies (`contracts`/`crypto` tier 0, `codec`/`wire`/`auth`/`security`/`resilience` tier 1, `runtime`/`data`/`embedded` tier 2, `transport-*` tier 3, `facade`/`gen`/`xtask`/`cli` tier 4).
+- Organize each crate as a focused single-purpose unit with unidirectional dependencies (`contracts`/`crypto` tier 0, `codec`/`wire` tier 1, `auth`/`security`/`resilience` tier 2, `runtime`/`data`/`embedded` tier 3, `transport-*` tier 4, `facade` tier 5, `gen`/`xtask`/`cli` tier 6).
 - Enforce unidirectional imports: `controller` calls `service` and `dto` (never `repository`); `entity` and `dto` must not import `service`, `repository`, or `controller`.
 - Keep sibling constellations completely decoupled: never add another constellation crate to `Cargo.toml`; communicate strictly over wire protocols (REST, WebSocket/WSS, gRPC).
 - Keep every source and documentation file at or below **500 lines**.

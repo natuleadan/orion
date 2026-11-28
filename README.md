@@ -18,7 +18,7 @@ Orion is a sovereign, protocol-agnostic universal framework and modular runtime 
 
 ### What is inside
 
-Orion implements a hexagonal multi-crate microkernel (`contracts`, `crypto`, `codec`, `wire`, `auth`, `security`, `resilience`, `runtime`, `embedded`, `transport-{rest,wss,grpc}`, `facade`, `gen`, `xtask`, `apps/cli`) governed by eight native validation gates, offline corpus replay, and a 3-day dependency cooldown.
+Orion implements a hexagonal multi-crate microkernel (`contracts`, `crypto`, `codec`, `wire`, `auth`, `security`, `resilience`, `runtime`, `data`, `embedded`, `transport-{rest,wss,grpc,h3}`, `facade`, `gen`, `xtask`, `apps/cli`) governed by eight native validation gates, offline corpus replay, and a 3-day dependency cooldown.
 
 > **Current scope:** Phases 1–6 are complete: core contracts, `#![no_std]` crypto/wire/embedded, Sans-IO auth/security/resilience/codec, runtime lifecycle, REST/WSS/gRPC/`http3` (QUIC) transports, `wire-gateway`, `ProtocolMux`, `orion-gen`, `apps/cli`, `orion-data`, and 14 active `fuzz/` targets.
 
@@ -36,7 +36,7 @@ Traditional service frameworks lock teams into heavy web-only runtimes, verbose 
 - **layered modular architecture**: Clean domain modules with strictly unidirectional dependencies.
 - **Protocol-agnostic service abstraction**: Uniform domain contracts adaptable to REST, WSS, gRPC, serial/embedded, and IoT transports.
 - **Pure Cargo automation via `xtask`**: Native commands (`cargo xtask validate`, `cargo xtask notices`, `cargo xtask release`) with zero script bloat.
-- **Supply-chain hardening**: Enforced 3-day dependency publish cooldown (`resolver.min-publish-age="3 days"`), CodeQL analysis, and automated SBOM generation.
+- **Supply-chain hardening**: Enforced 3-day dependency publish cooldown (`resolver.min-publish-age="3 days"`), `cargo audit`, and automated CycloneDX SBOM generation.
 - **Zero formatter drift**: Automated formatters are excluded from hooks and CI so diffs stay focused on engineering logic.
 
 ## 4. Quick Start
@@ -104,7 +104,7 @@ Requests from any target device or client enter through a transport `controller`
 
 ```text
 .
-├── .cargo/                  # Cargo configuration and 3-day cooldown resolver
+├── .cargo/                  # Cargo xtask alias configuration
 ├── .githooks/               # Versioned commit-msg, pre-commit, and pre-push hooks
 ├── .github/                 # Issue templates, dependabot config, and CI workflows
 ├── apps/cli/                # Operational CLI (`start`, `routes`, `openapi`, `proto`, `graph`, `doctor`, `gen`)

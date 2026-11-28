@@ -50,6 +50,9 @@ fn validate_header(header: &str) -> Result<(), String> {
     if !SCOPES.contains(&scope) {
         return Err(format!("invalid commit scope '{scope}'"));
     }
+    if desc.chars().any(|c| c.is_ascii_uppercase()) {
+        return Err("description must be lowercase".to_string());
+    }
     let desc_words = desc.split_whitespace().count();
     if !(3..=6).contains(&desc_words) {
         return Err(format!(
@@ -191,6 +194,16 @@ mod tests {
             - **Checks**: verify commit rules in pure Rust\n\
             - **Docs**: align guides with repository standards";
         assert!(validate_message(msg).is_ok());
+    }
+
+    #[test]
+    fn rejects_uppercase_header_description() {
+        let msg = "feat(core): add HTTP3 QUIC transport\n\
+            \n\
+            - **Core**: valid bullet text here\n\
+            - **Checks**: second valid bullet text\n\
+            - **Docs**: third valid bullet text";
+        assert!(validate_message(msg).is_err());
     }
 
     #[test]

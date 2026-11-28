@@ -4,7 +4,7 @@ use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use orion_cli::{InspectionSnapshot, execute, parse_args};
+use orion_cli::{default_workspace_snapshot, execute, parse_args};
 
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
@@ -18,7 +18,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let snapshot = InspectionSnapshot::default();
+    let snapshot = default_workspace_snapshot();
     let mut stdout = io::stdout().lock();
     if let Err(err) = execute(&cmd, format, &snapshot, &mut stdout) {
         let mut stderr = io::stderr().lock();

@@ -33,7 +33,7 @@ Every generated business domain is organized into six single-purpose files (each
 
 1. Generate a new 6-file domain scaffold with `orion gen <domain> <out_dir>` (`crates/gen` + `apps/cli`).
 2. Keep Tier 0–1 crates (`contracts`, `crypto`, `codec`, `wire`, `auth`, `security`, `resilience`) `#![no_std]`-compatible and dependency-minimal.
-3. Keep transport adapters (`transport-rest`, `transport-wss`, `transport-grpc`) behind opt-in features in `orion-facade` (`default = []`).
+3. Keep transport adapters (`transport-rest`, `transport-wss`, `transport-grpc`, `transport-h3`) behind opt-in features in `orion-facade` (`default = []`).
 4. Run `cargo xtask validate` to verify all eight gates pass.
 
 ## Monorepo Variant Architecture
@@ -51,13 +51,13 @@ When scaling into a multi-crate or multi-service workspace, adopt the Cargo work
 │   ├── facade/                   # Opt-in composition root (default = [])
 │   ├── gen/                      # Deterministic 6-file domain generator
 │   └── xtask/                    # Sovereign automation and 8-gate validation engine
-├── fuzz/                         # Excluded fuzzing workspace (13 active targets)
+├── fuzz/                         # Excluded fuzzing workspace (14 active targets)
 ├── Cargo.toml                    # Root workspace manifest with [workspace.lints]
 └── Cargo.lock                    # Single committed lockfile
 ```
 
-- **Workspace Dependencies**: Centralize versions in the root `[workspace.dependencies]` table; member crates import via `dep_name.workspace = true`.
-- **Validation Parity**: Root `cargo xtask validate` executes lint, typecheck, unit, and architecture checks across all workspace members.
+- **Pinned Dependencies**: External crates use exact `=` version pins in member `Cargo.toml` manifests (`architecture.rs` enforces the 12-crate whitelist and exact pins).
+- **Validation Parity**: Root `cargo xtask validate` executes all 8 gates (`lint`, `typecheck`, `unit tests`, `integration and architecture tests`, `cooldown`, `hygiene`, `notices`, `release`) across all workspace members.
 
 ## Workspace Lint & MSRV Invariants
 

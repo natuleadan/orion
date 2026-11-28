@@ -1,12 +1,15 @@
-//! Deterministic template rendering for the 6 domain module files.
+//! Deterministic template rendering for the compilable hexagonal domain module files.
 
-use crate::{DomainSpec, GenError, GeneratedFile, validate_domain_name};
+use crate::{
+    DomainSpec, GenError, GeneratedFile, MAX_GENERATED_LINES, validate_domain_name,
+    validate_route_prefix,
+};
 
-/// Renders the 6 canonical files (`entity.rs`, `dto.rs`, `repository.rs`,
-/// `service.rs`, `controller.rs`, `module.rs`) in memory.
+/// Renders the canonical module tree (`mod.rs` + `entity.rs`, `dto.rs`, `repository.rs`,
+/// `service.rs`, `controller.rs`, `module.rs`) in memory and verifies line limits.
 ///
 /// # Errors
-/// Returns [`GenError::InvalidDomainName`] if `spec.name` is invalid.
+/// Returns [`GenError`] if `spec.name`, `spec.route_prefix`, or line counts are invalid.
 pub fn render_domain(spec: &DomainSpec) -> Result<Vec<GeneratedFile>, GenError> {
     validate_domain_name(&spec.name)?;
     let pascal = to_pascal_case(&spec.name);
@@ -14,8 +17,13 @@ pub fn render_domain(spec: &DomainSpec) -> Result<Vec<GeneratedFile>, GenError> 
         .route_prefix
         .as_deref()
         .map_or_else(|| format!("/{}", spec.name), ToOwned::to_owned);
+    validate_route_prefix(&prefix)?;
 
-    Ok(vec![
+    let files = vec![
+        GeneratedFile {
+            file_name: "mod.rs",
+            content: render_mod_root(&spec.name),
+        },
         GeneratedFile {
             file_name: "entity.rs",
             content: render_entity(&spec.name, &pascal),
@@ -40,7 +48,17 @@ pub fn render_domain(spec: &DomainSpec) -> Result<Vec<GeneratedFile>, GenError> 
             file_name: "module.rs",
             content: render_module(&spec.name, &pascal),
         },
-    ])
+    ];
+    for f in &files {
+        let lines = f.content.lines().count();
+        if lines > MAX_GENERATED_LINES {
+            return Err(GenError::LineLimitExceeded {
+                file: f.file_name,
+                lines,
+            });
+        }
+    }
+    Ok(files)
 }
 
 fn to_pascal_case(snake: &str) -> String {
@@ -55,15 +73,27 @@ fn to_pascal_case(snake: &str) -> String {
     out
 }
 
+fn render_mod_root(snake: &str) -> String {
+    format!(
+        "//! Hexagonal module root for `{snake}`.\n\n\
+         pub mod controller;\n\
+         pub mod dto;\n\
+         pub mod entity;\n\
+         pub mod module;\n\
+         pub mod repository;\n\
+         pub mod service;\n"
+    )
+}
+
 fn render_entity(snake: &str, pascal: &str) -> String {
     format!(
         "//! Domain entity for `{snake}`.\n\n\
- /// Core `{pascal}` entity.\n\
+         /// Core `{pascal}` entity.\n\
          #[derive(Debug, Clone, PartialEq, Eq)]\n\
          pub struct {pascal}Entity {{\n\
- /// Unique entity identifier.\n\
+             /// Unique entity identifier.\n\
              pub id: u64,\n\
- /// Human-readable label.\n\
+             /// Human-readable label.\n\
              pub label: String,\n\
          }}\n"
     )
@@ -72,18 +102,18 @@ fn render_entity(snake: &str, pascal: &str) -> String {
 fn render_dto(snake: &str, pascal: &str) -> String {
     format!(
         "//! Data transfer objects for `{snake}`.\n\n\
- /// Input payload to create a `{pascal}`.\n\
+         /// Input payload to create a `{pascal}`.\n\
          #[derive(Debug, Clone, PartialEq, Eq)]\n\
          pub struct Create{pascal}Dto {{\n\
- /// Human-readable label.\n\
+             /// Human-readable label.\n\
              pub label: String,\n\
          }}\n\n\
- /// Output view for `{pascal}`.\n\
+         /// Output view for `{pascal}`.\n\
          #[derive(Debug, Clone, PartialEq, Eq)]\n\
          pub struct {pascal}View {{\n\
- /// Unique entity identifier.\n\
+             /// Unique entity identifier.\n\
              pub id: u64,\n\
- /// Human-readable label.\n\
+             /// Human-readable label.\n\
              pub label: String,\n\
          }}\n"
     )
@@ -93,11 +123,11 @@ fn render_repository(snake: &str, pascal: &str) -> String {
     format!(
         "//! Repository port for `{snake}`.\n\n\
          use super::entity::{pascal}Entity;\n\n\
- /// Persistence port for `{pascal}` entities.\n\
+         /// Persistence port for `{pascal}` entities.\n\
          pub trait {pascal}Repository: Send + Sync {{\n\
- /// Finds an entity by identifier.\n\
+             /// Finds an entity by identifier.\n\
              fn find_by_id(&self, id: u64) -> Option<{pascal}Entity>;\n\
- /// Persists an entity.\n\
+             /// Persists an entity.\n\
              fn save(&self, entity: {pascal}Entity);\n\
          }}\n"
     )
@@ -109,17 +139,17 @@ fn render_service(snake: &str, pascal: &str) -> String {
          use super::dto::{{Create{pascal}Dto, {pascal}View}};\n\
          use super::entity::{pascal}Entity;\n\
          use super::repository::{pascal}Repository;\n\n\
- /// Coordinates `{pascal}` use cases.\n\
+         /// Coordinates `{pascal}` use cases.\n\
          #[derive(Debug)]\n\
          pub struct {pascal}Service<R> {{\n\
              repo: R,\n\
          }}\n\n\
          impl<R: {pascal}Repository> {pascal}Service<R> {{\n\
- /// Creates a new service instance.\n\
+             /// Creates a new service instance.\n\
              pub const fn new(repo: R) -> Self {{\n\
                  Self {{ repo }}\n\
              }}\n\n\
- /// Creates and stores a new `{pascal}`.\n\
+             /// Creates and stores a new `{pascal}`.\n\
              pub fn create(&self, id: u64, input: Create{pascal}Dto) -> {pascal}View {{\n\
                  let entity = {pascal}Entity {{ id, label: input.label }};\n\
                  self.repo.save(entity.clone());\n\
@@ -132,9 +162,9 @@ fn render_service(snake: &str, pascal: &str) -> String {
 fn render_controller(snake: &str, pascal: &str, prefix: &str) -> String {
     format!(
         "//! Transport controller adapter for `{snake}`.\n\n\
- /// Canonical base route for `{pascal}`.\n\
+         /// Canonical base route for `{pascal}`.\n\
          pub const ROUTE_PREFIX: &str = \"{prefix}\";\n\n\
- /// Returns the registered route prefix.\n\
+         /// Returns the registered route prefix.\n\
          #[must_use]\n\
          pub const fn route_prefix() -> &'static str {{\n\
              ROUTE_PREFIX\n\
@@ -145,12 +175,12 @@ fn render_controller(snake: &str, pascal: &str, prefix: &str) -> String {
 fn render_module(snake: &str, pascal: &str) -> String {
     format!(
         "//! Module wiring for `{snake}`.\n\n\
-         pub mod controller;\n\
-         pub mod dto;\n\
-         pub mod entity;\n\
-         pub mod repository;\n\
-         pub mod service;\n\n\
- /// Module descriptor name for `{pascal}`.\n\
-         pub const MODULE_NAME: &str = \"{snake}\";\n"
+         /// Module descriptor name for `{pascal}`.\n\
+         pub const MODULE_NAME: &str = \"{snake}\";\n\n\
+         /// Returns `(module_name, route_prefix)` wiring metadata.\n\
+         #[must_use]\n\
+         pub const fn module_summary() -> (&'static str, &'static str) {{\n\
+             (MODULE_NAME, super::controller::ROUTE_PREFIX)\n\
+         }}\n"
     )
 }

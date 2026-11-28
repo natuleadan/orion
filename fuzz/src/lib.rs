@@ -1,6 +1,6 @@
 //! Standalone fuzzing harness workspace excluded from the main workspace lockfile.
 
-/// Expected number of fuzz targets across all protocol and parser domains (13 active + 1 Phase 6).
+/// Expected number of fuzz targets across all protocol and parser domains (14 active targets).
 pub const EXPECTED_TARGET_COUNT: usize = 14;
 
 /// Active fuzz target names across all 14 domains (Phases 1 through 6).
