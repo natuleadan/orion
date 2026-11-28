@@ -281,6 +281,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "orion-transport-grpc"
+version = "0.2.0"
+dependencies = [
+ "orion-contracts",
+ "orion-resilience",
+]
+
+[[package]]
 name = "orion-transport-rest"
 version = "0.2.0"
 dependencies = [
@@ -296,6 +304,14 @@ dependencies = [
  "rustls-pki-types",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "orion-transport-wss"
+version = "0.2.0"
+dependencies = [
+ "orion-crypto",
+ "orion-resilience",
 ]
 
 [[package]]

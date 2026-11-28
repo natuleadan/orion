@@ -5,10 +5,11 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use orion_contracts::Priority;
+use orion_contracts::{BoxFuture, DistributedLockPort, DomainError, Priority};
 use orion_runtime::{
-    CronExpr, LatestValueChannel, LifecycleHook, ModuleCondition, ModuleGraph, PipelineStage,
-    RuntimeError, Scope, SeqReconciler, ProviderCatalog, TwoLaneQueue, fuzz_parse_cron,
+    CronExpr, TopicBus, JobLane, JobQueue, LatestValueChannel, LifecycleHook, ModuleCondition,
+    ModuleGraph, PipelineStage, RuntimeError, Scheduler, Scope, SeqReconciler, ProviderCatalog,
+    TieredCache, TwoLaneQueue, fuzz_parse_cron,
 };
 
 #[derive(Debug)]
@@ -92,4 +93,79 @@ fn replay_frozen_cron_corpus_without_panics() {
         }
     }
     assert!(count >= 4, "corpus/cron must have at least 4 seeds");
+}
+
+struct StubLock;
+
+impl DistributedLockPort for StubLock {
+    fn try_acquire<'a>(
+        &'a self,
+        _resource: &'a str,
+        _ttl_ms: u64,
+    ) -> BoxFuture<'a, Result<Option<u64>, DomainError>> {
+        Box::pin(async { Ok(Some(1)) })
+    }
+
+    fn release<'a>(
+        &'a self,
+        _resource: &'a str,
+        _fencing_token: u64,
+    ) -> BoxFuture<'a, Result<(), DomainError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn poll_ready_once<F: std::future::Future>(fut: F) -> F::Output {
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    let mut pinned = std::pin::pin!(fut);
+    match pinned.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(out) => out,
+        std::task::Poll::Pending => panic!("expected immediate ready future"),
+    }
+}
+
+#[test]
+fn job_queue_event_bus_scheduler_and_l1_tiered_cache() {
+    let mut jq = JobQueue::new();
+    jq.enqueue("j1", JobLane::Standard, b"std".to_vec(), None)
+        .expect("std");
+    jq.enqueue("j2", JobLane::Vip, b"vip".to_vec(), None)
+        .expect("vip");
+    assert_eq!(jq.pop_next().expect("vip first").id, "j2");
+    assert!(
+        jq.enqueue("j2", JobLane::Vip, b"dup".to_vec(), None)
+            .is_err()
+    );
+    assert!(
+        jq.enqueue(
+            "j3",
+            JobLane::Standard,
+            b"bad".to_vec(),
+            Some(String::from("http://127.0.0.1/cb"))
+        )
+        .is_err()
+    );
+    jq.move_to_dlq("j2");
+    assert_eq!(jq.dlq(), ["j2"]);
+
+    let mut bus = TopicBus::new();
+    bus.publish("orders.created", b"{}".to_vec());
+    bus.push_dlq("orders.failed", b"{}".to_vec());
+    assert_eq!(bus.dlq().len(), 1);
+
+    let mut sched = Scheduler::new();
+    assert!(
+        poll_ready_once(sched.trigger_no_catchup("cleanup", 10, &StubLock)).expect("slot 10")
+    );
+    assert!(
+        !poll_ready_once(sched.trigger_no_catchup("cleanup", 10, &StubLock)).expect("dedup slot 10")
+    );
+
+    let cache = TieredCache::l1_only();
+    poll_ready_once(cache.set("k", b"v", 60_000)).expect("set");
+    assert_eq!(
+        poll_ready_once(cache.get("k")).expect("get"),
+        Some(b"v".to_vec())
+    );
 }

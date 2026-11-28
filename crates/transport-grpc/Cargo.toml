@@ -1,0 +1,18 @@
+[package]
+name = "orion-transport-grpc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "HTTP/2 gRPC transport adapter with length-prefixed framing, per-method breaker, and GrpcClient."
+
+[features]
+default = []
+wire-gateway = []
+
+[dependencies]
+orion-contracts = { path = "../contracts", features = ["std"] }
+orion-resilience = { path = "../resilience", features = ["std"] }
+
+[lints]
+workspace = true

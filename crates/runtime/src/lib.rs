@@ -3,10 +3,14 @@
 pub mod channels;
 pub mod error;
 pub mod lifecycle;
+pub mod services;
 
 pub use channels::{CronExpr, LatestValueChannel, SeqReconciler, TwoLaneQueue, fuzz_parse_cron};
 pub use error::RuntimeError;
 pub use lifecycle::{
     LifecycleHook, ModuleCondition, ModuleGraph, OrionPlugin, PipelineStage, ExtensionFault, Scope,
     ProviderCatalog,
+};
+pub use services::{
+    TopicBus, InMemoryCacheStore, JobLane, JobQueue, JobRecord, JobStatus, Scheduler, TieredCache,
 };

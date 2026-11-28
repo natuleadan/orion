@@ -1,0 +1,19 @@
+[package]
+name = "orion-transport-wss"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure Rust RFC 6455/8441 WebSocket codec (wasm32-safe), RoomHub, and WssClient."
+
+[features]
+default = ["std"]
+alloc = ["orion-crypto/alloc", "orion-resilience/alloc"]
+std = ["alloc", "orion-crypto/std", "orion-resilience/std"]
+
+[dependencies]
+orion-crypto = { path = "../crypto", default-features = false }
+orion-resilience = { path = "../resilience", default-features = false }
+
+[lints]
+workspace = true

@@ -7,9 +7,9 @@ use bytes::Bytes;
 use orion_contracts::{Constraint, MaxBytes};
 use orion_resilience::RateLimiter;
 use orion_transport_rest::{
-    FullBody, RestError, Router, apply_rate_limit, build_pagination_link,
-    check_header_block_limits, check_max_response_bytes, collect_limited, etag_matches,
-    fuzz_parse_rest, https_redirect_location, negotiate_accept, parse_byte_range,
+    AssetStore, FullBody, InMemoryAssetStore, RestError, Router, apply_rate_limit,
+    build_pagination_link, check_header_block_limits, check_max_response_bytes, collect_limited,
+    etag_matches, fuzz_parse_rest, https_redirect_location, negotiate_accept, parse_byte_range,
     parse_constrained_param, parse_query_strict, parse_uuid_param, require_content_type,
     sanitize_asset_key, sanitize_csv_cell,
 };
@@ -96,4 +96,14 @@ fn replay_frozen_rest_extractors_corpus_without_panics() {
         }
     }
     assert!(count >= 4, "corpus/extractors must have at least 4 seeds");
+}
+
+#[test]
+fn asset_store_rejects_windows_and_unix_traversal() {
+    let mut store = InMemoryAssetStore::new();
+    store.put("assets/app.js", b"console.log(1)".to_vec()).expect("valid put");
+    assert_eq!(store.get("assets/app.js").expect("get"), b"console.log(1)");
+    for bad in ["../secret", "C:\\Windows\\win.ini", "/etc/passwd", "a\\b"] {
+        assert!(store.put(bad, vec![1]).is_err(), "expected traversal rejection for {bad}");
+    }
 }
