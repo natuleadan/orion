@@ -1,0 +1,23 @@
+[package]
+name = "orion-wire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Portable no_std wire protocol: LEB128/ZigZag/COBS/CRC32C, Envelope, 6-state O(n) Reassembler, and BoundedRingQueue."
+
+[features]
+default = ["alloc", "framing-cobs", "framing-crc"]
+alloc = ["orion-contracts/alloc"]
+std = ["alloc", "orion-contracts/std"]
+framing-cobs = []
+framing-crc = []
+
+[dependencies]
+orion-contracts = { path = "../contracts", default-features = false }
+
+[dev-dependencies]
+orion-wire = { path = ".", features = ["std", "framing-cobs", "framing-crc"] }
+
+[lints]
+workspace = true

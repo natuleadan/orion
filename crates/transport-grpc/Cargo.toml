@@ -8,11 +8,15 @@ description = "HTTP/2 gRPC transport adapter with length-prefixed framing, per-m
 
 [features]
 default = []
-wire-gateway = []
+wire-gateway = ["dep:orion-wire"]
 
 [dependencies]
 orion-contracts = { path = "../contracts", features = ["std"] }
 orion-resilience = { path = "../resilience", features = ["std"] }
+orion-wire = { path = "../wire", optional = true }
+
+[dev-dependencies]
+orion-transport-grpc = { path = ".", features = ["wire-gateway"] }
 
 [lints]
 workspace = true

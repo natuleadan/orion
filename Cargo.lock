@@ -243,6 +243,14 @@ name = "orion-crypto"
 version = "0.2.0"
 
 [[package]]
+name = "orion-embedded"
+version = "0.2.0"
+dependencies = [
+ "orion-contracts",
+ "orion-wire",
+]
+
+[[package]]
 name = "orion-facade"
 version = "0.2.0"
 dependencies = [
@@ -286,6 +294,8 @@ version = "0.2.0"
 dependencies = [
  "orion-contracts",
  "orion-resilience",
+ "orion-transport-grpc",
+ "orion-wire",
 ]
 
 [[package]]
@@ -312,6 +322,14 @@ version = "0.2.0"
 dependencies = [
  "orion-crypto",
  "orion-resilience",
+]
+
+[[package]]
+name = "orion-wire"
+version = "0.2.0"
+dependencies = [
+ "orion-contracts",
+ "orion-wire",
 ]
 
 [[package]]

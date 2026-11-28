@@ -1,6 +1,12 @@
 //! HTTP/2 gRPC transport adapter with length-prefixed framing, per-method breaker, and `GrpcClient`.
 
 use std::collections::BTreeMap;
+
+#[cfg(feature = "wire-gateway")]
+pub mod gateway;
+
+#[cfg(feature = "wire-gateway")]
+pub use gateway::{GatewayOperation, WireGateway};
 use std::fmt;
 
 use orion_contracts::{DomainError, ErrorKind};
