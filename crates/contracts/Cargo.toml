@@ -1,0 +1,19 @@
+[package]
+name = "orion-contracts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Core zero-dependency domain contracts and deterministic test utilities."
+
+[features]
+default = ["alloc"]
+alloc = []
+std = ["alloc"]
+test-util = ["alloc"]
+
+[dev-dependencies]
+orion-contracts = { path = ".", features = ["test-util"] }
+
+[lints]
+workspace = true

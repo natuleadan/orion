@@ -50,6 +50,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install no_std check targets
+        run: rustup target add wasm32-unknown-unknown riscv32imc-unknown-none-elf thumbv7em-none-eabihf
+
       - name: Run native Rust validation suite
         run: cargo xtask validate
 
@@ -92,7 +95,7 @@ jobs:
           mkdir -p dist
           cargo xtask release --notes dist/RELEASE_NOTES.md
           cp ThirdPartyNotices.txt dist/
-          (cd target/release && shasum -a 256 liborion_core.rlib > ../../dist/SHA256SUMS 2>/dev/null || true)
+          (cd target/release && shasum -a 256 liborion_*.rlib > ../../dist/SHA256SUMS 2>/dev/null || true)
 
       - name: Tag and push
         if: steps.version.outputs.skip != 'true'

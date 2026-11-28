@@ -2,6 +2,22 @@
 # Flag functions taking bool parameters; prefer typed enums or distinct methods.
 max-fn-params-bools = 0
 
+# Forbid host-endianness byte conversions for wire and embedded portability.
+disallowed-methods = [
+    { path = "u16::to_ne_bytes", reason = "Use explicit to_le_bytes or to_be_bytes for wire portability" },
+    { path = "u16::from_ne_bytes", reason = "Use explicit from_le_bytes or from_be_bytes for wire portability" },
+    { path = "u32::to_ne_bytes", reason = "Use explicit to_le_bytes or to_be_bytes for wire portability" },
+    { path = "u32::from_ne_bytes", reason = "Use explicit from_le_bytes or from_be_bytes for wire portability" },
+    { path = "u64::to_ne_bytes", reason = "Use explicit to_le_bytes or to_be_bytes for wire portability" },
+    { path = "u64::from_ne_bytes", reason = "Use explicit from_le_bytes or from_be_bytes for wire portability" },
+    { path = "i16::to_ne_bytes", reason = "Use explicit to_le_bytes or to_be_bytes for wire portability" },
+    { path = "i16::from_ne_bytes", reason = "Use explicit from_le_bytes or from_be_bytes for wire portability" },
+    { path = "i32::to_ne_bytes", reason = "Use explicit to_le_bytes or to_be_bytes for wire portability" },
+    { path = "i32::from_ne_bytes", reason = "Use explicit from_le_bytes or from_be_bytes for wire portability" },
+    { path = "i64::to_ne_bytes", reason = "Use explicit to_le_bytes or to_be_bytes for wire portability" },
+    { path = "i64::from_ne_bytes", reason = "Use explicit from_le_bytes or from_be_bytes for wire portability" },
+]
+
 # Allow panic and print helpers inside unit and integration tests.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true

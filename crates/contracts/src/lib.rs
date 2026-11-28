@@ -1,0 +1,51 @@
+//! Core zero-dependency domain contracts for Orion.
+
+#![no_std]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
+
+pub mod audit;
+pub mod context;
+pub mod decimal;
+pub mod error;
+pub mod limits;
+pub mod patch;
+pub mod ports;
+pub mod protocol;
+pub mod schema;
+pub mod types;
+pub mod validation;
+
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_util;
+
+pub use audit::{SecurityAuditEvent, SecurityAuditKind};
+pub use context::{Clock, CorrelationId, EntropySource, ProjectionRole, ReadConsistency, TenantScope};
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub use context::{CallContext, CancellationToken};
+pub use error::{DomainError, ErrorKind, ErrorText, DomainErrorExt};
+pub use limits::{ByteQuota, MaxBytes, Offset64, PageRequest};
+pub use patch::Patch;
+#[cfg(feature = "alloc")]
+pub use ports::BoxFuture;
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub use ports::{
+    CacheStore, DistributedLockPort, ErrorTranslator, HealthProbe, OperationCall,
+    OperationInvoker, OperationOutput, UnitOfWork,
+};
+pub use ports::{PoolHealth, PoolHealthState};
+#[cfg(feature = "alloc")]
+pub use protocol::CapabilityManifest;
+pub use protocol::{
+    PeerCredentials, Priority, ProtocolVersion, StreamFrame, StreamFrameHeader, StreamFrameKind,
+    WireFlags,
+};
+pub use schema::{
+    DescribeSchema, FieldDescriptor, Presence, PrimitiveKind, SchemaDescriptor, SchemaNode,
+    Sensitivity, UnknownFieldsPolicy, VariantDescriptor,
+};
+pub use types::{Decimal, Timestamp, Uuid};
+pub use validation::{Constraint, DecodedStr, ValidationFailure};

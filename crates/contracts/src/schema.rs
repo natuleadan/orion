@@ -1,0 +1,181 @@
+//! Code-first schema descriptors and `define_dto!` macro.
+
+use crate::validation::Constraint;
+
+/// Primitive wire/schema type classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PrimitiveKind {
+    /// Boolean value.
+    Bool,
+    /// Signed 32-bit integer.
+    I32,
+    /// Signed 64-bit integer.
+    I64,
+    /// Unsigned 32-bit integer.
+    U32,
+    /// Unsigned 64-bit integer.
+    U64,
+    /// IEEE 754 64-bit finite float.
+    F64,
+    /// UTF-8 string.
+    Str,
+    /// Raw byte sequence.
+    Bytes,
+    /// RFC 9562 UUID.
+    Uuid,
+    /// RFC 3339 Timestamp.
+    Timestamp,
+    /// Fixed-point Decimal.
+    Decimal,
+}
+
+/// Field presence policy in DTO schemas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Presence {
+    /// Field is required.
+    Required,
+    /// Field is optional (`Option<T>`).
+    Optional,
+    /// Field uses tri-state patch semantics (`Patch<T>`).
+    Patch,
+}
+
+/// Data classification for projection and redaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum Sensitivity {
+    /// Public or standard operational data.
+    #[default]
+    Normal,
+    /// Personally identifiable information.
+    Pii,
+    /// Secret credential or token; never logged or projected.
+    Secret,
+}
+
+/// Policy for handling unknown fields during decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum UnknownFieldsPolicy {
+    /// Reject unknown fields with validation error (`422`).
+    #[default]
+    Reject,
+    /// Silently ignore unknown fields.
+    Ignore,
+}
+
+/// Recursive schema node describing a DTO or value type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SchemaNode {
+    /// Scalar primitive type.
+    Primitive(PrimitiveKind),
+    /// Nullable/optional wrapper.
+    Option(&'static SchemaNode),
+    /// Tri-state patch wrapper.
+    Patch(&'static SchemaNode),
+    /// Homogeneous sequence.
+    Sequence(&'static SchemaNode),
+    /// Key-value map.
+    Map(&'static SchemaNode, &'static SchemaNode),
+    /// Named object with field descriptors.
+    Object(&'static SchemaDescriptor),
+    /// Tagged union / enum.
+    Enum(&'static [VariantDescriptor]),
+}
+
+/// Metadata for a single DTO field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldDescriptor {
+    /// Canonical wire/field name.
+    pub name: &'static str,
+    /// Optional legacy alias (e.g. `v1` -> `v2`).
+    pub alias: Option<&'static str>,
+    /// Field schema node.
+    pub schema: &'static SchemaNode,
+    /// Presence requirement.
+    pub presence: Presence,
+    /// Sensitivity classification.
+    pub sensitivity: Sensitivity,
+    /// Declarative validation constraints.
+    pub constraints: &'static [Constraint],
+}
+
+/// Metadata for a single enum variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VariantDescriptor {
+    /// Variant discriminator name.
+    pub name: &'static str,
+    /// Optional payload schema.
+    pub payload: Option<&'static SchemaNode>,
+}
+
+/// Static descriptor for a structured DTO type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchemaDescriptor {
+    /// Type name.
+    pub name: &'static str,
+    /// Unknown field handling policy.
+    pub unknown_fields: UnknownFieldsPolicy,
+    /// Ordered field descriptors.
+    pub fields: &'static [FieldDescriptor],
+}
+
+/// Trait implemented by DTO types that expose a static [`SchemaDescriptor`].
+pub trait DescribeSchema {
+    /// Returns the static schema descriptor for this type.
+    fn schema() -> &'static SchemaDescriptor;
+}
+
+/// Declares a DTO struct together with its static [`SchemaDescriptor`].
+#[macro_export]
+macro_rules! define_dto {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident {
+            $(
+                $(#[$fmeta:meta])*
+                $fvis:vis $field:ident : $fty:ty => {
+                    schema: $fschema:expr,
+                    presence: $fpresence:expr,
+                    sensitivity: $fsensitivity:expr,
+                    constraints: $fconstraints:expr $(,)?
+                }
+            ),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq)]
+        $vis struct $name {
+            $(
+                $(#[$fmeta])*
+                $fvis $field: $fty,
+            )*
+        }
+
+        impl $crate::schema::DescribeSchema for $name {
+            fn schema() -> &'static $crate::schema::SchemaDescriptor {
+                static FIELDS: &[$crate::schema::FieldDescriptor] = &[
+                    $(
+                        $crate::schema::FieldDescriptor {
+                            name: stringify!($field),
+                            alias: None,
+                            schema: $fschema,
+                            presence: $fpresence,
+                            sensitivity: $fsensitivity,
+                            constraints: $fconstraints,
+                        },
+                    )*
+                ];
+                static DESCRIPTOR: $crate::schema::SchemaDescriptor = $crate::schema::SchemaDescriptor {
+                    name: stringify!($name),
+                    unknown_fields: $crate::schema::UnknownFieldsPolicy::Reject,
+                    fields: FIELDS,
+                };
+                &DESCRIPTOR
+            }
+        }
+    };
+}

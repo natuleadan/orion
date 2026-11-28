@@ -1,0 +1,15 @@
+[package]
+name = "orion-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-dependency no_std cryptographic primitives for Orion."
+
+[features]
+default = ["alloc"]
+alloc = []
+std = ["alloc"]
+
+[lints]
+workspace = true

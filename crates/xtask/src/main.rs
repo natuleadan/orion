@@ -7,6 +7,8 @@ mod commit;
 mod hygiene;
 mod notices;
 mod release;
+mod typecheck;
+mod workspace;
 
 use notices::NoticesMode;
 use release::ReleaseMode;
@@ -87,15 +89,7 @@ fn cmd_validate(root: &Path) -> ExitCode {
             ],
             root,
         ),
-        run_gate(
-            "typecheck",
-            &[Step {
-                cmd: "cargo",
-                args: &["check", "--workspace", "--all-targets"],
-                envs: &[],
-            }],
-            root,
-        ),
+        typecheck::run(root),
         run_gate(
             "unit tests",
             &[
@@ -112,15 +106,7 @@ fn cmd_validate(root: &Path) -> ExitCode {
             ],
             root,
         ),
-        run_gate(
-            "integration and architecture tests",
-            &[Step {
-                cmd: "cargo",
-                args: &["test", "--workspace", "--test", "*"],
-                envs: &[],
-            }],
-            root,
-        ),
+        run_integration_and_corpus_gate(root),
         run_gate(
             "cooldown",
             &[Step {
@@ -150,11 +136,70 @@ fn cmd_validate(root: &Path) -> ExitCode {
     }
 }
 
+fn run_integration_and_corpus_gate(root: &Path) -> bool {
+    let corpus_count = workspace::discover_members(root)
+        .map_or(0, |members| workspace::discover_corpus_dirs(&members).len());
+    let passed = run_gate(
+        "integration and architecture tests",
+        &[Step {
+            cmd: "cargo",
+            args: &["test", "--workspace", "--test", "*"],
+            envs: &[],
+        }],
+        root,
+    );
+    if passed && corpus_count > 0 {
+        println!("  corpus directories discovered: {corpus_count}");
+    }
+    passed
+}
+
+fn cmd_lint_check(root: &Path) -> ExitCode {
+    let fixture_manifest = root.join("crates").join("lint-fixture").join("Cargo.toml");
+    if !fixture_manifest.is_file() {
+        eprintln!(
+            "FAIL lint-check: missing {}",
+            fixture_manifest.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    let out = Command::new("cargo")
+        .args([
+            "clippy",
+            "--manifest-path",
+            "crates/lint-fixture/Cargo.toml",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ])
+        .current_dir(root)
+        .output();
+
+    match out {
+        Ok(res) if !res.status.success() => {
+            println!("PASS lint-check (lint-fixture failed clippy as expected)");
+            ExitCode::SUCCESS
+        }
+        Ok(_) => {
+            eprintln!(
+                "FAIL lint-check: lint-fixture passed clippy unexpectedly (expected lints to fire)"
+            );
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("FAIL lint-check: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let root = repo_root();
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("validate") => cmd_validate(&root),
+        Some("lint-check") => cmd_lint_check(&root),
         Some("commit-check") => commit::run(&root, &args[1..]),
         Some("notices") => {
             let mode = if args.iter().any(|a| a == "--check") {
@@ -188,7 +233,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "Usage: cargo xtask <validate|commit-check|notices [--check]|release [--check|--apply|--notes <path>]>"
+                "Usage: cargo xtask <validate|lint-check|commit-check|notices [--check]|release [--check|--apply|--notes <path>]>"
             );
             ExitCode::FAILURE
         }

@@ -17,6 +17,9 @@ const FORBIDDEN_FILES: &[&str] = &[
 
 pub(crate) fn check(root: &Path) -> bool {
     let mut errors = Vec::new();
+    if root.join(".examples").exists() {
+        errors.push("forbidden '.examples' directory at repository root".to_string());
+    }
     for forbidden in FORBIDDEN_FILES {
         if root.join(forbidden).exists() {
             errors.push(format!("forbidden JS/Node artifact '{forbidden}' in Rust repo"));
@@ -99,5 +102,51 @@ fn check_md_hyphens(rel: &str, content: &str, errors: &mut Vec<String>) {
                 idx + 1
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("orion_hygiene_{label}_{nanos}"));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn forbids_dot_examples_directory_at_root() {
+        let root = temp_dir("dot_examples");
+        let _ = fs::create_dir_all(root.join(".examples"));
+        assert!(!check(&root), "expected hygiene to fail when .examples exists");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scans_crate_tests_for_line_limit_and_local_paths() {
+        let root = temp_dir("tests_scan");
+        let tests_dir = root.join("crates").join("sample").join("tests");
+        let _ = fs::create_dir_all(&tests_dir);
+        let _ = fs::write(
+            tests_dir.join("leak.rs"),
+            "const LEAK: &str = \"/Users/dev/secret\";\n",
+        );
+        assert!(!check(&root), "expected hygiene to fail on /Users/ in tests/");
+
+        let _ = fs::write(tests_dir.join("leak.rs"), "const OK: usize = 1;\n");
+        let long_body = "const X: usize = 1;\n".repeat(501);
+        let _ = fs::write(tests_dir.join("long.rs"), long_body);
+        assert!(
+            !check(&root),
+            "expected hygiene to fail on >500 lines in tests/"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

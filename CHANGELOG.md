@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0
+
+- feat(core): add workspace tooling, contracts and crypto
+- docs(config): remove unused secret contracts
+
 All notable changes to this project will be documented in this file.
 
 ## 0.1.0
