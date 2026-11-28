@@ -250,6 +250,13 @@ name = "orion-crypto"
 version = "0.2.0"
 
 [[package]]
+name = "orion-data"
+version = "0.2.0"
+dependencies = [
+ "orion-contracts",
+]
+
+[[package]]
 name = "orion-embedded"
 version = "0.2.0"
 dependencies = [

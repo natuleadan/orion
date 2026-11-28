@@ -1,0 +1,13 @@
+[package]
+name = "orion-data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Engine-agnostic data ports, query contracts, UnitOfWork, and error translation for Orion."
+
+[dependencies]
+orion-contracts = { path = "../contracts", features = ["std"] }
+
+[lints]
+workspace = true

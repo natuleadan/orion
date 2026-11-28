@@ -1,0 +1,266 @@
+//! Safe query specifications, `camelCase` filter translation, and `TableContract`.
+
+use orion_contracts::{DomainError, ErrorKind, SchemaNode};
+
+/// Supported filter comparison operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FilterOp {
+    /// Equality comparison.
+    Eq,
+    /// Inequality comparison.
+    Ne,
+    /// Greater than.
+    Gt,
+    /// Greater than or equal.
+    Gte,
+    /// Less than.
+    Lt,
+    /// Less than or equal.
+    Lte,
+    /// Substring match.
+    Contains,
+}
+
+/// Validated filter expression against a whitelisted column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterExpr {
+    /// Canonical `snake_case` column name.
+    pub column: String,
+    /// Comparison operator.
+    pub op: FilterOp,
+    /// Parameterized string value.
+    pub value: String,
+}
+
+/// Sort direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SortDirection {
+    /// Ascending order.
+    Asc,
+    /// Descending order.
+    Desc,
+}
+
+/// Validated sort specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SortSpec {
+    /// Canonical `snake_case` column name.
+    pub column: String,
+    /// Sort direction.
+    pub direction: SortDirection,
+}
+
+/// Whitelisted column projection.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Projection {
+    /// Selected `snake_case` columns.
+    pub columns: Vec<String>,
+}
+
+/// Selectively disableable CRUD operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CrudOperation {
+    /// Create operation.
+    Create,
+    /// Read operation.
+    Read,
+    /// Update operation.
+    Update,
+    /// Delete operation.
+    Delete,
+}
+
+/// Policy controlling which CRUD operations are enabled on a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrudPolicy {
+    mask: u8,
+}
+
+impl CrudPolicy {
+    const CREATE_BIT: u8 = 1 << 0;
+    const READ_BIT: u8 = 1 << 1;
+    const UPDATE_BIT: u8 = 1 << 2;
+    const DELETE_BIT: u8 = 1 << 3;
+
+    /// Enables all CRUD operations.
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            mask: Self::CREATE_BIT | Self::READ_BIT | Self::UPDATE_BIT | Self::DELETE_BIT,
+        }
+    }
+
+    /// Creates a policy with explicit per-operation permissions.
+    #[must_use]
+    pub const fn from_operations(ops: &[CrudOperation]) -> Self {
+        let mut mask = 0_u8;
+        let mut idx = 0;
+        while idx < ops.len() {
+            mask |= match ops[idx] {
+                CrudOperation::Create => Self::CREATE_BIT,
+                CrudOperation::Read => Self::READ_BIT,
+                CrudOperation::Update => Self::UPDATE_BIT,
+                CrudOperation::Delete => Self::DELETE_BIT,
+            };
+            idx += 1;
+        }
+        Self { mask }
+    }
+
+    /// Checks whether `op` is permitted, returning `Forbidden` (`405`-mapped) if disabled.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] with [`ErrorKind::Forbidden`] when the operation is disabled.
+    pub fn ensure_allowed(&self, op: CrudOperation) -> Result<(), DomainError> {
+        let bit = match op {
+            CrudOperation::Create => Self::CREATE_BIT,
+            CrudOperation::Read => Self::READ_BIT,
+            CrudOperation::Update => Self::UPDATE_BIT,
+            CrudOperation::Delete => Self::DELETE_BIT,
+        };
+        if (self.mask & bit) != 0 {
+            Ok(())
+        } else {
+            Err(DomainError::new(
+                ErrorKind::Forbidden,
+                "ORION_DATA_METHOD_DISABLED",
+                "CRUD operation disabled for this table",
+            ))
+        }
+    }
+}
+
+impl Default for CrudPolicy {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+/// Table contract with schema metadata, column whitelist, and lifecycle flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableContract {
+    /// Table identifier.
+    pub table_name: String,
+    /// Structural schema node describing columns.
+    pub schema: SchemaNode,
+    /// Allowed `snake_case` column names for filtering/sorting/projection.
+    pub allowed_columns: Vec<String>,
+    /// Enables logical soft-deletion instead of physical delete.
+    pub soft_delete: bool,
+    /// Enables audit trail emission on mutations.
+    pub audit_log: bool,
+    /// Per-operation CRUD policy.
+    pub crud_policy: CrudPolicy,
+}
+
+/// Parameterized, bounds-checked query specification.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QuerySpec {
+    /// Validated filter predicates.
+    pub filters: Vec<FilterExpr>,
+    /// Validated sort clauses.
+    pub sorts: Vec<SortSpec>,
+    /// Selected columns.
+    pub projection: Projection,
+    /// Maximum returned rows.
+    pub limit: u32,
+    /// Pagination offset.
+    pub offset: u64,
+}
+
+impl QuerySpec {
+    /// Creates a new query specification with bounded `limit`.
+    #[must_use]
+    pub fn new(limit: u32, offset: u64) -> Self {
+        Self {
+            filters: Vec::new(),
+            sorts: Vec::new(),
+            projection: Projection::default(),
+            limit: limit.min(1000),
+            offset,
+        }
+    }
+
+    /// Adds a filter using a `camelCase` field name validated against `table.allowed_columns`.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if the translated column is not in `table.allowed_columns`.
+    pub fn add_camel_filter(
+        &mut self,
+        table: &TableContract,
+        camel_field: &str,
+        op: FilterOp,
+        value: impl Into<String>,
+    ) -> Result<(), DomainError> {
+        let column = camel_to_snake_whitelisted(camel_field, &table.allowed_columns)?;
+        self.filters.push(FilterExpr {
+            column,
+            op,
+            value: value.into(),
+        });
+        Ok(())
+    }
+
+    /// Adds a sort clause using a `camelCase` field name validated against `table.allowed_columns`.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if the translated column is not in `table.allowed_columns`.
+    pub fn add_camel_sort(
+        &mut self,
+        table: &TableContract,
+        camel_field: &str,
+        direction: SortDirection,
+    ) -> Result<(), DomainError> {
+        let column = camel_to_snake_whitelisted(camel_field, &table.allowed_columns)?;
+        self.sorts.push(SortSpec { column, direction });
+        Ok(())
+    }
+}
+
+/// Translates a `camelCase` identifier to `snake_case` and verifies it is in `whitelist`.
+///
+/// Rejects SQL metacharacters, empty strings, and non-whitelisted fields.
+///
+/// # Errors
+/// Returns [`DomainError`] with [`ErrorKind::InvalidInput`] if invalid or not whitelisted.
+pub fn camel_to_snake_whitelisted(
+    camel: &str,
+    whitelist: &[String],
+) -> Result<String, DomainError> {
+    if camel.is_empty()
+        || !camel
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(DomainError::new(
+            ErrorKind::InvalidInput,
+            "ORION_DATA_INVALID_FIELD",
+            "invalid field identifier",
+        ));
+    }
+
+    let mut snake = String::with_capacity(camel.len() + 4);
+    for (idx, ch) in camel.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if idx > 0 {
+                snake.push('_');
+            }
+            snake.push(ch.to_ascii_lowercase());
+        } else {
+            snake.push(ch);
+        }
+    }
+
+    if whitelist.iter().any(|allowed| allowed == &snake) {
+        Ok(snake)
+    } else {
+        Err(DomainError::new(
+            ErrorKind::InvalidInput,
+            "ORION_DATA_FIELD_NOT_WHITELISTED",
+            "field is not in table whitelist",
+        ))
+    }
+}
