@@ -1,0 +1,22 @@
+[package]
+name = "orion-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Core runtime lifecycle, 15 hooks, DI scopes, plugins, bounded channels, and cron scheduling."
+
+[features]
+default = []
+toml-config = []
+cache = []
+events = []
+work = []
+scheduler = []
+parallel = []
+
+[dependencies]
+orion-contracts = { path = "../contracts", features = ["std"] }
+
+[lints]
+workspace = true

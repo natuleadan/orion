@@ -1,0 +1,90 @@
+//! Adversarial and contract tests for `orion-resilience`.
+
+use orion_resilience::{
+    BandwidthQuota, TripPhase, BruteForceProtector, CallOutcome, TripGate,
+    IdempotencyGuard, RateLimiter, ReconnectStateMachine, ResilienceError, StreamMemoryBudget,
+};
+
+#[test]
+fn circuit_breaker_never_opens_on_4xx_and_recovers_via_half_open() {
+    let mut cb = TripGate::new(2, 1_000);
+    for t in [10_u64, 20, 30, 40] {
+        cb.allow(t, None).expect("closed");
+        cb.record_outcome(CallOutcome::ClientError, t, None);
+        assert_eq!(cb.state(), TripPhase::Closed);
+    }
+
+    cb.record_outcome(CallOutcome::ServerFailure, 100, None);
+    cb.record_outcome(CallOutcome::ServerFailure, 110, None);
+    assert_eq!(cb.state(), TripPhase::Open);
+    assert_eq!(cb.allow(500, None), Err(ResilienceError::GateLatched));
+
+    cb.allow(1_110, None).expect("half-open probe");
+    assert_eq!(cb.state(), TripPhase::ProbingTrip);
+    cb.record_outcome(CallOutcome::Success, 1_120, None);
+    assert_eq!(cb.state(), TripPhase::Closed);
+}
+
+#[test]
+fn dynamic_bandwidth_quota_and_o1_stream_memory_budget() {
+    let mut quota = BandwidthQuota::new(1_024);
+    quota.try_consume(1_024, 100).expect("within 1 KiB/s");
+    assert_eq!(
+        quota.try_consume(1, 200),
+        Err(ResilienceError::BandwidthExceeded)
+    );
+
+    // Dynamically scale up for high-throughput telemetry (1 GiB/s).
+    quota.set_bytes_per_sec(1_073_741_824);
+    quota.try_consume(500_000_000, 1_200).expect("scaled quota");
+
+    let mut ram = StreamMemoryBudget::new(4_096);
+    ram.try_reserve(4_096).expect("reserve full");
+    assert_eq!(
+        ram.try_reserve(1),
+        Err(ResilienceError::MemoryBudgetExceeded)
+    );
+    ram.release(2_048);
+    assert_eq!(ram.in_use(), 2_048);
+    ram.try_reserve(2_048).expect("reuse released budget");
+}
+
+#[test]
+fn idempotency_storm_rate_limit_brute_force_and_reconnect() {
+    let mut idem = IdempotencyGuard::new(5_000);
+    let fp = [0xaa_u8; 32];
+    assert_eq!(idem.acquire("req-1", fp, 100).expect("first"), None);
+    assert_eq!(
+        idem.acquire("req-1", fp, 200),
+        Err(ResilienceError::IdempotencyInFlight)
+    );
+    assert_eq!(
+        idem.acquire("req-1", [0xbb_u8; 32], 200),
+        Err(ResilienceError::IdempotencyConflict)
+    );
+    idem.complete("req-1", fp, b"ok".to_vec(), 250);
+    assert_eq!(
+        idem.acquire("req-1", fp, 300).expect("replay"),
+        Some(b"ok".to_vec())
+    );
+
+    let mut rl = RateLimiter::new(2, 1_000);
+    assert_eq!(rl.check_and_consume("ip1", 10).expect("1"), 1);
+    assert_eq!(rl.check_and_consume("ip1", 20).expect("2"), 0);
+    assert_eq!(rl.check_and_consume("ip1", 30), Err(ResilienceError::RateLimited));
+    assert_eq!(rl.check_and_consume("ip1", 1_010).expect("reset"), 1);
+
+    let mut bf = BruteForceProtector::new(2, 1_000);
+    bf.record_failure("/login", "alice", 100);
+    bf.record_failure("/login", "alice", 200);
+    assert_eq!(bf.check("/login", "alice", 300), Err(ResilienceError::BruteForceLocked));
+    bf.record_success("/login", "alice");
+    bf.check("/login", "alice", 300).expect("unlocked");
+
+    let mut rec = ReconnectStateMachine::new(100, 500, 4);
+    assert_eq!(rec.next_delay_ms(), Some(100));
+    assert_eq!(rec.next_delay_ms(), Some(200));
+    assert_eq!(rec.next_delay_ms(), Some(400));
+    assert_eq!(rec.next_delay_ms(), Some(500));
+    assert_eq!(rec.next_delay_ms(), None);
+}

@@ -1,0 +1,232 @@
+//! Host allowlisting, proxy header stripping, Bidi/CRLF guards, and HTTP security headers.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::error::SecurityError;
+
+/// Host header allowlist supporting exact hosts and `*.domain` wildcard suffixes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AllowedHosts {
+    patterns: Vec<String>,
+}
+
+impl AllowedHosts {
+    /// Creates an [`AllowedHosts`] allowlist from lowercase host patterns.
+    pub fn new(patterns: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let normalized = patterns
+            .into_iter()
+            .map(|p| p.into().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        Self {
+            patterns: normalized,
+        }
+    }
+
+    /// Validates an incoming `Host` header (stripping optional `:port` and checking CRLF).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecurityError::CrlfInjection`] or [`SecurityError::UntrustedHost`].
+    pub fn validate(&self, host_header: &str) -> Result<(), SecurityError> {
+        if has_crlf_or_nul(host_header) {
+            return Err(SecurityError::CrlfInjection);
+        }
+        let host = strip_port(host_header).to_ascii_lowercase();
+        if host.is_empty() {
+            return Err(SecurityError::UntrustedHost);
+        }
+        let allowed = self.patterns.iter().any(|pat| {
+            if let Some(suffix) = pat.strip_prefix("*.") {
+                host == suffix
+                    || (host.ends_with(suffix)
+                        && host.as_bytes().get(host.len() - suffix.len() - 1) == Some(&b'.'))
+            } else {
+                host == *pat
+            }
+        });
+        if allowed {
+            Ok(())
+        } else {
+            Err(SecurityError::UntrustedHost)
+        }
+    }
+}
+
+fn strip_port(host: &str) -> &str {
+    let trimmed = host.trim();
+    if trimmed.starts_with('[') {
+        if let Some(end) = trimmed.find(']') {
+            return &trimmed[..=end];
+        }
+        return trimmed;
+    }
+    match trimmed.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => trimmed,
+    }
+}
+
+/// Returns `true` if `value` contains `\r`, `\n`, or `\0`.
+pub fn has_crlf_or_nul(value: &str) -> bool {
+    value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+/// Rejects `\r`, `\n`, or `\0` bytes in header values.
+///
+/// # Errors
+///
+/// Returns [`SecurityError::CrlfInjection`] if control bytes are found.
+pub fn reject_crlf(value: &str) -> Result<&str, SecurityError> {
+    if has_crlf_or_nul(value) {
+        Err(SecurityError::CrlfInjection)
+    } else {
+        Ok(value)
+    }
+}
+
+/// Returns `true` if `value` contains Unicode bidirectional override/isolate controls.
+pub fn contains_bidi_control(value: &str) -> bool {
+    value.chars().any(|c| {
+        matches!(
+            c,
+            '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+    })
+}
+
+/// Rejects Unicode bidirectional control characters used in spoofing attacks.
+///
+/// # Errors
+///
+/// Returns [`SecurityError::BidiForbidden`] if a Bidi control character is present.
+pub fn reject_bidi(value: &str) -> Result<&str, SecurityError> {
+    if contains_bidi_control(value) {
+        Err(SecurityError::BidiForbidden)
+    } else {
+        Ok(value)
+    }
+}
+
+/// Indicates whether a request arrived via a verified trusted reverse proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(clippy::exhaustive_enums, reason = "binary proxy trust classification")]
+pub enum ProxyTrust {
+    /// Direct or untrusted peer: identity and forwarding headers must be stripped.
+    Untrusted,
+    /// Verified trusted proxy peer.
+    Trusted,
+}
+
+/// Strips untrusted identity/forwarding headers when not arriving from a trusted proxy.
+pub fn strip_untrusted_headers(headers: &mut Vec<(String, String)>, trust: ProxyTrust) {
+    if trust == ProxyTrust::Trusted {
+        return;
+    }
+    headers.retain(|(name, _)| !is_untrusted_identity_header(name));
+}
+
+fn is_untrusted_identity_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "x-user-id"
+            | "x-org-id"
+            | "x-user-role"
+            | "x-forwarded-for"
+            | "x-forwarded-host"
+            | "x-forwarded-proto"
+            | "x-real-ip"
+            | "forwarded"
+    )
+}
+
+/// HTTP security headers policy applied to protected API responses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecurityHeadersPolicy {
+    /// Emit `X-Content-Type-Options: nosniff`.
+    pub nosniff: bool,
+    /// `X-Frame-Options` value (for example `"DENY"`).
+    pub frame_options: String,
+    /// `Cross-Origin-Opener-Policy` value.
+    pub coop: String,
+    /// `Cross-Origin-Embedder-Policy` value.
+    pub coep: String,
+    /// `Cross-Origin-Resource-Policy` value.
+    pub corp: String,
+    /// Optional `Content-Security-Policy` value.
+    pub csp: Option<String>,
+    /// Whether `csp` is emitted as `Content-Security-Policy-Report-Only`.
+    pub csp_report_only: bool,
+    /// Optional `Strict-Transport-Security` max-age seconds.
+    pub hsts_max_age_secs: Option<u64>,
+    /// Append `; preload` to HSTS (requires careful domain opt-in).
+    pub hsts_preload: bool,
+    /// Comma-joined `Access-Control-Expose-Headers`.
+    pub expose_headers: Vec<String>,
+}
+
+impl Default for SecurityHeadersPolicy {
+    fn default() -> Self {
+        Self {
+            nosniff: true,
+            frame_options: String::from("DENY"),
+            coop: String::from("same-origin"),
+            coep: String::from("require-corp"),
+            corp: String::from("same-origin"),
+            csp: None,
+            csp_report_only: false,
+            hsts_max_age_secs: Some(31_536_000),
+            hsts_preload: false,
+            expose_headers: Vec::new(),
+        }
+    }
+}
+
+impl SecurityHeadersPolicy {
+    /// Renders configured security headers as `(name, value)` pairs.
+    pub fn render_headers(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if self.nosniff {
+            out.push((String::from("X-Content-Type-Options"), String::from("nosniff")));
+        }
+        if !self.frame_options.is_empty() {
+            out.push((String::from("X-Frame-Options"), self.frame_options.clone()));
+        }
+        if !self.coop.is_empty() {
+            out.push((String::from("Cross-Origin-Opener-Policy"), self.coop.clone()));
+        }
+        if !self.coep.is_empty() {
+            out.push((String::from("Cross-Origin-Embedder-Policy"), self.coep.clone()));
+        }
+        if !self.corp.is_empty() {
+            out.push((String::from("Cross-Origin-Resource-Policy"), self.corp.clone()));
+        }
+        if let Some(ref csp) = self.csp {
+            let name = if self.csp_report_only {
+                "Content-Security-Policy-Report-Only"
+            } else {
+                "Content-Security-Policy"
+            };
+            out.push((String::from(name), csp.clone()));
+        }
+        if let Some(max_age) = self.hsts_max_age_secs {
+            let mut val = alloc::format!("max-age={max_age}; includeSubDomains");
+            if self.hsts_preload {
+                val.push_str("; preload");
+            }
+            out.push((String::from("Strict-Transport-Security"), val));
+        }
+        if !self.expose_headers.is_empty() {
+            out.push((
+                String::from("Access-Control-Expose-Headers"),
+                self.expose_headers.join(", "),
+            ));
+        }
+        out
+    }
+}

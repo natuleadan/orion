@@ -1,0 +1,41 @@
+//! Sovereign `#![no_std]` codecs for JSON, NDJSON, SSE, TOML, `OpenAPI`, and bounded compression.
+
+#![no_std]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
+
+pub mod error;
+#[cfg(feature = "json")]
+pub mod json;
+#[cfg(feature = "openapi")]
+pub mod openapi;
+#[cfg(feature = "sse-decode")]
+pub mod sse;
+#[cfg(feature = "toml")]
+pub mod toml;
+#[cfg(feature = "compression")]
+pub mod compression;
+
+pub use error::CodecError;
+#[cfg(feature = "json")]
+pub use json::{
+    JsonLimits, JsonValue, NdjsonDecoder, fuzz_parse_json, parse_json, parse_json_with_limits,
+    to_json_string,
+};
+#[cfg(feature = "openapi")]
+pub use openapi::{OpenApiDocument, OperationSpec};
+#[cfg(feature = "sse-decode")]
+pub use sse::{SseEvent, SseFrameDecoder, fuzz_parse_sse};
+#[cfg(feature = "toml")]
+#[cfg(feature = "std")]
+pub use toml::OsEnvSource;
+#[cfg(feature = "toml")]
+pub use toml::{
+    EnvSource, MapEnvSource, TomlValue, check_plaintext_secrets, expand_env_vars,
+    fuzz_parse_toml, parse_byte_size, parse_toml,
+};
+#[cfg(feature = "compression")]
+pub use compression::{fuzz_parse_gzip, gzip_compress, gzip_decompress_bounded};

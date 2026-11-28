@@ -1,0 +1,20 @@
+[package]
+name = "orion-auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-dependency no_std authentication, strict JWT, sessions, TOTP, and RBAC/ReBAC ports."
+
+[features]
+default = ["alloc"]
+alloc = ["orion-contracts/alloc", "orion-crypto/alloc", "orion-codec/alloc"]
+std = ["alloc", "orion-contracts/std", "orion-crypto/std", "orion-codec/std"]
+
+[dependencies]
+orion-contracts = { path = "../contracts", default-features = false }
+orion-crypto = { path = "../crypto", default-features = false }
+orion-codec = { path = "../codec", default-features = false, features = ["json"] }
+
+[lints]
+workspace = true

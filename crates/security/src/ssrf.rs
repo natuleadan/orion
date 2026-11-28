@@ -1,0 +1,172 @@
+//! Outbound SSRF policy blocking loopback, link-local, private, and IPv4-mapped IPv6 targets.
+
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use crate::error::SecurityError;
+use crate::headers::{contains_bidi_control, has_crlf_or_nul};
+
+/// Outbound URL and IP validation policy against SSRF and DNS rebinding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SsrfPolicy {
+    /// Allow `http://` in addition to `https://`.
+    pub allow_plain_http: bool,
+    /// Allow private/loopback/link-local addresses (must be `false` in production).
+    pub allow_private_ips: bool,
+}
+
+impl SsrfPolicy {
+    /// Validates an outbound URL string before DNS resolution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecurityError`] on CRLF, Bidi, disallowed scheme, obfuscated IP literals,
+    /// or private/reserved IP literals.
+    pub fn validate_url(&self, raw_url: &str) -> Result<(), SecurityError> {
+        if has_crlf_or_nul(raw_url) {
+            return Err(SecurityError::CrlfInjection);
+        }
+        if contains_bidi_control(raw_url) {
+            return Err(SecurityError::BidiForbidden);
+        }
+
+        let (scheme, rest) = raw_url.split_once("://").ok_or(SecurityError::InvalidUrl)?;
+        let scheme_ok = match scheme.to_ascii_lowercase().as_str() {
+            "https" => true,
+            "http" => self.allow_plain_http,
+            _ => false,
+        };
+        if !scheme_ok {
+            return Err(SecurityError::SsrfBlocked);
+        }
+
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return Err(SecurityError::InvalidUrl);
+        }
+        let host = extract_host(authority);
+        if host.is_empty() {
+            return Err(SecurityError::InvalidUrl);
+        }
+
+        let lower_host = host.to_ascii_lowercase();
+        if !self.allow_private_ips
+            && (lower_host == "localhost"
+                || lower_host.ends_with(".localhost")
+                || lower_host.rsplit('.').next() == Some("local")
+                || lower_host.ends_with(".internal"))
+        {
+            return Err(SecurityError::SsrfBlocked);
+        }
+
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return self.validate_ip(ip);
+        }
+
+        // Reject octal, hex, or single-integer IPv4 obfuscation (e.g. 0177.0.0.1, 0x7f000001, 2130706433).
+        if is_obfuscated_ipv4_literal(&lower_host) {
+            return Err(SecurityError::SsrfBlocked);
+        }
+
+        Ok(())
+    }
+
+    /// Validates an already-resolved IP address (blocks DNS-rebinding into private ranges).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecurityError::SsrfBlocked`] if the IP is non-global.
+    pub fn validate_ip(&self, ip: IpAddr) -> Result<(), SecurityError> {
+        if self.allow_private_ips {
+            return Ok(());
+        }
+        match ip {
+            IpAddr::V4(v4) => {
+                if is_forbidden_v4(v4) {
+                    Err(SecurityError::SsrfBlocked)
+                } else {
+                    Ok(())
+                }
+            }
+            IpAddr::V6(v6) => {
+                if is_forbidden_v6(v6) {
+                    Err(SecurityError::SsrfBlocked)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+fn extract_host(authority: &str) -> &str {
+    if authority.starts_with('[') {
+        if let Some(end) = authority.find(']') {
+            return &authority[1..end];
+        }
+        return "";
+    }
+    authority.split(':').next().unwrap_or("")
+}
+
+fn is_forbidden_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    // 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10 (CGNAT), 127.0.0.0/8,
+    // 169.254.0.0/16 (link-local/IMDS), 172.16.0.0/12, 192.168.0.0/16,
+    // 224.0.0.0/4 (multicast/reserved)
+    o[0] == 0
+        || o[0] == 10
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        || o[0] == 127
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 172 && (16..=31).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 168)
+        || o[0] >= 224
+}
+
+fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_forbidden_v4(v4);
+    }
+    if let Some(v4) = ip.to_ipv4() {
+        return is_forbidden_v4(v4);
+    }
+    let segs = ip.segments();
+    // fc00::/7 (ULA including fd00::/8), fe80::/10 (link-local), fec0::/10 (deprecated site-local)
+    (segs[0] & 0xfe00) == 0xfc00
+        || (segs[0] & 0xffc0) == 0xfe80
+        || (segs[0] & 0xffc0) == 0xfec0
+}
+
+fn is_obfuscated_ipv4_literal(host: &str) -> bool {
+    if host.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if host.starts_with("0x") && host[2..].bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    let parts: [&str; 4] = {
+        let mut iter = host.split('.');
+        let Some(p0) = iter.next() else { return false };
+        let Some(p1) = iter.next() else { return false };
+        let Some(p2) = iter.next() else { return false };
+        let Some(p3) = iter.next() else { return false };
+        if iter.next().is_some() {
+            return false;
+        }
+        [p0, p1, p2, p3]
+    };
+    parts.iter().any(|p| p.starts_with('0') && p.len() > 1 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Fuzz-target entry helper for `fuzz_ssrf_url`.
+pub fn fuzz_parse_ssrf(data: &[u8]) {
+    if let Ok(s) = core::str::from_utf8(data) {
+        let policy = SsrfPolicy::default();
+        let _ = policy.validate_url(s);
+        let hosts = crate::headers::AllowedHosts::new(["api.example.com", "*.internal.test"]);
+        let _ = hosts.validate(s);
+    }
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/contracts", "crates/crypto", "crates/xtask"]
+members = ["crates/auth", "crates/codec", "crates/contracts", "crates/crypto", "crates/resilience", "crates/runtime", "crates/security", "crates/xtask"]
 exclude = ["crates/lint-fixture", "fuzz"]
 
 [workspace.package]

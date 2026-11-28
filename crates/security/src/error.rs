@@ -1,0 +1,59 @@
+//! Error taxonomy for `orion-security`.
+
+use core::fmt;
+
+use orion_contracts::{DomainError, ErrorKind};
+
+/// Security policy violation errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SecurityError {
+    /// Host header is missing or outside `AllowedHosts`.
+    UntrustedHost,
+    /// Target URL or resolved IP is blocked by `SsrfPolicy`.
+    SsrfBlocked,
+    /// Header or path contains CR, LF, or NUL bytes.
+    CrlfInjection,
+    /// Text contains forbidden Unicode bidirectional control characters.
+    BidiForbidden,
+    /// URL syntax or scheme is invalid.
+    InvalidUrl,
+}
+
+impl fmt::Display for SecurityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UntrustedHost => f.write_str("host header is not in allowlist"),
+            Self::SsrfBlocked => f.write_str("outbound target blocked by SSRF policy"),
+            Self::CrlfInjection => f.write_str("CRLF or NUL byte rejected"),
+            Self::BidiForbidden => f.write_str("bidirectional control character rejected"),
+            Self::InvalidUrl => f.write_str("invalid URL syntax or scheme"),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for SecurityError {}
+
+impl From<SecurityError> for DomainError {
+    fn from(err: SecurityError) -> Self {
+        let (kind, code, msg) = match err {
+            SecurityError::UntrustedHost => {
+                (ErrorKind::Forbidden, "SEC_UNTRUSTED_HOST", "host header is not allowed")
+            }
+            SecurityError::SsrfBlocked => {
+                (ErrorKind::Forbidden, "SEC_SSRF_BLOCKED", "outbound target blocked by SSRF policy")
+            }
+            SecurityError::CrlfInjection => {
+                (ErrorKind::InvalidInput, "SEC_CRLF_INJECTION", "CRLF or NUL byte rejected")
+            }
+            SecurityError::BidiForbidden => {
+                (ErrorKind::InvalidInput, "SEC_BIDI_FORBIDDEN", "bidirectional control rejected")
+            }
+            SecurityError::InvalidUrl => {
+                (ErrorKind::InvalidInput, "SEC_INVALID_URL", "invalid URL syntax or scheme")
+            }
+        };
+        Self::new(kind, code, msg)
+    }
+}
