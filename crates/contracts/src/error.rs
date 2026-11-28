@@ -15,6 +15,8 @@ pub enum ErrorKind {
     Unauthorized,
  /// Authenticated principal lacks permission (`403`).
     Forbidden,
+ /// HTTP method or CRUD operation disabled (`405`).
+    MethodNotAllowed,
  /// Requested resource does not exist (`404`).
     NotFound,
  /// Uniqueness conflict (`409`).
@@ -40,6 +42,7 @@ impl ErrorKind {
             Self::InvalidInput => 422,
             Self::Unauthorized => 401,
             Self::Forbidden => 403,
+            Self::MethodNotAllowed => 405,
             Self::NotFound => 404,
             Self::AlreadyExists | Self::Conflict => 409,
             Self::RateLimited => 429,

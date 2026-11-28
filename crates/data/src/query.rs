@@ -5,6 +5,11 @@ use std::collections::BTreeMap;
 use orion_codec::JsonValue;
 use orion_contracts::{DomainError, ErrorKind, SchemaNode};
 
+/// Maximum rows allowed per query specification.
+pub const MAX_QUERY_LIMIT: u32 = 1_000;
+/// Maximum pagination offset allowed per query specification.
+pub const MAX_QUERY_OFFSET: u64 = 100_000;
+
 /// Supported filter comparison operators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -113,10 +118,10 @@ impl CrudPolicy {
         Self { mask }
     }
 
- /// Checks whether `op` is permitted, returning `Forbidden` (`405`-mapped) if disabled.
- ///
- /// # Errors
- /// Returns [`DomainError`] with [`ErrorKind::Forbidden`] when the operation is disabled.
+    /// Checks whether `op` is permitted, returning `MethodNotAllowed` (`405`) if disabled.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] with [`ErrorKind::MethodNotAllowed`] when the operation is disabled.
     pub fn ensure_allowed(&self, op: CrudOperation) -> Result<(), DomainError> {
         let bit = match op {
             CrudOperation::Create => Self::CREATE_BIT,
@@ -128,7 +133,7 @@ impl CrudPolicy {
             Ok(())
         } else {
             Err(DomainError::new(
-                ErrorKind::Forbidden,
+                ErrorKind::MethodNotAllowed,
                 "ORION_DATA_METHOD_DISABLED",
                 "CRUD operation disabled for this table",
             ))
@@ -168,23 +173,45 @@ pub struct QuerySpec {
     pub sorts: Vec<SortSpec>,
  /// Selected columns.
     pub projection: Projection,
- /// Maximum returned rows.
+    /// Maximum returned rows.
     pub limit: u32,
- /// Pagination offset.
+    /// Pagination offset.
     pub offset: u64,
+    /// Include soft-deleted rows (requires `ProjectionRole::Admin`).
+    pub include_deleted: bool,
 }
 
 impl QuerySpec {
- /// Creates a new query specification with bounded `limit`.
+    /// Creates a new query specification with bounded `limit` and `offset`.
     #[must_use]
     pub fn new(limit: u32, offset: u64) -> Self {
         Self {
             filters: Vec::new(),
             sorts: Vec::new(),
             projection: Projection::default(),
-            limit: limit.min(1000),
-            offset,
+            limit: limit.min(MAX_QUERY_LIMIT),
+            offset: offset.min(MAX_QUERY_OFFSET),
+            include_deleted: false,
         }
+    }
+
+    /// Requests inclusion of soft-deleted rows (enforced for `Admin` only).
+    #[must_use]
+    pub const fn with_include_deleted(mut self) -> Self {
+        self.include_deleted = true;
+        self
+    }
+
+    /// Returns the effective clamped limit (`<= MAX_QUERY_LIMIT`).
+    #[must_use]
+    pub fn effective_limit(&self) -> u32 {
+        self.limit.min(MAX_QUERY_LIMIT)
+    }
+
+    /// Returns the effective clamped offset (`<= MAX_QUERY_OFFSET`).
+    #[must_use]
+    pub fn effective_offset(&self) -> u64 {
+        self.offset.min(MAX_QUERY_OFFSET)
     }
 
  /// Adds a filter using a `camelCase` field name validated against `table.allowed_columns`.

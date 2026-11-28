@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use orion_contracts::{BoxFuture, DistributedLockPort, DomainError, ErrorKind, UnitOfWork};
 
+use crate::uow::InMemoryUnitOfWork;
+
 /// Lifecycle state of an outbox event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -99,18 +101,14 @@ impl OutboxContract for InMemoryOutbox {
         uow: &mut dyn UnitOfWork,
         record: OutboxRecord,
     ) -> Result<(), DomainError> {
-        let _tx = uow.as_any_mut();
-        let mut guard = self
-            .records
-            .lock()
-            .map_err(|_poison| {
-                DomainError::new(
-                    ErrorKind::Internal,
-                    "ORION_DATA_OUTBOX_LOCK",
-                    "outbox lock poisoned",
-                )
-            })?;
-        guard.push(record);
+        let Some(tx) = uow.as_any_mut().downcast_mut::<InMemoryUnitOfWork>() else {
+            return Err(DomainError::new(
+                ErrorKind::Internal,
+                "ORION_DATA_UOW_MISMATCH",
+                "outbox requires InMemoryUnitOfWork",
+            ));
+        };
+        tx.stage_outbox(Arc::clone(&self.records), record);
         Ok(())
     }
 

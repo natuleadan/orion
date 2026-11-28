@@ -1,31 +1,35 @@
-//! Safe `UnitOfWork` implementation and sanitized `ErrorTranslator`.
+//! Safe `UnitOfWork` implementation with atomic outbox staging and sanitized `ErrorTranslator`.
 
 use core::any::Any;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use orion_contracts::{BoxFuture, DomainError, ErrorKind, ErrorTranslator, UnitOfWork};
 
-/// In-memory [`UnitOfWork`] demonstrating safe `as_any_mut` downcast and best-effort `Drop`.
+use crate::outbox::OutboxRecord;
+
+/// In-memory [`UnitOfWork`] supporting atomic outbox staging and best-effort `Drop` rollback.
 #[derive(Debug)]
 pub struct InMemoryUnitOfWork {
     committed: Arc<AtomicBool>,
     rolled_back: Arc<AtomicBool>,
     tx_tag: &'static str,
+    staged_outbox: Vec<(Arc<Mutex<Vec<OutboxRecord>>>, OutboxRecord)>,
 }
 
 impl InMemoryUnitOfWork {
- /// Creates a new uncommitted in-memory unit of work.
+    /// Creates a new uncommitted in-memory unit of work.
     #[must_use]
     pub fn new() -> Self {
         Self {
             committed: Arc::new(AtomicBool::new(false)),
             rolled_back: Arc::new(AtomicBool::new(false)),
             tx_tag: "in-memory-tx",
+            staged_outbox: Vec::new(),
         }
     }
 
- /// Creates a unit of work backed by external atomic flags for drop observation.
+    /// Creates a unit of work backed by external atomic flags for drop observation.
     #[must_use]
     pub const fn with_flags(
         committed: Arc<AtomicBool>,
@@ -35,10 +39,16 @@ impl InMemoryUnitOfWork {
             committed,
             rolled_back,
             tx_tag: "in-memory-tx",
+            staged_outbox: Vec::new(),
         }
     }
 
- /// Returns the engine-specific transaction tag.
+    /// Stages an [`OutboxRecord`] to be flushed atomically upon `commit()`.
+    pub fn stage_outbox(&mut self, target: Arc<Mutex<Vec<OutboxRecord>>>, record: OutboxRecord) {
+        self.staged_outbox.push((target, record));
+    }
+
+    /// Returns the engine-specific transaction tag.
     #[must_use]
     pub const fn tx_tag(&self) -> &'static str {
         self.tx_tag
@@ -52,15 +62,26 @@ impl Default for InMemoryUnitOfWork {
 }
 
 impl UnitOfWork for InMemoryUnitOfWork {
-    fn commit(self: Box<Self>) -> BoxFuture<'static, Result<(), DomainError>> {
+    fn commit(mut self: Box<Self>) -> BoxFuture<'static, Result<(), DomainError>> {
         Box::pin(async move {
+            for (target, record) in self.staged_outbox.drain(..) {
+                let mut guard = target.lock().map_err(|_poison| {
+                    DomainError::new(
+                        ErrorKind::Internal,
+                        "ORION_DATA_OUTBOX_LOCK",
+                        "outbox lock poisoned",
+                    )
+                })?;
+                guard.push(record);
+            }
             self.committed.store(true, Ordering::SeqCst);
             Ok(())
         })
     }
 
-    fn rollback(self: Box<Self>) -> BoxFuture<'static, Result<(), DomainError>> {
+    fn rollback(mut self: Box<Self>) -> BoxFuture<'static, Result<(), DomainError>> {
         Box::pin(async move {
+            self.staged_outbox.clear();
             self.rolled_back.store(true, Ordering::SeqCst);
             Ok(())
         })
@@ -74,6 +95,7 @@ impl UnitOfWork for InMemoryUnitOfWork {
 impl Drop for InMemoryUnitOfWork {
     fn drop(&mut self) {
         if !self.committed.load(Ordering::SeqCst) {
+            self.staged_outbox.clear();
             self.rolled_back.store(true, Ordering::SeqCst);
         }
     }
@@ -82,6 +104,19 @@ impl Drop for InMemoryUnitOfWork {
 /// Default [`ErrorTranslator`] mapping common external engine codes without leaking SQL/details.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StandardErrorTranslator;
+
+impl StandardErrorTranslator {
+    /// Formats a sanitized RFC 9457 `application/problem+json` body for `err`.
+    #[must_use]
+    pub fn to_problem_json(err: &DomainError) -> String {
+        let status = err.kind().http_status();
+        let code = err.code().replace('"', "\\\"");
+        let detail = err.message().replace('"', "\\\"");
+        format!(
+            "{{\"type\":\"about:blank\",\"title\":\"{code}\",\"status\":{status},\"detail\":\"{detail}\"}}"
+        )
+    }
+}
 
 impl ErrorTranslator for StandardErrorTranslator {
     fn translate_code(&self, external_code: &str) -> DomainError {

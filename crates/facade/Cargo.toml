@@ -20,11 +20,13 @@ outbound-sse = ["dep:orion-codec", "orion-codec?/sse-decode", "dep:orion-resilie
 outbound-wss = ["dep:orion-transport-wss", "orion-transport-wss?/outbound-wss"]
 outbound-grpc = ["dep:orion-transport-grpc", "orion-transport-grpc?/outbound-grpc"]
 http3 = ["dep:orion-transport-h3"]
+data = ["dep:orion-data"]
 test-util = ["orion-contracts/test-util"]
 
 [dependencies]
 orion-contracts = { path = "../contracts", features = ["std"] }
 orion-runtime = { path = "../runtime" }
+orion-data = { path = "../data", optional = true }
 orion-codec = { path = "../codec", optional = true, features = ["std", "json"] }
 orion-security = { path = "../security", features = ["std"] }
 orion-resilience = { path = "../resilience", optional = true, features = ["std"] }
