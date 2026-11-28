@@ -8,30 +8,30 @@ use orion_contracts::{DomainError, ErrorKind};
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RestError {
-    /// Route does not exist (`404`).
+ /// Route does not exist (`404`).
     NotFound,
-    /// Invalid extractor, HPP duplicate, or `ValueTransformer` validation failure (`400`).
+ /// Invalid extractor, HPP duplicate, or `ValueTransformer` validation failure (`400`).
     BadRequest(&'static str),
-    /// Missing or mismatched `Content-Type` (`415`).
+ /// Missing or mismatched `Content-Type` (`415`).
     UnsupportedMediaType,
-    /// `Accept` negotiation rejected all available formats (`406`).
+ /// `Accept` negotiation rejected all available formats (`406`).
     NotAcceptable,
-    /// Request target exceeded the configured URI ceiling (`414`).
+ /// Request target exceeded the configured URI ceiling (`414`).
     UriTooLong,
-    /// Header block or continuation exceeded limits (`431`).
+ /// Header block or continuation exceeded limits (`431`).
     HeadersTooLarge,
-    /// Request or response exceeded configured byte limits (`413` / `500`).
+ /// Request or response exceeded configured byte limits (`413` / `500`).
     PayloadLimitExceeded,
-    /// Rate limit exceeded (`429`).
+ /// Rate limit exceeded (`429`).
     RateLimited,
-    /// TLS configuration or handshake error.
+ /// TLS configuration or handshake error.
     TlsConfigError,
-    /// Underlying domain error.
+ /// Underlying domain error.
     Domain(DomainError),
 }
 
 impl RestError {
-    /// Maps the error to an HTTP status code.
+ /// Maps the error to an HTTP status code.
     pub const fn status_code(&self) -> u16 {
         match self {
             Self::NotFound => 404,
@@ -47,7 +47,7 @@ impl RestError {
         }
     }
 
-    /// Renders an RFC 9457 `application/problem+json` body without leaking internal backtraces.
+ /// Renders an RFC 9457 `application/problem+json` body without leaking internal backtraces.
     pub fn to_problem_json(&self) -> String {
         let status = self.status_code();
         let (title, detail) = match self {

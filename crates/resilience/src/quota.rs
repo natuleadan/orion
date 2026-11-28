@@ -14,7 +14,7 @@ pub struct BandwidthQuota {
 }
 
 impl BandwidthQuota {
-    /// Creates a [`BandwidthQuota`] with an initial dynamic cap in bytes/sec.
+ /// Creates a [`BandwidthQuota`] with an initial dynamic cap in bytes/sec.
     pub const fn new(bytes_per_sec: u64) -> Self {
         Self {
             bytes_per_sec,
@@ -23,16 +23,16 @@ impl BandwidthQuota {
         }
     }
 
-    /// Dynamically updates the throughput limit (e.g. from `100 KiB/s` to `1 GiB/s`).
+ /// Dynamically updates the throughput limit (e.g. from `100 KiB/s` to `1 GiB/s`).
     pub const fn set_bytes_per_sec(&mut self, bytes_per_sec: u64) {
         self.bytes_per_sec = bytes_per_sec;
     }
 
-    /// Consumes `bytes` at `now_ms`, rejecting if the current 1s window would overflow.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ResilienceError::BandwidthExceeded`] if `bytes` exceeds the remaining quota.
+ /// Consumes `bytes` at `now_ms`, rejecting if the current 1s window would overflow.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ResilienceError::BandwidthExceeded`] if `bytes` exceeds the remaining quota.
     pub const fn try_consume(&mut self, bytes: u64, now_ms: u64) -> Result<(), ResilienceError> {
         if now_ms.saturating_sub(self.window_start_ms) >= 1_000 {
             self.window_start_ms = now_ms;
@@ -57,7 +57,7 @@ pub struct StreamMemoryBudget {
 }
 
 impl StreamMemoryBudget {
-    /// Creates a [`StreamMemoryBudget`] with a strict `max_bytes` ceiling.
+ /// Creates a [`StreamMemoryBudget`] with a strict `max_bytes` ceiling.
     pub const fn new(max_bytes: u64) -> Self {
         Self {
             max_bytes,
@@ -65,11 +65,11 @@ impl StreamMemoryBudget {
         }
     }
 
-    /// Reserves `bytes` from the stream RAM budget.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ResilienceError::MemoryBudgetExceeded`] if `in_use + bytes > max_bytes`.
+ /// Reserves `bytes` from the stream RAM budget.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ResilienceError::MemoryBudgetExceeded`] if `in_use + bytes > max_bytes`.
     pub const fn try_reserve(&mut self, bytes: u64) -> Result<(), ResilienceError> {
         let Some(next) = self.in_use.checked_add(bytes) else {
             return Err(ResilienceError::MemoryBudgetExceeded);
@@ -81,12 +81,12 @@ impl StreamMemoryBudget {
         Ok(())
     }
 
-    /// Releases `bytes` back to the budget.
+ /// Releases `bytes` back to the budget.
     pub const fn release(&mut self, bytes: u64) {
         self.in_use = self.in_use.saturating_sub(bytes);
     }
 
-    /// Returns currently reserved bytes.
+ /// Returns currently reserved bytes.
     pub const fn in_use(self) -> u64 {
         self.in_use
     }
@@ -101,7 +101,7 @@ pub struct RateLimiter {
 }
 
 impl RateLimiter {
-    /// Creates a [`RateLimiter`] allowing `limit` requests per `window_ms`.
+ /// Creates a [`RateLimiter`] allowing `limit` requests per `window_ms`.
     pub const fn new(limit: u32, window_ms: u64) -> Self {
         Self {
             limit,
@@ -110,11 +110,11 @@ impl RateLimiter {
         }
     }
 
-    /// Checks and consumes one permit for `key` at `now_ms`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ResilienceError::RateLimited`] when the window quota is exhausted.
+ /// Checks and consumes one permit for `key` at `now_ms`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ResilienceError::RateLimited`] when the window quota is exhausted.
     pub fn check_and_consume(&mut self, key: &str, now_ms: u64) -> Result<u32, ResilienceError> {
         let entry = self
             .buckets
@@ -140,7 +140,7 @@ pub struct BruteForceProtector {
 }
 
 impl BruteForceProtector {
-    /// Creates a [`BruteForceProtector`].
+ /// Creates a [`BruteForceProtector`].
     pub const fn new(max_failures: u32, base_lock_ms: u64) -> Self {
         Self {
             max_failures,
@@ -149,11 +149,11 @@ impl BruteForceProtector {
         }
     }
 
-    /// Checks whether `(endpoint, actor)` is currently locked out at `now_ms`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ResilienceError::BruteForceLocked`] while locked.
+ /// Checks whether `(endpoint, actor)` is currently locked out at `now_ms`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ResilienceError::BruteForceLocked`] while locked.
     pub fn check(&self, endpoint: &str, actor: &str, now_ms: u64) -> Result<(), ResilienceError> {
         let key = alloc::format!("{endpoint}|{actor}");
         if let Some(&(_, until_ms)) = self.entries.get(&key)
@@ -164,7 +164,7 @@ impl BruteForceProtector {
         Ok(())
     }
 
-    /// Records a failed authentication attempt.
+ /// Records a failed authentication attempt.
     pub fn record_failure(&mut self, endpoint: &str, actor: &str, now_ms: u64) {
         let key = alloc::format!("{endpoint}|{actor}");
         let entry = self.entries.entry(key).or_insert((0, 0));
@@ -176,7 +176,7 @@ impl BruteForceProtector {
         }
     }
 
-    /// Clears failure history upon successful authentication.
+ /// Clears failure history upon successful authentication.
     pub fn record_success(&mut self, endpoint: &str, actor: &str) {
         let key = alloc::format!("{endpoint}|{actor}");
         self.entries.remove(&key);
@@ -198,7 +198,7 @@ pub struct IdempotencyGuard {
 }
 
 impl IdempotencyGuard {
-    /// Creates an [`IdempotencyGuard`] with the given `lease_ttl_ms`.
+ /// Creates an [`IdempotencyGuard`] with the given `lease_ttl_ms`.
     pub const fn new(lease_ttl_ms: u64) -> Self {
         Self {
             lease_ttl_ms,
@@ -206,11 +206,11 @@ impl IdempotencyGuard {
         }
     }
 
-    /// Acquires an execution lease for `key` and `fingerprint`, or returns a cached response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ResilienceError::IdempotencyInFlight`] or [`ResilienceError::IdempotencyConflict`].
+ /// Acquires an execution lease for `key` and `fingerprint`, or returns a cached response.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ResilienceError::IdempotencyInFlight`] or [`ResilienceError::IdempotencyConflict`].
     pub fn acquire(
         &mut self,
         key: &str,
@@ -251,7 +251,7 @@ impl IdempotencyGuard {
         Ok(None)
     }
 
-    /// Marks `key` completed and stores `response` for future replays.
+ /// Marks `key` completed and stores `response` for future replays.
     pub fn complete(&mut self, key: &str, fingerprint: [u8; 32], response: alloc::vec::Vec<u8>, now_ms: u64) {
         self.entries.insert(
             String::from(key),
@@ -274,7 +274,7 @@ pub struct ReconnectStateMachine {
 }
 
 impl ReconnectStateMachine {
-    /// Creates a new [`ReconnectStateMachine`].
+ /// Creates a new [`ReconnectStateMachine`].
     pub const fn new(base_delay_ms: u64, max_delay_ms: u64, max_attempts: u32) -> Self {
         Self {
             base_delay_ms,
@@ -284,7 +284,7 @@ impl ReconnectStateMachine {
         }
     }
 
-    /// Advances attempt counter and returns the next capped backoff delay in milliseconds.
+ /// Advances attempt counter and returns the next capped backoff delay in milliseconds.
     pub const fn next_delay_ms(&mut self) -> Option<u64> {
         if self.attempts >= self.max_attempts {
             return None;
@@ -295,7 +295,7 @@ impl ReconnectStateMachine {
         Some(if raw > self.max_delay_ms { self.max_delay_ms } else { raw })
     }
 
-    /// Resets attempt counter after a healthy connection.
+ /// Resets attempt counter after a healthy connection.
     pub const fn reset(&mut self) {
         self.attempts = 0;
     }

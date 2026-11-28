@@ -15,7 +15,7 @@ pub struct InMemoryUnitOfWork {
 }
 
 impl InMemoryUnitOfWork {
-    /// Creates a new uncommitted in-memory unit of work.
+ /// Creates a new uncommitted in-memory unit of work.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -25,7 +25,7 @@ impl InMemoryUnitOfWork {
         }
     }
 
-    /// Creates a unit of work backed by external atomic flags for drop observation.
+ /// Creates a unit of work backed by external atomic flags for drop observation.
     #[must_use]
     pub const fn with_flags(
         committed: Arc<AtomicBool>,
@@ -38,7 +38,7 @@ impl InMemoryUnitOfWork {
         }
     }
 
-    /// Returns the engine-specific transaction tag.
+ /// Returns the engine-specific transaction tag.
     #[must_use]
     pub const fn tx_tag(&self) -> &'static str {
         self.tx_tag

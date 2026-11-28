@@ -8,7 +8,7 @@ description = "HTTP/2 gRPC transport adapter with 17 status codes, streaming, in
 
 [features]
 default = []
-wire-gateway = ["dep:orion-wire"]
+wire-gateway = ["dep:orion-wire", "dep:orion-codec"]
 compression = ["dep:orion-codec"]
 reflection = []
 outbound-grpc = []

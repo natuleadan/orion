@@ -8,19 +8,19 @@ use orion_contracts::{DomainError, ErrorKind};
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RuntimeError {
-    /// Dependency injection or module graph contains a cycle.
+ /// Dependency injection or module graph contains a cycle.
     DiCycleDetected,
-    /// `Singleton` attempted to capture a `RequestScope` provider.
+ /// `Singleton` attempted to capture a `RequestScope` provider.
     SingletonRequestCapture,
-    /// Requested provider is not registered in the container.
+ /// Requested provider is not registered in the container.
     ProviderNotFound,
-    /// Fatal plugin failure aborting startup.
+ /// Fatal plugin failure aborting startup.
     PluginFatal,
-    /// Invalid cron expression or impossible calendar date.
+ /// Invalid cron expression or impossible calendar date.
     InvalidCronExpr,
-    /// Bounded queue capacity reached.
+ /// Bounded queue capacity reached.
     QueueFull,
-    /// Runtime shutdown already triggered.
+ /// Runtime shutdown already triggered.
     ShutdownTriggered,
 }
 

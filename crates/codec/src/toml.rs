@@ -8,7 +8,7 @@ use crate::error::CodecError;
 
 /// Source of environment variables for `${VAR}` substitution.
 pub trait EnvSource {
-    /// Looks up `key` and returns its value if set.
+ /// Looks up `key` and returns its value if set.
     fn get(&self, key: &str) -> Option<String>;
 }
 
@@ -19,14 +19,14 @@ pub struct MapEnvSource {
 }
 
 impl MapEnvSource {
-    /// Creates an empty [`MapEnvSource`].
+ /// Creates an empty [`MapEnvSource`].
     pub const fn new() -> Self {
         Self {
             vars: BTreeMap::new(),
         }
     }
 
-    /// Inserts an environment variable binding.
+ /// Inserts an environment variable binding.
     pub fn insert(&mut self, key: impl Into<String>, value: impl Into<String>) {
         self.vars.insert(key.into(), value.into());
     }
@@ -54,15 +54,15 @@ impl EnvSource for OsEnvSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "closed operational TOML value set")]
 pub enum TomlValue {
-    /// String value.
+ /// String value.
     String(String),
-    /// Signed 64-bit integer.
+ /// Signed 64-bit integer.
     Integer(i64),
-    /// Boolean value.
+ /// Boolean value.
     Boolean(bool),
-    /// Homogeneous or mixed array.
+ /// Homogeneous or mixed array.
     Array(Vec<Self>),
-    /// Table mapping keys to values.
+ /// Table mapping keys to values.
     Table(BTreeMap<String, Self>),
 }
 
@@ -112,7 +112,7 @@ pub fn parse_toml(input: &str) -> Result<BTreeMap<String, TomlValue>, CodecError
 
 /// Expands `${VAR}` placeholders once, failing fast on missing required variables and rejecting recursive `${...}` expansions.
 ///
-/// Supports `${VAR:-default}`, `${VAR:default}`, and `$$` literal `$` escaping.
+/// Supports `${VAR:-default}`, `${VAR::default}`, and `$$` literal `$` escaping.
 ///
 /// # Errors
 ///

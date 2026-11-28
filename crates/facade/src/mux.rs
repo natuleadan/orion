@@ -13,11 +13,11 @@ use orion_runtime::ModuleGraph;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "3-state protocol mux sniffing decision")]
 pub enum SniffDecision {
-    /// Adapter owns this stream.
+ /// Adapter owns this stream.
     Matched,
-    /// Adapter does not own this stream.
+ /// Adapter does not own this stream.
     NoMatch,
-    /// More prefix bytes required (never stalls waiting for a fixed 24B if matched early).
+ /// More prefix bytes required (never stalls waiting for a fixed 24B if matched early).
     NeedMore,
 }
 
@@ -25,21 +25,21 @@ pub enum SniffDecision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[expect(clippy::exhaustive_enums, reason = "canonical adapter match priority")]
 pub enum MatchPriority {
-    /// Adapter does not match.
+ /// Adapter does not match.
     NoMatch = 0,
-    /// Fallback/generic match.
+ /// Fallback/generic match.
     Fallback = 1,
-    /// Dedicated/exact match.
+ /// Dedicated/exact match.
     Dedicated = 2,
 }
 
 /// Edge HTTP adapter contract.
 pub trait HttpProtocolAdapter: Send + Sync {
-    /// Adapter name.
+ /// Adapter name.
     fn name(&self) -> &'static str;
-    /// Evaluates whether this adapter handles `(method, path, upgrade_header)`.
+ /// Evaluates whether this adapter handles `(method, path, upgrade_header)`.
     fn matches_http(&self, method: &str, path: &str, upgrade: Option<&str>) -> MatchPriority;
-    /// Executes graceful drain within `timeout_ms`.
+ /// Executes graceful drain within `timeout_ms`.
     fn drain(&self, _timeout_ms: u64) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
@@ -47,11 +47,11 @@ pub trait HttpProtocolAdapter: Send + Sync {
 
 /// Edge stream adapter contract for WSS, wire protocols, and future binary streams.
 pub trait StreamProtocolAdapter: Send + Sync {
-    /// Adapter name.
+ /// Adapter name.
     fn name(&self) -> &'static str;
-    /// Non-blocking prefix sniffer.
+ /// Non-blocking prefix sniffer.
     fn sniff(&self, prefix: &[u8]) -> SniffDecision;
-    /// Executes graceful drain within `timeout_ms` (e.g. `1001 Going Away`).
+ /// Executes graceful drain within `timeout_ms` (e.g. `1001 Going Away`).
     fn drain(&self, _timeout_ms: u64) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
@@ -59,20 +59,20 @@ pub trait StreamProtocolAdapter: Send + Sync {
 
 /// Edge UDP/datagram adapter contract with MTU and anti-amplification bounds.
 pub trait DatagramProtocolAdapter: Send + Sync {
-    /// Adapter name.
+ /// Adapter name.
     fn name(&self) -> &'static str;
-    /// Maximum safe datagram size in bytes (e.g. `1200..=1472` MTU-safe).
+ /// Maximum safe datagram size in bytes (e.g. `1200..=1472` MTU-safe).
     fn max_datagram_size(&self) -> usize;
-    /// Matches incoming datagram prefix.
+ /// Matches incoming datagram prefix.
     fn matches_datagram(&self, prefix: &[u8]) -> MatchPriority;
 }
 
 /// HTTP/2 `GOAWAY` frame emitted when `RapidResetGuard` trips (`ENHANCE_YOUR_CALM = 0x0b`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GoAwayFrame {
-    /// Last processed stream identifier.
+ /// Last processed stream identifier.
     pub last_stream_id: u32,
-    /// HTTP/2 error code (`0x0b` = `ENHANCE_YOUR_CALM`).
+ /// HTTP/2 error code (`0x0b` = `ENHANCE_YOUR_CALM`).
     pub error_code: u32,
 }
 
@@ -86,7 +86,7 @@ pub struct RapidResetGuard {
 }
 
 impl RapidResetGuard {
-    /// Creates a [`RapidResetGuard`].
+ /// Creates a [`RapidResetGuard`].
     pub const fn new(max_resets_per_window: u32, window_ms: u64) -> Self {
         Self {
             max_resets_per_window,
@@ -96,11 +96,11 @@ impl RapidResetGuard {
         }
     }
 
-    /// Records an `RST_STREAM` frame at `now_ms`, returning `Err(GoAwayFrame)` when burst trips.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`GoAwayFrame`] with `error_code = 0x0b` (`ENHANCE_YOUR_CALM`) when exceeded.
+ /// Records an `RST_STREAM` frame at `now_ms`, returning `Err(GoAwayFrame)` when burst trips.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`GoAwayFrame`] with `error_code = 0x0b` (`ENHANCE_YOUR_CALM`) when exceeded.
     pub const fn record_reset_or_goaway(
         &mut self,
         now_ms: u64,
@@ -120,11 +120,11 @@ impl RapidResetGuard {
         Ok(())
     }
 
-    /// Records an `RST_STREAM` frame at `now_ms`, returning [`DomainError`] (`RateLimited`) on trip.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] (`RateLimited`) when reset storm threshold is exceeded.
+ /// Records an `RST_STREAM` frame at `now_ms`, returning [`DomainError`] (`RateLimited`) on trip.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] (`RateLimited`) when reset storm threshold is exceeded.
     pub const fn record_reset(&mut self, now_ms: u64) -> Result<(), DomainError> {
         if self.record_reset_or_goaway(now_ms, 0).is_err() {
             return Err(DomainError::new(
@@ -141,15 +141,15 @@ impl RapidResetGuard {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "wire preface classification")]
 pub enum DetectedProtocol {
-    /// TLS `ClientHello` (`0x16`).
+ /// TLS `ClientHello` (`0x16`).
     Tls,
-    /// Cleartext HTTP/2 connection preface (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`).
+ /// Cleartext HTTP/2 connection preface (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`).
     Http2Cleartext,
-    /// HTTP/1.x request line (`GET `, `POST `, `PUT `, `DELETE `, `HEAD `, `PATCH `, `OPTIONS `, `CONNECT `).
+ /// HTTP/1.x request line (`GET `, `POST `, `PUT `, `DELETE `, `HEAD `, `PATCH `, `OPTIONS `, `CONNECT `).
     Http1,
-    /// Incomplete prefix (<24B) that may still match HTTP/2 or HTTP/1.x.
+ /// Incomplete prefix (<24B) that may still match HTTP/2 or HTTP/1.x.
     NeedMore,
-    /// Unrecognized protocol preface.
+ /// Unrecognized protocol preface.
     Unknown,
 }
 
@@ -172,12 +172,12 @@ pub struct IncrementalSniffer {
 }
 
 impl IncrementalSniffer {
-    /// Creates an empty [`IncrementalSniffer`].
+ /// Creates an empty [`IncrementalSniffer`].
     pub const fn new() -> Self {
         Self { buf: Vec::new() }
     }
 
-    /// Feeds incoming bytes and returns the current [`DetectedProtocol`] (`NeedMore` on partial prefix).
+ /// Feeds incoming bytes and returns the current [`DetectedProtocol`] (`NeedMore` on partial prefix).
     pub fn feed(&mut self, chunk: &[u8]) -> DetectedProtocol {
         let take = chunk.len().min(24_usize.saturating_sub(self.buf.len()));
         self.buf.extend_from_slice(&chunk[..take]);
@@ -199,7 +199,7 @@ impl IncrementalSniffer {
         }
     }
 
-    /// Consumes the sniffer and returns all buffered prefix bytes for [`PrefixedIo`].
+ /// Consumes the sniffer and returns all buffered prefix bytes for [`PrefixedIo`].
     pub fn into_prefix(self) -> Vec<u8> {
         self.buf
     }
@@ -214,7 +214,7 @@ pub struct PrefixedIo<R> {
 }
 
 impl<R> PrefixedIo<R> {
-    /// Wraps `inner` with an already-read `prefix`.
+ /// Wraps `inner` with an already-read `prefix`.
     pub const fn new(prefix: Vec<u8>, inner: R) -> Self {
         Self {
             prefix,
@@ -262,7 +262,7 @@ pub struct UdpAntiAmplificationGuard {
 }
 
 impl UdpAntiAmplificationGuard {
-    /// Creates a [`UdpAntiAmplificationGuard`] enforcing `tx <= rx * max_factor` before address validation.
+ /// Creates a [`UdpAntiAmplificationGuard`] enforcing `tx <= rx * max_factor` before address validation.
     pub fn new(max_factor: u64) -> Self {
         Self {
             rx_bytes: BTreeMap::new(),
@@ -271,17 +271,17 @@ impl UdpAntiAmplificationGuard {
         }
     }
 
-    /// Records `bytes` received from `peer_ip`.
+ /// Records `bytes` received from `peer_ip`.
     pub fn record_rx(&mut self, peer_ip: &str, bytes: u64) {
         let entry = self.rx_bytes.entry(String::from(peer_ip)).or_insert(0);
         *entry = entry.saturating_add(bytes);
     }
 
-    /// Checks and records `bytes` sent to `peer_ip`, rejecting amplification exceeding `max_factor`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] (`RateLimited`) if outbound bytes would exceed `rx * max_factor`.
+ /// Checks and records `bytes` sent to `peer_ip`, rejecting amplification exceeding `max_factor`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] (`RateLimited`) if outbound bytes would exceed `rx * max_factor`.
     pub fn try_tx(&mut self, peer_ip: &str, bytes: u64) -> Result<(), DomainError> {
         let rx = *self.rx_bytes.get(peer_ip).unwrap_or(&0);
         let tx = *self.tx_bytes.get(peer_ip).unwrap_or(&0);
@@ -317,27 +317,27 @@ impl std::fmt::Debug for ProtocolMux {
 }
 
 impl ProtocolMux {
-    /// Creates an empty [`ProtocolMux`].
+ /// Creates an empty [`ProtocolMux`].
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Registers an [`HttpProtocolAdapter`].
+ /// Registers an [`HttpProtocolAdapter`].
     pub fn register_http(&mut self, adapter: Box<dyn HttpProtocolAdapter>) {
         self.http.push(adapter);
     }
 
-    /// Registers a [`StreamProtocolAdapter`].
+ /// Registers a [`StreamProtocolAdapter`].
     pub fn register_stream(&mut self, adapter: Box<dyn StreamProtocolAdapter>) {
         self.stream.push(adapter);
     }
 
-    /// Registers a [`DatagramProtocolAdapter`].
+ /// Registers a [`DatagramProtocolAdapter`].
     pub fn register_datagram(&mut self, adapter: Box<dyn DatagramProtocolAdapter>) {
         self.datagram.push(adapter);
     }
 
-    /// Selects the highest-priority [`HttpProtocolAdapter`] name for `(method, path, upgrade)`.
+ /// Selects the highest-priority [`HttpProtocolAdapter`] name for `(method, path, upgrade)`.
     pub fn route_http(&self, method: &str, path: &str, upgrade: Option<&str>) -> Option<&'static str> {
         self.http
             .iter()
@@ -349,7 +349,7 @@ impl ProtocolMux {
             .map(|(_, name)| name)
     }
 
-    /// Selects the matching [`StreamProtocolAdapter`] name for `prefix`.
+ /// Selects the matching [`StreamProtocolAdapter`] name for `prefix`.
     pub fn route_stream(&self, prefix: &[u8]) -> Option<&'static str> {
         self.stream
             .iter()
@@ -357,7 +357,7 @@ impl ProtocolMux {
             .map(|a| a.name())
     }
 
-    /// Selects the highest-priority [`DatagramProtocolAdapter`] name within its MTU.
+ /// Selects the highest-priority [`DatagramProtocolAdapter`] name within its MTU.
     pub fn route_datagram(&self, packet: &[u8]) -> Option<&'static str> {
         self.datagram
             .iter()
@@ -372,7 +372,7 @@ impl ProtocolMux {
             .map(|(_, name)| name)
     }
 
-    /// Evaluates administrative probes (`/_startup`, `/_live`, `/_ready`, `/_health`).
+ /// Evaluates administrative probes (`/_startup`, `/_live`, `/_ready`, `/_health`).
     pub fn handle_admin_probe(path: &str, ready: ProbeState) -> Option<(u16, &'static str)> {
         match path {
             "/_startup" | "/_live" => Some((200, "ok")),
@@ -384,7 +384,7 @@ impl ProtocolMux {
         }
     }
 
-    /// Drains all registered HTTP and stream adapters in reverse registration order.
+ /// Drains all registered HTTP and stream adapters in reverse registration order.
     pub async fn drain_all(&self, timeout_ms: u64) {
         for adapter in self.stream.iter().rev() {
             adapter.drain(timeout_ms).await;
@@ -399,9 +399,9 @@ impl ProtocolMux {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "binary probe readiness state")]
 pub enum ProbeState {
-    /// Accepting traffic (`200`).
+ /// Accepting traffic (`200`).
     Ready,
-    /// Graceful shutdown drain (`503`).
+ /// Graceful shutdown drain (`503`).
     Draining,
 }
 

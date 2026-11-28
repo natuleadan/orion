@@ -11,10 +11,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum TenantScope {
-    /// System-wide / non-tenant operation.
+ /// System-wide / non-tenant operation.
     #[default]
     Global,
-    /// Scoped to a specific tenant UUID.
+ /// Scoped to a specific tenant UUID.
     Tenant(Uuid),
 }
 
@@ -23,12 +23,12 @@ pub enum TenantScope {
 pub struct CorrelationId(Uuid);
 
 impl CorrelationId {
-    /// Creates a [`CorrelationId`] from a [`Uuid`].
+ /// Creates a [`CorrelationId`] from a [`Uuid`].
     pub const fn new(id: Uuid) -> Self {
         Self(id)
     }
 
-    /// Returns the underlying [`Uuid`].
+ /// Returns the underlying [`Uuid`].
     pub const fn get(self) -> Uuid {
         self.0
     }
@@ -38,10 +38,10 @@ impl CorrelationId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum ReadConsistency {
-    /// Route reads to the primary writer for read-your-writes consistency.
+ /// Route reads to the primary writer for read-your-writes consistency.
     #[default]
     Primary,
-    /// Allow routing reads to a read replica.
+ /// Allow routing reads to a read replica.
     Replica,
 }
 
@@ -49,23 +49,23 @@ pub enum ReadConsistency {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[non_exhaustive]
 pub enum ProjectionRole {
-    /// Unauthenticated or public caller.
+ /// Unauthenticated or public caller.
     #[default]
     Public,
-    /// Authenticated end-user.
+ /// Authenticated end-user.
     Authenticated,
-    /// Privileged operator.
+ /// Privileged operator.
     Operator,
-    /// Full system administrator.
+ /// Full system administrator.
     Admin,
 }
 
 /// Portable clock port for `no_std` and `std` environments.
 pub trait Clock {
-    /// Returns the current timestamp.
+ /// Returns the current timestamp.
     fn now(&self) -> Timestamp;
 
-    /// Returns the current monotonic or wall-clock time in milliseconds.
+ /// Returns the current monotonic or wall-clock time in milliseconds.
     fn now_millis(&self) -> i64 {
         self.now().to_unix_millis().unwrap_or(0)
     }
@@ -73,7 +73,7 @@ pub trait Clock {
 
 /// Portable entropy source port for generating IDs and nonces without `std`.
 pub trait EntropySource {
-    /// Fills `dest` with random bytes.
+ /// Fills `dest` with random bytes.
     fn fill_bytes(&mut self, dest: &mut [u8]);
 }
 
@@ -82,7 +82,7 @@ pub trait EntropySource {
 /// Implemented by the host (`std` wall clock, `embedded` tick counter, or
 /// `SyntheticClock` in tests). `deadline_ms == 0` means no deadline.
 pub trait MonotonicClockPort {
-    /// Returns monotonic time in milliseconds.
+ /// Returns monotonic time in milliseconds.
     fn now_ms(&self) -> u64;
 }
 
@@ -103,7 +103,7 @@ pub struct PortableAtomicU64 {
 
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
 impl PortableAtomicU64 {
-    /// Creates a new counter with `initial` value.
+ /// Creates a new counter with `initial` value.
     pub const fn new(initial: u64) -> Self {
         #[cfg(target_has_atomic = "64")]
         {
@@ -119,7 +119,7 @@ impl PortableAtomicU64 {
         }
     }
 
-    /// Loads the current value.
+ /// Loads the current value.
     pub fn load(&self) -> u64 {
         #[cfg(target_has_atomic = "64")]
         {
@@ -132,7 +132,7 @@ impl PortableAtomicU64 {
         }
     }
 
-    /// Stores `value`.
+ /// Stores `value`.
     pub fn store(&self, value: u64) {
         #[cfg(target_has_atomic = "64")]
         {
@@ -147,7 +147,7 @@ impl PortableAtomicU64 {
         }
     }
 
-    /// Atomically adds `delta`, returning the previous value.
+ /// Atomically adds `delta`, returning the previous value.
     pub fn fetch_add(&self, delta: u64) -> u64 {
         #[cfg(target_has_atomic = "64")]
         {
@@ -177,19 +177,19 @@ pub struct CancellationToken {
 
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 impl CancellationToken {
-    /// Creates a new uncancelled token.
+ /// Creates a new uncancelled token.
     pub fn new() -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// Triggers cancellation for all clones of this token.
+ /// Triggers cancellation for all clones of this token.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
 
-    /// Returns `true` if cancellation has been requested.
+ /// Returns `true` if cancellation has been requested.
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
@@ -217,7 +217,7 @@ pub struct CallContext {
 
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 impl CallContext {
-    /// Creates a new immutable [`CallContext`].
+ /// Creates a new immutable [`CallContext`].
     pub const fn new(
         tenant: TenantScope,
         correlation_id: CorrelationId,
@@ -234,27 +234,27 @@ impl CallContext {
         }
     }
 
-    /// Returns the tenant isolation scope.
+ /// Returns the tenant isolation scope.
     pub const fn tenant(&self) -> TenantScope {
         self.tenant
     }
 
-    /// Returns the correlation identifier.
+ /// Returns the correlation identifier.
     pub const fn correlation_id(&self) -> CorrelationId {
         self.correlation_id
     }
 
-    /// Returns a reference to the cancellation token.
+ /// Returns a reference to the cancellation token.
     pub const fn cancellation(&self) -> &CancellationToken {
         &self.cancellation
     }
 
-    /// Returns the requested read consistency.
+ /// Returns the requested read consistency.
     pub const fn consistency(&self) -> ReadConsistency {
         self.consistency
     }
 
-    /// Returns the active projection role.
+ /// Returns the active projection role.
     pub const fn role(&self) -> ProjectionRole {
         self.role
     }

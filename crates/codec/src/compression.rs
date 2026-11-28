@@ -99,17 +99,17 @@ pub struct GzipStreamEncoder {
 }
 
 impl GzipStreamEncoder {
-    /// Creates an empty `gzip` stream encoder.
+ /// Creates an empty `gzip` stream encoder.
     pub const fn new() -> Self {
         Self { buffer: Vec::new() }
     }
 
-    /// Appends uncompressed bytes to the stream.
+ /// Appends uncompressed bytes to the stream.
     pub fn write(&mut self, chunk: &[u8]) {
         self.buffer.extend_from_slice(chunk);
     }
 
-    /// Finalizes and returns the compressed RFC 1952 `gzip` payload.
+ /// Finalizes and returns the compressed RFC 1952 `gzip` payload.
     pub fn finish(self) -> Vec<u8> {
         gzip_compress(&self.buffer)
     }
@@ -124,7 +124,7 @@ pub struct GzipStreamDecoder {
 }
 
 impl GzipStreamDecoder {
-    /// Creates a bounded `gzip` stream decoder.
+ /// Creates a bounded `gzip` stream decoder.
     pub const fn new(max_output_bytes: usize, max_expansion_ratio: usize) -> Self {
         Self {
             buffer: Vec::new(),
@@ -133,11 +133,11 @@ impl GzipStreamDecoder {
         }
     }
 
-    /// Appends compressed input bytes without exceeding `max_output_bytes`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CodecError::SizeLimitExceeded`] if compressed input exceeds `max_output_bytes`.
+ /// Appends compressed input bytes without exceeding `max_output_bytes`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`CodecError::SizeLimitExceeded`] if compressed input exceeds `max_output_bytes`.
     pub fn push(&mut self, chunk: &[u8]) -> Result<(), CodecError> {
         if self.buffer.len().saturating_add(chunk.len()) > self.max_output_bytes {
             return Err(CodecError::SizeLimitExceeded);
@@ -146,11 +146,11 @@ impl GzipStreamDecoder {
         Ok(())
     }
 
-    /// Decompresses the buffered stream while enforcing `max_output_bytes` and `max_expansion_ratio`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CodecError::DecompressionBomb`] if corrupt or exceeding output or ratio limits.
+ /// Decompresses the buffered stream while enforcing `max_output_bytes` and `max_expansion_ratio`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`CodecError::DecompressionBomb`] if corrupt or exceeding output or ratio limits.
     pub fn finish(self) -> Result<Vec<u8>, CodecError> {
         let ratio_cap = self
             .buffer

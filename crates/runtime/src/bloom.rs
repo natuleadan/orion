@@ -8,7 +8,7 @@ pub struct BloomFilter {
 }
 
 impl BloomFilter {
-    /// Creates a [`BloomFilter`] sized to `num_words * 64` bits.
+ /// Creates a [`BloomFilter`] sized to `num_words * 64` bits.
     pub fn new(num_words: usize) -> Self {
         let words = num_words.max(4);
         Self {
@@ -17,7 +17,7 @@ impl BloomFilter {
         }
     }
 
-    /// Inserts `key` into the filter.
+ /// Inserts `key` into the filter.
     pub fn insert(&mut self, key: &str) {
         for idx in self.hashes(key) {
             let word = idx / 64;
@@ -28,7 +28,7 @@ impl BloomFilter {
         }
     }
 
-    /// Returns `false` if `key` was definitely never inserted.
+ /// Returns `false` if `key` was definitely never inserted.
     pub fn might_contain(&self, key: &str) -> bool {
         self.hashes(key).into_iter().all(|idx| {
             let word = idx / 64;

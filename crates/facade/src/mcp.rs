@@ -7,9 +7,9 @@ use orion_security::AllowedHosts;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "binary tool access mode")]
 pub enum ToolAccess {
-    /// Only read-only tool calls are allowed.
+ /// Only read-only tool calls are allowed.
     ReadOnly,
-    /// Read and write tool calls are allowed.
+ /// Read and write tool calls are allowed.
     ReadWrite,
 }
 
@@ -17,25 +17,25 @@ pub enum ToolAccess {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "binary tool call kind")]
 pub enum ToolCallKind {
-    /// Read-only tool call.
+ /// Read-only tool call.
     Read,
-    /// Mutating tool call.
+ /// Mutating tool call.
     Write,
 }
 
 /// MCP per-tool policy: role gate, read-only flag, and payload cap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolPolicy {
-    /// Required caller role (`None` allows any authenticated role).
+ /// Required caller role (`None` allows any authenticated role).
     pub required_role: Option<String>,
-    /// Tool access mode.
+ /// Tool access mode.
     pub access: ToolAccess,
-    /// Maximum accepted tool payload in bytes (`u64`).
+ /// Maximum accepted tool payload in bytes (`u64`).
     pub max_payload_bytes: u64,
 }
 
 impl ToolPolicy {
-    /// Creates a [`ToolPolicy`].
+ /// Creates a [`ToolPolicy`].
     pub fn new(
         required_role: Option<impl Into<String>>,
         access: ToolAccess,
@@ -48,12 +48,12 @@ impl ToolPolicy {
         }
     }
 
-    /// Validates a tool call against role, mutability, and payload cap.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] (`Forbidden`) on role mismatch or write call
-    /// against a read-only tool, and (`InvalidInput`) on oversized payload.
+ /// Validates a tool call against role, mutability, and payload cap.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] (`Forbidden`) on role mismatch or write call
+ /// against a read-only tool, and (`InvalidInput`) on oversized payload.
     pub fn check(
         &self,
         caller_role: Option<&str>,
@@ -97,7 +97,7 @@ pub struct McpOriginGuard {
 }
 
 impl McpOriginGuard {
-    /// Creates an [`McpOriginGuard`] with explicit allowed `Origin` values.
+ /// Creates an [`McpOriginGuard`] with explicit allowed `Origin` values.
     pub fn new(allowed_origins: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             allowed_origins: allowed_origins.into_iter().map(Into::into).collect(),
@@ -106,25 +106,25 @@ impl McpOriginGuard {
         }
     }
 
-    /// Configures an [`AllowedHosts`] anti-DNS-rebinding guard for `Host` validation.
+ /// Configures an [`AllowedHosts`] anti-DNS-rebinding guard for `Host` validation.
     #[must_use]
     pub fn with_allowed_hosts(mut self, hosts: AllowedHosts) -> Self {
         self.allowed_hosts = Some(hosts);
         self
     }
 
-    /// Sets the maximum JSON-RPC batch size allowed per request.
+ /// Sets the maximum JSON-RPC batch size allowed per request.
     #[must_use]
     pub const fn with_max_batch_size(mut self, max_batch_size: usize) -> Self {
         self.max_batch_size = max_batch_size;
         self
     }
 
-    /// Validates an MCP request `Origin` header against the allowlist (`403` if missing/untrusted).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] (`Forbidden`) on missing or untrusted `Origin`.
+ /// Validates an MCP request `Origin` header against the allowlist (`403` if missing/untrusted).
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] (`Forbidden`) on missing or untrusted `Origin`.
     pub fn validate_origin(&self, origin: Option<&str>) -> Result<(), DomainError> {
         let Some(orig) = origin else {
             return Err(DomainError::new(
@@ -145,10 +145,10 @@ impl McpOriginGuard {
     }
 
  /// Validates `Host`, `Origin`, `Mcp-Session-Id`, and batch size for an MCP call.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] on untrusted `Host`, untrusted `Origin`, session mismatch, or batch `DoS`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] on untrusted `Host`, untrusted `Origin`, session mismatch, or batch `DoS`.
     pub fn validate_request(
         &self,
         host: Option<&str>,
@@ -188,15 +188,15 @@ impl McpOriginGuard {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "canonical JSON-RPC 2.0 error codes")]
 pub enum JsonRpcErrorCode {
-    /// `-32700` Parse error.
+ /// `-32700` Parse error.
     ParseError = -32_700,
-    /// `-32600` Invalid request.
+ /// `-32600` Invalid request.
     InvalidRequest = -32_600,
-    /// `-32601` Method not found.
+ /// `-32601` Method not found.
     MethodNotFound = -32_601,
-    /// `-32602` Invalid params.
+ /// `-32602` Invalid params.
     InvalidParams = -32_602,
-    /// `-32603` Internal error.
+ /// `-32603` Internal error.
     InternalError = -32_603,
 }
 

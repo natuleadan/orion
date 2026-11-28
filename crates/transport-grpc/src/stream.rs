@@ -14,13 +14,13 @@ use crate::status::GrpcStatus;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "canonical 4 gRPC stream modes")]
 pub enum GrpcStreamMode {
-    /// Single request, single response.
+ /// Single request, single response.
     Unary,
-    /// Single request, stream of responses.
+ /// Single request, stream of responses.
     ServerStream,
-    /// Stream of requests terminated by `half-close`, single response.
+ /// Stream of requests terminated by `half-close`, single response.
     ClientStream,
-    /// Independent request and response streams with explicit `half-close`.
+ /// Independent request and response streams with explicit `half-close`.
     BidiStream,
 }
 
@@ -35,7 +35,7 @@ pub struct GrpcStream {
 }
 
 impl GrpcStream {
-    /// Creates a new [`GrpcStream`] bound to `mode` and `cancel`.
+ /// Creates a new [`GrpcStream`] bound to `mode` and `cancel`.
     pub const fn new(mode: GrpcStreamMode, cancel: CancellationToken) -> Self {
         Self {
             mode,
@@ -46,16 +46,16 @@ impl GrpcStream {
         }
     }
 
-    /// Returns the stream cardinality mode.
+ /// Returns the stream cardinality mode.
     pub const fn mode(&self) -> GrpcStreamMode {
         self.mode
     }
 
-    /// Sends a request/response message onto the stream unless already half-closed or cancelled.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`GrpcStatus::Cancelled`] if cancelled or [`GrpcStatus::FailedPrecondition`] if half-closed.
+ /// Sends a request/response message onto the stream unless already half-closed or cancelled.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`GrpcStatus::Cancelled`] if cancelled or [`GrpcStatus::FailedPrecondition`] if half-closed.
     pub fn push_inbound(&mut self, msg: Vec<u8>) -> Result<(), GrpcStatus> {
         if self.cancel.is_cancelled() {
             return Err(GrpcStatus::Cancelled);
@@ -67,26 +67,26 @@ impl GrpcStream {
         Ok(())
     }
 
-    /// Marks the client-to-server direction half-closed, rejecting further inbound messages.
+ /// Marks the client-to-server direction half-closed, rejecting further inbound messages.
     pub const fn half_close(&mut self) {
         self.half_closed = true;
     }
 
-    /// Returns `true` if `half_close()` has been called.
+ /// Returns `true` if `half_close` has been called.
     pub const fn is_half_closed(&self) -> bool {
         self.half_closed
     }
 
-    /// Propagates HTTP/2 `RST_STREAM` cancellation to the [`CancellationToken`].
+ /// Propagates HTTP/2 `RST_STREAM` cancellation to the [`CancellationToken`].
     pub fn reset_stream(&self) {
         self.cancel.cancel();
     }
 
-    /// Pushes a response frame to the outbound stream.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`GrpcStatus::Cancelled`] if cancelled.
+ /// Pushes a response frame to the outbound stream.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`GrpcStatus::Cancelled`] if cancelled.
     pub fn push_outbound(&mut self, msg: Vec<u8>) -> Result<(), GrpcStatus> {
         if self.cancel.is_cancelled() {
             return Err(GrpcStatus::Cancelled);
@@ -95,12 +95,12 @@ impl GrpcStream {
         Ok(())
     }
 
-    /// Drains inbound messages.
+ /// Drains inbound messages.
     pub fn drain_inbound(&mut self) -> Vec<Vec<u8>> {
         core::mem::take(&mut self.inbound)
     }
 
-    /// Drains outbound messages.
+ /// Drains outbound messages.
     pub fn drain_outbound(&mut self) -> Vec<Vec<u8>> {
         core::mem::take(&mut self.outbound)
     }
@@ -132,11 +132,11 @@ pub fn parse_grpc_timeout_ms(header: &str) -> Result<u64, GrpcStatus> {
 
 /// Symmetric gRPC client/server interceptor hook propagating W3C `traceparent`.
 pub trait GrpcInterceptor: Send + Sync {
-    /// Inspects or mutates metadata before dispatch.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`GrpcStatus`] to short-circuit the RPC.
+ /// Inspects or mutates metadata before dispatch.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`GrpcStatus`] to short-circuit the RPC.
     fn on_metadata(&self, method: &str, metadata: &mut BTreeMap<String, String>)
     -> Result<(), GrpcStatus>;
 }
@@ -169,17 +169,17 @@ pub struct GrpcReflectionRegistry {
 
 #[cfg(feature = "reflection")]
 impl GrpcReflectionRegistry {
-    /// Creates an empty reflection registry.
+ /// Creates an empty reflection registry.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Registers a fully-qualified gRPC service name (e.g. `"orion.v1.Auth"`).
+ /// Registers a fully-qualified gRPC service name (e.g. `"orion.v1.Auth"`).
     pub fn register_service(&mut self, name: impl Into<String>) {
         self.services.push(name.into());
     }
 
-    /// Lists registered services.
+ /// Lists registered services.
     pub fn list_services(&self) -> &[String] {
         &self.services
     }
@@ -197,7 +197,7 @@ pub struct GrpcClient {
 }
 
 impl GrpcClient {
-    /// Creates a [`GrpcClient`].
+ /// Creates a [`GrpcClient`].
     pub const fn new(failure_threshold: u32, cooldown_ms: u64) -> Self {
         Self {
             failure_threshold,
@@ -223,7 +223,7 @@ impl GrpcClient {
         }
     }
 
-    /// Returns currently active endpoints.
+ /// Returns currently active endpoints.
     pub fn endpoints(&self) -> &[String] {
         &self.endpoints
     }
@@ -234,11 +234,11 @@ impl GrpcClient {
             && now_ms.saturating_sub(self.last_activity_ms) >= self.max_connection_idle_ms
     }
 
-    /// Checks whether a call to `method` (e.g. `"/orion.v1.Auth/Verify"`) is allowed at `now_ms`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`GrpcStatus::Unavailable`] if the per-method breaker is open.
+ /// Checks whether a call to `method` (e.g. `"/orion.v1.Auth/Verify"`) is allowed at `now_ms`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`GrpcStatus::Unavailable`] if the per-method breaker is open.
     pub fn allow_method(&mut self, method: &str, now_ms: u64) -> Result<(), GrpcStatus> {
         self.last_activity_ms = now_ms;
         let cb = self
@@ -248,7 +248,7 @@ impl GrpcClient {
         cb.allow(now_ms, None).map_err(|_e| GrpcStatus::Unavailable)
     }
 
-    /// Records the outcome for `method` (`4xx` client errors never trip breaker).
+ /// Records the outcome for `method` (`4xx` client errors never trip breaker).
     pub fn record_status(&mut self, method: &str, status: GrpcStatus, now_ms: u64) {
         let cb = self
             .breakers

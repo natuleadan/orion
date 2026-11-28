@@ -11,11 +11,11 @@ use crate::error::AccessFailure;
 
 /// Zero-dependency port for plugging external Ed25519/ECDSA/HSM verifiers.
 pub trait AsymmetricSignatureVerifier: Send + Sync {
-    /// Verifies `signature` over `payload` for `key_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AccessFailure::SignatureMismatch`] or [`AccessFailure::Unauthorized`].
+ /// Verifies `signature` over `payload` for `key_id`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::SignatureMismatch`] or [`AccessFailure::Unauthorized`].
     fn verify_asymmetric(&self, key_id: &str, payload: &[u8], signature: &[u8]) -> Result<(), AccessFailure>;
 }
 
@@ -40,7 +40,7 @@ impl core::fmt::Debug for SignatureVerifier {
 }
 
 impl SignatureVerifier {
-    /// Creates a [`SignatureVerifier`].
+ /// Creates a [`SignatureVerifier`].
     pub fn new(active_secret: impl Into<Vec<u8>>, max_skew_secs: u64) -> Self {
         Self {
             active_secret: active_secret.into(),
@@ -50,25 +50,25 @@ impl SignatureVerifier {
         }
     }
 
-    /// Configures a previous secret valid until `grace_until_secs`.
+ /// Configures a previous secret valid until `grace_until_secs`.
     #[must_use]
     pub fn with_previous_secret(mut self, secret: impl Into<Vec<u8>>, grace_until_secs: u64) -> Self {
         self.previous_secret = Some((secret.into(), grace_until_secs));
         self
     }
 
-    /// Signs `(timestamp, nonce, payload)` using the active secret.
+ /// Signs `(timestamp, nonce, payload)` using the active secret.
     pub fn sign(&self, timestamp_secs: u64, nonce: &str, payload: &[u8]) -> [u8; 32] {
         let mut msg = alloc::format!("{timestamp_secs}:{nonce}:").into_bytes();
         msg.extend_from_slice(payload);
         hmac_sha256(&self.active_secret, &msg)
     }
 
-    /// Verifies `(timestamp, nonce, payload, sig)` against active or grace-period secret.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AccessFailure::TokenExpired`], [`AccessFailure::ReplayDetected`], or [`AccessFailure::SignatureMismatch`].
+ /// Verifies `(timestamp, nonce, payload, sig)` against active or grace-period secret.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::TokenExpired`], [`AccessFailure::ReplayDetected`], or [`AccessFailure::SignatureMismatch`].
     pub fn verify(
         &mut self,
         timestamp_secs: u64,
@@ -108,11 +108,11 @@ impl SignatureVerifier {
 /// Session record stored in [`VolatileSessionStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRecord {
-    /// Subject identifier.
+ /// Subject identifier.
     pub subject: String,
-    /// Absolute expiration timestamp in seconds.
+ /// Absolute expiration timestamp in seconds.
     pub abs_expires_at: u64,
-    /// Idle expiration timestamp in seconds.
+ /// Idle expiration timestamp in seconds.
     pub idle_expires_at: u64,
 }
 
@@ -125,7 +125,7 @@ pub struct VolatileSessionStore {
 }
 
 impl VolatileSessionStore {
-    /// Creates an [`VolatileSessionStore`].
+ /// Creates an [`VolatileSessionStore`].
     pub const fn new(idle_ttl_secs: u64, abs_ttl_secs: u64) -> Self {
         Self {
             idle_ttl_secs,
@@ -134,7 +134,7 @@ impl VolatileSessionStore {
         }
     }
 
-    /// Inserts a fresh session identifier for `subject`.
+ /// Inserts a fresh session identifier for `subject`.
     pub fn create(&mut self, session_id: impl Into<String>, subject: impl Into<String>, now_secs: u64) {
         self.sessions.insert(
             session_id.into(),
@@ -146,11 +146,11 @@ impl VolatileSessionStore {
         );
     }
 
-    /// Validates and refreshes idle TTL, or rejects expired/revoked sessions.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AccessFailure::Unauthorized`] or [`AccessFailure::TokenExpired`].
+ /// Validates and refreshes idle TTL, or rejects expired/revoked sessions.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::Unauthorized`] or [`AccessFailure::TokenExpired`].
     pub fn touch(&mut self, session_id: &str, now_secs: u64) -> Result<SessionRecord, AccessFailure> {
         let expired = {
             let rec = self.sessions.get(session_id).ok_or(AccessFailure::Unauthorized)?;
@@ -165,11 +165,11 @@ impl VolatileSessionStore {
         Ok(rec.clone())
     }
 
-    /// Rotates `old_id` to `new_id` (mitigating session fixation).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AccessFailure::Unauthorized`] if `old_id` does not exist.
+ /// Rotates `old_id` to `new_id` (mitigating session fixation).
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::Unauthorized`] if `old_id` does not exist.
     pub fn rotate(&mut self, old_id: &str, new_id: impl Into<String>, now_secs: u64) -> Result<(), AccessFailure> {
         let mut rec = self.sessions.remove(old_id).ok_or(AccessFailure::Unauthorized)?;
         if now_secs >= rec.abs_expires_at || now_secs >= rec.idle_expires_at {
@@ -180,7 +180,7 @@ impl VolatileSessionStore {
         Ok(())
     }
 
-    /// Revokes a session immediately.
+ /// Revokes a session immediately.
     pub fn revoke(&mut self, session_id: &str) {
         self.sessions.remove(session_id);
     }
@@ -189,11 +189,11 @@ impl VolatileSessionStore {
 /// Cookie attribute flags verified by [`validate_cookie_policy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CookieFlags {
-    /// `Secure` attribute.
+ /// `Secure` attribute.
     pub secure: bool,
-    /// `HttpOnly` attribute.
+ /// `HttpOnly` attribute.
     pub http_only: bool,
-    /// Whether a `Domain` attribute is set.
+ /// Whether a `Domain` attribute is set.
     pub has_domain: bool,
 }
 
@@ -235,7 +235,7 @@ impl core::fmt::Debug for TotpVerifier {
 }
 
 impl TotpVerifier {
-    /// Creates a [`TotpVerifier`].
+ /// Creates a [`TotpVerifier`].
     pub fn new(secret: impl Into<Vec<u8>>) -> Self {
         Self {
             secret: secret.into(),
@@ -243,7 +243,7 @@ impl TotpVerifier {
         }
     }
 
-    /// Computes a 6-digit TOTP code for `step`.
+ /// Computes a 6-digit TOTP code for `step`.
     pub fn code_for_step(&self, step: u64) -> u32 {
         let mac = hmac_sha1(&self.secret, &step.to_be_bytes());
         let offset = usize::from(mac[19] & 0x0f);
@@ -254,11 +254,11 @@ impl TotpVerifier {
         bin % 1_000_000
     }
 
-    /// Verifies `code` at `now_secs` (30s step, +-1 skew), rejecting any replayed step.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AccessFailure::ReplayDetected`] or [`AccessFailure::Unauthorized`].
+ /// Verifies `code` at `now_secs` (30s step, +-1 skew), rejecting any replayed step.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::ReplayDetected`] or [`AccessFailure::Unauthorized`].
     pub fn verify(&mut self, code: u32, now_secs: u64) -> Result<(), AccessFailure> {
         if code >= 1_000_000 {
             return Err(AccessFailure::Unauthorized);
@@ -316,7 +316,7 @@ pub struct RoleHierarchy {
 }
 
 impl RoleHierarchy {
-    /// Creates an empty [`RoleHierarchy`].
+ /// Creates an empty [`RoleHierarchy`].
     pub const fn new() -> Self {
         Self {
             edges: BTreeMap::new(),
@@ -326,11 +326,11 @@ impl RoleHierarchy {
         }
     }
 
-    /// Adds an inheritance edge (`role` inherits `parent`), rejecting cycles.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AccessFailure::RoleCycleDetected`] if the edge introduces a cycle.
+ /// Adds an inheritance edge (`role` inherits `parent`), rejecting cycles.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::RoleCycleDetected`] if the edge introduces a cycle.
     pub fn add_inheritance(&mut self, role: &str, parent: &str) -> Result<(), AccessFailure> {
         if role == parent || self.reachable(parent, role) {
             return Err(AccessFailure::RoleCycleDetected);
@@ -342,7 +342,7 @@ impl RoleHierarchy {
         Ok(())
     }
 
-    /// Grants a permission pattern (e.g. `"orders:*"`) to `role`.
+ /// Grants a permission pattern (e.g. `"orders:*"`) to `role`.
     pub fn grant(&mut self, role: &str, permission: &str) {
         self.grants
             .entry(String::from(role))
@@ -350,17 +350,17 @@ impl RoleHierarchy {
             .push(String::from(permission));
     }
 
-    /// Marks `role` as pending until `active_from_secs`.
+ /// Marks `role` as pending until `active_from_secs`.
     pub fn set_pending_until(&mut self, role: &str, active_from_secs: u64) {
         self.pending_roles.insert(String::from(role), active_from_secs);
     }
 
-    /// Marks `role` as expiring at `expires_at_secs`.
+ /// Marks `role` as expiring at `expires_at_secs`.
     pub fn set_expires_at(&mut self, role: &str, expires_at_secs: u64) {
         self.expiring_roles.insert(String::from(role), expires_at_secs);
     }
 
-    /// Checks whether `role` grants `required` permission at `now_secs`.
+ /// Checks whether `role` grants `required` permission at `now_secs`.
     pub fn is_allowed(&self, role: &str, required: &str, now_secs: u64) -> bool {
         let mut stack = alloc::vec![String::from(role)];
         let mut visited = BTreeSet::new();
@@ -424,11 +424,11 @@ fn wildcard_match(pattern: &str, required: &str) -> bool {
 
 /// Port for external relationship-based authorization (`ReBAC`) engines.
 pub trait RelationAuthzPort: Send + Sync {
-    /// Checks whether `subject` has `relation` on `object`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AccessFailure::NotFound`] (anti-oracle) or [`AccessFailure::Forbidden`].
+ /// Checks whether `subject` has `relation` on `object`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::NotFound`] (anti-oracle) or [`AccessFailure::Forbidden`].
     fn check_relation(&self, subject: &str, relation: &str, object: &str) -> Result<(), AccessFailure>;
 }
 

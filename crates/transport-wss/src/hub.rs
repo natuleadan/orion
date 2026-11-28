@@ -31,12 +31,12 @@ impl Default for RoomHub {
 }
 
 impl RoomHub {
-    /// Creates a [`RoomHub`] with a 128-message bounded inbox per client.
+ /// Creates a [`RoomHub`] with a 128-message bounded inbox per client.
     pub fn new() -> Self {
         Self::with_capacity(128)
     }
 
-    /// Creates a [`RoomHub`] with an explicit per-client inbox capacity.
+ /// Creates a [`RoomHub`] with an explicit per-client inbox capacity.
     pub fn with_capacity(max_inbox_per_client: usize) -> Self {
         Self {
             rooms: BTreeMap::new(),
@@ -46,7 +46,7 @@ impl RoomHub {
         }
     }
 
-    /// Joins `client_id` to `room`.
+ /// Joins `client_id` to `room`.
     pub fn join(&mut self, room: &str, client_id: &str) {
         self.rooms
             .entry(String::from(room))
@@ -65,14 +65,14 @@ impl RoomHub {
         );
     }
 
-    /// Leaves `room`.
+ /// Leaves `room`.
     pub fn leave(&mut self, room: &str, client_id: &str) {
         if let Some(members) = self.rooms.get_mut(room) {
             members.remove(client_id);
         }
     }
 
-    /// Broadcasts `payload` to every member of `room`, evicting slow consumers whose inbox overflows.
+ /// Broadcasts `payload` to every member of `room`, evicting slow consumers whose inbox overflows.
     pub fn broadcast(&mut self, room: &str, payload: &[u8]) -> usize {
         let Some(members) = self.rooms.get(room) else {
             return 0;
@@ -94,11 +94,11 @@ impl RoomHub {
         delivered
     }
 
-    /// Broadcasts locally and publishes onto an external [`PubSubPort`] for multi-node fanout.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] if `pubsub.publish` fails.
+ /// Broadcasts locally and publishes onto an external [`PubSubPort`] for multi-node fanout.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] if `pubsub.publish` fails.
     pub async fn broadcast_distributed(
         &mut self,
         room: &str,
@@ -111,8 +111,8 @@ impl RoomHub {
     }
 
  /// Revokes active connections belonging to `subject_id` issued before `valid_after_unix`.
-    ///
-    /// Returns the evicted `(client_id, close_frame_bytes)` pairs.
+ ///
+ /// Returns the evicted `(client_id, close_frame_bytes)` pairs.
     pub fn revoke_subject(
         &mut self,
         subject_id: &str,
@@ -139,7 +139,7 @@ impl RoomHub {
         closed
     }
 
-    /// Emits `1001 Going Away` close frames for all active sessions during graceful shutdown.
+ /// Emits `1001 Going Away` close frames for all active sessions during graceful shutdown.
     pub fn shutdown_drain(&mut self) -> Vec<(String, Vec<u8>)> {
         let codec = WssFrameCodec::new(WssRole::Server, 125);
         let mut all_clients: BTreeSet<String> = self.sessions.keys().cloned().collect();
@@ -156,7 +156,7 @@ impl RoomHub {
         frames
     }
 
-    /// Drains queued messages for `client_id`.
+ /// Drains queued messages for `client_id`.
     pub fn drain_client(&mut self, client_id: &str) -> Vec<Vec<u8>> {
         self.inbox
             .remove(client_id)
@@ -192,7 +192,7 @@ pub struct WssClient {
 }
 
 impl WssClient {
-    /// Creates a [`WssClient`].
+ /// Creates a [`WssClient`].
     pub const fn new(
         max_frame_bytes: usize,
         base_delay_ms: u64,
@@ -205,7 +205,7 @@ impl WssClient {
         }
     }
 
-    /// Encodes a masked client text frame.
+ /// Encodes a masked client text frame.
     pub fn encode_text(&self, text: &str, mask: [u8; 4]) -> Vec<u8> {
         self.codec.encode(
             &WssFrame {
@@ -217,7 +217,7 @@ impl WssClient {
         )
     }
 
-    /// Encodes a masked `Pong` response echoing a server `Ping` payload.
+ /// Encodes a masked `Pong` response echoing a server `Ping` payload.
     pub fn encode_pong(&self, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
         self.codec.encode(
             &WssFrame {
@@ -229,26 +229,26 @@ impl WssClient {
         )
     }
 
-    /// Encodes a masked `1001 Going Away` close frame.
+ /// Encodes a masked `1001 Going Away` close frame.
     pub fn encode_close_going_away(&self, mask: [u8; 4]) -> Vec<u8> {
         self.codec.encode(&close_frame(1001, b"closing"), Some(mask))
     }
 
-    /// Decodes an unmasked server frame.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WssError`] on malformed, masked server, or oversized frames.
+ /// Decodes an unmasked server frame.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`WssError`] on malformed, masked server, or oversized frames.
     pub fn decode_server_frame(&self, bytes: &[u8]) -> Result<(WssFrame, usize), WssError> {
         self.codec.decode(bytes)
     }
 
-    /// Advances reconnect backoff.
+ /// Advances reconnect backoff.
     pub const fn next_reconnect_delay_ms(&mut self) -> Option<u64> {
         self.reconnect.next_delay_ms()
     }
 
-    /// Resets reconnect backoff after a healthy connection.
+ /// Resets reconnect backoff after a healthy connection.
     pub const fn reset_reconnect(&mut self) {
         self.reconnect.reset();
     }

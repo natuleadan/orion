@@ -5,7 +5,7 @@ use core::cell::Cell;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::context::{Clock, EntropySource};
+use crate::context::{Clock, EntropySource, MonotonicClockPort};
 use crate::types::{Decimal, Timestamp, Uuid};
 
 /// `SplitMix64` state-seeding generator.
@@ -16,12 +16,12 @@ pub struct SplitMix64 {
 }
 
 impl SplitMix64 {
-    /// Creates a new [`SplitMix64`] seeded with `seed`.
+ /// Creates a new [`SplitMix64`] seeded with `seed`.
     pub const fn new(seed: u64) -> Self {
         Self { state: seed }
     }
 
-    /// Advances the generator and returns the next `u64`.
+ /// Advances the generator and returns the next `u64`.
     pub const fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.state;
@@ -39,14 +39,14 @@ pub struct Xoshiro256StarStar {
 }
 
 impl Xoshiro256StarStar {
-    /// Initializes from a 64-bit seed via [`SplitMix64`].
+ /// Initializes from a 64-bit seed via [`SplitMix64`].
     pub const fn from_seed(seed: u64) -> Self {
         let mut sm = SplitMix64::new(seed);
         let s0 = sm.next_u64();
         let s1 = sm.next_u64();
         let s2 = sm.next_u64();
         let s3 = sm.next_u64();
-        // Ensure non-zero state if all four words happen to be 0.
+ // Ensure non-zero state if all four words happen to be 0.
         let s0 = if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 {
             1
         } else {
@@ -57,7 +57,7 @@ impl Xoshiro256StarStar {
         }
     }
 
-    /// Initializes from `ORION_PROP_SEED` when `std` is enabled, or `default_seed` otherwise.
+ /// Initializes from `ORION_PROP_SEED` when `std` is enabled, or `default_seed` otherwise.
     pub fn from_env_or_default(default_seed: u64) -> Self {
         #[cfg(feature = "std")]
         if let Ok(raw) = std::env::var("ORION_PROP_SEED")
@@ -68,7 +68,7 @@ impl Xoshiro256StarStar {
         Self::from_seed(default_seed)
     }
 
-    /// Generates the next pseudo-random `u64`.
+ /// Generates the next pseudo-random `u64`.
     pub const fn next_u64(&mut self) -> u64 {
         let result = self.s[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);
         let t = self.s[1] << 17;
@@ -84,18 +84,18 @@ impl Xoshiro256StarStar {
         result
     }
 
-    /// Generates a pseudo-random `u32`.
+ /// Generates a pseudo-random `u32`.
     pub const fn next_u32(&mut self) -> u32 {
         let bytes = self.next_u64().to_le_bytes();
         u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
     }
 
-    /// Generates a pseudo-random `bool`.
+ /// Generates a pseudo-random `bool`.
     pub const fn next_bool(&mut self) -> bool {
         (self.next_u64() & 1) == 1
     }
 
-    /// Generates a `u64` in `0..upper` (returns `0` if `upper == 0`).
+ /// Generates a `u64` in `0..upper` (returns `0` if `upper == 0`).
     pub const fn gen_u64_below(&mut self, upper: u64) -> u64 {
         if upper == 0 {
             return 0;
@@ -103,7 +103,7 @@ impl Xoshiro256StarStar {
         self.next_u64() % upper
     }
 
-    /// Generates an `i64` in the inclusive range `min..=max`.
+ /// Generates an `i64` in the inclusive range `min..=max`.
     pub const fn gen_range_i64(&mut self, min: i64, max: i64) -> i64 {
         if min >= max {
             return min;
@@ -116,7 +116,7 @@ impl Xoshiro256StarStar {
         min.saturating_add_unsigned(offset)
     }
 
-    /// Fills `dest` with deterministic pseudo-random bytes using `.to_le_bytes()`.
+ /// Fills `dest` with deterministic pseudo-random bytes using `.to_le_bytes`.
     pub fn fill_bytes_le(&mut self, dest: &mut [u8]) {
         for chunk in dest.chunks_mut(8) {
             let bytes = self.next_u64().to_le_bytes();
@@ -124,7 +124,7 @@ impl Xoshiro256StarStar {
         }
     }
 
-    /// Generates an ASCII alphanumeric string of length `len`.
+ /// Generates an ASCII alphanumeric string of length `len`.
     pub fn next_alphanumeric(&mut self, len: usize) -> String {
         const CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
         let mut out = String::with_capacity(len);
@@ -135,21 +135,21 @@ impl Xoshiro256StarStar {
         out
     }
 
-    /// Generates a deterministic RFC 9562 v4 [`Uuid`].
+ /// Generates a deterministic RFC 9562 v4 [`Uuid`].
     pub fn next_uuid_v4(&mut self) -> Uuid {
         let mut bytes = [0_u8; 16];
         self.fill_bytes_le(&mut bytes);
         Uuid::new_v4_from_entropy(bytes)
     }
 
-    /// Generates a deterministic [`Timestamp`] in `1970..=2100`.
+ /// Generates a deterministic [`Timestamp`] in `1970..=2100`.
     pub fn next_timestamp(&mut self) -> Timestamp {
         let secs = self.gen_range_i64(0, 4_102_444_800);
         let nanos = self.next_u32() % 1_000_000_000;
         Timestamp::new(secs, nanos).unwrap_or(Timestamp::UNIX_EPOCH)
     }
 
-    /// Generates a deterministic [`Decimal`] within `scale <= 18`.
+ /// Generates a deterministic [`Decimal`] within `scale <= 18`.
     pub fn next_decimal(&mut self) -> Decimal {
         let scale = u8::try_from(self.next_u64() % 19).unwrap_or(0);
         let mantissa = i128::from(self.gen_range_i64(-1_000_000_000_000, 1_000_000_000_000));
@@ -168,7 +168,7 @@ impl EntropySource for Xoshiro256StarStar {
 pub struct Shrinker;
 
 impl Shrinker {
-    /// Produces candidate smaller `u64` values converging toward `0`.
+ /// Produces candidate smaller `u64` values converging toward `0`.
     pub fn shrink_u64(value: u64) -> Vec<u64> {
         let mut candidates = Vec::new();
         if value == 0 {
@@ -186,7 +186,7 @@ impl Shrinker {
         candidates
     }
 
-    /// Produces candidate smaller `i64` values converging toward `0`.
+ /// Produces candidate smaller `i64` values converging toward `0`.
     pub fn shrink_i64(value: i64) -> Vec<i64> {
         let mut candidates = Vec::new();
         if value == 0 {
@@ -204,7 +204,7 @@ impl Shrinker {
         candidates
     }
 
-    /// Produces candidate shorter byte slices for minimizing failing payloads.
+ /// Produces candidate shorter byte slices for minimizing failing payloads.
     pub fn shrink_bytes(input: &[u8]) -> Vec<Vec<u8>> {
         let mut candidates = Vec::new();
         if input.is_empty() {
@@ -230,24 +230,24 @@ pub struct SyntheticClock {
 }
 
 impl SyntheticClock {
-    /// Creates a new clock initialized to `initial_millis`.
+ /// Creates a new clock initialized to `initial_millis`.
     pub const fn new(initial_millis: u64) -> Self {
         Self {
             millis: Cell::new(initial_millis),
         }
     }
 
-    /// Advances the clock by `delta_ms` milliseconds.
+ /// Advances the clock by `delta_ms` milliseconds.
     pub fn advance_ms(&self, delta_ms: u64) {
         self.millis.set(self.millis.get().saturating_add(delta_ms));
     }
 
-    /// Sets the current clock time in milliseconds.
+ /// Sets the current clock time in milliseconds.
     pub fn set_ms(&self, millis: u64) {
         self.millis.set(millis);
     }
 
-    /// Returns the current clock time in milliseconds.
+ /// Returns the current clock time in milliseconds.
     pub fn get_ms(&self) -> u64 {
         self.millis.get()
     }
@@ -257,5 +257,11 @@ impl Clock for SyntheticClock {
     fn now(&self) -> Timestamp {
         let ms = i64::try_from(self.millis.get()).unwrap_or(i64::MAX);
         Timestamp::from_unix_millis(ms)
+    }
+}
+
+impl MonotonicClockPort for SyntheticClock {
+    fn now_ms(&self) -> u64 {
+        self.millis.get()
     }
 }

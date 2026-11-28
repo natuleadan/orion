@@ -3,6 +3,8 @@
 pub mod frame;
 #[cfg(feature = "wire-gateway")]
 pub mod gateway;
+#[cfg(feature = "wire-gateway")]
+pub mod gateway_schema;
 pub mod proto;
 pub mod status;
 pub mod stream;
@@ -17,7 +19,12 @@ pub use frame::{
     validate_grpc_metadata,
 };
 #[cfg(feature = "wire-gateway")]
-pub use gateway::{GatewayOperation, WireGateway};
+pub use gateway::{
+    CreditFlowController, GatewayCallMeta, GatewayMux, GatewayOperation, MAX_GATEWAY_HEADER_BYTES,
+    MAX_GATEWAY_HEADERS, WireGateway,
+};
+#[cfg(feature = "wire-gateway")]
+pub use gateway_schema::{translate_json_to_tlv, translate_tlv_to_json};
 pub use proto::render_proto_package;
 pub use status::{GrpcStatus, decode_status_details_bin, encode_status_details_bin};
 #[cfg(feature = "reflection")]

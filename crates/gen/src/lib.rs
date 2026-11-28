@@ -15,14 +15,14 @@ pub const MAX_GENERATED_LINES: usize = 500;
 /// Specification for generating a 6-file domain module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomainSpec {
-    /// Snake-case domain identifier (e.g. `orders`).
+ /// Snake-case domain identifier (e.g. `orders`).
     pub name: String,
-    /// Optional module route prefix (defaults to `/<name>`).
+ /// Optional module route prefix (defaults to `/<name>`).
     pub route_prefix: Option<String>,
 }
 
 impl DomainSpec {
-    /// Creates a new domain specification with default route prefix.
+ /// Creates a new domain specification with default route prefix.
     #[must_use]
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -31,7 +31,7 @@ impl DomainSpec {
         }
     }
 
-    /// Overrides the REST route prefix for the generated controller.
+ /// Overrides the REST route prefix for the generated controller.
     #[must_use]
     pub fn with_route_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.route_prefix = Some(prefix.into());
@@ -42,9 +42,9 @@ impl DomainSpec {
 /// A single rendered file ready to be written to disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeneratedFile {
-    /// File name relative to the domain directory.
+ /// File name relative to the domain directory.
     pub file_name: &'static str,
-    /// Deterministic UTF-8 Rust source contents.
+ /// Deterministic UTF-8 Rust source contents.
     pub content: String,
 }
 
@@ -52,11 +52,11 @@ pub struct GeneratedFile {
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum GenError {
-    /// Domain name is empty or contains invalid characters.
+ /// Domain name is empty or contains invalid characters.
     InvalidDomainName(String),
-    /// Target file already exists and overwrite is disabled.
+ /// Target file already exists and overwrite is disabled.
     AlreadyExists(PathBuf),
-    /// Filesystem I/O failure.
+ /// Filesystem I/O failure.
     Io(io::Error),
 }
 

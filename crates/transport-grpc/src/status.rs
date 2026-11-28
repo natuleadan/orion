@@ -8,44 +8,44 @@ use orion_contracts::{DomainError, ErrorKind};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "canonical 17-code gRPC specification")]
 pub enum GrpcStatus {
-    /// `0` OK.
+ /// `0` OK.
     Ok = 0,
-    /// `1` Cancelled.
+ /// `1` Cancelled.
     Cancelled = 1,
-    /// `2` Unknown.
+ /// `2` Unknown.
     Unknown = 2,
-    /// `3` `InvalidArgument` (`4xx` — never trips breaker).
+ /// `3` `InvalidArgument` (`4xx` — never trips breaker).
     InvalidArgument = 3,
-    /// `4` `DeadlineExceeded`.
+ /// `4` `DeadlineExceeded`.
     DeadlineExceeded = 4,
-    /// `5` `NotFound` (`4xx` — never trips breaker).
+ /// `5` `NotFound` (`4xx` — never trips breaker).
     NotFound = 5,
-    /// `6` `AlreadyExists` (`4xx` — never trips breaker).
+ /// `6` `AlreadyExists` (`4xx` — never trips breaker).
     AlreadyExists = 6,
-    /// `7` `PermissionDenied` (`4xx` — never trips breaker).
+ /// `7` `PermissionDenied` (`4xx` — never trips breaker).
     PermissionDenied = 7,
-    /// `8` `ResourceExhausted` (message > 4 MiB or rate limited).
+ /// `8` `ResourceExhausted` (message > 4 MiB or rate limited).
     ResourceExhausted = 8,
-    /// `9` `FailedPrecondition` (`4xx` — never trips breaker).
+ /// `9` `FailedPrecondition` (`4xx` — never trips breaker).
     FailedPrecondition = 9,
-    /// `10` Aborted.
+ /// `10` Aborted.
     Aborted = 10,
-    /// `11` `OutOfRange` (`4xx` — never trips breaker).
+ /// `11` `OutOfRange` (`4xx` — never trips breaker).
     OutOfRange = 11,
-    /// `12` Unimplemented.
+ /// `12` Unimplemented.
     Unimplemented = 12,
-    /// `13` Internal.
+ /// `13` Internal.
     Internal = 13,
-    /// `14` Unavailable (server/breaker failure).
+ /// `14` Unavailable (server/breaker failure).
     Unavailable = 14,
-    /// `15` `DataLoss`.
+ /// `15` `DataLoss`.
     DataLoss = 15,
-    /// `16` Unauthenticated (`4xx` — never trips breaker).
+ /// `16` Unauthenticated (`4xx` — never trips breaker).
     Unauthenticated = 16,
 }
 
 impl GrpcStatus {
-    /// Returns the canonical numeric gRPC status code (`0..=16`).
+ /// Returns the canonical numeric gRPC status code (`0..=16`).
     pub const fn as_u8(self) -> u8 {
         match self {
             Self::Ok => 0,
@@ -68,7 +68,7 @@ impl GrpcStatus {
         }
     }
 
-    /// Parses a numeric gRPC status code (`0..=16`).
+ /// Parses a numeric gRPC status code (`0..=16`).
     pub const fn from_u8(code: u8) -> Option<Self> {
         match code {
             0 => Some(Self::Ok),
@@ -92,7 +92,7 @@ impl GrpcStatus {
         }
     }
 
-    /// Returns `true` if this status is a client-side `4xx` outcome that must not open a breaker.
+ /// Returns `true` if this status is a client-side `4xx` outcome that must not open a breaker.
     pub const fn is_client_error(self) -> bool {
         matches!(
             self,

@@ -8,19 +8,19 @@ use orion_contracts::{DomainError, ErrorKind};
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SecurityError {
-    /// Host header is missing or outside `AllowedHosts`.
+ /// Host header is missing or outside `AllowedHosts`.
     UntrustedHost,
-    /// Target URL or resolved IP is blocked by `SsrfPolicy`.
+ /// Target URL or resolved IP is blocked by `SsrfPolicy`.
     SsrfBlocked,
-    /// Header or path contains CR, LF, or NUL bytes.
+ /// Header or path contains CR, LF, or NUL bytes.
     CrlfInjection,
-    /// Text contains forbidden Unicode bidirectional control characters.
+ /// Text contains forbidden Unicode bidirectional control characters.
     BidiForbidden,
-    /// URL syntax or scheme is invalid.
+ /// URL syntax or scheme is invalid.
     InvalidUrl,
-    /// Webhook HMAC signature is missing, stale, reused, or mismatched.
+ /// Webhook HMAC signature is missing, stale, reused, or mismatched.
     InvalidWebhookSignature,
-    /// Cookie-authenticated state-changing request failed CSRF validation.
+ /// Cookie-authenticated state-changing request failed CSRF validation.
     CsrfRejected,
 }
 

@@ -17,12 +17,12 @@ pub struct FullBody {
 }
 
 impl FullBody {
-    /// Creates an empty [`FullBody`].
+ /// Creates an empty [`FullBody`].
     pub const fn empty() -> Self {
         Self { data: None }
     }
 
-    /// Creates a [`FullBody`] from [`Bytes`].
+ /// Creates a [`FullBody`] from [`Bytes`].
     pub fn from_bytes(bytes: Bytes) -> Self {
         if bytes.is_empty() {
             Self { data: None }
@@ -85,7 +85,7 @@ where
     NextFrame(body).await
 }
 
-/// Sovereign `hyper::rt` IO adapter wrapping `tokio::io::{AsyncRead, AsyncWrite}` without `hyper-util`.
+/// Sovereign `hyper::rt` IO adapter wrapping `tokio::io:{AsyncRead, AsyncWrite}` without `hyper-util`.
 #[derive(Debug)]
 pub struct TokioIo<T>(pub T);
 
@@ -136,11 +136,11 @@ impl<T: AsyncWrite + Unpin> hyper::rt::Write for TokioIo<T> {
 /// Sovereign server TLS/mTLS configuration (never leaks `rustls` types).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerTlsConfig {
-    /// PEM-encoded certificate chain bytes.
+ /// PEM-encoded certificate chain bytes.
     pub cert_chain_pem: Vec<u8>,
-    /// PEM-encoded private key bytes.
+ /// PEM-encoded private key bytes.
     pub private_key_pem: Vec<u8>,
-    /// Optional PEM-encoded client CA bundle enabling mTLS verification.
+ /// Optional PEM-encoded client CA bundle enabling mTLS verification.
     pub client_ca_pem: Option<Vec<u8>>,
 }
 
@@ -152,17 +152,17 @@ pub struct ServerTlsConfig {
 /// global `request_timeout`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriteChunkTimeout {
-    /// Per-chunk ceiling in milliseconds (`0` disables).
+ /// Per-chunk ceiling in milliseconds (`0` disables).
     pub timeout_ms: u64,
 }
 
 impl WriteChunkTimeout {
-    /// Creates a [`WriteChunkTimeout`].
+ /// Creates a [`WriteChunkTimeout`].
     pub const fn new(timeout_ms: u64) -> Self {
         Self { timeout_ms }
     }
 
-    /// Returns `true` when `elapsed_ms` exceeds the per-chunk ceiling.
+ /// Returns `true` when `elapsed_ms` exceeds the per-chunk ceiling.
     pub const fn should_abort(&self, elapsed_ms: u64) -> bool {
         self.timeout_ms != 0 && elapsed_ms >= self.timeout_ms
     }

@@ -13,17 +13,17 @@ pub struct LatestValueChannel<T> {
 }
 
 impl<T> LatestValueChannel<T> {
-    /// Creates an empty [`LatestValueChannel`].
+ /// Creates an empty [`LatestValueChannel`].
     pub const fn new() -> Self {
         Self { latest: None }
     }
 
-    /// Publishes `value`, overwriting any unread previous state.
+ /// Publishes `value`, overwriting any unread previous state.
     pub fn publish(&mut self, value: T) {
         self.latest = Some(value);
     }
 
-    /// Takes the latest value if present.
+ /// Takes the latest value if present.
     pub fn take(&mut self) -> Option<T> {
         self.latest.take()
     }
@@ -38,7 +38,7 @@ pub struct TwoLaneQueue<T> {
 }
 
 impl<T> TwoLaneQueue<T> {
-    /// Creates a [`TwoLaneQueue`] with bounded per-lane capacity.
+ /// Creates a [`TwoLaneQueue`] with bounded per-lane capacity.
     pub const fn new(capacity: usize) -> Self {
         Self {
             capacity,
@@ -47,11 +47,11 @@ impl<T> TwoLaneQueue<T> {
         }
     }
 
-    /// Enqueues `item` under `priority`, dropping stale normal items if `Emergency`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError::QueueFull`] if capacity is exhausted.
+ /// Enqueues `item` under `priority`, dropping stale normal items if `Emergency`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`RuntimeError::QueueFull`] if capacity is exhausted.
     pub fn push(&mut self, priority: Priority, item: T) -> Result<(), RuntimeError> {
         match priority {
             Priority::Emergency | Priority::Control => {
@@ -71,7 +71,7 @@ impl<T> TwoLaneQueue<T> {
         }
     }
 
-    /// Pops the highest-priority available item.
+ /// Pops the highest-priority available item.
     pub fn pop(&mut self) -> Option<T> {
         self.high.pop_front().or_else(|| self.normal.pop_front())
     }
@@ -84,12 +84,12 @@ pub struct SeqReconciler {
 }
 
 impl SeqReconciler {
-    /// Creates a fresh [`SeqReconciler`].
+ /// Creates a fresh [`SeqReconciler`].
     pub const fn new() -> Self {
         Self { highest_seq: None }
     }
 
-    /// Returns `true` if `seq` is strictly newer than all previously accepted sequences.
+ /// Returns `true` if `seq` is strictly newer than all previously accepted sequences.
     pub fn accept(&mut self, seq: u64) -> bool {
         match self.highest_seq {
             Some(prev) if seq <= prev => false,
@@ -108,11 +108,11 @@ pub struct CronExpr {
 }
 
 impl CronExpr {
-    /// Parses and validates a 5-field cron expression, rejecting impossible calendar combos (e.g. Feb 30/31).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError::InvalidCronExpr`] on invalid syntax, out-of-range fields, or impossible dates.
+ /// Parses and validates a 5-field cron expression, rejecting impossible calendar combos (e.g. Feb 30/31).
+ ///
+ /// # Errors
+ ///
+ /// Returns [`RuntimeError::InvalidCronExpr`] on invalid syntax, out-of-range fields, or impossible dates.
     pub fn parse(expr: &str) -> Result<Self, RuntimeError> {
         let fields: Vec<&str> = expr.split_whitespace().collect();
         if fields.len() != 5 {
@@ -139,7 +139,7 @@ impl CronExpr {
         })
     }
 
-    /// Returns the normalized expression string.
+ /// Returns the normalized expression string.
     pub fn as_str(&self) -> &str {
         &self.raw
     }

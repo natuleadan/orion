@@ -8,21 +8,21 @@ use crate::headers::{contains_bidi_control, has_crlf_or_nul};
 /// Outbound URL and IP validation policy against SSRF and DNS rebinding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SsrfPolicy {
-    /// Allow `http://` in addition to `https://`.
+ /// Allow `http://` in addition to `https://`.
     pub allow_plain_http: bool,
-    /// Allow RFC 1918/CGNAT/ULA addresses (must be `false` in production).
+ /// Allow RFC 1918/CGNAT/ULA addresses (must be `false` in production).
     pub allow_private_ips: bool,
-    /// Explicit opt-in for loopback addresses used by local test doubles and daemons.
+ /// Explicit opt-in for loopback addresses used by local test doubles and daemons.
     pub allow_loopback: bool,
 }
 
 impl SsrfPolicy {
-    /// Validates an outbound URL string before DNS resolution.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SecurityError`] on CRLF, Bidi, disallowed scheme, obfuscated IP literals,
-    /// or private/reserved IP literals.
+ /// Validates an outbound URL string before DNS resolution.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`SecurityError`] on CRLF, Bidi, disallowed scheme, obfuscated IP literals,
+ /// or private/reserved IP literals.
     pub fn validate_url(&self, raw_url: &str) -> Result<(), SecurityError> {
         if has_crlf_or_nul(raw_url) {
             return Err(SecurityError::CrlfInjection);
@@ -64,7 +64,7 @@ impl SsrfPolicy {
             return self.validate_ip(ip);
         }
 
-        // Reject octal, hex, or single-integer IPv4 obfuscation (e.g. 0177.0.0.1, 0x7f000001, 2130706433).
+ // Reject octal, hex, or single-integer IPv4 obfuscation (e.g. 0177.0.0.1, 0x7f000001, 2130706433).
         if is_obfuscated_ipv4_literal(&lower_host) {
             return Err(SecurityError::SsrfBlocked);
         }
@@ -72,13 +72,13 @@ impl SsrfPolicy {
         Ok(())
     }
 
-    /// Validates an already-resolved IP address (blocks DNS-rebinding into private ranges).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SecurityError::SsrfBlocked`] if the IP is non-global.
-    /// `allow_private_ips` opens RFC 1918/CGNAT/ULA for internal VLANs but never
-    /// opens link-local/IMDS (`169.254.0.0/16`), unspecified, loopback, or multicast.
+ /// Validates an already-resolved IP address (blocks DNS-rebinding into private ranges).
+ ///
+ /// # Errors
+ ///
+ /// Returns [`SecurityError::SsrfBlocked`] if the IP is non-global.
+ /// `allow_private_ips` opens RFC 1918/CGNAT/ULA for internal VLANs but never
+ /// opens link-local/IMDS (`169.254.0.0/16`), unspecified, loopback, or multicast.
     pub fn validate_ip(&self, ip: IpAddr) -> Result<(), SecurityError> {
         if is_always_blocked_ip(ip, *self) {
             return Err(SecurityError::SsrfBlocked);
@@ -125,8 +125,8 @@ fn is_always_blocked_ip(ip: IpAddr, policy: SsrfPolicy) -> bool {
                 || v4.is_multicast()
         }
         IpAddr::V6(v6) => {
-            // Check native V6 special addresses before any V4 projection: `to_ipv4()`
-            // maps `::1` to `0.0.0.1`, which would otherwise slip through.
+ // Check native V6 special addresses before any V4 projection: `to_ipv4`
+ // maps `:1` to `0.0.0.1`, which would otherwise slip through.
             if v6.is_unspecified()
                 || (v6.is_loopback() && !policy.allow_loopback)
                 || v6.is_multicast()
@@ -137,9 +137,9 @@ fn is_always_blocked_ip(ip: IpAddr, policy: SsrfPolicy) -> bool {
                 return is_always_blocked_ip(IpAddr::V4(v4), policy);
             }
             let segs = v6.segments();
-            // 6to4 (2002::/16) embeds V4 in segments 1-2. NAT64 embeds it in the
-            // trailing segments for well-known 64:ff9b::/96 and in the RFC 6052
-            // positions for local-use 64:ff9b:1::/48; inspect all of them.
+ // 6to4 (2002:/16) embeds V4 in segments 1-2. NAT64 embeds it in the
+ // trailing segments for well-known 64:ff9b:/96 and in the RFC 6052
+ // positions for local-use 64:ff9b:1:/48; inspect all of them.
             let mut candidates = [(0_u16, 0_u16); 4];
             let mut count = 0_usize;
             if segs[0] == 0x2002 {
@@ -169,10 +169,10 @@ fn is_always_blocked_ip(ip: IpAddr, policy: SsrfPolicy) -> bool {
 
 fn is_forbidden_v4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
-    // 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10 (CGNAT), 127.0.0.0/8,
-    // 169.254.0.0/16 (link-local/IMDS), 172.16.0.0/12, 192.168.0.0/16,
-    // 192.0.0.0/24 (IETF), 192.0.2.0/24/198.51.100.0/24/203.0.113.0/24 (docs),
-    // 198.18.0.0/15 (benchmarking), 224.0.0.0/4 (multicast/reserved)
+ // 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10 (CGNAT), 127.0.0.0/8,
+ // 169.254.0.0/16 (link-local/IMDS), 172.16.0.0/12, 192.168.0.0/16,
+ // 192.0.0.0/24 (IETF), 192.0.2.0/24/198.51.100.0/24/203.0.113.0/24 (docs),
+ // 198.18.0.0/15 (benchmarking), 224.0.0.0/4 (multicast/reserved)
     o[0] == 0
         || o[0] == 10
         || (o[0] == 100 && (o[1] & 0xc0) == 64)
@@ -198,9 +198,9 @@ fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
         return is_forbidden_v4(v4);
     }
     let segs = ip.segments();
-    // fc00::/7 (ULA including fd00::/8), fe80::/10 (link-local), fec0::/10 (deprecated site-local),
-    // 64:ff9b::/96 (NAT64 well-known + local-use 64:ff9b:1::/48), 100::/64 (discard),
-    // 2001:db8::/32 (docs), 2002::/16 (6to4), 2001::/32 (Teredo)
+ // fc00:/7 (ULA including fd00:/8), fe80:/10 (link-local), fec0:/10 (deprecated site-local),
+ // 64:ff9b:/96 (NAT64 well-known + local-use 64:ff9b:1:/48), 100:/64 (discard),
+ // 2001:db8:/32 (docs), 2002:/16 (6to4), 2001:/32 (Teredo)
     (segs[0] & 0xfe00) == 0xfc00
         || (segs[0] & 0xffc0) == 0xfe80
         || (segs[0] & 0xffc0) == 0xfec0

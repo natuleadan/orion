@@ -58,12 +58,12 @@ impl core::fmt::Debug for HookRegistry {
 }
 
 impl HookRegistry {
-    /// Creates a registry with no observers (all hooks are no-ops).
+ /// Creates a registry with no observers (all hooks are no-ops).
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Subscribes `observer` to `hook` under a stable identifier.
+ /// Subscribes `observer` to `hook` under a stable identifier.
     pub fn subscribe(
         &mut self,
         id: &'static str,
@@ -73,7 +73,7 @@ impl HookRegistry {
         self.observers.push((id, hook, Arc::new(observer)));
     }
 
-    /// Emits a hook to its subscribers in registration order and returns their identifiers.
+ /// Emits a hook to its subscribers in registration order and returns their identifiers.
     pub fn emit(&self, hook: LifecycleHook) -> Vec<&'static str> {
         self.observers
             .iter()
@@ -85,7 +85,7 @@ impl HookRegistry {
             .collect()
     }
 
-    /// Emits the canonical startup sequence.
+ /// Emits the canonical startup sequence.
     pub fn startup(&self) -> Vec<(&'static str, LifecycleHook)> {
         let mut fired = Vec::new();
         for hook in STARTUP_HOOKS {
@@ -96,7 +96,7 @@ impl HookRegistry {
         fired
     }
 
-    /// Emits the canonical shutdown sequence.
+ /// Emits the canonical shutdown sequence.
     pub fn shutdown(&self) -> Vec<(&'static str, LifecycleHook)> {
         let mut fired = Vec::new();
         for hook in SHUTDOWN_HOOKS {
@@ -111,14 +111,14 @@ impl HookRegistry {
 /// Lifecycle state of a plugin registry.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum PluginState {
-    /// No boot has completed yet.
+ /// No boot has completed yet.
     #[default]
     Ready,
-    /// Plugins are configured and registered.
+ /// Plugins are configured and registered.
     Booted,
-    /// A fatal plugin failure occurred; retrying is terminal.
+ /// A fatal plugin failure occurred; retrying is terminal.
     Failed,
-    /// Plugins were shut down; retrying is terminal.
+ /// Plugins were shut down; retrying is terminal.
     Shutdown,
 }
 
@@ -141,22 +141,22 @@ impl core::fmt::Debug for ExtensionDescriptor {
 }
 
 impl ExtensionDescriptor {
-    /// Creates an empty registry.
+ /// Creates an empty registry.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Registers a plugin without initializing it.
+ /// Registers a plugin without initializing it.
     pub fn add(&mut self, plugin: Arc<dyn OrionPlugin>) {
         self.plugins.push(plugin);
     }
 
-    /// Configures and registers every plugin, rolling back on fatal failure.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError::PluginFatal`] on fatal failure or
-    /// [`RuntimeError::ShutdownTriggered`] when the registry is already shut down.
+ /// Configures and registers every plugin, rolling back on fatal failure.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`RuntimeError::PluginFatal`] on fatal failure or
+ /// [`RuntimeError::ShutdownTriggered`] when the registry is already shut down.
     pub fn boot(&mut self) -> Result<(), RuntimeError> {
         match self.state {
             PluginState::Booted => return Ok(()),
@@ -192,7 +192,7 @@ impl ExtensionDescriptor {
         Ok(())
     }
 
-    /// Shuts down initialized plugins in reverse order exactly once.
+ /// Shuts down initialized plugins in reverse order exactly once.
     pub fn shutdown(&mut self) {
         self.rollback();
     }

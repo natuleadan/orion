@@ -317,7 +317,7 @@ pub fn backtick_note() -> u8 {
 }
 
 /// ```rust
-/// assert_eq!(crate::private_doctest(), 9);
+/// assert_eq!(crate:private_doctest, 9);
 /// ```
 fn private_doctest() -> u8 {
     9

@@ -16,11 +16,11 @@ orion-crypto = { path = "../crates/crypto", features = ["alloc"] }
 orion-facade = { path = "../crates/facade" }
 orion-runtime = { path = "../crates/runtime" }
 orion-security = { path = "../crates/security", features = ["std"] }
-orion-transport-grpc = { path = "../crates/transport-grpc" }
+orion-transport-grpc = { path = "../crates/transport-grpc", features = ["wire-gateway"] }
 orion-transport-h3 = { path = "../crates/transport-h3" }
 orion-transport-rest = { path = "../crates/transport-rest" }
 orion-transport-wss = { path = "../crates/transport-wss" }
-orion-wire = { path = "../crates/wire", features = ["alloc"] }
+orion-wire = { path = "../crates/wire", features = ["alloc", "hmac"] }
 
 [[bin]]
 name = "fuzz_json_parser"

@@ -23,22 +23,22 @@ const RATE_KEY: &str = "orion-rest";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum HttpMethod {
-    /// Read-only request.
+ /// Read-only request.
     Get,
-    /// Read-only request without a response body.
+ /// Read-only request without a response body.
     Head,
-    /// Mutating request requiring an explicit `Content-Type`.
+ /// Mutating request requiring an explicit `Content-Type`.
     Post,
-    /// Mutating request requiring an explicit `Content-Type`.
+ /// Mutating request requiring an explicit `Content-Type`.
     Put,
-    /// Mutating request requiring an explicit `Content-Type`.
+ /// Mutating request requiring an explicit `Content-Type`.
     Patch,
-    /// Mutating request requiring an explicit `Content-Type`.
+ /// Mutating request requiring an explicit `Content-Type`.
     Delete,
 }
 
 impl HttpMethod {
-    /// Returns the canonical uppercase method token.
+ /// Returns the canonical uppercase method token.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Get => "GET",
@@ -50,7 +50,7 @@ impl HttpMethod {
         }
     }
 
-    /// Returns `true` for methods that require `Content-Type: application/json`.
+ /// Returns `true` for methods that require `Content-Type: application/json`.
     pub const fn is_mutation(self) -> bool {
         matches!(self, Self::Post | Self::Put | Self::Patch | Self::Delete)
     }
@@ -60,9 +60,9 @@ impl HttpMethod {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RedirectPolicy {
-    /// Serve plain HTTP without redirecting.
+ /// Serve plain HTTP without redirecting.
     None,
-    /// Redirect with `308 Permanent Redirect` preserving method and query.
+ /// Redirect with `308 Permanent Redirect` preserving method and query.
     Https,
 }
 
@@ -70,9 +70,9 @@ pub enum RedirectPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CachePolicy {
-    /// Public responses with a short shared cache lifetime.
+ /// Public responses with a short shared cache lifetime.
     Public,
-    /// `Cache-Control: no-store` plus `Vary: Authorization, Cookie`.
+ /// `Cache-Control: no-store` plus `Vary: Authorization, Cookie`.
     NoStore,
 }
 
@@ -98,7 +98,7 @@ impl Default for PipelinePolicy {
 }
 
 impl PipelinePolicy {
-    /// Creates the strict default policy (4 MiB responses, 64 headers / 8 KiB, 60 req/min).
+ /// Creates the strict default policy (4 MiB responses, 64 headers / 8 KiB, 60 req/min).
     pub const fn new() -> Self {
         Self {
             max_response_bytes: 4 * 1024 * 1024,
@@ -114,14 +114,14 @@ impl PipelinePolicy {
         }
     }
 
-    /// Replaces the response byte ceiling.
+ /// Replaces the response byte ceiling.
     #[must_use]
     pub const fn with_max_response_bytes(mut self, max: u64) -> Self {
         self.max_response_bytes = max;
         self
     }
 
-    /// Replaces the rate limit and its window.
+ /// Replaces the rate limit and its window.
     #[must_use]
     pub const fn with_rate_limit(mut self, limit: u32, window_ms: u64) -> Self {
         self.rate_limit = limit;
@@ -129,7 +129,7 @@ impl PipelinePolicy {
         self
     }
 
-    /// Replaces the redirect and cache postures.
+ /// Replaces the redirect and cache postures.
     #[must_use]
     pub const fn with_posture(mut self, redirect: RedirectPolicy, cache: CachePolicy) -> Self {
         self.redirect = redirect;
@@ -137,7 +137,7 @@ impl PipelinePolicy {
         self
     }
 
-    /// Replaces the request-target and buffered-body ceilings.
+ /// Replaces the request-target and buffered-body ceilings.
     #[must_use]
     pub const fn with_request_limits(mut self, max_uri_bytes: usize, max_body_bytes: u64) -> Self {
         self.max_uri_bytes = max_uri_bytes;
@@ -145,14 +145,14 @@ impl PipelinePolicy {
         self
     }
 
-    /// Replaces the minimum body size eligible for `gzip`.
+ /// Replaces the minimum body size eligible for `gzip`.
     #[must_use]
     pub const fn with_gzip_threshold(mut self, threshold: usize) -> Self {
         self.gzip_threshold = threshold;
         self
     }
 
-    /// Returns the configured rate-limit values for `RateLimit` headers.
+ /// Returns the configured rate-limit values for `RateLimit` headers.
     pub const fn rate_limit_values(&self) -> (u32, u64) {
         (self.rate_limit, self.rate_window_ms)
     }
@@ -170,7 +170,7 @@ pub struct HttpRequest {
 }
 
 impl HttpRequest {
-    /// Creates a request from its parts, copying borrowed views into owned storage.
+ /// Creates a request from its parts, copying borrowed views into owned storage.
     pub fn new(
         method: HttpMethod,
         path: &str,
@@ -189,7 +189,7 @@ impl HttpRequest {
         }
     }
 
-    /// Returns the first value of a case-insensitive header.
+ /// Returns the first value of a case-insensitive header.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -197,12 +197,12 @@ impl HttpRequest {
             .map(|(_, value)| value.as_str())
     }
 
-    /// Returns the request method.
+ /// Returns the request method.
     pub const fn method(&self) -> HttpMethod {
         self.method
     }
 
-    /// Returns the buffered request body.
+ /// Returns the buffered request body.
     pub fn body(&self) -> &[u8] {
         &self.body
     }
@@ -229,17 +229,17 @@ impl HttpResponse {
         self.headers.push((String::from(name), String::from(value)));
     }
 
-    /// Returns the status code.
+ /// Returns the status code.
     pub const fn status(&self) -> u16 {
         self.status
     }
 
-    /// Returns the response body.
+ /// Returns the response body.
     pub fn body(&self) -> &[u8] {
         &self.body
     }
 
-    /// Returns the first value of a case-insensitive response header.
+ /// Returns the first value of a case-insensitive response header.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -259,7 +259,7 @@ pub struct HttpPipeline {
 }
 
 impl HttpPipeline {
-    /// Creates an empty pipeline with the given guard policy.
+ /// Creates an empty pipeline with the given guard policy.
     pub fn new(policy: PipelinePolicy) -> Self {
         let (limit, window) = policy.rate_limit_values();
         Self {
@@ -271,22 +271,22 @@ impl HttpPipeline {
         }
     }
 
-    /// Registers a route with a static response body.
+ /// Registers a route with a static response body.
     pub fn add_route(&mut self, method: &str, pattern: &str, body: Vec<u8>) {
         self.router.add_route(method, pattern, body);
     }
 
-    /// Sets the current entity tag used for `If-None-Match` preconditions.
+ /// Sets the current entity tag used for `If-None-Match` preconditions.
     pub fn set_etag(&mut self, etag: &str) {
         self.etag = String::from(etag);
     }
 
-    /// Enables a RFC 8288 deprecation link on every successful response.
+ /// Enables a RFC 8288 deprecation link on every successful response.
     pub fn set_deprecation_link(&mut self, url: &str) {
         self.deprecation_link = Some(String::from(url));
     }
 
-    /// Processes a request and always returns a concrete response, including error statuses.
+ /// Processes a request and always returns a concrete response, including error statuses.
     pub fn handle(&mut self, request: &HttpRequest) -> HttpResponse {
         let host = match self.guards(request) {
             Ok(host) => host,
@@ -325,10 +325,10 @@ impl HttpPipeline {
         self.success_response(request, 200, body, ResponseBody::Present)
     }
 
-    /// Streams chunks to `sink` with an O(1) per-chunk response budget.
-    ///
-    /// Unlike [`Self::handle`], this path never buffers the whole body: a runaway handler is cut
-    /// off before the next chunk is written. Guards and preconditions still apply.
+ /// Streams chunks to `sink` with an O(1) per-chunk response budget.
+ ///
+ /// Unlike [`Self::handle`], this path never buffers the whole body: a runaway handler is cut
+ /// off before the next chunk is written. Guards and preconditions still apply.
     pub fn stream_to(
         &mut self,
         request: &HttpRequest,

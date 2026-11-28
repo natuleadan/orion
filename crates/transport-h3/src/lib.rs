@@ -10,7 +10,7 @@ use orion_contracts::{DomainError, ErrorKind};
 /// UDP bind target for HTTP/3 QUIC listeners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BindAddressUdp {
-    /// Socket bind address.
+ /// Socket bind address.
     pub addr: SocketAddr,
 }
 
@@ -18,21 +18,21 @@ pub struct BindAddressUdp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BindAddress {
-    /// UDP socket used by QUIC/HTTP/3.
+ /// UDP socket used by QUIC/HTTP/3.
     Udp(BindAddressUdp),
 }
 
 /// Generates canonical `Alt-Svc` advertisement header values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AltSvcConfig {
-    /// Advertised UDP port.
+ /// Advertised UDP port.
     pub port: u16,
-    /// Max-age in seconds.
+ /// Max-age in seconds.
     pub max_age_secs: u32,
 }
 
 impl AltSvcConfig {
-    /// Formats the `Alt-Svc` header value (`h3=":port"; ma=secs`).
+ /// Formats the `Alt-Svc` header value (`h3=":port"; ma=secs`).
     #[must_use]
     pub fn header_value(self) -> String {
         format!("h3=\":{}\"; ma={}", self.port, self.max_age_secs)
@@ -43,9 +43,9 @@ impl AltSvcConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum EarlyDataDecision {
-    /// Idempotent method permitted on `0-RTT`.
+ /// Idempotent method permitted on `0-RTT`.
     Allowed,
-    /// Non-idempotent method rejected with `425 Too Early`.
+ /// Non-idempotent method rejected with `425 Too Early`.
     RejectTooEarly425,
 }
 
@@ -53,9 +53,9 @@ pub enum EarlyDataDecision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum HandshakePhase {
-    /// `0-RTT` early data before handshake completion.
+ /// `0-RTT` early data before handshake completion.
     EarlyData0Rtt,
-    /// Full `1-RTT` completed handshake.
+ /// Full `1-RTT` completed handshake.
     Completed1Rtt,
 }
 
@@ -75,7 +75,7 @@ pub fn evaluate_zero_rtt(method: &str, phase: HandshakePhase) -> EarlyDataDecisi
 /// QPACK header section size guard (`431 Request Header Fields Too Large`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QpackGuard {
-    /// Maximum allowed decoded header section size in bytes.
+ /// Maximum allowed decoded header section size in bytes.
     pub max_field_section_size: usize,
 }
 
@@ -88,10 +88,10 @@ impl Default for QpackGuard {
 }
 
 impl QpackGuard {
-    /// Validates decoded header section byte length against `max_field_section_size`.
-    ///
-    /// # Errors
-    /// Returns [`DomainError`] (`InvalidInput` / `431`) when the limit is exceeded.
+ /// Validates decoded header section byte length against `max_field_section_size`.
+ ///
+ /// # Errors
+ /// Returns [`DomainError`] (`InvalidInput` / `431`) when the limit is exceeded.
     pub fn check_size(self, total_bytes: usize) -> Result<(), DomainError> {
         if total_bytes > self.max_field_section_size {
             Err(DomainError::new(
@@ -115,7 +115,7 @@ pub struct QuicConnectionState {
 }
 
 impl QuicConnectionState {
-    /// Creates a new QUIC connection state for an initial peer address.
+ /// Creates a new QUIC connection state for an initial peer address.
     #[must_use]
     pub const fn new(peer_addr: SocketAddr) -> Self {
         Self {
@@ -126,7 +126,7 @@ impl QuicConnectionState {
         }
     }
 
-    /// Updates the peer address on validated QUIC path migration.
+ /// Updates the peer address on validated QUIC path migration.
     pub fn migrate_peer(&mut self, new_peer: SocketAddr) {
         if new_peer != self.peer_addr {
             self.peer_addr = new_peer;
@@ -134,27 +134,27 @@ impl QuicConnectionState {
         }
     }
 
-    /// Returns the active peer address.
+ /// Returns the active peer address.
     #[must_use]
     pub const fn peer_addr(&self) -> SocketAddr {
         self.peer_addr
     }
 
-    /// Returns the number of peer address migrations observed.
+ /// Returns the number of peer address migrations observed.
     #[must_use]
     pub const fn migration_count(&self) -> u32 {
         self.migration_count
     }
 
-    /// Initiates graceful `GOAWAY` drain, rejecting new streams above `last_stream_id`.
+ /// Initiates graceful `GOAWAY` drain, rejecting new streams above `last_stream_id`.
     pub const fn initiate_goaway(&mut self, last_stream_id: u64) {
         self.goaway_last_stream_id = Some(last_stream_id);
     }
 
-    /// Attempts to accept a new HTTP/3 stream ID under `GOAWAY` drain rules.
-    ///
-    /// # Errors
-    /// Returns [`DomainError`] if `GOAWAY` was sent and `stream_id > last_stream_id`.
+ /// Attempts to accept a new HTTP/3 stream ID under `GOAWAY` drain rules.
+ ///
+ /// # Errors
+ /// Returns [`DomainError`] if `GOAWAY` was sent and `stream_id > last_stream_id`.
     pub fn accept_stream(&mut self, stream_id: u64) -> Result<(), DomainError> {
         if let Some(limit) = self.goaway_last_stream_id
             && stream_id > limit
@@ -169,12 +169,12 @@ impl QuicConnectionState {
         Ok(())
     }
 
-    /// Marks an active stream as finished during drain.
+ /// Marks an active stream as finished during drain.
     pub const fn finish_stream(&mut self) {
         self.active_streams = self.active_streams.saturating_sub(1);
     }
 
-    /// Returns `true` when `GOAWAY` has been issued and zero active streams remain.
+ /// Returns `true` when `GOAWAY` has been issued and zero active streams remain.
     #[must_use]
     pub const fn is_drained(&self) -> bool {
         self.goaway_last_stream_id.is_some() && self.active_streams == 0

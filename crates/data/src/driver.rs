@@ -12,11 +12,11 @@ use crate::uow::InMemoryUnitOfWork;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DriverKind {
-    /// Relational SQL-like engine.
+ /// Relational SQL-like engine.
     Relational,
-    /// Document store engine.
+ /// Document store engine.
     Document,
-    /// Key-value store engine.
+ /// Key-value store engine.
     KeyValue,
 }
 
@@ -24,17 +24,17 @@ pub enum DriverKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DataValue {
-    /// Null value.
+ /// Null value.
     Null,
-    /// Boolean value.
+ /// Boolean value.
     Bool(bool),
-    /// Signed 64-bit integer.
+ /// Signed 64-bit integer.
     I64(i64),
-    /// Fixed-point decimal (`value`, `scale`).
+ /// Fixed-point decimal (`value`, `scale`).
     Decimal(i128, u8),
-    /// UTF-8 text.
+ /// UTF-8 text.
     Text(String),
-    /// Opaque byte buffer.
+ /// Opaque byte buffer.
     Bytes(Vec<u8>),
 }
 
@@ -43,13 +43,13 @@ pub type DriverRow = BTreeMap<String, DataValue>;
 
 /// Engine-agnostic persistence driver port.
 pub trait DriverPort: Send + Sync {
-    /// Returns the driver's stable identifier.
+ /// Returns the driver's stable identifier.
     fn driver_name(&self) -> &'static str;
 
-    /// Returns the driver category.
+ /// Returns the driver category.
     fn driver_kind(&self) -> DriverKind;
 
-    /// Executes a validated [`QuerySpec`] within an immutable [`CallContext`].
+ /// Executes a validated [`QuerySpec`] within an immutable [`CallContext`].
     fn execute_query<'a>(
         &'a self,
         ctx: &'a CallContext,
@@ -57,7 +57,7 @@ pub trait DriverPort: Send + Sync {
         spec: &'a QuerySpec,
     ) -> BoxFuture<'a, Result<Vec<DriverRow>, DomainError>>;
 
-    /// Starts a new [`UnitOfWork`] transaction without storing it inside [`CallContext`].
+ /// Starts a new [`UnitOfWork`] transaction without storing it inside [`CallContext`].
     fn begin_uow<'a>(
         &'a self,
         ctx: &'a CallContext,
@@ -71,16 +71,16 @@ pub struct InMemoryDriver {
 }
 
 impl InMemoryDriver {
-    /// Creates an empty in-memory driver.
+ /// Creates an empty in-memory driver.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Seeds a row into `table_name` for offline tests.
-    ///
-    /// # Errors
-    /// Returns [`DomainError`] if the internal lock is poisoned.
+ /// Seeds a row into `table_name` for offline tests.
+ ///
+ /// # Errors
+ /// Returns [`DomainError`] if the internal lock is poisoned.
     pub fn insert_row(&self, table_name: &str, row: DriverRow) -> Result<(), DomainError> {
         let mut guard = self
             .tables

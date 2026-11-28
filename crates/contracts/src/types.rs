@@ -10,20 +10,20 @@ use crate::error::{DomainError, ErrorKind};
 pub struct Uuid([u8; 16]);
 
 impl Uuid {
-    /// The nil UUID (`00000000-0000-0000-0000-000000000000`).
+ /// The nil UUID (`00000000-0000-0000-0000-000000000000`).
     pub const NIL: Self = Self([0_u8; 16]);
 
-    /// Constructs a `Uuid` from raw big-endian bytes.
+ /// Constructs a `Uuid` from raw big-endian bytes.
     pub const fn from_bytes(bytes: [u8; 16]) -> Self {
         Self(bytes)
     }
 
-    /// Returns the underlying 16-byte representation.
+ /// Returns the underlying 16-byte representation.
     pub const fn as_bytes(&self) -> &[u8; 16] {
         &self.0
     }
 
-    /// Returns `true` if all 16 bytes are zero.
+ /// Returns `true` if all 16 bytes are zero.
     pub const fn is_nil(&self) -> bool {
         let mut i = 0_usize;
         while i < 16 {
@@ -35,16 +35,16 @@ impl Uuid {
         true
     }
 
-    /// Constructs an RFC 9562 version 4 (random) UUID from 16 entropy bytes.
+ /// Constructs an RFC 9562 version 4 (random) UUID from 16 entropy bytes.
     pub const fn new_v4_from_entropy(mut bytes: [u8; 16]) -> Self {
         bytes[6] = (bytes[6] & 0x0f) | 0x40;
         bytes[8] = (bytes[8] & 0x3f) | 0x80;
         Self(bytes)
     }
 
-    /// Constructs an RFC 9562 version 7 (Unix epoch ms + random) UUID.
-    ///
-    /// Uses the lowest 48 bits of `unix_ts_ms` in big-endian order.
+ /// Constructs an RFC 9562 version 7 (Unix epoch ms + random) UUID.
+ ///
+ /// Uses the lowest 48 bits of `unix_ts_ms` in big-endian order.
     pub const fn new_v7(unix_ts_ms: u64, rand: [u8; 10]) -> Self {
         let ts = unix_ts_ms.to_be_bytes();
         let mut b = [0_u8; 16];
@@ -67,17 +67,17 @@ impl Uuid {
         Self(b)
     }
 
-    /// Returns the 4-bit version field from byte 6.
+ /// Returns the 4-bit version field from byte 6.
     pub const fn version(&self) -> u8 {
         self.0[6] >> 4
     }
 
-    /// Returns `true` if the variant bits match RFC 9562 (`10xx`).
+ /// Returns `true` if the variant bits match RFC 9562 (`10xx`).
     pub const fn is_rfc9562_variant(&self) -> bool {
         (self.0[8] & 0xc0) == 0x80
     }
 
-    /// Formats the UUID into a 36-byte lowercase hyphenated ASCII buffer.
+ /// Formats the UUID into a 36-byte lowercase hyphenated ASCII buffer.
     pub fn to_hyphenated_bytes(&self) -> [u8; 36] {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut out = [b'-'; 36];
@@ -96,11 +96,11 @@ impl Uuid {
         out
     }
 
-    /// Parses a 36-character hyphenated or 32-character compact hex UUID.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::InvalidInput`] if the input length, hyphens, or hex digits are invalid.
+ /// Parses a 36-character hyphenated or 32-character compact hex UUID.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ErrorKind::InvalidInput`] if the input length, hyphens, or hex digits are invalid.
     pub fn parse_str(input: &str) -> Result<Self, DomainError> {
         let bytes = input.as_bytes();
         let mut out = [0_u8; 16];
@@ -184,19 +184,19 @@ pub struct Timestamp {
 }
 
 impl Timestamp {
-    /// Maximum valid nanosecond component (`999_999_999`).
+ /// Maximum valid nanosecond component (`999_999_999`).
     pub const MAX_NANOS: u32 = 999_999_999;
-    /// Unix epoch (`1970-01-01T00:00:00Z`).
+ /// Unix epoch (`1970-01-01T00:00:00Z`).
     pub const UNIX_EPOCH: Self = Self {
         seconds: 0,
         nanos: 0,
     };
 
-    /// Constructs a validated [`Timestamp`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::InvalidInput`] if `nanos > 999_999_999`.
+ /// Constructs a validated [`Timestamp`].
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ErrorKind::InvalidInput`] if `nanos > 999_999_999`.
     pub const fn new(seconds: i64, nanos: u32) -> Result<Self, DomainError> {
         if nanos > Self::MAX_NANOS {
             return Err(DomainError::new(
@@ -208,7 +208,7 @@ impl Timestamp {
         Ok(Self { seconds, nanos })
     }
 
-    /// Constructs a [`Timestamp`] from Unix epoch milliseconds.
+ /// Constructs a [`Timestamp`] from Unix epoch milliseconds.
     pub const fn from_unix_millis(ms: i64) -> Self {
         let secs = ms.div_euclid(1_000);
         let rem = ms.rem_euclid(1_000);
@@ -222,21 +222,21 @@ impl Timestamp {
         }
     }
 
-    /// Returns whole seconds since Unix epoch.
+ /// Returns whole seconds since Unix epoch.
     pub const fn seconds(self) -> i64 {
         self.seconds
     }
 
-    /// Returns sub-second nanoseconds (`0..=999_999_999`).
+ /// Returns sub-second nanoseconds (`0..=999_999_999`).
     pub const fn nanos(self) -> u32 {
         self.nanos
     }
 
-    /// Converts to Unix epoch milliseconds, checking for `i64` overflow.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::InvalidInput`] if milliseconds overflow `i64`.
+ /// Converts to Unix epoch milliseconds, checking for `i64` overflow.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ErrorKind::InvalidInput`] if milliseconds overflow `i64`.
     pub fn to_unix_millis(self) -> Result<i64, DomainError> {
         let Some(ms) = self.seconds.checked_mul(1_000) else {
             return Err(invalid_ts_err());
@@ -248,11 +248,11 @@ impl Timestamp {
         }
     }
 
-    /// Parses an RFC 3339 UTC or offset timestamp (`YYYY-MM-DDTHH:MM:SS[.fffffffff](Z|+HH:MM|-HH:MM)`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::InvalidInput`] if the format or calendar date is invalid.
+ /// Parses an RFC 3339 UTC or offset timestamp (`YYYY-MM-DDTHH::MM::SS[.fffffffff](Z|+HH::MM|-HH::MM)`).
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ErrorKind::InvalidInput`] if the format or calendar date is invalid.
     pub fn parse_rfc3339(input: &str) -> Result<Self, DomainError> {
         let b = input.as_bytes();
         if b.len() < 20 {

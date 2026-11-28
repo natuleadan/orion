@@ -48,7 +48,7 @@ pub struct WebhookIdCache {
 }
 
 impl WebhookIdCache {
-    /// Creates a cache remembering up to `capacity` delivery IDs (minimum 1).
+ /// Creates a cache remembering up to `capacity` delivery IDs (minimum 1).
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
@@ -56,7 +56,7 @@ impl WebhookIdCache {
         }
     }
 
-    /// Returns `true` for a repeated `webhook-id`; otherwise records it.
+ /// Returns `true` for a repeated `webhook-id`; otherwise records it.
     pub fn check_and_insert(&mut self, webhook_id: &str) -> bool {
         if self.ids.iter().any(|id| id.as_str() == webhook_id) {
             return true;
@@ -68,12 +68,12 @@ impl WebhookIdCache {
         false
     }
 
-    /// Returns the number of IDs currently remembered.
+ /// Returns the number of IDs currently remembered.
     pub fn len(&self) -> usize {
         self.ids.len()
     }
 
-    /// Returns `true` when no delivery ID is remembered.
+ /// Returns `true` when no delivery ID is remembered.
     pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
     }

@@ -6,36 +6,44 @@ use core::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WireError {
-    /// Caller-supplied slice is smaller than required.
+ /// Caller-supplied slice is smaller than required.
     BufferTooSmall {
-        /// Bytes required.
+ /// Bytes required.
         required: usize,
-        /// Bytes available.
+ /// Bytes available.
         available: usize,
     },
-    /// Frame exceeds configured maximum length.
+ /// Frame exceeds configured maximum length.
     FrameTooLarge,
-    /// Non-canonical or overflowing LEB128 varint.
+ /// Non-canonical or overflowing LEB128 varint.
     InvalidVarint,
-    /// Corrupt COBS encoding.
+ /// Corrupt COBS encoding.
     InvalidCobs,
-    /// CRC-32C checksum mismatch.
+ /// Checksum mismatch (CRC-32C or CRC-16).
     CrcMismatch,
-    /// Unsupported wire envelope version.
+ /// Frame HMAC verification failed.
+    HmacMismatch,
+ /// Replay window exhausted at `u64::MAX`; key rotation required.
+    RotationRequired,
+ /// Bounded envelope metadata exceeded entry or byte limit.
+    MetadataTooLarge,
+ /// Signed protocol manifest signature verification failed.
+    InvalidManifestSignature,
+ /// Unsupported wire envelope version.
     UnsupportedVersion(u8),
-    /// Duplicate or expired sequence rejected by 64-bit replay window.
+ /// Duplicate or expired sequence rejected by 64-bit replay window.
     ReplayDetected,
-    /// Peer protocol version violates minimum anti-rollback policy.
+ /// Peer protocol version violates minimum anti-rollback policy.
     AntiRollbackRejected,
-    /// Truncated frame or TLV field.
+ /// Truncated frame or TLV field.
     Truncated,
-    /// Invalid UTF-8 string in wire payload.
+ /// Invalid UTF-8 string in wire payload.
     InvalidUtf8,
-    /// TLV nesting depth exceeded.
+ /// TLV nesting depth exceeded.
     DepthExceeded,
-    /// Unknown or forbidden TLV wire type.
+ /// Unknown or forbidden TLV wire type.
     InvalidWireType,
-    /// Empty frame received.
+ /// Empty frame received.
     EmptyFrame,
 }
 
@@ -48,7 +56,11 @@ impl fmt::Display for WireError {
             Self::FrameTooLarge => f.write_str("frame exceeds maximum size"),
             Self::InvalidVarint => f.write_str("invalid or non-canonical varint"),
             Self::InvalidCobs => f.write_str("invalid COBS framing"),
-            Self::CrcMismatch => f.write_str("CRC-32C checksum mismatch"),
+            Self::CrcMismatch => f.write_str("wire checksum mismatch"),
+            Self::HmacMismatch => f.write_str("wire HMAC verification failed"),
+            Self::RotationRequired => f.write_str("replay sequence exhausted; key rotation required"),
+            Self::MetadataTooLarge => f.write_str("envelope metadata exceeds maximum bounds"),
+            Self::InvalidManifestSignature => f.write_str("signed manifest verification failed"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported wire version {v}"),
             Self::ReplayDetected => f.write_str("wire replay detected"),
             Self::AntiRollbackRejected => f.write_str("protocol version rollback rejected"),

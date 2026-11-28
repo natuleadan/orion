@@ -5,6 +5,7 @@ use std::process::Command;
 
 use crate::workspace::{self, CrateProfile, WorkspaceMember};
 
+const EXPECTED_NO_STD_CRATES: usize = 9;
 const WASM_TARGET: &str = "wasm32-unknown-unknown";
 const EMBEDDED_TARGETS: &[&str] = &[
     "riscv32imc-unknown-none-elf",
@@ -29,9 +30,12 @@ pub(crate) fn run(root: &Path) -> bool {
         .filter(|m| m.has_lib && m.profile != CrateProfile::StdOnly)
         .collect();
 
-    if no_std_crates.is_empty() {
-        println!("PASS typecheck (0 no_std crates)");
-        return true;
+    if no_std_crates.len() != EXPECTED_NO_STD_CRATES {
+        println!(
+            "FAIL typecheck: expected {EXPECTED_NO_STD_CRATES} no_std crates, found {}",
+            no_std_crates.len()
+        );
+        return false;
     }
 
     let installed = match workspace::installed_targets(root) {
@@ -42,30 +46,83 @@ pub(crate) fn run(root: &Path) -> bool {
         }
     };
 
-    if installed.iter().any(|t| t == WASM_TARGET) {
-        for member in &no_std_crates {
-            if !check_no_std_target(root, member, WASM_TARGET) {
-                return false;
-            }
+    if !installed.iter().any(|t| t == WASM_TARGET) {
+        println!("FAIL typecheck: required target '{WASM_TARGET}' is not installed");
+        return false;
+    }
+    for member in &no_std_crates {
+        if !check_no_std_target(root, member, WASM_TARGET) {
+            return false;
         }
-    } else {
-        println!("  note: target '{WASM_TARGET}' not installed locally; skipping");
     }
 
     for target in EMBEDDED_TARGETS {
-        if installed.iter().any(|t| t == target) {
-            for member in &no_std_crates {
-                if !check_no_std_target(root, member, target) {
-                    return false;
-                }
+        if !installed.iter().any(|t| t == target) {
+            println!("FAIL typecheck: required target '{target}' is not installed");
+            return false;
+        }
+        for member in &no_std_crates {
+            if !check_no_std_target(root, member, target) {
+                return false;
             }
         }
     }
 
+    if !check_feature_matrix(root) {
+        return false;
+    }
+
     println!(
-        "PASS typecheck ({} no_std crates checked)",
+        "PASS typecheck ({} no_std crates + 3 cross targets verified)",
         no_std_crates.len()
     );
+    true
+}
+
+fn check_feature_matrix(root: &Path) -> bool {
+    let checks: &[(&str, &str, &[&str])] = &[
+        (
+            "orion-wire",
+            "riscv32imc-unknown-none-elf",
+            &["--no-default-features", "--features", "alloc,hmac"],
+        ),
+        (
+            "orion-codec",
+            "thumbv7em-none-eabihf",
+            &["--no-default-features", "--features", "alloc,compression"],
+        ),
+        (
+            "orion-codec",
+            "wasm32-unknown-unknown",
+            &["--no-default-features", "--features", "alloc,sse-decode"],
+        ),
+        (
+            "orion-transport-wss",
+            "wasm32-unknown-unknown",
+            &["--no-default-features"],
+        ),
+    ];
+
+    for &(pkg, target, extra) in checks {
+        let mut args = vec!["check", "-p", pkg, "--lib", "--target", target];
+        args.extend_from_slice(extra);
+        let out = Command::new("cargo").args(&args).current_dir(root).output();
+        match out {
+            Ok(res) if res.status.success() => {}
+            Ok(res) => {
+                println!("FAIL typecheck ({pkg} {extra:?} on {target})");
+                let stderr = String::from_utf8_lossy(&res.stderr);
+                if !stderr.trim().is_empty() {
+                    println!("{}", stderr.trim());
+                }
+                return false;
+            }
+            Err(err) => {
+                println!("FAIL typecheck ({pkg} on {target}): {err}");
+                return false;
+            }
+        }
+    }
     true
 }
 

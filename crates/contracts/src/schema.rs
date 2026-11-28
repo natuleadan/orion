@@ -7,27 +7,27 @@ use crate::validation::Constraint;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PrimitiveKind {
-    /// Boolean value.
+ /// Boolean value.
     Bool,
-    /// Signed 32-bit integer.
+ /// Signed 32-bit integer.
     I32,
-    /// Signed 64-bit integer.
+ /// Signed 64-bit integer.
     I64,
-    /// Unsigned 32-bit integer.
+ /// Unsigned 32-bit integer.
     U32,
-    /// Unsigned 64-bit integer.
+ /// Unsigned 64-bit integer.
     U64,
-    /// IEEE 754 64-bit finite float.
+ /// IEEE 754 64-bit finite float.
     F64,
-    /// UTF-8 string.
+ /// UTF-8 string.
     Str,
-    /// Raw byte sequence.
+ /// Raw byte sequence.
     Bytes,
-    /// RFC 9562 UUID.
+ /// RFC 9562 UUID.
     Uuid,
-    /// RFC 3339 Timestamp.
+ /// RFC 3339 Timestamp.
     Timestamp,
-    /// Fixed-point Decimal.
+ /// Fixed-point Decimal.
     Decimal,
 }
 
@@ -35,11 +35,11 @@ pub enum PrimitiveKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Presence {
-    /// Field is required.
+ /// Field is required.
     Required,
-    /// Field is optional (`Option<T>`).
+ /// Field is optional (`Option<T>`).
     Optional,
-    /// Field uses tri-state patch semantics (`Patch<T>`).
+ /// Field uses tri-state patch semantics (`Patch<T>`).
     Patch,
 }
 
@@ -47,12 +47,12 @@ pub enum Presence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum Sensitivity {
-    /// Public or standard operational data.
+ /// Public or standard operational data.
     #[default]
     Normal,
-    /// Personally identifiable information.
+ /// Personally identifiable information.
     Pii,
-    /// Secret credential or token; never logged or projected.
+ /// Secret credential or token; never logged or projected.
     Secret,
 }
 
@@ -60,10 +60,10 @@ pub enum Sensitivity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum UnknownFieldsPolicy {
-    /// Reject unknown fields with validation error (`422`).
+ /// Reject unknown fields with validation error (`422`).
     #[default]
     Reject,
-    /// Silently ignore unknown fields.
+ /// Silently ignore unknown fields.
     Ignore,
 }
 
@@ -71,45 +71,45 @@ pub enum UnknownFieldsPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SchemaNode {
-    /// Scalar primitive type.
+ /// Scalar primitive type.
     Primitive(PrimitiveKind),
-    /// Nullable/optional wrapper.
+ /// Nullable/optional wrapper.
     Option(&'static SchemaNode),
-    /// Tri-state patch wrapper.
+ /// Tri-state patch wrapper.
     Patch(&'static SchemaNode),
-    /// Homogeneous sequence.
+ /// Homogeneous sequence.
     Sequence(&'static SchemaNode),
-    /// Key-value map.
+ /// Key-value map.
     Map(&'static SchemaNode, &'static SchemaNode),
-    /// Named object with field descriptors.
+ /// Named object with field descriptors.
     Object(&'static SchemaDescriptor),
-    /// Tagged union / enum.
+ /// Tagged union / enum.
     Enum(&'static [VariantDescriptor]),
 }
 
 /// Metadata for a single DTO field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FieldDescriptor {
-    /// Canonical wire/field name.
+ /// Canonical wire/field name.
     pub name: &'static str,
-    /// Optional legacy alias (e.g. `v1` -> `v2`).
+ /// Optional legacy alias (e.g. `v1` -> `v2`).
     pub alias: Option<&'static str>,
-    /// Field schema node.
+ /// Field schema node.
     pub schema: &'static SchemaNode,
-    /// Presence requirement.
+ /// Presence requirement.
     pub presence: Presence,
-    /// Sensitivity classification.
+ /// Sensitivity classification.
     pub sensitivity: Sensitivity,
-    /// Declarative validation constraints.
+ /// Declarative validation constraints.
     pub constraints: &'static [Constraint],
-    /// Optional serialized default value.
+ /// Optional serialized default value.
     pub default_value: Option<&'static str>,
-    /// Minimum [`ProjectionRole`] required to expose this field.
+ /// Minimum [`ProjectionRole`] required to expose this field.
     pub min_role: ProjectionRole,
 }
 
 impl FieldDescriptor {
-    /// Returns `true` if `role` is allowed to observe this field (secrets are never projected).
+ /// Returns `true` if `role` is allowed to observe this field (secrets are never projected).
     #[must_use]
     pub const fn is_visible_to(&self, role: ProjectionRole) -> bool {
         if matches!(self.sensitivity, Sensitivity::Secret) {
@@ -131,26 +131,26 @@ const fn role_rank(role: ProjectionRole) -> u8 {
 /// Metadata for a single enum variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VariantDescriptor {
-    /// Variant discriminator name.
+ /// Variant discriminator name.
     pub name: &'static str,
-    /// Optional payload schema.
+ /// Optional payload schema.
     pub payload: Option<&'static SchemaNode>,
 }
 
 /// Static descriptor for a structured DTO type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaDescriptor {
-    /// Type name.
+ /// Type name.
     pub name: &'static str,
-    /// Unknown field handling policy.
+ /// Unknown field handling policy.
     pub unknown_fields: UnknownFieldsPolicy,
-    /// Ordered field descriptors.
+ /// Ordered field descriptors.
     pub fields: &'static [FieldDescriptor],
 }
 
 /// Trait implemented by DTO types that expose a static [`SchemaDescriptor`].
 pub trait DescribeSchema {
-    /// Returns the static schema descriptor for this type.
+ /// Returns the static schema descriptor for this type.
     fn schema() -> &'static SchemaDescriptor;
 }
 

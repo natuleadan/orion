@@ -8,13 +8,13 @@ use crate::error::CodecError;
 /// Decoded Server-Sent Event frame.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SseEvent {
-    /// Optional event `id`.
+ /// Optional event `id`.
     pub id: Option<String>,
-    /// Optional `event` type name.
+ /// Optional `event` type name.
     pub event: Option<String>,
-    /// Joined `data:` payload lines.
+ /// Joined `data:` payload lines.
     pub data: String,
-    /// Optional `retry:` interval in milliseconds.
+ /// Optional `retry:` interval in milliseconds.
     pub retry_ms: Option<u64>,
 }
 
@@ -31,7 +31,7 @@ pub struct SseFrameDecoder {
 }
 
 impl SseFrameDecoder {
-    /// Creates an [`SseFrameDecoder`] with a strict per-event byte cap.
+ /// Creates an [`SseFrameDecoder`] with a strict per-event byte cap.
     pub const fn new(max_event_bytes: usize) -> Self {
         Self {
             buf: Vec::new(),
@@ -44,16 +44,16 @@ impl SseFrameDecoder {
         }
     }
 
-    /// Returns the most recent `id` seen across dispatched events.
+ /// Returns the most recent `id` seen across dispatched events.
     pub fn last_event_id(&self) -> Option<&str> {
         self.last_event_id.as_deref()
     }
 
-    /// Feeds raw SSE stream bytes and emits any completed events.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CodecError::InvalidSseFrame`] if buffer limits are exceeded or UTF-8 is invalid.
+ /// Feeds raw SSE stream bytes and emits any completed events.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`CodecError::InvalidSseFrame`] if buffer limits are exceeded or UTF-8 is invalid.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, CodecError> {
         if self.buf.len().saturating_add(chunk.len()) > self.max_event_bytes {
             self.buf.clear();

@@ -7,18 +7,18 @@ use crate::extract::sanitize_asset_key;
 
 /// Abstract asset storage port verified by contractual tests.
 pub trait AssetStore: Send + Sync {
-    /// Stores `bytes` at validated relative `key`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RestError::BadRequest`] if `key` contains path traversal or invalid characters.
+ /// Stores `bytes` at validated relative `key`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`RestError::BadRequest`] if `key` contains path traversal or invalid characters.
     fn put(&mut self, key: &str, bytes: Vec<u8>) -> Result<(), RestError>;
 
-    /// Retrieves asset bytes for validated relative `key`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RestError::BadRequest`] on traversal or [`RestError::NotFound`] if absent.
+ /// Retrieves asset bytes for validated relative `key`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`RestError::BadRequest`] on traversal or [`RestError::NotFound`] if absent.
     fn get(&self, key: &str) -> Result<&[u8], RestError>;
 }
 
@@ -43,12 +43,12 @@ impl Default for InMemoryAssetStore {
 }
 
 impl InMemoryAssetStore {
-    /// Creates an [`InMemoryAssetStore`] capped at 1,024 entries.
+ /// Creates an [`InMemoryAssetStore`] capped at 1,024 entries.
     pub fn new() -> Self {
         Self::with_capacity(1_024)
     }
 
-    /// Creates an [`InMemoryAssetStore`] with an explicit LRU capacity.
+ /// Creates an [`InMemoryAssetStore`] with an explicit LRU capacity.
     pub fn with_capacity(max_entries: usize) -> Self {
         Self {
             files: BTreeMap::new(),
@@ -57,11 +57,11 @@ impl InMemoryAssetStore {
         }
     }
 
-    /// Stores `bytes` with an optional expiration timestamp `expires_at_ms`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RestError::BadRequest`] if `key` fails cross-platform sanitization.
+ /// Stores `bytes` with an optional expiration timestamp `expires_at_ms`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`RestError::BadRequest`] if `key` fails cross-platform sanitization.
     pub fn put_with_ttl(
         &mut self,
         key: &str,
@@ -86,11 +86,11 @@ impl InMemoryAssetStore {
         Ok(())
     }
 
-    /// Retrieves `key` at `now_ms`, returning `NotFound` if expired.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RestError::BadRequest`] on invalid key or [`RestError::NotFound`] if absent/expired.
+ /// Retrieves `key` at `now_ms`, returning `NotFound` if expired.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`RestError::BadRequest`] on invalid key or [`RestError::NotFound`] if absent/expired.
     pub fn get_at(&self, key: &str, now_ms: u64) -> Result<&[u8], RestError> {
         let clean = validate_platform_asset_key(key)?;
         let entry = self.files.get(&clean).ok_or(RestError::NotFound)?;
@@ -102,11 +102,11 @@ impl InMemoryAssetStore {
         Ok(&entry.bytes)
     }
 
-    /// Deletes `key` from the store, returning `true` if present.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RestError::BadRequest`] if `key` fails sanitization.
+ /// Deletes `key` from the store, returning `true` if present.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`RestError::BadRequest`] if `key` fails sanitization.
     pub fn delete(&mut self, key: &str) -> Result<bool, RestError> {
         let clean = validate_platform_asset_key(key)?;
         self.lru.retain(|k| k != &clean);
@@ -114,10 +114,10 @@ impl InMemoryAssetStore {
     }
 
  /// Resolves precompressed `.br` or `.gz` variant based on `Accept-Encoding`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RestError::BadRequest`] or [`RestError::NotFound`].
+ ///
+ /// # Errors
+ ///
+ /// Returns [`RestError::BadRequest`] or [`RestError::NotFound`].
     pub fn get_negotiated(
         &self,
         key: &str,
@@ -138,11 +138,11 @@ impl InMemoryAssetStore {
         self.get_at(key, now_ms).map(|b| (None, b))
     }
 
-    /// Serves a `u64` single-range slice (`bytes=start-end` or suffix `bytes=-N`), rejecting multi-range.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RestError::BadRequest`] on malformed/multi-range or [`RestError::NotFound`].
+ /// Serves a `u64` single-range slice (`bytes=start-end` or suffix `bytes=-N`), rejecting multi-range.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`RestError::BadRequest`] on malformed/multi-range or [`RestError::NotFound`].
     pub fn get_range(&self, key: &str, range_header: &str, now_ms: u64) -> Result<(u64, u64, &[u8]), RestError> {
         let bytes = self.get_at(key, now_ms)?;
         let total = u64::try_from(bytes.len()).unwrap_or(u64::MAX);

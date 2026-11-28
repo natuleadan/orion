@@ -3,18 +3,19 @@
 #[cfg(feature = "alloc")]
 use alloc::collections::VecDeque;
 
-use orion_contracts::Priority;
+#[cfg(feature = "alloc")]
+use orion_contracts::{MonotonicClockPort, Priority};
 
-use crate::codec::decode_varint_u32;
+use crate::codec::{decode_varint_u32, validate_tlv_utf8_string};
 use crate::error::WireError;
 
 /// Framing mode for [`Reassembler`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "closed 2-mode wire framing")]
 pub enum FramingMode {
-    /// `0x00`-sentinel delimited mode (e.g. COBS).
+ /// `0x00`-sentinel delimited mode (e.g. COBS).
     SentinelDelimited,
-    /// Canonical LEB128 `u32` length-prefixed mode.
+ /// Canonical LEB128 `u32` length-prefixed mode.
     LengthPrefixed,
 }
 
@@ -22,17 +23,17 @@ pub enum FramingMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "canonical 6-state reassembler automaton")]
 pub enum ReassemblerState {
-    /// Idle awaiting first frame byte.
+ /// Idle awaiting first frame byte.
     Idle,
-    /// Accumulating LEB128 length prefix (up to 5 bytes).
+ /// Accumulating LEB128 length prefix (up to 5 bytes).
     AccumulatingPrefix,
-    /// Accumulating frame body bytes.
+ /// Accumulating frame body bytes.
     AccumulatingBody,
-    /// Complete frame ready in caller buffer until `release()`.
+ /// Complete frame ready in caller buffer until `release`.
     FrameReady,
-    /// Overflowing frame: discarding remaining bytes until delimiter/length finishes.
+ /// Overflowing frame: discarding remaining bytes until delimiter/length finishes.
     DiscardingOverflow,
-    /// Corrupt prefix/body: discarding until next delimiter.
+ /// Corrupt prefix/body: discarding until next delimiter.
     DiscardingCorrupt,
 }
 
@@ -40,16 +41,16 @@ pub enum ReassemblerState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "closed feed step outcome")]
 pub enum FeedOutcome {
-    /// Need more bytes; `consumed` bytes were processed.
+ /// Need more bytes; `consumed` bytes were processed.
     NeedMore {
-        /// Bytes consumed from `input`.
+ /// Bytes consumed from `input`.
         consumed: usize,
     },
-    /// Complete frame ready at `buf[0..frame_len]`; call `release()` before feeding again.
+ /// Complete frame ready at `buf[0..frame_len]`; call `release` before feeding again.
     FrameReady {
-        /// Length of the assembled frame in caller's buffer.
+ /// Length of the assembled frame in caller's buffer.
         frame_len: usize,
-        /// Bytes consumed from `input`.
+ /// Bytes consumed from `input`.
         consumed: usize,
     },
 }
@@ -67,7 +68,7 @@ pub struct Reassembler {
 }
 
 impl Reassembler {
-    /// Creates a new [`Reassembler`] in [`FramingMode`].
+ /// Creates a new [`Reassembler`] in [`FramingMode`].
     pub const fn new(mode: FramingMode) -> Self {
         Self {
             mode,
@@ -80,12 +81,18 @@ impl Reassembler {
         }
     }
 
-    /// Returns current [`ReassemblerState`].
+ /// Returns current [`ReassemblerState`].
     pub const fn state(&self) -> ReassemblerState {
         self.state
     }
 
-    /// Releases a `FrameReady` frame so subsequent chunks can be fed.
+ /// Marks the active sentinel-delimited frame as corrupt so bytes are discarded until the next `0x00`.
+    pub const fn mark_corrupt(&mut self) {
+        self.state = ReassemblerState::DiscardingCorrupt;
+        self.written = 0;
+    }
+
+ /// Releases a `FrameReady` frame so subsequent chunks can be fed.
     pub const fn release(&mut self) {
         if matches!(self.state, ReassemblerState::FrameReady) {
             self.state = ReassemblerState::Idle;
@@ -96,11 +103,11 @@ impl Reassembler {
         }
     }
 
-    /// Feeds `input` bytes into caller-owned `buf`, advancing in O(n) without rescanning.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WireError::FrameTooLarge`] (once per overflow) or [`WireError::InvalidVarint`].
+ /// Feeds `input` bytes into caller-owned `buf`, advancing in O(n) without rescanning.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`WireError::FrameTooLarge`] (once per overflow) or [`WireError::InvalidVarint`].
     pub fn feed(&mut self, input: &[u8], buf: &mut [u8]) -> Result<FeedOutcome, WireError> {
         if self.state == ReassemblerState::FrameReady {
             return Ok(FeedOutcome::FrameReady {
@@ -200,20 +207,22 @@ impl Reassembler {
                     if b < 0x80 {
                         let (len_u32, _) = decode_varint_u32(&self.prefix_buf[..self.prefix_len])
                             .inspect_err(|_e| {
-                                self.state = ReassemblerState::Idle;
+                                self.state = ReassemblerState::DiscardingCorrupt;
                                 self.prefix_len = 0;
                             })?;
-                        let len = usize::try_from(len_u32).unwrap_or(usize::MAX);
-                        if len == 0 {
+                        let len_u64 = u64::from(len_u32);
+                        let cap_u64 = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+                        if len_u64 == 0 {
                             self.state = ReassemblerState::Idle;
                             return Err(WireError::EmptyFrame);
                         }
-                        if len > buf.len() {
-                            self.expected = len;
+                        if len_u64 > cap_u64 {
+                            self.expected = usize::try_from(len_u64).unwrap_or(usize::MAX);
                             self.written = 0;
                             self.state = ReassemblerState::DiscardingOverflow;
                             return Err(WireError::FrameTooLarge);
                         }
+                        let len = usize::try_from(len_u64).unwrap_or(usize::MAX);
                         self.expected = len;
                         self.written = 0;
                         self.state = ReassemblerState::AccumulatingBody;
@@ -262,65 +271,142 @@ impl Reassembler {
     }
 }
 
-/// Bounded priority ring queue under `alloc` supporting `Priority::Emergency` preemption.
+/// Overflow policy for non-emergency items in [`BoundedRingQueue`].
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[expect(clippy::exhaustive_enums, reason = "binary queue overflow policy")]
+pub enum QueueOverflowPolicy {
+ /// Reject new non-emergency items when full.
+    #[default]
+    RejectNew,
+ /// Evict oldest non-emergency item when full.
+    DropOldest,
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone)]
+struct QueueEntry<T> {
+    priority: Priority,
+    item: T,
+    sent_ms: u64,
+    deadline_ms: u64,
+}
+
+/// Bounded priority ring queue under `alloc` supporting `Priority::Emergency` preemption and `stale-drop`.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone)]
 pub struct BoundedRingQueue<T> {
     capacity: usize,
-    items: VecDeque<(Priority, T)>,
+    policy: QueueOverflowPolicy,
+    items: VecDeque<QueueEntry<T>>,
 }
 
 #[cfg(feature = "alloc")]
 impl<T> BoundedRingQueue<T> {
-    /// Creates a [`BoundedRingQueue`] with strict capacity `capacity`.
+ /// Creates a [`BoundedRingQueue`] with strict capacity `capacity` and [`QueueOverflowPolicy::RejectNew`].
     pub const fn new(capacity: usize) -> Self {
+        Self::with_policy(capacity, QueueOverflowPolicy::RejectNew)
+    }
+
+ /// Creates a [`BoundedRingQueue`] with explicit [`QueueOverflowPolicy`].
+    pub const fn with_policy(capacity: usize, policy: QueueOverflowPolicy) -> Self {
         Self {
             capacity,
+            policy,
             items: VecDeque::new(),
         }
     }
 
-    /// Pushes `(priority, item)`. If full and `priority == Emergency`, evicts the oldest
-    /// lower-priority item (`Bulk`/`Normal`) so emergency control frames are never dropped.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WireError::FrameTooLarge`] if capacity is zero or saturated with `Emergency` items.
+ /// Pushes `(priority, item)` without deadline.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`WireError::FrameTooLarge`] if capacity is zero or saturated under `RejectNew`.
     pub fn push(&mut self, priority: Priority, item: T) -> Result<(), WireError> {
+        self.push_with_deadline(priority, item, 0, 0)
+    }
+
+ /// Pushes `(priority, item)` with `(sent_ms, deadline_ms)` for `stale-drop` eviction.
+ ///
+ /// `Priority::Emergency` items maintain FIFO order among themselves and preempt the oldest
+ /// lower-priority item when full.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`WireError::FrameTooLarge`] if capacity is zero or cannot evict under `RejectNew`.
+    pub fn push_with_deadline(
+        &mut self,
+        priority: Priority,
+        item: T,
+        sent_ms: u64,
+        deadline_ms: u64,
+    ) -> Result<(), WireError> {
         if self.capacity == 0 {
             return Err(WireError::FrameTooLarge);
         }
         if self.items.len() >= self.capacity {
-            if priority == Priority::Emergency
+            if priority == Priority::Emergency {
+                if let Some(pos) = self
+                    .items
+                    .iter()
+                    .position(|e| e.priority < Priority::Emergency)
+                {
+                    self.items.remove(pos);
+                } else if self.policy == QueueOverflowPolicy::DropOldest {
+                    let _ = self.items.pop_front();
+                } else {
+                    return Err(WireError::FrameTooLarge);
+                }
+            } else if self.policy == QueueOverflowPolicy::DropOldest
                 && let Some(pos) = self
                     .items
                     .iter()
-                    .position(|(p, _)| *p < Priority::Emergency)
+                    .position(|e| e.priority < Priority::Emergency)
             {
                 self.items.remove(pos);
             } else {
                 return Err(WireError::FrameTooLarge);
             }
         }
+        let entry = QueueEntry {
+            priority,
+            item,
+            sent_ms,
+            deadline_ms,
+        };
         if priority == Priority::Emergency {
-            self.items.push_front((priority, item));
+            let insert_at = self
+                .items
+                .iter()
+                .position(|e| e.priority < Priority::Emergency)
+                .unwrap_or(self.items.len());
+            self.items.insert(insert_at, entry);
         } else {
-            self.items.push_back((priority, item));
+            self.items.push_back(entry);
         }
         Ok(())
     }
 
-    /// Pops the next item.
-    pub fn pop(&mut self) -> Option<(Priority, T)> {
-        self.items.pop_front()
+ /// Evicts all queued items whose `deadline_ms > 0` has expired according to `clock`.
+    pub fn drain_stale(&mut self, clock: &dyn MonotonicClockPort) -> usize {
+        let now = clock.now_ms();
+        let before = self.items.len();
+        self.items
+            .retain(|e| e.deadline_ms == 0 || now.saturating_sub(e.sent_ms) < e.deadline_ms);
+        before.saturating_sub(self.items.len())
     }
 
-    /// Returns current queue length.
+ /// Pops the next item.
+    pub fn pop(&mut self) -> Option<(Priority, T)> {
+        self.items.pop_front().map(|e| (e.priority, e.item))
+    }
+
+ /// Returns current queue length.
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
-    /// Returns `true` if empty.
+ /// Returns `true` if empty.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -329,16 +415,41 @@ impl<T> BoundedRingQueue<T> {
 /// Fuzz-target entry helper for `fuzz_wire_reassembler`.
 pub fn fuzz_parse_wire(data: &[u8]) {
     let mut buf = [0_u8; 512];
+    let step_a = usize::from(data.first().copied().unwrap_or(1) & 0x07).max(1);
     let mut sent = Reassembler::new(FramingMode::SentinelDelimited);
-    for chunk in data.chunks(3) {
-        if let Ok(FeedOutcome::FrameReady { .. }) = sent.feed(chunk, &mut buf) {
+    for chunk in data.chunks(step_a) {
+        if let Ok(FeedOutcome::FrameReady { frame_len: flen, .. }) = sent.feed(chunk, &mut buf) {
+            #[cfg(not(feature = "framing-cobs"))]
+            let _ = flen;
+            #[cfg(feature = "framing-cobs")]
+            {
+                let mut dec = [0_u8; 512];
+                if let Ok(raw_len) = crate::codec::cobs_decode(&buf[..flen], &mut dec) {
+                    let _ = crate::codec::verify_crc32c(&dec[..raw_len]);
+                    let _ = crate::envelope::Envelope::decode(
+                        &dec[..raw_len],
+                        orion_contracts::ProtocolVersion::CURRENT,
+                    );
+                }
+            }
             sent.release();
         }
     }
+    let step_b = usize::from(data.get(1).copied().unwrap_or(2) & 0x07).max(1);
     let mut pref = Reassembler::new(FramingMode::LengthPrefixed);
-    for chunk in data.chunks(5) {
-        if let Ok(FeedOutcome::FrameReady { .. }) = pref.feed(chunk, &mut buf) {
+    for chunk in data.chunks(step_b) {
+        if let Ok(FeedOutcome::FrameReady { frame_len, .. }) = pref.feed(chunk, &mut buf) {
+            let _ = crate::codec::validate_tlv_slice(&buf[..frame_len], 0);
+            let _ = validate_tlv_utf8_string(&buf[..frame_len]);
             pref.release();
         }
+    }
+    #[cfg(feature = "hmac")]
+    if data.len() >= 32 {
+        let key = [0x42_u8; 32];
+        let split = data.len() - 32;
+        let mut tag = [0_u8; 32];
+        tag.copy_from_slice(&data[split..]);
+        let _ = crate::codec::verify_frame_hmac(&key, &data[..split], &tag);
     }
 }

@@ -49,12 +49,12 @@ impl Default for InMemoryCacheStore {
 }
 
 impl InMemoryCacheStore {
-    /// Creates an [`InMemoryCacheStore`] backed by the system wall clock and a 10,000-entry cap.
+ /// Creates an [`InMemoryCacheStore`] backed by the system wall clock and a 10,000-entry cap.
     pub fn new() -> Self {
         Self::with_clock(Arc::new(SystemWallClock), 10_000)
     }
 
-    /// Creates a deterministic [`InMemoryCacheStore`] with an explicit [`Clock`] and capacity.
+ /// Creates a deterministic [`InMemoryCacheStore`] with an explicit [`Clock`] and capacity.
     pub fn with_clock(clock: Arc<dyn Clock + Send + Sync>, max_entries: usize) -> Self {
         Self {
             entries: Arc::new(Mutex::new(BTreeMap::new())),
@@ -68,11 +68,11 @@ impl InMemoryCacheStore {
         u64::try_from(ms.max(0)).unwrap_or(0)
     }
 
-    /// Synchronous read helper.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] if the internal lock is poisoned.
+ /// Synchronous read helper.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] if the internal lock is poisoned.
     pub fn get_sync(&self, key: &str) -> Result<Option<Vec<u8>>, DomainError> {
         let now = self.now_ms();
         let mut guard = self
@@ -88,11 +88,11 @@ impl InMemoryCacheStore {
         Ok(None)
     }
 
-    /// Synchronous write helper.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] if the internal lock is poisoned.
+ /// Synchronous write helper.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] if the internal lock is poisoned.
     pub fn set_sync(&self, key: &str, value: &[u8], ttl_ms: u64) -> Result<(), DomainError> {
         let now = self.now_ms();
         let mut guard = self
@@ -114,11 +114,11 @@ impl InMemoryCacheStore {
         Ok(())
     }
 
-    /// Synchronous prefix invalidation helper.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] if the internal lock is poisoned.
+ /// Synchronous prefix invalidation helper.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] if the internal lock is poisoned.
     pub fn remove_by_prefix_sync(&self, prefix: &str) -> Result<u64, DomainError> {
         let mut guard = self
             .entries
@@ -164,7 +164,7 @@ impl CacheStore for InMemoryCacheStore {
 pub struct HttpCacheKey;
 
 impl HttpCacheKey {
-    /// Formats a tenant-isolated, role-isolated cache key.
+ /// Formats a tenant-isolated, role-isolated cache key.
     pub fn composite(tenant: &str, format: &str, role: &str, query: &str) -> String {
         format!("{tenant}|{format}|{role}|{query}")
     }
@@ -173,13 +173,13 @@ impl HttpCacheKey {
 /// Metadata evaluated to decide whether an HTTP response may be stored in cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpCacheMetadata<'a> {
-    /// Whether the request carried an `Authorization` header.
+ /// Whether the request carried an `Authorization` header.
     pub has_authorization: bool,
-    /// Whether the response carried a `Set-Cookie` header.
+ /// Whether the response carried a `Set-Cookie` header.
     pub has_set_cookie: bool,
-    /// Raw `Cache-Control` header value.
+ /// Raw `Cache-Control` header value.
     pub cache_control: &'a str,
-    /// HTTP status code.
+ /// HTTP status code.
     pub status: u16,
 }
 
@@ -196,11 +196,11 @@ pub fn is_http_response_cacheable(meta: HttpCacheMetadata<'_>) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CacheRead {
-    /// Cache hit containing the decoded payload.
+ /// Cache hit containing the decoded payload.
     Hit(Vec<u8>),
-    /// Negative sentinel hit (known absent key — skip backend query).
+ /// Negative sentinel hit (known absent key — skip backend query).
     NegativeHit,
-    /// Cache miss.
+ /// Cache miss.
     Miss,
 }
 
@@ -232,7 +232,7 @@ enum CacheSource {
 }
 
 impl<L1: CacheStore> TieredCache<L1, InMemoryCacheStore> {
-    /// Creates an L1-only [`TieredCache`] requiring zero external L2 stores.
+ /// Creates an L1-only [`TieredCache`] requiring zero external L2 stores.
     pub fn l1_only(l1: L1) -> Self {
         Self {
             l1,
@@ -247,7 +247,7 @@ impl<L1: CacheStore> TieredCache<L1, InMemoryCacheStore> {
 }
 
 impl<L1: CacheStore, L2: CacheStore> TieredCache<L1, L2> {
-    /// Creates a two-tier [`TieredCache`] with L1, L2, and schema version `schema_version`.
+ /// Creates a two-tier [`TieredCache`] with L1, L2, and schema version `schema_version`.
     pub fn with_l2(l1: L1, l2: L2, schema_version: u32) -> Self {
         Self {
             l1,
@@ -268,10 +268,10 @@ impl<L1: CacheStore, L2: CacheStore> TieredCache<L1, L2> {
     }
 
  /// Reads `key` across Bloom, L1, and fail-fast L2 with schema auto-healing.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] only on fatal L1 store lock failure; L2 failures degrade cleanly.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] only on fatal L1 store lock failure; L2 failures degrade cleanly.
     pub async fn get_guarded(&mut self, key: &str, now_ms: u64) -> Result<CacheRead, DomainError> {
         if let Some(ref bloom) = self.bloom
             && !bloom.might_contain(key)
@@ -309,10 +309,10 @@ impl<L1: CacheStore, L2: CacheStore> TieredCache<L1, L2> {
     }
 
  /// Stores `value` with `±5%` TTL jitter and schema-version envelope.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] if L1 fails.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] if L1 fails.
     pub async fn set_with_jitter(
         &mut self,
         key: &str,
@@ -336,10 +336,10 @@ impl<L1: CacheStore, L2: CacheStore> TieredCache<L1, L2> {
     }
 
  /// Stores a short-TTL negative sentinel blocking cache penetration.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] if L1 fails.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] if L1 fails.
     pub async fn set_negative(&mut self, key: &str) -> Result<(), DomainError> {
         let mut env = Vec::with_capacity(5);
         env.push(0_u8);
@@ -355,10 +355,10 @@ impl<L1: CacheStore, L2: CacheStore> TieredCache<L1, L2> {
     }
 
  /// Invalidates `prefix` in L1/L2, queuing L2 `Del` retry on transient failure.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] only if L1 invalidation fails.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] only if L1 invalidation fails.
     pub async fn invalidate_prefix(
         &mut self,
         prefix: &str,
@@ -395,20 +395,20 @@ impl<L1: CacheStore, L2: CacheStore> TieredCache<L1, L2> {
         flushed
     }
 
-    /// Simple L1 read helper preserved for minimal callers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] if the underlying store fails.
+ /// Simple L1 read helper preserved for minimal callers.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] if the underlying store fails.
     pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, DomainError> {
         self.l1.get(key).await
     }
 
-    /// Simple L1 write helper preserved for minimal callers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] if the underlying store fails.
+ /// Simple L1 write helper preserved for minimal callers.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] if the underlying store fails.
     pub async fn set(&self, key: &str, value: &[u8], ttl_ms: u64) -> Result<(), DomainError> {
         self.l1.set(key, value, ttl_ms).await
     }

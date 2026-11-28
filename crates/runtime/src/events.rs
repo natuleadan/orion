@@ -10,21 +10,21 @@ use crate::error::RuntimeError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum SlowConsumerPolicy {
-    /// Reject or block the publish for that subscriber (`QueueFull`).
+ /// Reject or block the publish for that subscriber (`QueueFull`).
     Block,
-    /// Evict the oldest unread message to make room for the newest.
+ /// Evict the oldest unread message to make room for the newest.
     #[default]
     DropOldest,
-    /// Discard the incoming message for that slow subscriber.
+ /// Discard the incoming message for that slow subscriber.
     DropNewest,
 }
 
 /// Event message delivered through [`TopicBus`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BusEvent {
-    /// Topic name.
+ /// Topic name.
     pub topic: String,
-    /// Event payload bytes.
+ /// Event payload bytes.
     pub payload: Vec<u8>,
 }
 
@@ -68,7 +68,7 @@ impl Default for TopicBus {
 }
 
 impl TopicBus {
-    /// Creates an [`TopicBus`] with a bounded DLQ size of `max_dlq`.
+ /// Creates an [`TopicBus`] with a bounded DLQ size of `max_dlq`.
     pub fn new(max_dlq: usize) -> Self {
         Self {
             published: VecDeque::new(),
@@ -80,7 +80,7 @@ impl TopicBus {
         }
     }
 
-    /// Registers a buffered subscriber for `topic` with a bounded `capacity` and [`SlowConsumerPolicy`].
+ /// Registers a buffered subscriber for `topic` with a bounded `capacity` and [`SlowConsumerPolicy`].
     pub fn subscribe(
         &mut self,
         name: impl Into<String>,
@@ -98,7 +98,7 @@ impl TopicBus {
         });
     }
 
-    /// Registers an inline callback subscriber executed with `catch_unwind` panic isolation.
+ /// Registers an inline callback subscriber executed with `catch_unwind` panic isolation.
     pub fn subscribe_handler<F>(
         &mut self,
         name: impl Into<String>,
@@ -117,12 +117,12 @@ impl TopicBus {
         });
     }
 
-    /// Publishes an event to matching subscribers, isolating subscriber errors/panics into the DLQ.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError::ShutdownTriggered`] after shutdown or [`RuntimeError::QueueFull`]
-    /// if a subscriber uses [`SlowConsumerPolicy::Block`] and is full.
+ /// Publishes an event to matching subscribers, isolating subscriber errors/panics into the DLQ.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`RuntimeError::ShutdownTriggered`] after shutdown or [`RuntimeError::QueueFull`]
+ /// if a subscriber uses [`SlowConsumerPolicy::Block`] and is full.
     pub fn publish(&mut self, topic: impl Into<String>, payload: &[u8]) -> Result<(), RuntimeError> {
         if self.shutting_down {
             return Err(RuntimeError::ShutdownTriggered);
@@ -171,7 +171,7 @@ impl TopicBus {
         Ok(())
     }
 
-    /// Drains buffered events for a named subscriber.
+ /// Drains buffered events for a named subscriber.
     pub fn poll_subscriber(&mut self, name: &str) -> Vec<BusEvent> {
         self.subscribers
             .iter_mut()
@@ -180,7 +180,7 @@ impl TopicBus {
             .unwrap_or_default()
     }
 
-    /// Records a failed event in the bounded dead-letter queue.
+ /// Records a failed event in the bounded dead-letter queue.
     pub fn push_dlq(&mut self, topic: impl Into<String>, payload: Vec<u8>) {
         if self.dlq.len() >= self.max_dlq {
             let _ = self.dlq.pop_front();
@@ -188,12 +188,12 @@ impl TopicBus {
         self.dlq.push_back((topic.into(), payload));
     }
 
-    /// Returns the bounded dead-letter queue entries.
+ /// Returns the bounded dead-letter queue entries.
     pub fn dlq(&self) -> &VecDeque<(String, Vec<u8>)> {
         &self.dlq
     }
 
-    /// Transitions the bus to shutdown and returns remaining buffered subscriber messages.
+ /// Transitions the bus to shutdown and returns remaining buffered subscriber messages.
     pub fn shutdown_drain(&mut self) -> usize {
         self.shutting_down = true;
         let mut drained = 0_usize;

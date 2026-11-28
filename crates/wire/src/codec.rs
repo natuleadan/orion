@@ -97,6 +97,97 @@ pub fn crc32c(data: &[u8]) -> u32 {
     !crc
 }
 
+/// Pure software CRC-16/CCITT-FALSE checksum for compact sensor profiles.
+pub fn crc16_ccitt(data: &[u8]) -> u16 {
+    let mut crc = 0xffff_u16;
+    for &byte in data {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Appends a 4-byte little-endian CRC-32C trailer after `buf[..payload_len]`.
+///
+/// # Errors
+///
+/// Returns [`WireError::BufferTooSmall`] if `buf` lacks 4 trailing bytes.
+pub fn append_crc32c(buf: &mut [u8], payload_len: usize) -> Result<usize, WireError> {
+    let total = payload_len.saturating_add(4);
+    if buf.len() < total {
+        return Err(WireError::BufferTooSmall {
+            required: total,
+            available: buf.len(),
+        });
+    }
+    let crc = crc32c(&buf[..payload_len]);
+    buf[payload_len..total].copy_from_slice(&crc.to_le_bytes());
+    Ok(total)
+}
+
+/// Verifies a 4-byte little-endian CRC-32C trailer, returning the payload slice.
+///
+/// # Errors
+///
+/// Returns [`WireError::Truncated`] or [`WireError::CrcMismatch`].
+pub fn verify_crc32c(frame: &[u8]) -> Result<&[u8], WireError> {
+    if frame.len() < 4 {
+        return Err(WireError::Truncated);
+    }
+    let data_len = frame.len() - 4;
+    let expected = u32::from_le_bytes([
+        frame[data_len],
+        frame[data_len + 1],
+        frame[data_len + 2],
+        frame[data_len + 3],
+    ]);
+    if crc32c(&frame[..data_len]) != expected {
+        return Err(WireError::CrcMismatch);
+    }
+    Ok(&frame[..data_len])
+}
+
+/// Appends a 2-byte little-endian CRC-16/CCITT trailer after `buf[..payload_len]`.
+///
+/// # Errors
+///
+/// Returns [`WireError::BufferTooSmall`] if `buf` lacks 2 trailing bytes.
+pub fn append_crc16(buf: &mut [u8], payload_len: usize) -> Result<usize, WireError> {
+    let total = payload_len.saturating_add(2);
+    if buf.len() < total {
+        return Err(WireError::BufferTooSmall {
+            required: total,
+            available: buf.len(),
+        });
+    }
+    let crc = crc16_ccitt(&buf[..payload_len]);
+    buf[payload_len..total].copy_from_slice(&crc.to_le_bytes());
+    Ok(total)
+}
+
+/// Verifies a 2-byte little-endian CRC-16/CCITT trailer, returning the payload slice.
+///
+/// # Errors
+///
+/// Returns [`WireError::Truncated`] or [`WireError::CrcMismatch`].
+pub fn verify_crc16(frame: &[u8]) -> Result<&[u8], WireError> {
+    if frame.len() < 2 {
+        return Err(WireError::Truncated);
+    }
+    let data_len = frame.len() - 2;
+    let expected = u16::from_le_bytes([frame[data_len], frame[data_len + 1]]);
+    if crc16_ccitt(&frame[..data_len]) != expected {
+        return Err(WireError::CrcMismatch);
+    }
+    Ok(&frame[..data_len])
+}
+
 /// Encodes `src` with COBS (without trailing `0x00` delimiter) into `dst`.
 ///
 /// # Errors
@@ -194,22 +285,22 @@ pub fn cobs_decode(src: &[u8], dst: &mut [u8]) -> Result<usize, WireError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "closed 4-type TLV wire subset")]
 pub enum TlvWireType {
-    /// Canonical LEB128 varint.
+ /// Canonical LEB128 varint.
     Varint = 0,
-    /// 64-bit little-endian fixed value.
+ /// 64-bit little-endian fixed value.
     Fixed64 = 1,
-    /// Length-delimited byte slice.
+ /// Length-delimited byte slice.
     LengthDelimited = 2,
-    /// 32-bit little-endian fixed value.
+ /// 32-bit little-endian fixed value.
     Fixed32 = 5,
 }
 
 impl TlvWireType {
-    /// Decodes a wire type tag (`0..=7`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WireError::InvalidWireType`] for groups or reserved types (`3`, `4`, `6`, `7`).
+ /// Decodes a wire type tag (`0..=7`).
+ ///
+ /// # Errors
+ ///
+ /// Returns [`WireError::InvalidWireType`] for groups or reserved types (`3`, `4`, `6`, `7`).
     pub const fn from_u8(raw: u8) -> Result<Self, WireError> {
         match raw {
             0 => Ok(Self::Varint),
@@ -267,6 +358,15 @@ pub fn validate_tlv_slice(mut input: &[u8], depth: usize) -> Result<usize, WireE
     Ok(fields)
 }
 
+/// Validates that a TLV length-delimited byte slice is valid UTF-8.
+///
+/// # Errors
+///
+/// Returns [`WireError::InvalidUtf8`] on malformed UTF-8 sequences.
+pub fn validate_tlv_utf8_string(input: &[u8]) -> Result<&str, WireError> {
+    core::str::from_utf8(input).map_err(|_e| WireError::InvalidUtf8)
+}
+
 /// Computes `HMAC-SHA256(key, frame)` for opt-in `wire/hmac` frame authentication.
 ///
 /// Available only with `feature = "hmac"` (`-> orion-crypto`), keeping the default
@@ -274,4 +374,18 @@ pub fn validate_tlv_slice(mut input: &[u8], depth: usize) -> Result<usize, WireE
 #[cfg(feature = "hmac")]
 pub fn frame_hmac(key: &[u8; 32], frame: &[u8]) -> [u8; 32] {
     orion_crypto::hmac_sha256(key, frame)
+}
+
+/// Verifies `HMAC-SHA256(key, frame)` in constant time.
+///
+/// # Errors
+///
+/// Returns [`WireError::HmacMismatch`] when the tag does not match.
+#[cfg(feature = "hmac")]
+pub fn verify_frame_hmac(key: &[u8; 32], frame: &[u8], tag: &[u8; 32]) -> Result<(), WireError> {
+    let expected = orion_crypto::hmac_sha256(key, frame);
+    if !orion_crypto::ct_eq(&expected, tag) {
+        return Err(WireError::HmacMismatch);
+    }
+    Ok(())
 }

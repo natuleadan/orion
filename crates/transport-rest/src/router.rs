@@ -1,4 +1,4 @@
-//! Radix/segment router (`exact > :param > *rest`), OWASP extractors, ETag/304, CSV, and limits.
+//! Radix/segment router (`exact >:param > *rest`), OWASP extractors, ETag/304, CSV, and limits.
 
 use std::collections::BTreeMap;
 
@@ -10,9 +10,9 @@ use crate::error::RestError;
 /// Route match with extracted path parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteMatch<'a, H> {
-    /// Matched handler value.
+ /// Matched handler value.
     pub handler: &'a H,
-    /// Extracted `:param` and `*rest` captures.
+ /// Extracted `:param` and `*rest` captures.
     pub params: BTreeMap<String, String>,
 }
 
@@ -30,19 +30,19 @@ struct RouteEntry<H> {
     handler: H,
 }
 
-/// Deterministic REST router enforcing exact precedence: `exact > :param > *rest`.
+/// Deterministic REST router enforcing exact precedence: `exact >:param > *rest`.
 #[derive(Debug, Clone, Default)]
 pub struct Router<H> {
     routes: Vec<RouteEntry<H>>,
 }
 
 impl<H> Router<H> {
-    /// Creates an empty [`Router`].
+ /// Creates an empty [`Router`].
     pub fn new() -> Self {
         Self { routes: Vec::new() }
     }
 
-    /// Registers a route for `method` and `pattern` (e.g. `"/users/:id"` or `"/files/*rest"`).
+ /// Registers a route for `method` and `pattern` (e.g. `"/users/:id"` or `"/files/*rest"`).
     pub fn add_route(&mut self, method: &str, pattern: &str, handler: H) {
         let segments = split_path(pattern)
             .into_iter()
@@ -63,7 +63,7 @@ impl<H> Router<H> {
         });
     }
 
-    /// Matches `(method, path)` picking the highest-precedence route.
+ /// Matches `(method, path)` picking the highest-precedence route.
     pub fn match_route<'a>(&'a self, method: &str, path: &str) -> Option<RouteMatch<'a, H>> {
         let upper = method.to_ascii_uppercase();
         let req_segs = split_path(path);
@@ -179,9 +179,9 @@ pub fn parse_query_strict(query: &str) -> Result<BTreeMap<String, String>, RestE
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DuplicateParamPolicy {
-    /// Reject any repeated key (`400`) to prevent HPP.
+ /// Reject any repeated key (`400`) to prevent HPP.
     Reject,
-    /// Collect repeated values only where the caller explicitly opted in.
+ /// Collect repeated values only where the caller explicitly opted in.
     Collect,
 }
 

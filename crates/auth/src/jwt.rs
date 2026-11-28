@@ -1,4 +1,4 @@
-//! Strict `#![no_std]` JWT (`HS256`) issuer/verifier rejecting `alg:none`, `jku`/`x5u`, and confusion.
+//! Strict `#![no_std]` JWT (`HS256`) issuer/verifier rejecting `alg::none`, `jku`/`x5u`, and confusion.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -12,15 +12,15 @@ use crate::error::AccessFailure;
 /// Validated JWT claims.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenClaims {
-    /// Subject (`sub`).
+ /// Subject (`sub`).
     pub sub: String,
-    /// Token purpose (`"access"`, `"refresh"`, `"mfa"`).
+ /// Token purpose (`"access"`, `"refresh"`, `"mfa"`).
     pub purpose: String,
-    /// Issued-at Unix timestamp in seconds.
+ /// Issued-at Unix timestamp in seconds.
     pub iat: u64,
-    /// Expiration Unix timestamp in seconds.
+ /// Expiration Unix timestamp in seconds.
     pub exp: u64,
-    /// Authentication timestamp in seconds for `RequireRecentAuth`.
+ /// Authentication timestamp in seconds for `RequireRecentAuth`.
     pub auth_time: u64,
 }
 
@@ -41,7 +41,7 @@ impl core::fmt::Debug for TokenIssuer {
 }
 
 impl TokenIssuer {
-    /// Creates a [`TokenIssuer`] bound to `key_id` and `secret`.
+ /// Creates a [`TokenIssuer`] bound to `key_id` and `secret`.
     pub fn new(key_id: impl Into<String>, secret: impl Into<Vec<u8>>) -> Self {
         Self {
             key_id: key_id.into(),
@@ -49,11 +49,11 @@ impl TokenIssuer {
         }
     }
 
-    /// Issues a signed `HS256` JWT.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AccessFailure::InvalidToken`] if JSON serialization fails.
+ /// Issues a signed `HS256` JWT.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::InvalidToken`] if JSON serialization fails.
     pub fn issue(&self, claims: &TokenClaims) -> Result<String, AccessFailure> {
         let mut hdr = BTreeMap::new();
         hdr.insert(String::from("alg"), JsonValue::String(String::from("HS256")));
@@ -87,12 +87,12 @@ impl TokenIssuer {
         Ok(signing_input)
     }
 
-    /// Verifies a JWT strictly: rejects `alg:none`, `jku`/`x5u`, `kid` mismatch,
-    /// wrong `purpose`, and expired tokens.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AccessFailure`] on any header, signature, purpose, or expiration failure.
+ /// Verifies a JWT strictly: rejects `alg::none`, `jku`/`x5u`, `kid` mismatch,
+ /// wrong `purpose`, and expired tokens.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure`] on any header, signature, purpose, or expiration failure.
     pub fn verify(
         &self,
         token: &str,

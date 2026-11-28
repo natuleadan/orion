@@ -6,14 +6,14 @@ use crate::limits::MaxBytes;
 /// Structured validation failure for a single field or value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValidationFailure {
-    /// Machine-readable constraint code.
+ /// Machine-readable constraint code.
     pub code: &'static str,
-    /// Human-readable failure reason.
+ /// Human-readable failure reason.
     pub message: &'static str,
 }
 
 impl ValidationFailure {
-    /// Converts this validation failure into a [`DomainError`].
+ /// Converts this validation failure into a [`DomainError`].
     pub const fn into_domain_error(self) -> DomainError {
         DomainError::new(ErrorKind::InvalidInput, self.code, self.message)
     }
@@ -23,46 +23,46 @@ impl ValidationFailure {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub enum Constraint {
-    /// Inclusive UTF-8 byte length bounds.
+ /// Inclusive UTF-8 byte length bounds.
     Length {
-        /// Minimum allowed byte length.
+ /// Minimum allowed byte length.
         min: u64,
-        /// Maximum allowed byte length.
+ /// Maximum allowed byte length.
         max: u64,
     },
-    /// Inclusive signed 64-bit integer range.
+ /// Inclusive signed 64-bit integer range.
     RangeI64 {
-        /// Minimum allowed value.
+ /// Minimum allowed value.
         min: i64,
-        /// Maximum allowed value.
+ /// Maximum allowed value.
         max: i64,
     },
-    /// Inclusive unsigned 64-bit integer range.
+ /// Inclusive unsigned 64-bit integer range.
     RangeU64 {
-        /// Minimum allowed value.
+ /// Minimum allowed value.
         min: u64,
-        /// Maximum allowed value.
+ /// Maximum allowed value.
         max: u64,
     },
-    /// Basic structural email check (`local@domain.tld`, no whitespace or controls).
+ /// Basic structural email check (`local@domain.tld`, no whitespace or controls).
     Email,
-    /// Basic URI scheme check (`scheme://host`, ASCII printable, no whitespace).
+ /// Basic URI scheme check (`scheme://host`, ASCII printable, no whitespace).
     Uri,
-    /// Printable ASCII characters only (`0x20..=0x7e`).
+ /// Printable ASCII characters only (`0x20..=0x7e`).
     Ascii,
-    /// ASCII alphanumeric characters only (`0-9`, `A-Z`, `a-z`).
+ /// ASCII alphanumeric characters only (`0-9`, `A-Z`, `a-z`).
     Alphanumeric,
-    /// Must start with the given prefix.
+ /// Must start with the given prefix.
     Prefix(&'static str),
-    /// Must end with the given suffix.
+ /// Must end with the given suffix.
     Suffix(&'static str),
-    /// Must contain the given substring.
+ /// Must contain the given substring.
     Contains(&'static str),
-    /// Must contain at least one non-whitespace character.
+ /// Must contain at least one non-whitespace character.
     NonBlank,
-    /// Marker indicating nested DTO validation is required.
+ /// Marker indicating nested DTO validation is required.
     Nested,
-    /// Custom pure validation function.
+ /// Custom pure validation function.
     Custom(fn(&str) -> Result<(), ValidationFailure>),
 }
 
@@ -94,11 +94,11 @@ impl PartialEq for Constraint {
 impl Eq for Constraint {}
 
 impl Constraint {
-    /// Validates a string value against this constraint.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationFailure`] if the value violates the constraint.
+ /// Validates a string value against this constraint.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ValidationFailure`] if the value violates the constraint.
     pub fn validate_str(&self, value: &str) -> Result<(), ValidationFailure> {
         match self {
             Self::Length { min, max } => {
@@ -178,11 +178,11 @@ impl Constraint {
         }
     }
 
-    /// Validates a signed 64-bit integer against range constraints.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationFailure`] if `value` is outside `RangeI64`.
+ /// Validates a signed 64-bit integer against range constraints.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ValidationFailure`] if `value` is outside `RangeI64`.
     pub const fn validate_i64(&self, value: i64) -> Result<(), ValidationFailure> {
         if let Self::RangeI64 { min, max } = *self
             && (value < min || value > max)
@@ -195,11 +195,11 @@ impl Constraint {
         Ok(())
     }
 
-    /// Validates an unsigned 64-bit integer against range constraints.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationFailure`] if `value` is outside `RangeU64`.
+ /// Validates an unsigned 64-bit integer against range constraints.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ValidationFailure`] if `value` is outside `RangeU64`.
     pub const fn validate_u64(&self, value: u64) -> Result<(), ValidationFailure> {
         if let Self::RangeU64 { min, max } = *self
             && (value < min || value > max)
@@ -273,12 +273,12 @@ fn validate_uri(value: &str) -> Result<(), ValidationFailure> {
 pub struct DecodedStr<'a>(&'a str);
 
 impl<'a> DecodedStr<'a> {
-    /// Trims `raw`, rejects empty or whitespace-only inputs, enforces `max_bytes`,
-    /// and validates all provided `constraints`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] with [`ErrorKind::InvalidInput`] on any violation.
+ /// Trims `raw`, rejects empty or whitespace-only inputs, enforces `max_bytes`,
+ /// and validates all provided `constraints`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] with [`ErrorKind::InvalidInput`] on any violation.
     pub fn parse(
         raw: &'a str,
         max_bytes: MaxBytes,
@@ -302,7 +302,7 @@ impl<'a> DecodedStr<'a> {
         Ok(Self(trimmed))
     }
 
-    /// Returns the validated, trimmed string slice.
+ /// Returns the validated, trimmed string slice.
     pub const fn as_str(&self) -> &'a str {
         self.0
     }

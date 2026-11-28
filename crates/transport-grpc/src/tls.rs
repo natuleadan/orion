@@ -5,29 +5,29 @@ use crate::status::GrpcStatus;
 /// Verified mTLS peer certificate identity extracted from a client certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrpcPeerIdentity {
-    /// Subject distinguished name or SPIFFE URI of the peer certificate.
+ /// Subject distinguished name or SPIFFE URI of the peer certificate.
     pub subject: String,
-    /// Lowercase hex SHA-256 fingerprint of the leaf certificate.
+ /// Lowercase hex SHA-256 fingerprint of the leaf certificate.
     pub fingerprint_sha256: String,
 }
 
 /// Server-side TLS/mTLS configuration for HTTP/2 gRPC (`alpn = "h2"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrpcTlsConfig {
-    /// PEM-encoded server certificate chain.
+ /// PEM-encoded server certificate chain.
     pub server_cert_pem: Vec<u8>,
-    /// PEM-encoded server private key.
+ /// PEM-encoded server private key.
     pub server_key_pem: Vec<u8>,
-    /// Optional PEM-encoded client CA bundle for mTLS verification.
+ /// Optional PEM-encoded client CA bundle for mTLS verification.
     pub client_ca_pem: Option<Vec<u8>>,
-    /// Whether a verified client certificate is mandatory (`mTLS`).
+ /// Whether a verified client certificate is mandatory (`mTLS`).
     pub require_client_cert: bool,
-    /// Required ALPN protocol identifier (`"h2"`).
+ /// Required ALPN protocol identifier (`"h2"`).
     pub alpn: &'static str,
 }
 
 impl GrpcTlsConfig {
-    /// Creates a new [`GrpcTlsConfig`] enforcing HTTP/2 ALPN (`"h2"`).
+ /// Creates a new [`GrpcTlsConfig`] enforcing HTTP/2 ALPN (`"h2"`).
     pub fn new(server_cert_pem: Vec<u8>, server_key_pem: Vec<u8>) -> Self {
         Self {
             server_cert_pem,
@@ -38,7 +38,7 @@ impl GrpcTlsConfig {
         }
     }
 
-    /// Enables mandatory mTLS client certificate verification against `client_ca_pem`.
+ /// Enables mandatory mTLS client certificate verification against `client_ca_pem`.
     #[must_use]
     pub fn with_client_ca(mut self, client_ca_pem: Vec<u8>) -> Self {
         self.client_ca_pem = Some(client_ca_pem);
@@ -46,11 +46,11 @@ impl GrpcTlsConfig {
         self
     }
 
-    /// Validates TLS/mTLS material and ALPN requirements.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`GrpcStatus::FailedPrecondition`] if server material, client CA, or ALPN is invalid.
+ /// Validates TLS/mTLS material and ALPN requirements.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`GrpcStatus::FailedPrecondition`] if server material, client CA, or ALPN is invalid.
     pub fn validate(&self) -> Result<(), GrpcStatus> {
         if self.server_cert_pem.is_empty() || self.server_key_pem.is_empty() {
             return Err(GrpcStatus::FailedPrecondition);
@@ -69,12 +69,12 @@ impl GrpcTlsConfig {
         Ok(())
     }
 
-    /// Verifies negotiated ALPN and optional/mandatory mTLS client certificate identity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`GrpcStatus::FailedPrecondition`] on invalid config/ALPN, or
-    /// [`GrpcStatus::Unauthenticated`] when mTLS is required and client identity is missing.
+ /// Verifies negotiated ALPN and optional/mandatory mTLS client certificate identity.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`GrpcStatus::FailedPrecondition`] on invalid config/ALPN, or
+ /// [`GrpcStatus::Unauthenticated`] when mTLS is required and client identity is missing.
     pub fn verify_peer(
         &self,
         negotiated_alpn: Option<&str>,

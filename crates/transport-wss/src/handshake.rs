@@ -11,14 +11,14 @@ use crate::codec::{WssError, compute_accept_key};
 /// Fail-closed WebSocket handshake policy (`Origin` allowlist and optional subprotocols).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HandshakePolicy {
-    /// Allowed `Origin` header values (empty list rejects all cross-origin browser handshakes).
+ /// Allowed `Origin` header values (empty list rejects all cross-origin browser handshakes).
     pub allowed_origins: Vec<String>,
-    /// Supported `Sec-WebSocket-Protocol` tokens in server preference order.
+ /// Supported `Sec-WebSocket-Protocol` tokens in server preference order.
     pub supported_subprotocols: Vec<String>,
 }
 
 impl HandshakePolicy {
-    /// Creates a [`HandshakePolicy`] with explicit allowed `Origin` values.
+ /// Creates a [`HandshakePolicy`] with explicit allowed `Origin` values.
     pub fn new(allowed_origins: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             allowed_origins: allowed_origins.into_iter().map(Into::into).collect(),
@@ -26,11 +26,11 @@ impl HandshakePolicy {
         }
     }
 
-    /// Validates an `Origin` header in fail-closed mode.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WssError::ProtocolError`] if `Origin` is missing or not allowlisted.
+ /// Validates an `Origin` header in fail-closed mode.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`WssError::ProtocolError`] if `Origin` is missing or not allowlisted.
     pub fn validate_origin(&self, origin: Option<&str>) -> Result<(), WssError> {
         let Some(orig) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
             return Err(WssError::ProtocolError);
@@ -64,14 +64,14 @@ impl HandshakePolicy {
 /// Validated RFC 6455 HTTP/1.1 `101 Switching Protocols` response metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct H1UpgradeResponse {
-    /// Computed `Sec-WebSocket-Accept` header value.
+ /// Computed `Sec-WebSocket-Accept` header value.
     pub accept_key: String,
-    /// Negotiated `Sec-WebSocket-Protocol`, if any.
+ /// Negotiated `Sec-WebSocket-Protocol`, if any.
     pub subprotocol: Option<String>,
 }
 
 impl H1UpgradeResponse {
-    /// Renders the HTTP/1.1 `101 Switching Protocols` wire response.
+ /// Renders the HTTP/1.1 `101 Switching Protocols` wire response.
     pub fn to_http_bytes(&self) -> Vec<u8> {
         let mut out = format!(
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n",
@@ -88,9 +88,9 @@ impl H1UpgradeResponse {
 /// Validated RFC 8441 HTTP/2 Extended CONNECT `200 OK` response metadata (no `Sec-WebSocket-Accept`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct H2ConnectResponse {
-    /// HTTP/2 status (`200`).
+ /// HTTP/2 status (`200`).
     pub status: u16,
-    /// Negotiated `Sec-WebSocket-Protocol`, if any.
+ /// Negotiated `Sec-WebSocket-Protocol`, if any.
     pub subprotocol: Option<String>,
 }
 

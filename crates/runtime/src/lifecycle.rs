@@ -11,19 +11,19 @@ use crate::error::RuntimeError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[expect(clippy::exhaustive_enums, reason = "fixed 7-stage request pipeline")]
 pub enum PipelineStage {
-    /// Stage 1: edge transport decode.
+ /// Stage 1: edge transport decode.
     Ingress = 1,
-    /// Stage 2: security & host normalization.
+ /// Stage 2: security & host normalization.
     Security = 2,
-    /// Stage 3: authentication & session resolution.
+ /// Stage 3: authentication & session resolution.
     Auth = 3,
-    /// Stage 4: RBAC/ReBAC authorization guards.
+ /// Stage 4: RBAC/ReBAC authorization guards.
     AccessGate = 4,
-    /// Stage 5: resilience (rate-limit, bulkhead, idempotency).
+ /// Stage 5: resilience (rate-limit, bulkhead, idempotency).
     Resilience = 5,
-    /// Stage 6: application operation invocation.
+ /// Stage 6: application operation invocation.
     Handler = 6,
-    /// Stage 7: error translation and telemetry emission.
+ /// Stage 7: error translation and telemetry emission.
     Egress = 7,
 }
 
@@ -31,35 +31,35 @@ pub enum PipelineStage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[expect(clippy::exhaustive_enums, reason = "fixed 15 lifecycle hooks")]
 pub enum LifecycleHook {
-    /// Startup 1: module configuration.
+ /// Startup 1: module configuration.
     OnModuleConfigure,
-    /// Startup 2: async module initialization.
+ /// Startup 2: async module initialization.
     AsyncModuleInit,
-    /// Startup 3: eager module initialization.
+ /// Startup 3: eager module initialization.
     OnModuleInit,
-    /// Startup 4: application bootstrap.
+ /// Startup 4: application bootstrap.
     OnApplicationBootstrap,
-    /// Startup 5: server bound and ready.
+ /// Startup 5: server bound and ready.
     ListenerReady,
-    /// Request 1: request scope created.
+ /// Request 1: request scope created.
     OnRequestInit,
-    /// Request 2: centralized error observation.
+ /// Request 2: centralized error observation.
     OnError,
-    /// Request 3: guard denied access.
+ /// Request 3: guard denied access.
     OnGuardDenied,
-    /// Request 4: request scope dropped.
+ /// Request 4: request scope dropped.
     OnRequestDestroy,
-    /// Shutdown 1: idempotent pre-shutdown (`/_ready` -> 503).
+ /// Shutdown 1: idempotent pre-shutdown (`/_ready` -> 503).
     BeforeShutdown,
-    /// Shutdown 2: reverse-order module teardown.
+ /// Shutdown 2: reverse-order module teardown.
     OnModuleDestroy,
-    /// Shutdown 3: application shutdown hook.
+ /// Shutdown 3: application shutdown hook.
     OnAppShutdown,
-    /// Shutdown 4: final cleanup hook.
+ /// Shutdown 4: final cleanup hook.
     AfterShutdown,
-    /// Dynamic 1: module dynamically loaded.
+ /// Dynamic 1: module dynamically loaded.
     OnModuleLoad,
-    /// Dynamic 2: module dynamically unloaded.
+ /// Dynamic 2: module dynamically unloaded.
     OnModuleUnload,
 }
 
@@ -67,11 +67,11 @@ pub enum LifecycleHook {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "canonical 3-scope DI container")]
 pub enum Scope {
-    /// Shared singleton instance across the application.
+ /// Shared singleton instance across the application.
     Singleton,
-    /// Fresh instance constructed on every resolution.
+ /// Fresh instance constructed on every resolution.
     Transient,
-    /// Per-request scoped instance (cannot be captured by `Singleton`).
+ /// Per-request scoped instance (cannot be captured by `Singleton`).
     RequestScope,
 }
 
@@ -79,9 +79,9 @@ pub enum Scope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "fatal vs degradable plugin outcome")]
 pub enum ExtensionFault {
-    /// Aborts application startup.
+ /// Aborts application startup.
     Fatal,
-    /// Logged/degraded without aborting startup.
+ /// Logged/degraded without aborting startup.
     Degradable,
 }
 
@@ -98,21 +98,21 @@ impl std::error::Error for ExtensionFault {}
 
 /// Explicit plugin contract (`app.plugin(P)`).
 pub trait OrionPlugin: Send + Sync {
-    /// Plugin identifier.
+ /// Plugin identifier.
     fn name(&self) -> &'static str;
-    /// Configures plugin state prior to registration.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExtensionFault`] on failure.
+ /// Configures plugin state prior to registration.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ExtensionFault`] on failure.
     fn configure(&self) -> Result<(), ExtensionFault>;
-    /// Registers providers/hooks into the runtime.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExtensionFault`] on failure.
+ /// Registers providers/hooks into the runtime.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ExtensionFault`] on failure.
     fn register(&self) -> Result<(), ExtensionFault>;
-    /// Releases plugin resources during shutdown.
+ /// Releases plugin resources during shutdown.
     fn shutdown(&self);
 }
 
@@ -140,12 +140,12 @@ impl core::fmt::Debug for ProviderCatalog {
 }
 
 impl ProviderCatalog {
-    /// Creates an empty [`ProviderCatalog`].
+ /// Creates an empty [`ProviderCatalog`].
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Registers a provider with its [`Scope`] and declared dependency [`TypeId`]s.
+ /// Registers a provider with its [`Scope`] and declared dependency [`TypeId`]s.
     pub fn register<T, F>(&mut self, scope: Scope, deps: Vec<TypeId>, factory: F)
     where
         T: Any + Send + Sync + 'static,
@@ -162,11 +162,11 @@ impl ProviderCatalog {
         );
     }
 
-    /// Validates that no `Singleton` depends on a `RequestScope` provider.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError::SingletonRequestCapture`] on invalid scope capture.
+ /// Validates that no `Singleton` depends on a `RequestScope` provider.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`RuntimeError::SingletonRequestCapture`] on invalid scope capture.
     pub fn validate_scopes(&self) -> Result<(), RuntimeError> {
         for entry in self.entries.values() {
             if entry.scope == Scope::Singleton {
@@ -182,7 +182,7 @@ impl ProviderCatalog {
         Ok(())
     }
 
-    /// Optionally resolves a provider (`None` if not registered).
+ /// Optionally resolves a provider (`None` if not registered).
     pub fn try_resolve<T: Any + Send + Sync + 'static>(&mut self) -> Option<Arc<T>> {
         let id = TypeId::of::<T>();
         let entry = self.entries.get_mut(&id)?;
@@ -206,9 +206,9 @@ impl ProviderCatalog {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "binary module registration condition")]
 pub enum ModuleCondition {
-    /// Register module into the graph.
+ /// Register module into the graph.
     Enabled,
-    /// Skip module registration.
+ /// Skip module registration.
     Disabled,
 }
 
@@ -222,17 +222,17 @@ pub struct ModuleGraph {
 }
 
 impl ModuleGraph {
-    /// Creates an empty [`ModuleGraph`].
+ /// Creates an empty [`ModuleGraph`].
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Registers a module and its dependencies.
+ /// Registers a module and its dependencies.
     pub fn add_module(&mut self, name: &'static str, deps: Vec<&'static str>) {
         self.nodes.insert(name, deps);
     }
 
-    /// Conditionally registers a module (`declare_conditional`).
+ /// Conditionally registers a module (`declare_conditional`).
     pub fn declare_conditional(
         &mut self,
         condition: ModuleCondition,
@@ -244,16 +244,16 @@ impl ModuleGraph {
         }
     }
 
-    /// Registers a module lazily without including it in the next boot order.
+ /// Registers a module lazily without including it in the next boot order.
     pub fn declare_deferred(&mut self, name: &'static str, deps: Vec<&'static str>) {
         self.lazy_nodes.insert(name, deps);
     }
 
-    /// Activates a lazy module so the next boot order includes it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError::ProviderNotFound`] when the module was not imported lazily.
+ /// Activates a lazy module so the next boot order includes it.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`RuntimeError::ProviderNotFound`] when the module was not imported lazily.
     pub fn activate_lazy(&mut self, name: &'static str) -> Result<(), RuntimeError> {
         let deps = self
             .lazy_nodes
@@ -263,11 +263,11 @@ impl ModuleGraph {
         Ok(())
     }
 
-    /// Computes topological startup waves and detects dependency cycles.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError::DiCycleDetected`] if a cycle exists.
+ /// Computes topological startup waves and detects dependency cycles.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`RuntimeError::DiCycleDetected`] if a cycle exists.
     pub fn boot_order(&mut self) -> Result<Vec<&'static str>, RuntimeError> {
         let mut temp = BTreeSet::new();
         let mut perm = BTreeSet::new();
@@ -280,7 +280,7 @@ impl ModuleGraph {
         Ok(order)
     }
 
-    /// Returns teardown order (strict reverse of started modules) idempotently.
+ /// Returns teardown order (strict reverse of started modules) idempotently.
     pub fn begin_shutdown(&self) -> Option<Vec<&'static str>> {
         if self.shutting_down.swap(true, Ordering::AcqRel) {
             return None;

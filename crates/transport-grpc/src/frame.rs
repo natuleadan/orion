@@ -11,9 +11,9 @@ pub const MAX_BIN_METADATA_BYTES: usize = 8 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "binary gRPC compression flag")]
 pub enum GrpcCompression {
-    /// Uncompressed frame (`0x00`).
+ /// Uncompressed frame (`0x00`).
     Uncompressed,
-    /// Compressed frame (`0x01`).
+ /// Compressed frame (`0x01`).
     Compressed,
 }
 
@@ -21,7 +21,7 @@ pub enum GrpcCompression {
 ///
 /// # Errors
 ///
-/// Returns [`GrpcStatus::ResourceExhausted`] if `payload.len() > max_bytes`.
+/// Returns [`GrpcStatus::ResourceExhausted`] if `payload.len > max_bytes`.
 pub fn encode_grpc_frame(
     compression: GrpcCompression,
     payload: &[u8],
@@ -134,8 +134,8 @@ pub const fn reject_http1_grpc(protocol: GrpcHttpProtocol) -> Result<(), GrpcSta
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "binary HTTP/1 vs HTTP/2 protocol check")]
 pub enum GrpcHttpProtocol {
-    /// HTTP/1.0 or HTTP/1.1 (rejected for gRPC).
+ /// HTTP/1.0 or HTTP/1.1 (rejected for gRPC).
     Http1,
-    /// HTTP/2 (required for gRPC).
+ /// HTTP/2 (required for gRPC).
     Http2,
 }

@@ -14,19 +14,19 @@ pub struct Decimal {
 }
 
 impl Decimal {
-    /// Maximum supported decimal scale.
+ /// Maximum supported decimal scale.
     pub const MAX_SCALE: u8 = 38;
-    /// Zero with scale `0`.
+ /// Zero with scale `0`.
     pub const ZERO: Self = Self {
         mantissa: 0,
         scale: 0,
     };
 
-    /// Constructs a validated [`Decimal`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::InvalidInput`] if `scale > MAX_SCALE`.
+ /// Constructs a validated [`Decimal`].
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ErrorKind::InvalidInput`] if `scale > MAX_SCALE`.
     pub const fn new(mantissa: i128, scale: u8) -> Result<Self, DomainError> {
         if scale > Self::MAX_SCALE {
             return Err(DomainError::new(
@@ -38,21 +38,21 @@ impl Decimal {
         Ok(Self { mantissa, scale })
     }
 
-    /// Returns the signed 128-bit mantissa.
+ /// Returns the signed 128-bit mantissa.
     pub const fn mantissa(self) -> i128 {
         self.mantissa
     }
 
-    /// Returns the base-10 scale (`0..=38`).
+ /// Returns the base-10 scale (`0..=38`).
     pub const fn scale(self) -> u8 {
         self.scale
     }
 
-    /// Negates the decimal, guarding against `i128::MIN` overflow.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::InvalidInput`] if `mantissa == i128::MIN`.
+ /// Negates the decimal, guarding against `i128::MIN` overflow.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ErrorKind::InvalidInput`] if `mantissa == i128::MIN`.
     pub const fn checked_neg(self) -> Result<Self, DomainError> {
         match self.mantissa.checked_neg() {
             Some(m) => Ok(Self {
@@ -63,11 +63,11 @@ impl Decimal {
         }
     }
 
-    /// Rescales the decimal up to `target_scale` (`>= self.scale`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::InvalidInput`] on scale decrease, `MAX_SCALE` overflow, or `i128` overflow.
+ /// Rescales the decimal up to `target_scale` (`>= self.scale`).
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ErrorKind::InvalidInput`] on scale decrease, `MAX_SCALE` overflow, or `i128` overflow.
     pub fn checked_rescale(self, target_scale: u8) -> Result<Self, DomainError> {
         if target_scale > Self::MAX_SCALE || target_scale < self.scale {
             return Err(decimal_overflow_err());
@@ -81,33 +81,33 @@ impl Decimal {
         })
     }
 
-    /// Adds two decimals with alignment and overflow protection.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::InvalidInput`] on scale or mantissa overflow.
+ /// Adds two decimals with alignment and overflow protection.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ErrorKind::InvalidInput`] on scale or mantissa overflow.
     pub fn checked_add(self, rhs: Self) -> Result<Self, DomainError> {
         let (a, b, scale) = align_scales(self, rhs)?;
         let sum = a.checked_add(b).ok_or_else(decimal_overflow_err)?;
         Self::new(sum, scale)
     }
 
-    /// Subtracts `rhs` from `self` with alignment and overflow protection.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::InvalidInput`] on scale or mantissa overflow.
+ /// Subtracts `rhs` from `self` with alignment and overflow protection.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ErrorKind::InvalidInput`] on scale or mantissa overflow.
     pub fn checked_sub(self, rhs: Self) -> Result<Self, DomainError> {
         let (a, b, scale) = align_scales(self, rhs)?;
         let diff = a.checked_sub(b).ok_or_else(decimal_overflow_err)?;
         Self::new(diff, scale)
     }
 
-    /// Multiplies two decimals with scale and mantissa overflow protection.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::InvalidInput`] if combined scale exceeds `MAX_SCALE` or mantissa overflows.
+ /// Multiplies two decimals with scale and mantissa overflow protection.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ErrorKind::InvalidInput`] if combined scale exceeds `MAX_SCALE` or mantissa overflows.
     pub fn checked_mul(self, rhs: Self) -> Result<Self, DomainError> {
         let scale = self
             .scale

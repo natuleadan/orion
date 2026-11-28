@@ -8,27 +8,27 @@ use orion_contracts::{DomainError, ErrorKind};
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CodecError {
-    /// Input is not valid UTF-8.
+ /// Input is not valid UTF-8.
     InvalidUtf8,
-    /// Input exceeds configured byte or nesting limits.
+ /// Input exceeds configured byte or nesting limits.
     SizeLimitExceeded,
-    /// JSON syntax or surrogate pair is invalid.
+ /// JSON syntax or surrogate pair is invalid.
     InvalidJson,
-    /// Duplicate object key encountered while strict mode is enabled.
+ /// Duplicate object key encountered while strict mode is enabled.
     DuplicateKey,
-    /// Non-finite floating point value (`NaN` or `Infinity`).
+ /// Non-finite floating point value (`NaN` or `Infinity`).
     NonFiniteNumber,
-    /// TOML syntax or size literal is invalid.
+ /// TOML syntax or size literal is invalid.
     InvalidToml,
-    /// Recursive or malformed `${VAR}` environment expansion.
+ /// Recursive or malformed `${VAR}` environment expansion.
     RecursiveEnvVar,
-    /// Required `${VAR}` environment variable is missing.
+ /// Required `${VAR}` environment variable is missing.
     MissingEnvVar,
-    /// Plaintext secret detected in operational configuration.
+ /// Plaintext secret detected in operational configuration.
     PlaintextSecret,
-    /// Malformed SSE event frame or oversized event buffer.
+ /// Malformed SSE event frame or oversized event buffer.
     InvalidSseFrame,
-    /// Compressed payload is corrupt or exceeds the anti-bomb output cap.
+ /// Compressed payload is corrupt or exceeds the anti-bomb output cap.
     DecompressionBomb,
 }
 

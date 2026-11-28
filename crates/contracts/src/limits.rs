@@ -10,26 +10,26 @@ use crate::error::{DomainError, ErrorKind};
 pub struct MaxBytes(u64);
 
 impl MaxBytes {
-    /// Creates a new byte limit.
+ /// Creates a new byte limit.
     pub const fn new(bytes: u64) -> Self {
         Self(bytes)
     }
 
-    /// Returns the configured limit in bytes.
+ /// Returns the configured limit in bytes.
     pub const fn get(self) -> u64 {
         self.0
     }
 
-    /// Returns `true` if `len` strictly exceeds this limit.
+ /// Returns `true` if `len` strictly exceeds this limit.
     pub const fn is_exceeded(self, len: u64) -> bool {
         len > self.0
     }
 
-    /// Validates that `len` does not exceed this limit.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::InvalidInput`] if `len > self.get()`.
+ /// Validates that `len` does not exceed this limit.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ErrorKind::InvalidInput`] if `len > self.get`.
     pub fn check(self, len: u64) -> Result<(), DomainError> {
         if self.is_exceeded(len) {
             return Err(DomainError::new(
@@ -47,24 +47,24 @@ impl MaxBytes {
 pub struct Offset64(u64);
 
 impl Offset64 {
-    /// Zero offset.
+ /// Zero offset.
     pub const ZERO: Self = Self(0);
 
-    /// Creates an offset from a `u64`.
+ /// Creates an offset from a `u64`.
     pub const fn new(offset: u64) -> Self {
         Self(offset)
     }
 
-    /// Returns the raw `u64` offset.
+ /// Returns the raw `u64` offset.
     pub const fn get(self) -> u64 {
         self.0
     }
 
-    /// Advances the offset with overflow protection.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::InvalidInput`] on `u64` overflow.
+ /// Advances the offset with overflow protection.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ErrorKind::InvalidInput`] on `u64` overflow.
     pub fn checked_advance(self, delta: u64) -> Result<Self, DomainError> {
         self.0.checked_add(delta).map(Self).ok_or_else(|| {
             DomainError::new(
@@ -84,14 +84,14 @@ pub struct PageRequest {
 }
 
 impl PageRequest {
-    /// Default maximum page size enforced when validating unbounded requests.
+ /// Default maximum page size enforced when validating unbounded requests.
     pub const DEFAULT_MAX_LIMIT: u64 = 1_000;
 
-    /// Creates a validated [`PageRequest`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::InvalidInput`] if `limit == 0` or `limit > max_limit`.
+ /// Creates a validated [`PageRequest`].
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ErrorKind::InvalidInput`] if `limit == 0` or `limit > max_limit`.
     pub fn new(offset: u64, limit: u64, max_limit: u64) -> Result<Self, DomainError> {
         if limit == 0 || limit > max_limit {
             return Err(DomainError::new(
@@ -103,12 +103,12 @@ impl PageRequest {
         Ok(Self { offset, limit })
     }
 
-    /// Returns the zero-based item offset.
+ /// Returns the zero-based item offset.
     pub const fn offset(self) -> u64 {
         self.offset
     }
 
-    /// Returns the maximum number of items requested.
+ /// Returns the maximum number of items requested.
     pub const fn limit(self) -> u64 {
         self.limit
     }
@@ -122,31 +122,31 @@ pub struct ByteQuota {
 }
 
 impl ByteQuota {
-    /// Creates a new quota with `0` bytes consumed.
+ /// Creates a new quota with `0` bytes consumed.
     pub const fn new(limit: u64) -> Self {
         Self { used: 0, limit }
     }
 
-    /// Returns the total quota limit.
+ /// Returns the total quota limit.
     pub const fn limit(self) -> u64 {
         self.limit
     }
 
-    /// Returns the bytes consumed so far.
+ /// Returns the bytes consumed so far.
     pub const fn used(self) -> u64 {
         self.used
     }
 
-    /// Returns the remaining bytes available.
+ /// Returns the remaining bytes available.
     pub const fn remaining(self) -> u64 {
         self.limit.saturating_sub(self.used)
     }
 
-    /// Attempts to consume `amount` bytes from the quota.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::RateLimited`] if `used + amount` overflows or exceeds `limit`.
+ /// Attempts to consume `amount` bytes from the quota.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ErrorKind::RateLimited`] if `used + amount` overflows or exceeds `limit`.
     pub fn try_consume(&mut self, amount: u64) -> Result<(), DomainError> {
         let next = self.used.checked_add(amount).ok_or_else(|| {
             DomainError::new(

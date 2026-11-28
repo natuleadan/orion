@@ -10,10 +10,10 @@ use crate::error::RuntimeError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum OverlapPolicy {
-    /// Skip the tick if the previous execution is still in flight.
+ /// Skip the tick if the previous execution is still in flight.
     #[default]
     SkipIfRunning,
-    /// Allow concurrent ticks.
+ /// Allow concurrent ticks.
     AllowConcurrent,
 }
 
@@ -27,21 +27,21 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    /// Creates a new [`Scheduler`].
+ /// Creates a new [`Scheduler`].
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Pauses scheduling; elapsed ticks while paused are skipped without catch-up.
+ /// Pauses scheduling; elapsed ticks while paused are skipped without catch-up.
     pub const fn pause(&mut self) {
         self.paused = true;
     }
 
-    /// Resumes scheduling if not shut down; returns [`RuntimeError::ShutdownTriggered`] after shutdown.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError::ShutdownTriggered`] if [`Self::shutdown`] has already been called.
+ /// Resumes scheduling if not shut down; returns [`RuntimeError::ShutdownTriggered`] after shutdown.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`RuntimeError::ShutdownTriggered`] if [`Self::shutdown`] has already been called.
     pub const fn resume(&mut self) -> Result<(), RuntimeError> {
         if self.shut_down {
             return Err(RuntimeError::ShutdownTriggered);
@@ -50,22 +50,22 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Permanently shuts down the scheduler, rejecting any future [`Self::resume`] or ticks.
+ /// Permanently shuts down the scheduler, rejecting any future [`Self::resume`] or ticks.
     pub const fn shutdown(&mut self) {
         self.shut_down = true;
         self.paused = true;
     }
 
-    /// Marks `job_name` as finished so [`OverlapPolicy::SkipIfRunning`] can admit future ticks.
+ /// Marks `job_name` as finished so [`OverlapPolicy::SkipIfRunning`] can admit future ticks.
     pub fn mark_finished(&mut self, job_name: &str) {
         self.running_jobs.remove(job_name);
     }
 
-    /// Triggers `job_name` for `current_slot` without catching up skipped slots, using `lock`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] if `lock.try_acquire` or `lock.release` fails.
+ /// Triggers `job_name` for `current_slot` without catching up skipped slots, using `lock`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] if `lock.try_acquire` or `lock.release` fails.
     pub async fn trigger_no_catchup(
         &mut self,
         job_name: &str,
@@ -89,11 +89,11 @@ impl Scheduler {
         Ok(true)
     }
 
-    /// Evaluates a cron job at the current [`Clock`] timestamp with [`OverlapPolicy`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] if distributed locking fails.
+ /// Evaluates a cron job at the current [`Clock`] timestamp with [`OverlapPolicy`].
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] if distributed locking fails.
     pub async fn tick_with_clock(
         &mut self,
         job_name: &str,

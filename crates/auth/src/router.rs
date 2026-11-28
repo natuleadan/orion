@@ -12,26 +12,26 @@ use crate::jwt::{TokenClaims, TokenIssuer};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CredentialSource {
-    /// `Authorization: Bearer <jwt>`
+ /// `Authorization: Bearer <jwt>`
     Bearer,
-    /// `Cookie` session/refresh token
+ /// `Cookie` session/refresh token
     Cookie,
-    /// `X-API-Key` secret
+ /// `X-API-Key` secret
     ApiKey,
-    /// `X-Internal-Token` service-to-service secret
+ /// `X-Internal-Token` service-to-service secret
     InternalToken,
 }
 
 /// Authenticated principal returned by [`AuthRouter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthPrincipal {
-    /// Subject identifier.
+ /// Subject identifier.
     pub subject_id: String,
-    /// Tenant identifier when bound.
+ /// Tenant identifier when bound.
     pub tenant_id: Option<String>,
-    /// Source that satisfied authentication.
+ /// Source that satisfied authentication.
     pub source: CredentialSource,
-    /// Whether CSRF verification is required for state-changing requests.
+ /// Whether CSRF verification is required for state-changing requests.
     pub requires_csrf: bool,
 }
 
@@ -46,7 +46,7 @@ pub struct AuthRouter {
 }
 
 impl AuthRouter {
-    /// Creates an [`AuthRouter`] with an explicit scheme priority list.
+ /// Creates an [`AuthRouter`] with an explicit scheme priority list.
     pub fn new(order: Vec<CredentialSource>) -> Self {
         Self {
             order,
@@ -57,11 +57,11 @@ impl AuthRouter {
         }
     }
 
-    /// Registers a non-empty `X-Internal-Token` secret.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AccessFailure::Unauthorized`] if `secret` is empty.
+ /// Registers a non-empty `X-Internal-Token` secret.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::Unauthorized`] if `secret` is empty.
     pub fn add_internal_token(&mut self, secret: impl Into<String>) -> Result<(), AccessFailure> {
         let s = secret.into();
         if s.is_empty() {
@@ -71,11 +71,11 @@ impl AuthRouter {
         Ok(())
     }
 
-    /// Registers a non-empty API key bound to a subject.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AccessFailure::Unauthorized`] if `key` is empty.
+ /// Registers a non-empty API key bound to a subject.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::Unauthorized`] if `key` is empty.
     pub fn add_api_key(&mut self, key: impl Into<String>, subject: impl Into<String>) -> Result<(), AccessFailure> {
         let k = key.into();
         if k.is_empty() {
@@ -85,23 +85,23 @@ impl AuthRouter {
         Ok(())
     }
 
-    /// Attaches a [`TokenIssuer`] for `Bearer` / `Cookie` JWT verification.
+ /// Attaches a [`TokenIssuer`] for `Bearer` / `Cookie` JWT verification.
     #[must_use]
     pub fn with_issuer(mut self, issuer: TokenIssuer) -> Self {
         self.issuer = Some(issuer);
         self
     }
 
-    /// Revokes all JWTs issued before `not_before_unix` for `subject_id` (e.g. password reset).
+ /// Revokes all JWTs issued before `not_before_unix` for `subject_id` (e.g. password reset).
     pub fn revoke_tokens_before(&mut self, subject_id: impl Into<String>, not_before_unix: u64) {
         self.tokens_valid_after.insert(subject_id.into(), not_before_unix);
     }
 
-    /// Evaluates supplied credentials in priority order and short-circuits on first valid scheme.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AccessFailure`] if no scheme succeeds or if a presented token is invalid/revoked.
+ /// Evaluates supplied credentials in priority order and short-circuits on first valid scheme.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure`] if no scheme succeeds or if a presented token is invalid/revoked.
     pub fn authenticate(
         &self,
         bearer: Option<&str>,
@@ -193,20 +193,20 @@ impl AuthRouter {
 
 /// Port for external password hashing (e.g. Argon2id) with rehash and anti-enumeration hooks.
 pub trait PasswordHasher: Send + Sync {
-    /// Verifies `password` against `encoded_hash`, returning `(valid, needs_rehash)`.
+ /// Verifies `password` against `encoded_hash`, returning `(valid, needs_rehash)`.
     fn verify(&self, password: &str, encoded_hash: &str) -> (bool, bool);
 
-    /// Executes a constant-cost dummy hash when an account does not exist to prevent timing enumeration.
+ /// Executes a constant-cost dummy hash when an account does not exist to prevent timing enumeration.
     fn dummy_verify(&self, password: &str);
 }
 
 /// Atomic TOTP step replay guard preventing concurrent TOCTOU reuse.
 pub trait TotpReplayStore: Send + Sync {
-    /// Claims `(subject_id, step)` atomically, returning `Err(AccessFailure::ReplayDetected)` if already used.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AccessFailure::ReplayDetected`] if the step was already claimed.
+ /// Claims `(subject_id, step)` atomically, returning `Err(AccessFailure::ReplayDetected)` if already used.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::ReplayDetected`] if the step was already claimed.
     fn claim_step(&mut self, subject_id: &str, step: u64) -> Result<(), AccessFailure>;
 }
 
@@ -218,17 +218,17 @@ pub struct InMemoryTotpReplayStore {
 }
 
 impl InMemoryTotpReplayStore {
-    /// Registers single-use backup codes for `subject_id` (stored as HMAC-SHA256 digests).
+ /// Registers single-use backup codes for `subject_id` (stored as HMAC-SHA256 digests).
     pub fn register_backup_codes(&mut self, subject_id: impl Into<String>, pepper: &[u8], codes: &[&str]) {
         let hashes = codes.iter().map(|c| hmac_sha256(pepper, c.as_bytes())).collect();
         self.backup_hashes.insert(subject_id.into(), hashes);
     }
 
-    /// Consumes a single-use backup code for `subject_id` in constant time.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AccessFailure::Unauthorized`] if no matching unused backup code exists.
+ /// Consumes a single-use backup code for `subject_id` in constant time.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::Unauthorized`] if no matching unused backup code exists.
     pub fn consume_backup_code(&mut self, subject_id: &str, pepper: &[u8], code: &str) -> Result<(), AccessFailure> {
         let Some(list) = self.backup_hashes.get_mut(subject_id) else {
             return Err(AccessFailure::Unauthorized);
@@ -269,7 +269,7 @@ struct RefreshFamilyState {
 }
 
 impl RefreshFamilyStore {
-    /// Creates a new refresh token family.
+ /// Creates a new refresh token family.
     pub fn create_family(&mut self, family_id: impl Into<String>, subject_id: impl Into<String>, jti: impl Into<String>) {
         self.families.insert(
             family_id.into(),
@@ -281,11 +281,11 @@ impl RefreshFamilyStore {
         );
     }
 
-    /// Rotates `presented_jti` to `next_jti`, revoking the whole family if reuse is detected.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AccessFailure::ReplayDetected`] if the token was already rotated or the family is revoked.
+ /// Rotates `presented_jti` to `next_jti`, revoking the whole family if reuse is detected.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::ReplayDetected`] if the token was already rotated or the family is revoked.
     pub fn rotate(
         &mut self,
         family_id: &str,

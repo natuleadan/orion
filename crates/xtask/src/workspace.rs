@@ -7,24 +7,24 @@ use std::process::Command;
 /// `no_std` support profile inferred from a crate's `src/lib.rs` and `Cargo.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CrateProfile {
-    /// Crate requires `std` (no `#![no_std]` attribute in `src/lib.rs`).
+ /// Crate requires `std` (no `#![no_std]` attribute in `src/lib.rs`).
     StdOnly,
-    /// Crate is `#![no_std]` without `"std"` in default features.
+ /// Crate is `#![no_std]` without `"std"` in default features.
     NoStdPure,
-    /// Crate is `#![no_std]` (or `cfg_attr(not(feature = "std"), no_std)`) with `"std"` in default features.
+ /// Crate is `#![no_std]` (or `cfg_attr(not(feature = "std"), no_std)`) with `"std"` in default features.
     NoStdWithDefaultStd,
 }
 
 /// Metadata for one workspace member crate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorkspaceMember {
-    /// Cargo package name.
+ /// Cargo package name.
     pub(crate) name: String,
-    /// Directory containing the crate's `Cargo.toml`.
+ /// Directory containing the crate's `Cargo.toml`.
     pub(crate) crate_dir: PathBuf,
-    /// Whether the crate has a library target (`src/lib.rs`).
+ /// Whether the crate has a library target (`src/lib.rs`).
     pub(crate) has_lib: bool,
-    /// Inferred `no_std` profile for multi-target checking.
+ /// Inferred `no_std` profile for multi-target checking.
     pub(crate) profile: CrateProfile,
 }
 

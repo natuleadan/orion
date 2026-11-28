@@ -13,13 +13,13 @@ const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WssError {
-    /// Incomplete frame; more bytes required.
+ /// Incomplete frame; more bytes required.
     Incomplete,
-    /// Protocol violation (`1002` — e.g. unmasked client frame, control >125B, or invalid opcode).
+ /// Protocol violation (`1002` — e.g. unmasked client frame, control >125B, or invalid opcode).
     ProtocolError,
-    /// Invalid UTF-8 payload in text or close frame (`1007`).
+ /// Invalid UTF-8 payload in text or close frame (`1007`).
     InvalidPayloadData,
-    /// Payload exceeds configured maximum frame size (`1009`).
+ /// Payload exceeds configured maximum frame size (`1009`).
     MessageTooBig,
 }
 
@@ -66,17 +66,17 @@ impl From<WssError> for DomainError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "closed RFC 6455 opcode set")]
 pub enum WssOpcode {
-    /// Continuation frame (`0x0`).
+ /// Continuation frame (`0x0`).
     Continuation = 0x0,
-    /// UTF-8 text frame (`0x1`).
+ /// UTF-8 text frame (`0x1`).
     Text = 0x1,
-    /// Binary frame (`0x2`).
+ /// Binary frame (`0x2`).
     Binary = 0x2,
-    /// Connection close (`0x8`).
+ /// Connection close (`0x8`).
     Close = 0x8,
-    /// Ping (`0x9`).
+ /// Ping (`0x9`).
     Ping = 0x9,
-    /// Pong (`0xA`).
+ /// Pong (`0xA`).
     Pong = 0xA,
 }
 
@@ -108,11 +108,11 @@ impl WssOpcode {
 /// Decoded WebSocket frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WssFrame {
-    /// Whether this is the final fragment of a message.
+ /// Whether this is the final fragment of a message.
     pub fin: bool,
-    /// Frame opcode.
+ /// Frame opcode.
     pub opcode: WssOpcode,
-    /// Unmasked payload bytes.
+ /// Unmasked payload bytes.
     pub payload: Vec<u8>,
 }
 
@@ -120,9 +120,9 @@ pub struct WssFrame {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "RFC 6455 endpoint role")]
 pub enum WssRole {
-    /// Server endpoint: rejects unmasked client frames with `1002 ProtocolError`.
+ /// Server endpoint: rejects unmasked client frames with `1002 ProtocolError`.
     Server,
-    /// Client endpoint: accepts unmasked server frames.
+ /// Client endpoint: accepts unmasked server frames.
     Client,
 }
 
@@ -134,7 +134,7 @@ pub struct WssFrameCodec {
 }
 
 impl WssFrameCodec {
-    /// Creates a [`WssFrameCodec`] with explicit role and max frame size.
+ /// Creates a [`WssFrameCodec`] with explicit role and max frame size.
     pub const fn new(role: WssRole, max_frame_bytes: usize) -> Self {
         Self {
             role,
@@ -142,7 +142,7 @@ impl WssFrameCodec {
         }
     }
 
-    /// Encodes a server-to-client (unmasked) or client-to-server (masked) frame.
+ /// Encodes a server-to-client (unmasked) or client-to-server (masked) frame.
     pub fn encode(&self, frame: &WssFrame, mask_key: Option<[u8; 4]>) -> Vec<u8> {
         let fin_bit: u8 = if frame.fin { 0x80 } else { 0x00 };
         let b0 = fin_bit | frame.opcode.as_u8();
@@ -173,12 +173,12 @@ impl WssFrameCodec {
         out
     }
 
-    /// Decodes one frame from `buf`, returning `(frame, bytes_consumed)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WssError::ProtocolError`] (`1002`) if a client frame is unmasked
-    /// or reserved bits are set, [`WssError::MessageTooBig`] (`1009`), or [`WssError::Incomplete`].
+ /// Decodes one frame from `buf`, returning `(frame, bytes_consumed)`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`WssError::ProtocolError`] (`1002`) if a client frame is unmasked
+ /// or reserved bits are set, [`WssError::MessageTooBig`] (`1009`), or [`WssError::Incomplete`].
     pub fn decode(&self, buf: &[u8]) -> Result<(WssFrame, usize), WssError> {
         if buf.len() < 2 {
             return Err(WssError::Incomplete);
@@ -299,7 +299,7 @@ pub struct WssMessageReassembler {
 }
 
 impl WssMessageReassembler {
-    /// Creates a [`WssMessageReassembler`] bounded to `max_message_bytes`.
+ /// Creates a [`WssMessageReassembler`] bounded to `max_message_bytes`.
     pub const fn new(max_message_bytes: usize) -> Self {
         Self {
             max_message_bytes,
@@ -308,15 +308,15 @@ impl WssMessageReassembler {
         }
     }
 
-    /// Feeds one decoded [`WssFrame`], returning `Some(complete_message)` when ready.
-    ///
-    /// Control frames (`Ping`/`Pong`/`Close`) interleaved inside a fragmented message are returned
-    /// immediately without disturbing the in-progress fragment buffer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WssError::ProtocolError`] on unexpected continuation/interleaved data frames,
-    /// [`WssError::MessageTooBig`] over `max_message_bytes`, or [`WssError::InvalidPayloadData`].
+ /// Feeds one decoded [`WssFrame`], returning `Some(complete_message)` when ready.
+ ///
+ /// Control frames (`Ping`/`Pong`/`Close`) interleaved inside a fragmented message are returned
+ /// immediately without disturbing the in-progress fragment buffer.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`WssError::ProtocolError`] on unexpected continuation/interleaved data frames,
+ /// [`WssError::MessageTooBig`] over `max_message_bytes`, or [`WssError::InvalidPayloadData`].
     pub fn push(&mut self, frame: WssFrame) -> Result<Option<WssFrame>, WssError> {
         if matches!(
             frame.opcode,

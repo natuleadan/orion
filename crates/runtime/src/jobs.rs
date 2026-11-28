@@ -15,15 +15,15 @@ use orion_security::SsrfPolicy;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JobStatus {
-    /// Queued and awaiting a worker.
+ /// Queued and awaiting a worker.
     Pending,
-    /// Currently leased to a worker.
+ /// Currently leased to a worker.
     Processing,
-    /// Finished successfully.
+ /// Finished successfully.
     Completed,
-    /// Failed async validation (`202 -> Failed`).
+ /// Failed async validation (`202 -> Failed`).
     Failed,
-    /// Exhausted retries and moved to the dead-letter queue.
+ /// Exhausted retries and moved to the dead-letter queue.
     DeadLettered,
 }
 
@@ -31,37 +31,37 @@ pub enum JobStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JobLane {
-    /// High-priority lane.
+ /// High-priority lane.
     Vip,
-    /// Standard-priority lane.
+ /// Standard-priority lane.
     Standard,
 }
 
 /// Stored metadata for a background job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobRecord {
-    /// Unique job identifier.
+ /// Unique job identifier.
     pub id: String,
-    /// Assigned priority lane.
+ /// Assigned priority lane.
     pub lane: JobLane,
-    /// Current lifecycle status.
+ /// Current lifecycle status.
     pub status: JobStatus,
-    /// Optional validated callback URL.
+ /// Optional validated callback URL.
     pub callback_url: Option<String>,
-    /// Enqueue or last-transition timestamp in milliseconds.
+ /// Enqueue or last-transition timestamp in milliseconds.
     pub updated_at_ms: u64,
-    /// Number of delivery attempts performed.
+ /// Number of delivery attempts performed.
     pub attempts: u32,
 }
 
 /// Status transition event emitted to SSE / multi-subscriber observers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobStatusEvent {
-    /// Job identifier.
+ /// Job identifier.
     pub job_id: String,
-    /// New status.
+ /// New status.
     pub status: JobStatus,
-    /// Optional diagnostic detail.
+ /// Optional diagnostic detail.
     pub detail: String,
 }
 
@@ -90,7 +90,7 @@ impl Default for JobQueue {
 }
 
 impl JobQueue {
-    /// Creates a [`JobQueue`] with explicit [`SsrfPolicy`] and per-lane concurrency caps.
+ /// Creates a [`JobQueue`] with explicit [`SsrfPolicy`] and per-lane concurrency caps.
     pub fn new(ssrf: SsrfPolicy, vip_cap: usize, standard_cap: usize) -> Self {
         Self {
             jobs: BTreeMap::new(),
@@ -109,11 +109,11 @@ impl JobQueue {
         }
     }
 
-    /// Enqueues a job with deduplication on `Pending`, `409` on `Processing`, and `SsrfPolicy` callback check.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] (`Conflict` if `Processing`, or `SsrfBlocked`/validation error).
+ /// Enqueues a job with deduplication on `Pending`, `409` on `Processing`, and `SsrfPolicy` callback check.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] (`Conflict` if `Processing`, or `SsrfBlocked`/validation error).
     pub fn enqueue(
         &mut self,
         id: impl Into<String>,
@@ -135,7 +135,7 @@ impl JobQueue {
                     ));
                 }
                 JobStatus::Pending => {
-                    // Deduplicate: keep existing pending queue entry intact.
+ // Deduplicate: keep existing pending queue entry intact.
                     return Ok(());
                 }
                 JobStatus::Completed | JobStatus::Failed | JobStatus::DeadLettered => {}
@@ -160,7 +160,7 @@ impl JobQueue {
         Ok(())
     }
 
-    /// Pops the next eligible job respecting per-lane concurrency caps (`Vip` first, without starving `Standard`).
+ /// Pops the next eligible job respecting per-lane concurrency caps (`Vip` first, without starving `Standard`).
     pub fn pop_next(&mut self, now_ms: u64) -> Option<JobRecord> {
         if self.vip_in_flight < self.vip_cap
             && let Some(rec) = self.pop_from_lane(JobLane::Vip, now_ms)
@@ -196,7 +196,7 @@ impl JobQueue {
         None
     }
 
-    /// Marks an in-flight job completed and releases its lane slot.
+ /// Marks an in-flight job completed and releases its lane slot.
     pub fn complete(&mut self, id: &str, now_ms: u64) {
         let mut released_lane = None;
         if let Some(rec) = self.jobs.get_mut(id) {
@@ -214,7 +214,7 @@ impl JobQueue {
         }
     }
 
-    /// Transitions an async-accepted job (`202`) to [`JobStatus::Failed`] after async validation fails.
+ /// Transitions an async-accepted job (`202`) to [`JobStatus::Failed`] after async validation fails.
     pub fn fail_validation(&mut self, id: &str, reason: &str, now_ms: u64) {
         let mut released_lane = None;
         if let Some(rec) = self.jobs.get_mut(id) {
@@ -232,7 +232,7 @@ impl JobQueue {
         }
     }
 
-    /// Moves a job to the bounded dead-letter queue.
+ /// Moves a job to the bounded dead-letter queue.
     pub fn move_to_dlq(&mut self, id: &str, now_ms: u64) {
         let mut released_lane = None;
         if let Some(rec) = self.jobs.get_mut(id) {
@@ -254,7 +254,7 @@ impl JobQueue {
         }
     }
 
-    /// Reaps stuck `Processing` jobs whose lease exceeded `lease_ms`, re-queuing up to `max_attempts`.
+ /// Reaps stuck `Processing` jobs whose lease exceeded `lease_ms`, re-queuing up to `max_attempts`.
     pub fn reap_stuck(&mut self, now_ms: u64, lease_ms: u64, max_attempts: u32) -> usize {
         let stuck_ids: Vec<String> = self
             .jobs
@@ -299,7 +299,7 @@ impl JobQueue {
         reaped
     }
 
-    /// Evicts expired terminal jobs (`Completed`/`Failed`/`DeadLettered`) while preserving active jobs.
+ /// Evicts expired terminal jobs (`Completed`/`Failed`/`DeadLettered`) while preserving active jobs.
     pub fn evict_expired(&mut self, now_ms: u64, ttl_ms: u64) -> usize {
         let expired: Vec<String> = self
             .jobs
@@ -323,11 +323,11 @@ impl JobQueue {
         count
     }
 
-    /// Deletes a job (`204` -> `Ok(())`, `409` if `Processing`, `404` if missing).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] (`NotFound` or `Conflict`).
+ /// Deletes a job (`204` -> `Ok()`, `409` if `Processing`, `404` if missing).
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] (`NotFound` or `Conflict`).
     pub fn delete(&mut self, id: &str) -> Result<(), DomainError> {
         let Some(rec) = self.jobs.get(id) else {
             return Err(DomainError::new(
@@ -347,13 +347,13 @@ impl JobQueue {
         Ok(())
     }
 
-    /// Delivers an HMAC-SHA256 signed webhook callback via [`OutboundHttpPort`] with per-target breaker.
-    ///
-    /// Retries `5xx`/`429` up to `max_retries` and stops immediately on `4xx`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] if SSRF policy, circuit breaker, or HTTP delivery fails.
+ /// Delivers an HMAC-SHA256 signed webhook callback via [`OutboundHttpPort`] with per-target breaker.
+ ///
+ /// Retries `5xx`/`429` up to `max_retries` and stops immediately on `4xx`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] if SSRF policy, circuit breaker, or HTTP delivery fails.
     pub async fn dispatch_callback(
         &mut self,
         id: &str,
@@ -420,17 +420,17 @@ impl JobQueue {
         }
     }
 
-    /// Returns a snapshot of a job by `id`.
+ /// Returns a snapshot of a job by `id`.
     pub fn get(&self, id: &str) -> Option<&JobRecord> {
         self.jobs.get(id)
     }
 
-    /// Returns the dead-lettered job IDs.
+ /// Returns the dead-lettered job IDs.
     pub fn dlq(&self) -> &VecDeque<String> {
         &self.dlq
     }
 
-    /// Drains pending status events for SSE multi-subscriber broadcast.
+ /// Drains pending status events for SSE multi-subscriber broadcast.
     pub fn drain_events(&mut self) -> Vec<JobStatusEvent> {
         self.events.drain(..).collect()
     }

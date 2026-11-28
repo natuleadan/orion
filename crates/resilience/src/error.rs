@@ -8,21 +8,21 @@ use orion_contracts::{DomainError, ErrorKind};
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ResilienceError {
-    /// Circuit breaker is open and rejecting requests.
+ /// Circuit breaker is open and rejecting requests.
     GateLatched,
-    /// Rate limit window exhausted.
+ /// Rate limit window exhausted.
     RateLimited,
-    /// Concurrent bulkhead permit limit reached.
+ /// Concurrent bulkhead permit limit reached.
     BulkheadFull,
-    /// Dynamic egress/ingress bandwidth quota exceeded.
+ /// Dynamic egress/ingress bandwidth quota exceeded.
     BandwidthExceeded,
-    /// In-flight streaming memory budget exceeded.
+ /// In-flight streaming memory budget exceeded.
     MemoryBudgetExceeded,
-    /// Idempotency key is currently executing in flight.
+ /// Idempotency key is currently executing in flight.
     IdempotencyInFlight,
-    /// Idempotency key reused with a different request fingerprint.
+ /// Idempotency key reused with a different request fingerprint.
     IdempotencyConflict,
-    /// Brute-force lock active for this `(endpoint, actor)`.
+ /// Brute-force lock active for this `(endpoint, actor)`.
     BruteForceLocked,
 }
 

@@ -12,19 +12,19 @@ use alloc::string::String;
 /// Semantic protocol version with anti-rollback comparison and LE encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProtocolVersion {
-    /// Major breaking protocol version.
+ /// Major breaking protocol version.
     pub major: u16,
-    /// Minor backwards-compatible feature version.
+ /// Minor backwards-compatible feature version.
     pub minor: u16,
-    /// Patch revision.
+ /// Patch revision.
     pub patch: u16,
 }
 
 impl ProtocolVersion {
-    /// Current baseline Orion wire protocol version (`1.0.0`).
+ /// Current baseline Orion wire protocol version (`1.0.0`).
     pub const CURRENT: Self = Self::new(1, 0, 0);
 
-    /// Creates a new [`ProtocolVersion`].
+ /// Creates a new [`ProtocolVersion`].
     pub const fn new(major: u16, minor: u16, patch: u16) -> Self {
         Self {
             major,
@@ -33,7 +33,7 @@ impl ProtocolVersion {
         }
     }
 
-    /// Returns `true` if `self` satisfies the minimum anti-rollback version.
+ /// Returns `true` if `self` satisfies the minimum anti-rollback version.
     pub const fn meets_minimum(self, min_version: Self) -> bool {
         if self.major != min_version.major {
             return self.major > min_version.major;
@@ -44,12 +44,12 @@ impl ProtocolVersion {
         self.patch >= min_version.patch
     }
 
-    /// Returns `true` if `self` and `other` share the same major protocol version.
+ /// Returns `true` if `self` and `other` share the same major protocol version.
     pub const fn is_compatible_with(self, other: Self) -> bool {
         self.major == other.major
     }
 
-    /// Encodes into 6 little-endian bytes (`major`, `minor`, `patch`).
+ /// Encodes into 6 little-endian bytes (`major`, `minor`, `patch`).
     pub const fn to_le_bytes(self) -> [u8; 6] {
         let maj = self.major.to_le_bytes();
         let min = self.minor.to_le_bytes();
@@ -57,7 +57,7 @@ impl ProtocolVersion {
         [maj[0], maj[1], min[0], min[1], pat[0], pat[1]]
     }
 
-    /// Decodes from 6 little-endian bytes.
+ /// Decodes from 6 little-endian bytes.
     pub const fn from_le_bytes(bytes: [u8; 6]) -> Self {
         Self {
             major: u16::from_le_bytes([bytes[0], bytes[1]]),
@@ -77,23 +77,23 @@ impl fmt::Display for ProtocolVersion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[expect(clippy::exhaustive_enums, reason = "closed 2-bit wire priority")]
 pub enum Priority {
-    /// Lowest-priority background transfer.
+ /// Lowest-priority background transfer.
     Bulk = 0,
-    /// Standard request/response traffic.
+ /// Standard request/response traffic.
     #[default]
     Normal = 1,
-    /// Control-plane and health signaling.
+ /// Control-plane and health signaling.
     Control = 2,
-    /// Highest-priority emergency preemption lane.
+ /// Highest-priority emergency preemption lane.
     Emergency = 3,
 }
 
 impl Priority {
-    /// Converts a 2-bit integer (`0..=3`) into a [`Priority`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::InvalidInput`] if `bits > 3`.
+ /// Converts a 2-bit integer (`0..=3`) into a [`Priority`].
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ErrorKind::InvalidInput`] if `bits > 3`.
     pub const fn from_bits(bits: u8) -> Result<Self, DomainError> {
         match bits {
             0 => Ok(Self::Bulk),
@@ -108,7 +108,7 @@ impl Priority {
         }
     }
 
-    /// Returns the 2-bit wire representation (`0..=3`).
+ /// Returns the 2-bit wire representation (`0..=3`).
     pub const fn to_bits(self) -> u8 {
         match self {
             Self::Bulk => 0,
@@ -124,29 +124,29 @@ impl Priority {
 pub struct WireFlags(u8);
 
 impl WireFlags {
-    /// Compressed payload flag (bit 2).
+ /// Compressed payload flag (bit 2).
     pub const COMPRESSED: u8 = 0b0000_0100;
-    /// Encrypted/authenticated payload flag (bit 3).
+ /// Encrypted/authenticated payload flag (bit 3).
     pub const AUTHENTICATED: u8 = 0b0000_1000;
-    /// End-of-stream marker flag (bit 4).
+ /// End-of-stream marker flag (bit 4).
     pub const END_OF_STREAM: u8 = 0b0001_0000;
 
-    /// Constructs [`WireFlags`] from priority and optional upper flag bits.
+ /// Constructs [`WireFlags`] from priority and optional upper flag bits.
     pub const fn new(priority: Priority, upper_flags: u8) -> Self {
         Self((upper_flags & 0b1111_1100) | priority.to_bits())
     }
 
-    /// Wraps a raw flag byte.
+ /// Wraps a raw flag byte.
     pub const fn from_raw(raw: u8) -> Self {
         Self(raw)
     }
 
-    /// Returns the raw flag byte.
+ /// Returns the raw flag byte.
     pub const fn raw(self) -> u8 {
         self.0
     }
 
-    /// Extracts the 2-bit [`Priority`].
+ /// Extracts the 2-bit [`Priority`].
     pub const fn priority(self) -> Priority {
         match self.0 & 0b0000_0011 {
             0 => Priority::Bulk,
@@ -156,7 +156,7 @@ impl WireFlags {
         }
     }
 
-    /// Returns `true` if all bits in `mask` are set.
+ /// Returns `true` if all bits in `mask` are set.
     pub const fn has_flag(self, mask: u8) -> bool {
         (self.0 & mask) == mask
     }
@@ -166,19 +166,19 @@ impl WireFlags {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[expect(clippy::exhaustive_enums, reason = "closed 2-bit stream frame kind")]
 pub enum StreamFrameKind {
-    /// Application payload frame.
+ /// Application payload frame.
     #[default]
     Data = 0,
-    /// Protocol control frame.
+ /// Protocol control frame.
     Control = 1,
-    /// Liveness heartbeat frame.
+ /// Liveness heartbeat frame.
     Heartbeat = 2,
-    /// Graceful stream termination frame.
+ /// Graceful stream termination frame.
     EndOfStream = 3,
 }
 
 impl StreamFrameKind {
-    /// Encodes the frame kind as a `u8`.
+ /// Encodes the frame kind as a `u8`.
     pub const fn to_u8(self) -> u8 {
         match self {
             Self::Data => 0,
@@ -188,11 +188,11 @@ impl StreamFrameKind {
         }
     }
 
-    /// Decodes a frame kind from a `u8`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::InvalidInput`] if `raw > 3`.
+ /// Decodes a frame kind from a `u8`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ErrorKind::InvalidInput`] if `raw > 3`.
     pub const fn from_u8(raw: u8) -> Result<Self, DomainError> {
         match raw {
             0 => Ok(Self::Data),
@@ -211,25 +211,25 @@ impl StreamFrameKind {
 /// Fixed 34-byte little-endian binary header for high-throughput stream frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StreamFrameHeader {
-    /// Logical stream identifier.
+ /// Logical stream identifier.
     pub stream_id: u64,
-    /// Monotonic per-stream sequence number.
+ /// Monotonic per-stream sequence number.
     pub seq: u64,
-    /// Sender timestamp in Unix milliseconds.
+ /// Sender timestamp in Unix milliseconds.
     pub timestamp_ms: u64,
-    /// Payload byte length (`u64` fixed width).
+ /// Payload byte length (`u64` fixed width).
     pub payload_len: u64,
-    /// Frame kind.
+ /// Frame kind.
     pub kind: StreamFrameKind,
-    /// Scheduling priority.
+ /// Scheduling priority.
     pub priority: Priority,
 }
 
 impl StreamFrameHeader {
-    /// Encoded binary header size in bytes.
+ /// Encoded binary header size in bytes.
     pub const ENCODED_LEN: usize = 34;
 
-    /// Encodes the header into a 34-byte little-endian buffer.
+ /// Encodes the header into a 34-byte little-endian buffer.
     pub const fn encode_le(self) -> [u8; Self::ENCODED_LEN] {
         let sid = self.stream_id.to_le_bytes();
         let seq = self.seq.to_le_bytes();
@@ -246,11 +246,11 @@ impl StreamFrameHeader {
         ]
     }
 
-    /// Decodes a 34-byte little-endian header.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::InvalidInput`] if the frame kind byte is invalid.
+ /// Decodes a 34-byte little-endian header.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ErrorKind::InvalidInput`] if the frame kind byte is invalid.
     pub fn decode_le(buf: &[u8; Self::ENCODED_LEN]) -> Result<Self, DomainError> {
         let kind = StreamFrameKind::from_u8(buf[32])?;
         let flags = WireFlags::from_raw(buf[33]);
@@ -276,28 +276,28 @@ impl StreamFrameHeader {
 /// Bounded streaming frame envelope for high-throughput telemetry and RPC streams.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamFrame<T> {
-    /// Logical stream identifier.
+ /// Logical stream identifier.
     pub stream_id: u64,
-    /// Monotonic sequence number.
+ /// Monotonic sequence number.
     pub seq: u64,
-    /// Frame timestamp in Unix milliseconds.
+ /// Frame timestamp in Unix milliseconds.
     pub timestamp_ms: u64,
-    /// Frame kind.
+ /// Frame kind.
     pub kind: StreamFrameKind,
-    /// Scheduling priority.
+ /// Scheduling priority.
     pub priority: Priority,
-    /// Frame payload.
+ /// Frame payload.
     pub payload: T,
 }
 
 /// Portable Unix/IPC peer credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PeerCredentials {
-    /// Effective user ID.
+ /// Effective user ID.
     pub uid: u32,
-    /// Effective group ID.
+ /// Effective group ID.
     pub gid: u32,
-    /// Optional peer process ID.
+ /// Optional peer process ID.
     pub pid: Option<i32>,
 }
 
@@ -305,29 +305,29 @@ pub struct PeerCredentials {
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityManifest {
-    /// Advertised protocol version.
+ /// Advertised protocol version.
     pub protocol_version: ProtocolVersion,
-    /// Minimum acceptable protocol version (anti-rollback floor).
+ /// Minimum acceptable protocol version (anti-rollback floor).
     pub min_supported_version: ProtocolVersion,
-    /// Maximum frame size in bytes (`u64` fixed width).
+ /// Maximum frame size in bytes (`u64` fixed width).
     pub max_frame_bytes: u64,
-    /// Maximum concurrent streams (`u64` fixed width).
+ /// Maximum concurrent streams (`u64` fixed width).
     pub max_concurrent_streams: u64,
-    /// Enabled capability feature names (unknown features are tolerated).
+ /// Enabled capability feature names (unknown features are tolerated).
     pub features: BTreeSet<String>,
 }
 
 #[cfg(feature = "alloc")]
 impl CapabilityManifest {
-    /// Computes the deterministic capability intersection between `self` and `peer`.
-    ///
-    /// Rejects protocol downgrade below either side's `min_supported_version` or
-    /// incompatible major versions, and silently drops unknown peer features.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::InvalidInput`] on major version mismatch, downgrade,
-    /// or zero negotiated limits.
+ /// Computes the deterministic capability intersection between `self` and `peer`.
+ ///
+ /// Rejects protocol downgrade below either side's `min_supported_version` or
+ /// incompatible major versions, and silently drops unknown peer features.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ErrorKind::InvalidInput`] on major version mismatch, downgrade,
+ /// or zero negotiated limits.
     pub fn intersect(&self, peer: &Self) -> Result<Self, DomainError> {
         if !self.protocol_version.is_compatible_with(peer.protocol_version) {
             return Err(DomainError::new(

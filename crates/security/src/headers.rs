@@ -12,7 +12,7 @@ pub struct AllowedHosts {
 }
 
 impl AllowedHosts {
-    /// Creates an [`AllowedHosts`] allowlist from lowercase host patterns.
+ /// Creates an [`AllowedHosts`] allowlist from lowercase host patterns.
     pub fn new(patterns: impl IntoIterator<Item = impl Into<String>>) -> Self {
         let normalized = patterns
             .into_iter()
@@ -24,11 +24,11 @@ impl AllowedHosts {
         }
     }
 
-    /// Validates an incoming `Host` header (stripping optional `:port` and checking CRLF).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SecurityError::CrlfInjection`] or [`SecurityError::UntrustedHost`].
+ /// Validates an incoming `Host` header (stripping optional `:port` and checking CRLF).
+ ///
+ /// # Errors
+ ///
+ /// Returns [`SecurityError::CrlfInjection`] or [`SecurityError::UntrustedHost`].
     pub fn validate(&self, host_header: &str) -> Result<(), SecurityError> {
         if has_crlf_or_nul(host_header) {
             return Err(SecurityError::CrlfInjection);
@@ -116,9 +116,9 @@ pub fn reject_bidi(value: &str) -> Result<&str, SecurityError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "binary proxy trust classification")]
 pub enum ProxyTrust {
-    /// Direct or untrusted peer: identity and forwarding headers must be stripped.
+ /// Direct or untrusted peer: identity and forwarding headers must be stripped.
     Untrusted,
-    /// Verified trusted proxy peer.
+ /// Verified trusted proxy peer.
     Trusted,
 }
 
@@ -152,25 +152,25 @@ fn is_untrusted_identity_header(name: &str) -> bool {
 /// HTTP security headers policy applied to protected API responses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecurityHeadersPolicy {
-    /// Emit `X-Content-Type-Options: nosniff`.
+ /// Emit `X-Content-Type-Options: nosniff`.
     pub nosniff: bool,
-    /// `X-Frame-Options` value (for example `"DENY"`).
+ /// `X-Frame-Options` value (for example `"DENY"`).
     pub frame_options: String,
-    /// `Cross-Origin-Opener-Policy` value.
+ /// `Cross-Origin-Opener-Policy` value.
     pub coop: String,
-    /// `Cross-Origin-Embedder-Policy` value.
+ /// `Cross-Origin-Embedder-Policy` value.
     pub coep: String,
-    /// `Cross-Origin-Resource-Policy` value.
+ /// `Cross-Origin-Resource-Policy` value.
     pub corp: String,
-    /// Optional `Content-Security-Policy` value.
+ /// Optional `Content-Security-Policy` value.
     pub csp: Option<String>,
-    /// Whether `csp` is emitted as `Content-Security-Policy-Report-Only`.
+ /// Whether `csp` is emitted as `Content-Security-Policy-Report-Only`.
     pub csp_report_only: bool,
-    /// Optional `Strict-Transport-Security` max-age seconds.
+ /// Optional `Strict-Transport-Security` max-age seconds.
     pub hsts_max_age_secs: Option<u64>,
-    /// Append `; preload` to HSTS (requires careful domain opt-in).
+ /// Append `; preload` to HSTS (requires careful domain opt-in).
     pub hsts_preload: bool,
-    /// Comma-joined `Access-Control-Expose-Headers`.
+ /// Comma-joined `Access-Control-Expose-Headers`.
     pub expose_headers: Vec<String>,
 }
 
@@ -192,7 +192,7 @@ impl Default for SecurityHeadersPolicy {
 }
 
 impl SecurityHeadersPolicy {
-    /// Renders configured security headers as `(name, value)` pairs.
+ /// Renders configured security headers as `(name, value)` pairs.
     pub fn render_headers(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
         if self.nosniff {

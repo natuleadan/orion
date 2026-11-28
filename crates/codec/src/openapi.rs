@@ -14,9 +14,9 @@ use orion_contracts::{
 /// `OpenAPI` operation specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationSpec {
-    /// Operation summary.
+ /// Operation summary.
     pub summary: String,
-    /// HTTP status codes documented for this operation.
+ /// HTTP status codes documented for this operation.
     pub status_codes: Vec<u16>,
 }
 
@@ -30,7 +30,7 @@ pub struct OpenApiDocument {
 }
 
 impl OpenApiDocument {
-    /// Creates a new [`OpenApiDocument`].
+ /// Creates a new [`OpenApiDocument`].
     pub fn new(title: impl Into<String>, version: impl Into<String>) -> Self {
         Self {
             title: title.into(),
@@ -40,13 +40,13 @@ impl OpenApiDocument {
         }
     }
 
-    /// Projects a [`SchemaDescriptor`] and its [`Constraint`]s into `components.schemas`.
+ /// Projects a [`SchemaDescriptor`] and its [`Constraint`]s into `components.schemas`.
     pub fn register_schema(&mut self, schema: &SchemaDescriptor) {
         self.schemas
             .insert(String::from(schema.name), project_descriptor(schema));
     }
 
-    /// Registers an operation, merging multiple HTTP methods under the same `PathItem`.
+ /// Registers an operation, merging multiple HTTP methods under the same `PathItem`.
     pub fn add_operation(
         &mut self,
         path: impl Into<String>,
@@ -57,11 +57,11 @@ impl OpenApiDocument {
         methods.insert(method.to_ascii_lowercase(), spec);
     }
 
-    /// Renders the `OpenAPI` 3.1 JSON string with RFC 9457 `ProblemDetails` `$ref` on `>=400`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CodecError`] if JSON serialization fails.
+ /// Renders the `OpenAPI` 3.1 JSON string with RFC 9457 `ProblemDetails` `$ref` on `>=400`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`CodecError`] if JSON serialization fails.
     pub fn to_json(&self) -> Result<String, CodecError> {
         let mut root = BTreeMap::new();
         root.insert(String::from("openapi"), JsonValue::String(String::from("3.1.0")));

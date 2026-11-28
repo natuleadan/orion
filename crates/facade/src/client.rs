@@ -12,25 +12,25 @@ use orion_security::{SecurityError, SsrfPolicy};
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ClientTarget {
-    /// TCP/HTTPS URL target validated by [`SsrfPolicy`].
+ /// TCP/HTTPS URL target validated by [`SsrfPolicy`].
     Url(String),
-    /// Local Unix Domain Socket path (`API10` / local daemon communication).
+ /// Local Unix Domain Socket path (`API10` / local daemon communication).
     Unix(PathBuf),
 }
 
 /// SPKI SHA-256 pinning configuration (`sha256/<base64_or_hex>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinConfig {
-    /// Allowed SPKI SHA-256 pin fingerprints.
+ /// Allowed SPKI SHA-256 pin fingerprints.
     pub allowed_pins: Vec<String>,
 }
 
 impl PinConfig {
-    /// Verifies a presented SPKI fingerprint against the configured pin set.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] (`Forbidden`) if the pin does not match.
+ /// Verifies a presented SPKI fingerprint against the configured pin set.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] (`Forbidden`) if the pin does not match.
     pub fn verify_fingerprint(&self, presented: &str) -> Result<(), DomainError> {
         if self.allowed_pins.iter().any(|p| p == presented) {
             Ok(())
@@ -47,9 +47,9 @@ impl PinConfig {
 /// Sovereign outbound TLS configuration (never exposes `rustls` types).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClientTlsConfig {
-    /// Optional custom CA bundle PEM bytes.
+ /// Optional custom CA bundle PEM bytes.
     pub ca_pem: Option<Vec<u8>>,
-    /// Optional SPKI pinning configuration.
+ /// Optional SPKI pinning configuration.
     pub spki_pins: Option<PinConfig>,
 }
 
@@ -62,7 +62,7 @@ pub struct OutboundHttpClient {
 }
 
 impl OutboundHttpClient {
-    /// Creates a hardened [`OutboundHttpClient`] (private IPs and UDS blocked by default).
+ /// Creates a hardened [`OutboundHttpClient`] (private IPs and UDS blocked by default).
     pub fn new(ssrf: SsrfPolicy, tls: ClientTlsConfig) -> Self {
         Self {
             ssrf,
@@ -71,18 +71,18 @@ impl OutboundHttpClient {
         }
     }
 
-    /// Explicitly permits [`ClientTarget::Unix`] local socket targets.
+ /// Explicitly permits [`ClientTarget::Unix`] local socket targets.
     #[must_use]
     pub const fn allow_unix_sockets(mut self) -> Self {
         self.allow_unix_sockets = true;
         self
     }
 
-    /// Validates an outbound [`ClientTarget`] before establishing a connection (`API10`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] if SSRF policy or UDS allowlist rejects the target.
+ /// Validates an outbound [`ClientTarget`] before establishing a connection (`API10`).
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] if SSRF policy or UDS allowlist rejects the target.
     pub fn validate_target(&self, target: &ClientTarget) -> Result<(), DomainError> {
         match target {
             ClientTarget::Url(url) => self.ssrf.validate_url(url).map_err(DomainError::from),
@@ -102,11 +102,11 @@ impl OutboundHttpClient {
         }
     }
 
-    /// Verifies an SPKI pin when configured in [`ClientTlsConfig`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] if SPKI pinning is configured and the presented pin mismatches.
+ /// Verifies an SPKI pin when configured in [`ClientTlsConfig`].
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] if SPKI pinning is configured and the presented pin mismatches.
     pub fn verify_spki(&self, presented_pin: &str) -> Result<(), DomainError> {
         if let Some(ref pins) = self.tls.spki_pins {
             pins.verify_fingerprint(presented_pin)?;
@@ -114,17 +114,17 @@ impl OutboundHttpClient {
         Ok(())
     }
 
-    /// Performs a bounded plain-HTTP `GET`, validating every resolved address before connecting.
-    ///
-    /// The verified [`SocketAddr`] is pinned for the connection while `Host` carries the original
-    /// authority, preventing DNS rebinding between validation and connect. HTTPS is delegated to
-    /// the trusted proxy by default; TLS pinning stays available through [`Self::verify_spki`].
-    /// Callers on an async runtime must run this blocking call via `spawn_blocking`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] on rejected targets, resolution/connect failures, invalid status,
-    /// or an oversized response body.
+ /// Performs a bounded plain-HTTP `GET`, validating every resolved address before connecting.
+ ///
+ /// The verified [`SocketAddr`] is pinned for the connection while `Host` carries the original
+ /// authority, preventing DNS rebinding between validation and connect. HTTPS is delegated to
+ /// the trusted proxy by default; TLS pinning stays available through [`Self::verify_spki`].
+ /// Callers on an async runtime must run this blocking call via `spawn_blocking`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] on rejected targets, resolution/connect failures, invalid status,
+ /// or an oversized response body.
     pub fn fetch(
         &self,
         target: &ClientTarget,
@@ -298,7 +298,7 @@ pub struct SseClient {
 
 #[cfg(feature = "outbound-sse")]
 impl SseClient {
-    /// Creates an [`SseClient`] with bounded event size and exponential reconnect backoff.
+ /// Creates an [`SseClient`] with bounded event size and exponential reconnect backoff.
     pub const fn new(
         max_event_bytes: usize,
         base_delay_ms: u64,
@@ -315,11 +315,11 @@ impl SseClient {
         }
     }
 
-    /// Feeds incoming SSE bytes and resets reconnect state upon valid event emission.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] if frame decoding fails.
+ /// Feeds incoming SSE bytes and resets reconnect state upon valid event emission.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] if frame decoding fails.
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<orion_codec::SseEvent>, DomainError> {
         let events = self.decoder.push(chunk).map_err(DomainError::from)?;
         if !events.is_empty() {
@@ -328,12 +328,12 @@ impl SseClient {
         Ok(events)
     }
 
-    /// Returns the `Last-Event-ID` for `Reconnect` resume headers.
+ /// Returns the `Last-Event-ID` for `Reconnect` resume headers.
     pub fn last_event_id(&self) -> Option<&str> {
         self.decoder.last_event_id()
     }
 
-    /// Advances reconnect backoff after a dropped stream.
+ /// Advances reconnect backoff after a dropped stream.
     pub const fn next_reconnect_delay_ms(&mut self) -> Option<u64> {
         self.reconnect.next_delay_ms()
     }

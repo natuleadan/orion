@@ -8,27 +8,27 @@ use orion_contracts::{DomainError, ErrorKind};
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AccessFailure {
-    /// Missing or invalid credentials (`401`).
+ /// Missing or invalid credentials (`401`).
     Unauthorized,
-    /// Valid credentials but insufficient privileges (`403`).
+ /// Valid credentials but insufficient privileges (`403`).
     Forbidden,
-    /// Anti-oracle masked missing/unauthorized resource (`404`).
+ /// Anti-oracle masked missing/unauthorized resource (`404`).
     NotFound,
-    /// Token or session has expired.
+ /// Token or session has expired.
     TokenExpired,
-    /// Rejected `alg:none`, `jku`/`x5u`, or algorithm confusion.
+ /// Rejected `alg::none`, `jku`/`x5u`, or algorithm confusion.
     TokenAlgorithmRejected,
-    /// Malformed JWT or base64url encoding.
+ /// Malformed JWT or base64url encoding.
     InvalidToken,
-    /// Signature verification failed.
+ /// Signature verification failed.
     SignatureMismatch,
-    /// Replay nonce or TOTP step already consumed.
+ /// Replay nonce or TOTP step already consumed.
     ReplayDetected,
-    /// Sensitive action requires a fresh authentication timestamp.
+ /// Sensitive action requires a fresh authentication timestamp.
     RecentAuthRequired,
-    /// Role hierarchy contains a cycle.
+ /// Role hierarchy contains a cycle.
     RoleCycleDetected,
-    /// Cookie violates `__Host-` or `__Secure-` invariants.
+ /// Cookie violates `__Host-` or `__Secure-` invariants.
     InvalidCookiePolicy,
 }
 

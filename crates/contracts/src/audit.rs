@@ -7,21 +7,21 @@ use crate::types::Timestamp;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum SecurityAuditKind {
-    /// Authentication succeeded.
+ /// Authentication succeeded.
     AuthSuccess,
-    /// Authentication failed.
+ /// Authentication failed.
     AuthFailure,
-    /// Authorization guard denied access.
-    GuardDenied,
-    /// Active session was revoked.
+ /// Authorization guard denied access.
+    AccessRefused,
+ /// Active session was revoked.
     SessionRevoked,
-    /// Rate limit or quota was exceeded.
+ /// Rate limit or quota was exceeded.
     RateLimitExceeded,
-    /// Outbound SSRF policy blocked a target.
+ /// Outbound SSRF policy blocked a target.
     SsrfBlocked,
-    /// Principal privilege level changed.
+ /// Principal privilege level changed.
     PrivilegeChange,
-    /// Runtime configuration was reloaded.
+ /// Runtime configuration was reloaded.
     ConfigReloaded,
 }
 
@@ -31,20 +31,20 @@ pub enum SecurityAuditKind {
 /// represented solely by opaque 32-byte cryptographic hashes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SecurityAuditEvent {
-    /// Event category.
+ /// Event category.
     pub kind: SecurityAuditKind,
-    /// Event occurrence timestamp.
+ /// Event occurrence timestamp.
     pub timestamp: Timestamp,
-    /// Request correlation identifier.
+ /// Request correlation identifier.
     pub correlation_id: CorrelationId,
-    /// Opaque SHA-256 subject digest (zero PII).
+ /// Opaque SHA-256 subject digest (zero PII).
     pub subject_digest: [u8; 32],
-    /// Static machine-readable reason code.
+ /// Static machine-readable reason code.
     pub reason_code: &'static str,
 }
 
 impl SecurityAuditEvent {
-    /// Constructs a new zero-PII [`SecurityAuditEvent`].
+ /// Constructs a new zero-PII [`SecurityAuditEvent`].
     pub const fn new(
         kind: SecurityAuditKind,
         timestamp: Timestamp,

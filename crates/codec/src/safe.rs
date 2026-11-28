@@ -24,12 +24,12 @@ pub fn escape_html(input: &str) -> String {
 pub struct SafeStr(String);
 
 impl SafeStr {
-    /// Escapes `raw` and wraps the sanitized result.
+ /// Escapes `raw` and wraps the sanitized result.
     pub fn from_raw(raw: &str) -> Self {
         Self(escape_html(raw))
     }
 
-    /// Returns the sanitized HTML-escaped string slice.
+ /// Returns the sanitized HTML-escaped string slice.
     pub fn as_str(&self) -> &str {
         &self.0
     }

@@ -14,5 +14,8 @@ alloc = ["orion-wire/alloc"]
 orion-contracts = { path = "../contracts", default-features = false }
 orion-wire = { path = "../wire", default-features = false, features = ["framing-cobs", "framing-crc"] }
 
+[dev-dependencies]
+orion-contracts = { path = "../contracts", features = ["test-util"] }
+
 [lints]
 workspace = true

@@ -11,30 +11,30 @@ use crate::error::CodecError;
 #[derive(Debug, Clone, PartialEq)]
 #[expect(clippy::exhaustive_enums, reason = "closed RFC 8259 JSON value set")]
 pub enum JsonValue {
-    /// JSON `null`.
+ /// JSON `null`.
     Null,
-    /// JSON boolean.
+ /// JSON boolean.
     Bool(bool),
-    /// Signed 64-bit integer.
+ /// Signed 64-bit integer.
     Integer(i64),
-    /// Finite IEEE-754 float.
+ /// Finite IEEE-754 float.
     Float(f64),
-    /// UTF-8 string.
+ /// UTF-8 string.
     String(String),
-    /// Ordered JSON array.
+ /// Ordered JSON array.
     Array(Vec<Self>),
-    /// Sorted JSON object.
+ /// Sorted JSON object.
     Object(BTreeMap<String, Self>),
 }
 
 /// Resource and strictness limits for JSON parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JsonLimits {
-    /// Maximum nesting depth for arrays/objects.
+ /// Maximum nesting depth for arrays/objects.
     pub max_depth: usize,
-    /// Maximum input byte length.
+ /// Maximum input byte length.
     pub max_bytes: usize,
-    /// Reject duplicate keys in objects.
+ /// Reject duplicate keys in objects.
     pub reject_duplicate_keys: bool,
 }
 
@@ -399,7 +399,7 @@ pub struct NdjsonDecoder {
 }
 
 impl NdjsonDecoder {
-    /// Creates a new [`NdjsonDecoder`] with [`JsonLimits`].
+ /// Creates a new [`NdjsonDecoder`] with [`JsonLimits`].
     pub const fn new(limits: JsonLimits) -> Self {
         Self {
             buf: Vec::new(),
@@ -407,11 +407,11 @@ impl NdjsonDecoder {
         }
     }
 
-    /// Feeds incoming bytes and parses any complete newline-terminated JSON objects.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CodecError`] on line limit overflow or malformed JSON lines.
+ /// Feeds incoming bytes and parses any complete newline-terminated JSON objects.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`CodecError`] on line limit overflow or malformed JSON lines.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<JsonValue>, CodecError> {
         if self.buf.len().saturating_add(chunk.len()) > self.limits.max_bytes {
             self.buf.clear();
@@ -435,11 +435,11 @@ impl NdjsonDecoder {
         Ok(out)
     }
 
-    /// Flushes any remaining trailing JSON line at EOF.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CodecError`] if the trailing bytes form invalid JSON.
+ /// Flushes any remaining trailing JSON line at EOF.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`CodecError`] if the trailing bytes form invalid JSON.
     pub fn finish(&mut self) -> Result<Option<JsonValue>, CodecError> {
         if self.buf.is_empty() {
             return Ok(None);

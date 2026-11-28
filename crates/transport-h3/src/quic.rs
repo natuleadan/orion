@@ -3,7 +3,7 @@
 /// Marker descriptor for the active HTTP/3 QUIC stack (`quinn` + `h3` + `h3-quinn`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuicStackInfo {
-    /// Supported ALPN protocol identifier.
+ /// Supported ALPN protocol identifier.
     pub alpn: &'static [u8],
 }
 
