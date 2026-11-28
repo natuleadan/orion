@@ -5,6 +5,7 @@
 
 mod commit;
 mod hygiene;
+mod lint_check;
 mod notices;
 mod release;
 mod typecheck;
@@ -64,49 +65,62 @@ fn run_gate(name: &str, steps: &[Step<'_>], root: &Path) -> bool {
 }
 
 fn cmd_validate(root: &Path) -> ExitCode {
+    let lint_ok = run_gate(
+        "lint",
+        &[
+            Step {
+                cmd: "cargo",
+                args: &[
+                    "clippy",
+                    "--workspace",
+                    "--all-targets",
+                    "--all-features",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+                envs: &[],
+            },
+            Step {
+                cmd: "cargo",
+                args: &["doc", "--workspace", "--no-deps", "--all-features"],
+                envs: &[("RUSTDOCFLAGS", "-D warnings")],
+            },
+        ],
+        root,
+    ) && match lint_check::check_inner(root) {
+        Ok(()) => {
+            println!("PASS lint-check");
+            true
+        }
+        Err(err) => {
+            println!("FAIL lint-check: {err}");
+            false
+        }
+    };
+    let typecheck_ok = typecheck::run(root);
+    let unit_ok = run_gate(
+        "unit tests",
+        &[
+            Step {
+                cmd: "cargo",
+                args: &["test", "--workspace", "--lib"],
+                envs: &[],
+            },
+            Step {
+                cmd: "cargo",
+                args: &["test", "--workspace", "--doc"],
+                envs: &[],
+            },
+        ],
+        root,
+    );
+    let integration_ok = run_integration_and_corpus_gate(root);
     let checks = [
-        run_gate(
-            "lint",
-            &[
-                Step {
-                    cmd: "cargo",
-                    args: &[
-                        "clippy",
-                        "--workspace",
-                        "--all-targets",
-                        "--all-features",
-                        "--",
-                        "-D",
-                        "warnings",
-                    ],
-                    envs: &[],
-                },
-                Step {
-                    cmd: "cargo",
-                    args: &["doc", "--workspace", "--no-deps", "--all-features"],
-                    envs: &[("RUSTDOCFLAGS", "-D warnings")],
-                },
-            ],
-            root,
-        ),
-        typecheck::run(root),
-        run_gate(
-            "unit tests",
-            &[
-                Step {
-                    cmd: "cargo",
-                    args: &["test", "--workspace", "--lib"],
-                    envs: &[],
-                },
-                Step {
-                    cmd: "cargo",
-                    args: &["test", "--workspace", "--doc"],
-                    envs: &[],
-                },
-            ],
-            root,
-        ),
-        run_integration_and_corpus_gate(root),
+        lint_ok,
+        typecheck_ok,
+        unit_ok,
+        integration_ok,
         run_gate(
             "cooldown",
             &[Step {
@@ -155,43 +169,7 @@ fn run_integration_and_corpus_gate(root: &Path) -> bool {
 }
 
 fn cmd_lint_check(root: &Path) -> ExitCode {
-    let fixture_manifest = root.join("crates").join("lint-fixture").join("Cargo.toml");
-    if !fixture_manifest.is_file() {
-        eprintln!(
-            "FAIL lint-check: missing {}",
-            fixture_manifest.display()
-        );
-        return ExitCode::FAILURE;
-    }
-    let out = Command::new("cargo")
-        .args([
-            "clippy",
-            "--manifest-path",
-            "crates/lint-fixture/Cargo.toml",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ])
-        .current_dir(root)
-        .output();
-
-    match out {
-        Ok(res) if !res.status.success() => {
-            println!("PASS lint-check (lint-fixture failed clippy as expected)");
-            ExitCode::SUCCESS
-        }
-        Ok(_) => {
-            eprintln!(
-                "FAIL lint-check: lint-fixture passed clippy unexpectedly (expected lints to fire)"
-            );
-            ExitCode::FAILURE
-        }
-        Err(err) => {
-            eprintln!("FAIL lint-check: {err}");
-            ExitCode::FAILURE
-        }
-    }
+    lint_check::run(root)
 }
 
 fn main() -> ExitCode {

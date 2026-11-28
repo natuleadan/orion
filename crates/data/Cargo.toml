@@ -8,6 +8,7 @@ description = "Engine-agnostic data ports, query contracts, UnitOfWork, and erro
 
 [dependencies]
 orion-contracts = { path = "../contracts", features = ["std"] }
+orion-codec = { path = "../codec", features = ["std", "json"] }
 
 [lints]
 workspace = true

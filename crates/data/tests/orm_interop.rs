@@ -166,3 +166,14 @@ fn driver_and_outbox_operate_under_call_context_and_lock() {
     );
     assert_eq!(ctx.correlation_id(), corr);
 }
+
+#[test]
+fn query_spec_renders_json_for_drivers() {
+    let table = sample_table();
+    let mut spec = QuerySpec::new(50, 0);
+    spec.add_camel_filter(&table, "customerName", FilterOp::Eq, "ada")
+        .expect("filter");
+    let rendered = orion_codec::to_json_string(&spec.to_json_value()).expect("json");
+    assert!(rendered.contains("\"customer_name\""));
+    assert!(rendered.contains("\"limit\":50"));
+}

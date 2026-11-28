@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::time::Duration;
 
+use orion_contracts::{DomainError, ErrorKind};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -56,15 +58,48 @@ impl TestHarness {
         self.tasks.push(tokio::spawn(fut));
     }
 
-    /// Signals shutdown and awaits every tracked task, asserting zero task leaks.
+    /// Signals shutdown and awaits every tracked task with a bounded timeout.
+    ///
+    /// Leaked tasks are aborted and reported as an error instead of hanging the test.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] if a tracked task panics or exceeds `timeout_ms`.
+    pub async fn drain(mut self, timeout_ms: u64) -> Result<usize, DomainError> {
+        let _ = self.shutdown_tx.send(true);
+        let mut joined = 0_usize;
+        let mut leaked = false;
+        for mut handle in self.tasks.drain(..) {
+            match tokio::time::timeout(Duration::from_millis(timeout_ms), &mut handle).await {
+                Ok(Ok(())) => joined += 1,
+                Ok(Err(_)) => {
+                    leaked = true;
+                }
+                Err(_) => {
+                    handle.abort();
+                    let _ = handle.await;
+                    leaked = true;
+                }
+            }
+        }
+        if leaked {
+            return Err(DomainError::new(
+                ErrorKind::Unavailable,
+                "FACADE_HARNESS_TASK_LEAK",
+                "tracked harness task failed to exit cleanly",
+            ));
+        }
+        Ok(joined)
+    }
+
+    /// Signals shutdown with the default two-second leak deadline.
     ///
     /// # Panics
     ///
-    /// Panics if any tracked task panicked before or during shutdown.
-    pub async fn shutdown(mut self) {
-        let _ = self.shutdown_tx.send(true);
-        for handle in self.tasks.drain(..) {
-            handle.await.expect("tracked harness task must exit cleanly");
-        }
+    /// Panics if a tracked task panics or leaks past the deadline.
+    pub async fn shutdown(self) {
+        self.drain(2_000)
+            .await
+            .expect("tracked harness tasks must exit cleanly");
     }
 }

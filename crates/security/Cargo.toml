@@ -13,6 +13,7 @@ std = ["alloc", "orion-contracts/std"]
 
 [dependencies]
 orion-contracts = { path = "../contracts", default-features = false }
+orion-crypto = { path = "../crypto", default-features = false }
 
 [lints]
 workspace = true

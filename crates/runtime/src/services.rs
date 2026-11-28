@@ -197,7 +197,7 @@ impl Scheduler {
 /// In-memory L1 [`CacheStore`] used by `TieredCache::l1_only` when Redis is absent.
 #[derive(Debug, Default)]
 pub struct InMemoryCacheStore {
-    entries: std::sync::Mutex<BTreeMap<String, (Vec<u8>, u64)>>,
+    entries: std::sync::Mutex<BTreeMap<String, (Vec<u8>, std::time::Instant)>>,
 }
 
 impl InMemoryCacheStore {
@@ -210,10 +210,18 @@ impl InMemoryCacheStore {
 impl CacheStore for InMemoryCacheStore {
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, DomainError>> {
         Box::pin(async move {
-            let guard = self.entries.lock().map_err(|_e| {
+            let mut guard = self.entries.lock().map_err(|_e| {
                 DomainError::new(ErrorKind::Internal, "CACHE_LOCK_POISONED", "cache lock poisoned")
             })?;
-            Ok(guard.get(key).map(|(v, _)| v.clone()))
+            let now = std::time::Instant::now();
+            if let Some((value, deadline)) = guard.get(key) {
+                if now >= *deadline {
+                    guard.remove(key);
+                    return Ok(None);
+                }
+                return Ok(Some(value.clone()));
+            }
+            Ok(None)
         })
     }
 
@@ -227,7 +235,9 @@ impl CacheStore for InMemoryCacheStore {
             let mut guard = self.entries.lock().map_err(|_e| {
                 DomainError::new(ErrorKind::Internal, "CACHE_LOCK_POISONED", "cache lock poisoned")
             })?;
-            guard.insert(String::from(key), (value.to_vec(), ttl_ms));
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(ttl_ms);
+            guard.insert(String::from(key), (value.to_vec(), deadline));
             Ok(())
         })
     }

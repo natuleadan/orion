@@ -6,6 +6,10 @@ use alloc::vec::Vec;
 
 use crate::error::CodecError;
 use crate::json::{JsonValue, to_json_string};
+use orion_contracts::{
+    Constraint, FieldDescriptor, Presence, PrimitiveKind, SchemaDescriptor, SchemaNode,
+    Sensitivity,
+};
 
 /// `OpenAPI` operation specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,11 +21,12 @@ pub struct OperationSpec {
 }
 
 /// `OpenAPI` 3.1 specification builder.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OpenApiDocument {
     title: String,
     version: String,
     paths: BTreeMap<String, BTreeMap<String, OperationSpec>>,
+    schemas: BTreeMap<String, JsonValue>,
 }
 
 impl OpenApiDocument {
@@ -31,7 +36,14 @@ impl OpenApiDocument {
             title: title.into(),
             version: version.into(),
             paths: BTreeMap::new(),
+            schemas: BTreeMap::new(),
         }
+    }
+
+    /// Projects a [`SchemaDescriptor`] and its [`Constraint`]s into `components.schemas`.
+    pub fn register_schema(&mut self, schema: &SchemaDescriptor) {
+        self.schemas
+            .insert(String::from(schema.name), project_descriptor(schema));
     }
 
     /// Registers an operation, merging multiple HTTP methods under the same `PathItem`.
@@ -100,7 +112,7 @@ impl OpenApiDocument {
         }
         root.insert(String::from("paths"), JsonValue::Object(paths_obj));
 
-        let mut schemas = BTreeMap::new();
+        let mut schemas = self.schemas.clone();
         let mut problem = BTreeMap::new();
         problem.insert(String::from("type"), JsonValue::String(String::from("object")));
         schemas.insert(String::from("ProblemDetails"), JsonValue::Object(problem));
@@ -110,4 +122,94 @@ impl OpenApiDocument {
 
         to_json_string(&JsonValue::Object(root))
     }
+}
+
+fn project_descriptor(schema: &SchemaDescriptor) -> JsonValue {
+    let mut obj = BTreeMap::new();
+    obj.insert(String::from("type"), JsonValue::String(String::from("object")));
+    let mut props = BTreeMap::new();
+    let mut required = Vec::new();
+    for field in schema.fields {
+        if matches!(field.sensitivity, Sensitivity::Secret) {
+            continue;
+        }
+        props.insert(String::from(field.name), project_field(field));
+        if matches!(field.presence, Presence::Required) {
+            required.push(JsonValue::String(String::from(field.name)));
+        }
+    }
+    obj.insert(String::from("properties"), JsonValue::Object(props));
+    if !required.is_empty() {
+        obj.insert(String::from("required"), JsonValue::Array(required));
+    }
+    JsonValue::Object(obj)
+}
+
+fn project_field(field: &FieldDescriptor) -> JsonValue {
+    let mut map = project_node(field.schema);
+    for constraint in field.constraints {
+        match *constraint {
+            Constraint::Length { min, max } => {
+                map.insert(String::from("minLength"), JsonValue::Integer(i64::try_from(min).unwrap_or(i64::MAX)));
+                map.insert(String::from("maxLength"), JsonValue::Integer(i64::try_from(max).unwrap_or(i64::MAX)));
+            }
+            Constraint::RangeI64 { min, max } => {
+                map.insert(String::from("minimum"), JsonValue::Integer(min));
+                map.insert(String::from("maximum"), JsonValue::Integer(max));
+            }
+            Constraint::RangeU64 { min, max } => {
+                map.insert(String::from("minimum"), JsonValue::Integer(i64::try_from(min).unwrap_or(i64::MAX)));
+                map.insert(String::from("maximum"), JsonValue::Integer(i64::try_from(max).unwrap_or(i64::MAX)));
+            }
+            Constraint::Email => {
+                map.insert(String::from("format"), JsonValue::String(String::from("email")));
+            }
+            Constraint::Uri => {
+                map.insert(String::from("format"), JsonValue::String(String::from("uri")));
+            }
+            _ => {}
+        }
+    }
+    JsonValue::Object(map)
+}
+
+fn project_node(node: &SchemaNode) -> BTreeMap<String, JsonValue> {
+    let mut map = BTreeMap::new();
+    match *node {
+        SchemaNode::Primitive(kind) => {
+            let (ty, fmt) = match kind {
+                PrimitiveKind::Bool => ("boolean", None),
+                PrimitiveKind::I32 => ("integer", Some("int32")),
+                PrimitiveKind::I64 | PrimitiveKind::U32 | PrimitiveKind::U64 => ("integer", Some("int64")),
+                PrimitiveKind::F64 => ("number", Some("double")),
+                PrimitiveKind::Bytes => ("string", Some("byte")),
+                PrimitiveKind::Uuid => ("string", Some("uuid")),
+                PrimitiveKind::Timestamp => ("string", Some("date-time")),
+                _ => ("string", None),
+            };
+            map.insert(String::from("type"), JsonValue::String(String::from(ty)));
+            if let Some(f) = fmt {
+                map.insert(String::from("format"), JsonValue::String(String::from(f)));
+            }
+        }
+        SchemaNode::Option(inner) | SchemaNode::Patch(inner) => return project_node(inner),
+        SchemaNode::Sequence(inner) => {
+            map.insert(String::from("type"), JsonValue::String(String::from("array")));
+            map.insert(String::from("items"), JsonValue::Object(project_node(inner)));
+        }
+        SchemaNode::Map(_, val) => {
+            map.insert(String::from("type"), JsonValue::String(String::from("object")));
+            map.insert(String::from("additionalProperties"), JsonValue::Object(project_node(val)));
+        }
+        SchemaNode::Object(desc) => {
+            map.insert(String::from("$ref"), JsonValue::String(alloc::format!("#/components/schemas/{}", desc.name)));
+        }
+        SchemaNode::Enum(_) => {
+            map.insert(String::from("type"), JsonValue::String(String::from("string")));
+        }
+        _ => {
+            map.insert(String::from("type"), JsonValue::String(String::from("object")));
+        }
+    }
+    map
 }

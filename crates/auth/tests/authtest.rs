@@ -75,6 +75,17 @@ fn jwt_rejects_alg_none_jku_payload_tampering_purpose_confusion_and_recent_auth(
         Err(AccessFailure::TokenAlgorithmRejected)
     );
 
+    // x5u header rejected
+    let x5u_hdr = format!(
+        "{}.{}.sig",
+        b64url_encode(br#"{"alg":"HS256","kid":"k1","x5u":"https://evil.test/cert.pem"}"#),
+        b64url_encode(br#"{"sub":"admin","purpose":"access","exp":99999}"#)
+    );
+    assert_eq!(
+        issuer.verify(&x5u_hdr, "access", 1_500),
+        Err(AccessFailure::TokenAlgorithmRejected)
+    );
+
     // Tampered payload with original signature rejected
     let mut parts: Vec<&str> = token.split('.').collect();
     let tampered_pay = b64url_encode(br#"{"sub":"admin","purpose":"access","exp":2000}"#);
@@ -140,6 +151,11 @@ fn m2m_signatures_asymmetric_port_sessions_cookies_totp_and_roles() {
     totp.verify(code, 1_000).expect("totp first");
     assert_eq!(totp.verify(code, 1_005), Err(AccessFailure::ReplayDetected));
 
+    // RFC 6238 Appendix B test vector (SHA-1, secret "12345678901234567890"):
+    // T(59) uses counter 1 and must yield 94287082 (6-digit form 287082).
+    let rfc_totp = TotpVerifier::new(b"12345678901234567890".to_vec());
+    assert_eq!(rfc_totp.code_for_step(1), 287_082);
+
     let mut roles = RoleHierarchy::new();
     roles.add_inheritance("admin", "editor").expect("edge");
     assert_eq!(
@@ -150,6 +166,10 @@ fn m2m_signatures_asymmetric_port_sessions_cookies_totp_and_roles() {
     assert!(roles.is_allowed("admin", "orders:read", 1_000));
     roles.set_pending_until("admin", 2_000);
     assert!(!roles.is_allowed("admin", "orders:read", 1_000));
+    roles.grant("auditor", "audit:read");
+    roles.set_expires_at("auditor", 1_500);
+    assert!(roles.is_allowed("auditor", "audit:read", 1_000));
+    assert!(!roles.is_allowed("auditor", "audit:read", 2_000));
     assert_eq!(anti_oracle_guard::<u8>(None), Err(AccessFailure::NotFound));
 }
 

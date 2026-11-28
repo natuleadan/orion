@@ -85,6 +85,17 @@ pub enum ExtensionFault {
     Degradable,
 }
 
+impl core::fmt::Display for ExtensionFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Fatal => f.write_str("fatal plugin failure"),
+            Self::Degradable => f.write_str("degradable plugin failure"),
+        }
+    }
+}
+
+impl std::error::Error for ExtensionFault {}
+
 /// Explicit plugin contract (`app.plugin(P)`).
 pub trait OrionPlugin: Send + Sync {
     /// Plugin identifier.
@@ -205,6 +216,7 @@ pub enum ModuleCondition {
 #[derive(Debug, Default)]
 pub struct ModuleGraph {
     nodes: BTreeMap<&'static str, Vec<&'static str>>,
+    lazy_nodes: BTreeMap<&'static str, Vec<&'static str>>,
     started: Vec<&'static str>,
     shutting_down: AtomicBool,
 }
@@ -230,6 +242,25 @@ impl ModuleGraph {
         if condition == ModuleCondition::Enabled {
             self.add_module(name, deps);
         }
+    }
+
+    /// Registers a module lazily without including it in the next boot order.
+    pub fn declare_deferred(&mut self, name: &'static str, deps: Vec<&'static str>) {
+        self.lazy_nodes.insert(name, deps);
+    }
+
+    /// Activates a lazy module so the next boot order includes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::ProviderNotFound`] when the module was not imported lazily.
+    pub fn activate_lazy(&mut self, name: &'static str) -> Result<(), RuntimeError> {
+        let deps = self
+            .lazy_nodes
+            .remove(name)
+            .ok_or(RuntimeError::ProviderNotFound)?;
+        self.add_module(name, deps);
+        Ok(())
     }
 
     /// Computes topological startup waves and detects dependency cycles.

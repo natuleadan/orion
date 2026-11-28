@@ -77,6 +77,97 @@ pub trait EntropySource {
     fn fill_bytes(&mut self, dest: &mut [u8]);
 }
 
+/// Monotonic millisecond clock port for `stale-drop` deadline evaluation.
+///
+/// Implemented by the host (`std` wall clock, `embedded` tick counter, or
+/// `SyntheticClock` in tests). `deadline_ms == 0` means no deadline.
+pub trait MonotonicClockPort {
+    /// Returns monotonic time in milliseconds.
+    fn now_ms(&self) -> u64;
+}
+
+/// Portable 64-bit atomic counter for `arm32`/`riscv32` without 64-bit atomics.
+///
+/// On targets with `target_has_atomic = "64"` this wraps `AtomicU64`;
+/// otherwise (with `feature = "std"`) it falls back to a `Mutex` so
+/// `InMemoryCacheStore`, RED metrics, and `BreakerObserver` keep working
+/// on 32-bit MCUs. Unavailable on `no_std` targets without 64-bit atomics.
+#[cfg(any(target_has_atomic = "64", feature = "std"))]
+#[derive(Debug)]
+pub struct PortableAtomicU64 {
+    #[cfg(target_has_atomic = "64")]
+    inner: core::sync::atomic::AtomicU64,
+    #[cfg(all(not(target_has_atomic = "64"), feature = "std"))]
+    inner: std::sync::Mutex<u64>,
+}
+
+#[cfg(any(target_has_atomic = "64", feature = "std"))]
+impl PortableAtomicU64 {
+    /// Creates a new counter with `initial` value.
+    pub const fn new(initial: u64) -> Self {
+        #[cfg(target_has_atomic = "64")]
+        {
+            Self {
+                inner: core::sync::atomic::AtomicU64::new(initial),
+            }
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            Self {
+                inner: std::sync::Mutex::new(initial),
+            }
+        }
+    }
+
+    /// Loads the current value.
+    pub fn load(&self) -> u64 {
+        #[cfg(target_has_atomic = "64")]
+        {
+            self.inner
+                .load(core::sync::atomic::Ordering::Relaxed)
+        }
+        #[cfg(all(not(target_has_atomic = "64"), feature = "std"))]
+        {
+            self.inner.lock().map(|g| *g).unwrap_or(0)
+        }
+    }
+
+    /// Stores `value`.
+    pub fn store(&self, value: u64) {
+        #[cfg(target_has_atomic = "64")]
+        {
+            self.inner
+                .store(value, core::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(all(not(target_has_atomic = "64"), feature = "std"))]
+        {
+            if let Ok(mut g) = self.inner.lock() {
+                *g = value;
+            }
+        }
+    }
+
+    /// Atomically adds `delta`, returning the previous value.
+    pub fn fetch_add(&self, delta: u64) -> u64 {
+        #[cfg(target_has_atomic = "64")]
+        {
+            self.inner
+                .fetch_add(delta, core::sync::atomic::Ordering::Relaxed)
+        }
+        #[cfg(all(not(target_has_atomic = "64"), feature = "std"))]
+        {
+            self.inner
+                .lock()
+                .map(|mut g| {
+                    let prev = *g;
+                    *g = prev.saturating_add(delta);
+                    prev
+                })
+                .unwrap_or(0)
+        }
+    }
+}
+
 /// Cooperative cancellation signal safe to share across async tasks.
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 #[derive(Debug, Clone)]

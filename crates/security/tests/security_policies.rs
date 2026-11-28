@@ -56,6 +56,66 @@ fn ssrf_blocks_loopback_link_local_mapped_ipv6_ula_and_obfuscated_literals() {
 }
 
 #[test]
+fn permissive_policy_never_opens_mapped_imds_or_loopback() {
+    let internal = SsrfPolicy {
+        allow_plain_http: true,
+        allow_private_ips: true,
+        allow_loopback: false,
+    };
+    let imds = Ipv4Addr::new(169, 254, 169, 254);
+    let loopback = Ipv4Addr::LOCALHOST;
+    for ip in [imds, loopback] {
+        assert_eq!(
+            internal.validate_ip(IpAddr::V4(ip)),
+            Err(SecurityError::SsrfBlocked)
+        );
+        assert_eq!(
+            internal.validate_ip(IpAddr::V6(ip.to_ipv6_mapped())),
+            Err(SecurityError::SsrfBlocked)
+        );
+    }
+    assert!(internal
+        .validate_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
+        .is_ok());
+
+    let local = SsrfPolicy {
+        allow_loopback: true,
+        ..internal
+    };
+    assert!(local.validate_ip(IpAddr::V4(loopback)).is_ok());
+    assert_eq!(
+        local.validate_ip(IpAddr::V6(imds.to_ipv6_mapped())),
+        Err(SecurityError::SsrfBlocked)
+    );
+
+    for vector in [
+        "::1",
+        "::7f00:1",
+        "2002:a9fe:a9fe::",
+        "64:ff9b::a9fe:a9fe",
+        "64:ff9b:1::a9fe:a9fe",
+        "64:ff9b:1:0:0:0:a9fe:a9fe",
+    ] {
+        let ip: IpAddr = vector.parse().expect("tunnel vector");
+        assert_eq!(
+            internal.validate_ip(ip),
+            Err(SecurityError::SsrfBlocked),
+            "{vector} must not tunnel into a blocked destination"
+        );
+    }
+    assert_eq!(
+        internal.validate_url("https://[::7f00:1]/"),
+        Err(SecurityError::SsrfBlocked)
+    );
+    assert_eq!(
+        internal.validate_url("http://localhost/"),
+        Err(SecurityError::SsrfBlocked)
+    );
+    assert!(local.validate_url("http://localhost/").is_ok());
+    assert!(local.validate_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)).is_ok());
+}
+
+#[test]
 fn allowed_hosts_crlf_bidi_strip_untrusted_and_security_headers() {
     let hosts = AllowedHosts::new(["api.example.com", "*.svc.example.com"]);
     assert!(hosts.validate("api.example.com:8443").is_ok());
@@ -101,4 +161,27 @@ fn replay_frozen_ssrf_corpus_without_panics() {
         }
     }
     assert!(count >= 4, "corpus/ssrf must have at least 4 seeds");
+}
+
+#[test]
+fn webhook_hmac_rotation_and_id_dedup() {
+    use orion_crypto::hmac_sha256;
+    use orion_security::{WebhookIdCache, verify_webhook_signature};
+
+    let payload = b"{\"event\":\"orders.created\"}";
+    let tag = hmac_sha256(b"live-secret", payload);
+    verify_webhook_signature(b"live-secret", None, payload, &tag).expect("active secret");
+    assert!(verify_webhook_signature(b"wrong", None, payload, &tag).is_err());
+
+    let prev_tag = hmac_sha256(b"old-secret", payload);
+    verify_webhook_signature(b"live-secret", Some(b"old-secret"), payload, &prev_tag)
+        .expect("grace secret");
+    assert!(verify_webhook_signature(b"live-secret", None, payload, &prev_tag).is_err());
+
+    let mut seen = WebhookIdCache::new(2);
+    assert!(!seen.check_and_insert("wh-1"));
+    assert!(seen.check_and_insert("wh-1"));
+    assert!(!seen.check_and_insert("wh-2"));
+    assert!(!seen.check_and_insert("wh-3"));
+    assert_eq!(seen.len(), 2);
 }

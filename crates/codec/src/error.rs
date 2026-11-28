@@ -22,6 +22,8 @@ pub enum CodecError {
     InvalidToml,
     /// Recursive or malformed `${VAR}` environment expansion.
     RecursiveEnvVar,
+    /// Required `${VAR}` environment variable is missing.
+    MissingEnvVar,
     /// Plaintext secret detected in operational configuration.
     PlaintextSecret,
     /// Malformed SSE event frame or oversized event buffer.
@@ -40,6 +42,7 @@ impl fmt::Display for CodecError {
             Self::NonFiniteNumber => f.write_str("non-finite floating point number"),
             Self::InvalidToml => f.write_str("invalid TOML configuration"),
             Self::RecursiveEnvVar => f.write_str("recursive or invalid environment variable reference"),
+            Self::MissingEnvVar => f.write_str("missing required environment variable"),
             Self::PlaintextSecret => f.write_str("plaintext secret forbidden in configuration"),
             Self::InvalidSseFrame => f.write_str("invalid or oversized SSE frame"),
             Self::DecompressionBomb => f.write_str("corrupt or oversized compressed payload"),
@@ -67,6 +70,9 @@ impl From<CodecError> for DomainError {
             CodecError::InvalidToml => (ErrorKind::InvalidInput, "CODEC_TOML", "invalid TOML configuration"),
             CodecError::RecursiveEnvVar => {
                 (ErrorKind::InvalidInput, "CODEC_ENV_RECURSION", "recursive environment variable")
+            }
+            CodecError::MissingEnvVar => {
+                (ErrorKind::InvalidInput, "CODEC_ENV_MISSING", "missing required environment variable")
             }
             CodecError::PlaintextSecret => {
                 (ErrorKind::InvalidInput, "CODEC_PLAINTEXT_SECRET", "plaintext secret forbidden")

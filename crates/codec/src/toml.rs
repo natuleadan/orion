@@ -110,14 +110,18 @@ pub fn parse_toml(input: &str) -> Result<BTreeMap<String, TomlValue>, CodecError
     Ok(root)
 }
 
-/// Expands `${VAR}` placeholders once, rejecting recursive `${...}` expansions.
+/// Expands `${VAR}` placeholders once, failing fast on missing required variables and rejecting recursive `${...}` expansions.
+///
+/// Supports `${VAR:-default}`, `${VAR:default}`, and `$$` literal `$` escaping.
 ///
 /// # Errors
 ///
-/// Returns [`CodecError::RecursiveEnvVar`] if a substituted value contains `${` or placeholders are unclosed.
+/// Returns [`CodecError::MissingEnvVar`] if a required variable is absent, or
+/// [`CodecError::RecursiveEnvVar`] if a substituted value contains `${` or placeholders are unclosed.
 pub fn expand_env_vars(input: &str, env: &dyn EnvSource) -> Result<String, CodecError> {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
+    let escaped = input.replace("$$", "\x00ORION_DOLLAR\x00");
+    let mut out = String::with_capacity(escaped.len());
+    let mut rest = escaped.as_str();
     while let Some(start) = rest.find("${") {
         out.push_str(&rest[..start]);
         let after = &rest[start + 2..];
@@ -126,14 +130,17 @@ pub fn expand_env_vars(input: &str, env: &dyn EnvSource) -> Result<String, Codec
         if expr.contains("${") || expr.is_empty() {
             return Err(CodecError::RecursiveEnvVar);
         }
-        let (name, default) = match expr.split_once(":-") {
+        let (name, default) = match expr.split_once(":-").or_else(|| expr.split_once(':')) {
             Some((n, d)) => (n.trim(), Some(d)),
             None => (expr.trim(), None),
         };
-        let resolved = env
-            .get(name)
-            .or_else(|| default.map(String::from))
-            .unwrap_or_default();
+        let resolved = match env.get(name) {
+            Some(val) => val,
+            None => match default {
+                Some(d) => String::from(d),
+                None => return Err(CodecError::MissingEnvVar),
+            },
+        };
         if resolved.contains("${") {
             return Err(CodecError::RecursiveEnvVar);
         }
@@ -141,7 +148,7 @@ pub fn expand_env_vars(input: &str, env: &dyn EnvSource) -> Result<String, Codec
         rest = &after[end + 1..];
     }
     out.push_str(rest);
-    Ok(out)
+    Ok(out.replace("\x00ORION_DOLLAR\x00", "$"))
 }
 
 /// Rejects plaintext secrets on sensitive configuration keys unless using `${ENV_VAR}`.

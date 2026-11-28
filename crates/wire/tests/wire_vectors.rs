@@ -81,3 +81,36 @@ fn tlv_and_envelope_roundtrip_with_anti_rollback() {
         Err(WireError::BufferTooSmall { .. })
     ));
 }
+
+#[test]
+fn envelope_stale_drop_evaluates_deadline() {
+    let live = Envelope {
+        version: Envelope::VERSION_1,
+        class: FrameClass::Request,
+        priority: Priority::Emergency,
+        status: WireStatus::Ok,
+        correlation_id: 1,
+        service_id: 1,
+        method_id: 1,
+        deadline_ms: 500,
+        proto_version: ProtocolVersion::new(1, 0, 0),
+        payload: b"cmd",
+    };
+    assert!(!live.is_stale(1_400, 1_000));
+    assert!(live.is_stale(1_500, 1_000));
+    assert!(live.is_stale(2_000, 1_000));
+    let no_deadline = Envelope { deadline_ms: 0, ..live };
+    assert!(!no_deadline.is_stale(u64::MAX, 0));
+}
+
+#[test]
+#[cfg(feature = "hmac")]
+fn frame_hmac_is_deterministic_and_keyed() {
+    use orion_wire::frame_hmac;
+
+    let tag_a = frame_hmac(&[0x11_u8; 32], b"frame-bytes");
+    let tag_b = frame_hmac(&[0x11_u8; 32], b"frame-bytes");
+    assert_eq!(tag_a, tag_b);
+    assert_ne!(tag_a, frame_hmac(&[0x22_u8; 32], b"frame-bytes"));
+    assert_ne!(tag_a, frame_hmac(&[0x11_u8; 32], b"other-bytes"));
+}

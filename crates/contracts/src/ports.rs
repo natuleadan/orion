@@ -144,3 +144,177 @@ pub trait DistributedLockPort: Send + Sync {
         fencing_token: u64,
     ) -> BoxFuture<'a, Result<(), DomainError>>;
 }
+
+/// Core `no_std` zero-alloc record encoder port.
+pub trait RecordEncode {
+    /// Encodes `self` into `dst`, returning the number of bytes written.
+    ///
+    /// # Errors
+    /// Returns [`crate::error::DomainError`] if `dst` is too small or encoding fails.
+    fn encode_record(&self, dst: &mut [u8]) -> Result<usize, crate::error::DomainError>;
+}
+
+/// Core `no_std` zero-alloc record decoder port.
+pub trait RecordDecode: Sized {
+    /// Decodes `Self` from `src`.
+    ///
+    /// # Errors
+    /// Returns [`crate::error::DomainError`] if `src` is malformed.
+    fn decode_record(src: &[u8]) -> Result<Self, crate::error::DomainError>;
+}
+
+/// Generic `no_std` byte encoder port.
+pub trait Encoder<T> {
+    /// Encodes `value` into `dst`, returning bytes written.
+    ///
+    /// # Errors
+    /// Returns [`crate::error::DomainError`] on buffer overflow or invalid input.
+    fn encode(&self, value: &T, dst: &mut [u8]) -> Result<usize, crate::error::DomainError>;
+}
+
+/// Generic `no_std` byte decoder port.
+pub trait Decoder<T> {
+    /// Decodes `T` from `src`.
+    ///
+    /// # Errors
+    /// Returns [`crate::error::DomainError`] on malformed input.
+    fn decode(&self, src: &[u8]) -> Result<T, crate::error::DomainError>;
+}
+
+/// Synchronous GAT runner port for `no_std` / embedded execution without heap futures.
+pub trait SyncRunner<Req> {
+    /// Output type tied to borrow lifetime.
+    type Output<'a>
+    where
+        Self: 'a,
+        Req: 'a;
+
+    /// Executes `req` synchronously.
+    ///
+    /// # Errors
+    /// Returns [`crate::error::DomainError`] on failure.
+    fn run<'a>(&'a self, req: &'a Req) -> Result<Self::Output<'a>, crate::error::DomainError>;
+}
+
+/// Publish-subscribe port for distributed events and cache invalidation.
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub trait PubSubPort: Send + Sync {
+    /// Publishes a payload to `topic`.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if the broker rejects the publish.
+    fn publish<'a>(
+        &'a self,
+        topic: &'a str,
+        payload: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), DomainError>>;
+}
+
+/// Async timer port for non-blocking delays.
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub trait AsyncTimerPort: Send + Sync {
+    /// Sleeps for `duration_ms` milliseconds.
+    fn sleep_ms(&self, duration_ms: u64) -> BoxFuture<'_, ()>;
+}
+
+/// Task spawner port for structured background work.
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub trait TaskSpawnerPort: Send + Sync {
+    /// Spawns a future task onto the executor.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if the executor rejects the task.
+    fn spawn(&self, task: BoxFuture<'static, ()>) -> Result<(), DomainError>;
+}
+
+/// Outbound HTTP client port.
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub trait OutboundHttpPort: Send + Sync {
+    /// Sends an HTTP call and returns the response status and body.
+    fn send<'a>(
+        &'a self,
+        ctx: &'a CallContext,
+        call: OperationCall,
+    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>>;
+}
+
+/// Outbound WebSocket client port.
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub trait OutboundWssPort: Send + Sync {
+    /// Sends a WebSocket frame payload to `endpoint`.
+    fn send_frame<'a>(
+        &'a self,
+        ctx: &'a CallContext,
+        endpoint: &'a str,
+        payload: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), DomainError>>;
+}
+
+/// Outbound Server-Sent Events client port.
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub trait OutboundSsePort: Send + Sync {
+    /// Subscribes to an SSE endpoint starting from optional `last_event_id`.
+    fn subscribe<'a>(
+        &'a self,
+        ctx: &'a CallContext,
+        endpoint: &'a str,
+        last_event_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<u8>, DomainError>>;
+}
+
+/// Outbound gRPC client port.
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub trait OutboundGrpcPort: Send + Sync {
+    /// Invokes a unary gRPC method.
+    fn invoke_unary<'a>(
+        &'a self,
+        ctx: &'a CallContext,
+        call: OperationCall,
+    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>>;
+}
+
+/// Static asset storage port.
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub trait AssetStore: Send + Sync {
+    /// Fetches an asset payload by sanitized key.
+    fn get_asset<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, DomainError>>;
+}
+
+/// Distributed rate-limit counter store port.
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub trait RateLimitStore: Send + Sync {
+    /// Increments `key` within `window_ms` and returns the updated count.
+    fn increment<'a>(
+        &'a self,
+        key: &'a str,
+        window_ms: u64,
+    ) -> BoxFuture<'a, Result<u64, DomainError>>;
+}
+
+/// Distributed idempotency store port.
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub trait IdempotencyStore: Send + Sync {
+    /// Attempts to claim an idempotency lease key for `ttl_ms`.
+    fn try_claim<'a>(
+        &'a self,
+        key: &'a str,
+        ttl_ms: u64,
+    ) -> BoxFuture<'a, Result<bool, DomainError>>;
+}
+
+/// Background job queue port.
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub trait JobQueuePort: Send + Sync {
+    /// Enqueues a serialized job payload onto `queue`.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if the queue rejects the payload.
+    fn enqueue<'a>(
+        &'a self,
+        queue: &'a str,
+        payload: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), DomainError>>;
+}

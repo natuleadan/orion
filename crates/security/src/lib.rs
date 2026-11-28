@@ -8,11 +8,18 @@ extern crate std;
 
 pub mod error;
 pub mod headers;
+pub mod policies;
 pub mod ssrf;
+pub mod webhook;
 
 pub use error::SecurityError;
 pub use headers::{
     AllowedHosts, ProxyTrust, SecurityHeadersPolicy, contains_bidi_control, has_crlf_or_nul,
     reject_bidi, reject_crlf, strip_untrusted_headers,
 };
+pub use policies::{
+    AuthTransport, CorsPolicy, CredentialsMode, CspBuilder, CsrfGuard, HstsOptions,
+    PermissionsPolicy, ReferrerPolicy,
+};
 pub use ssrf::{SsrfPolicy, fuzz_parse_ssrf};
+pub use webhook::{WebhookIdCache, fuzz_parse_webhook, verify_webhook_signature};

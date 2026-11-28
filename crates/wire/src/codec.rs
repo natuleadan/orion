@@ -266,3 +266,12 @@ pub fn validate_tlv_slice(mut input: &[u8], depth: usize) -> Result<usize, WireE
     }
     Ok(fields)
 }
+
+/// Computes `HMAC-SHA256(key, frame)` for opt-in `wire/hmac` frame authentication.
+///
+/// Available only with `feature = "hmac"` (`-> orion-crypto`), keeping the default
+/// `no_std` core free of crypto for bare-metal profiles.
+#[cfg(feature = "hmac")]
+pub fn frame_hmac(key: &[u8; 32], frame: &[u8]) -> [u8; 32] {
+    orion_crypto::hmac_sha256(key, frame)
+}

@@ -96,4 +96,211 @@ fn patch_decoded_str_frame_and_exception_ext_invariants() {
     ))
     .map_domain(|_err| DomainError::new(ErrorKind::Unavailable, "MAPPED", "service unavailable"));
     assert_eq!(mapped.unwrap_err().code(), "MAPPED");
+
+    let filtered: Result<(), DomainError> = Err(DomainError::new(
+        ErrorKind::Forbidden,
+        "DENIED",
+        "forbidden",
+    ))
+    .with_filter(
+        |err| err.kind() == ErrorKind::Forbidden,
+        |_| DomainError::new(ErrorKind::NotFound, "MASKED", "not found"),
+    );
+    assert_eq!(filtered.unwrap_err().code(), "DENIED");
+    let masked: Result<(), DomainError> = Err(DomainError::new(
+        ErrorKind::Forbidden,
+        "DENIED",
+        "forbidden",
+    ))
+    .with_filter(
+        |err| err.kind() == ErrorKind::NotFound,
+        |_| DomainError::new(ErrorKind::NotFound, "MASKED", "not found"),
+    );
+    assert_eq!(masked.unwrap_err().code(), "MASKED");
 }
+
+#[test]
+fn define_dto_generates_schema_descriptor() {
+    use orion_contracts::{
+        DescribeSchema, Presence, PrimitiveKind, SchemaNode, Sensitivity, define_dto,
+    };
+
+    static LOGIN_SCHEMA: SchemaNode = SchemaNode::Primitive(PrimitiveKind::Str);
+    define_dto! {
+        pub struct AccessCredentialView {
+            pub subject: String => {
+                schema: &LOGIN_SCHEMA,
+                presence: Presence::Required,
+                sensitivity: Sensitivity::Pii,
+                constraints: &[],
+            },
+        }
+    }
+
+    let descriptor = AccessCredentialView::schema();
+    assert_eq!(descriptor.name, "AccessCredentialView");
+    assert_eq!(descriptor.fields.len(), 1);
+    assert_eq!(descriptor.fields[0].name, "subject");
+    assert_eq!(descriptor.fields[0].sensitivity, Sensitivity::Pii);
+}
+
+#[test]
+fn property_suite_exercises_contracts_deterministically_over_1000_cases() {
+    use orion_contracts::test_util::{Shrinker, SyntheticClock, Xoshiro256StarStar};
+    use orion_contracts::{
+        CapabilityManifest, Constraint, DecodedStr, Decimal, Patch, ProtocolVersion,
+        StreamFrameHeader, StreamFrameKind, Priority,
+    };
+
+    let mut rng = Xoshiro256StarStar::from_env_or_default(0x004f_5249_4f4e_0001);
+    let clock = SyntheticClock::new(1_000);
+
+    for idx in 0..1_000_u64 {
+        let a = rng.gen_range_i64(-100_000, 100_000);
+        let d = Decimal::new(i128::from(a), u8::try_from(idx % 5).unwrap_or(0))
+            .expect("valid decimal");
+        assert_eq!(d.mantissa(), i128::from(a));
+
+        let patch: Patch<i64> = match idx % 3 {
+            0 => Patch::Absent,
+            1 => Patch::Null,
+            _ => Patch::Value(a),
+        };
+        assert_eq!(patch.is_value(), idx % 3 == 2);
+
+        let v_hi = ProtocolVersion::new(2, u16::try_from(idx % 10).unwrap_or(0), 0);
+        let v_lo = ProtocolVersion::new(1, 0, 0);
+        assert!(v_hi.is_compatible_with(ProtocolVersion::new(2, 0, 0)));
+        assert!(!v_lo.is_compatible_with(v_hi));
+
+        let mut local_features = std::collections::BTreeSet::new();
+        local_features.insert(String::from("rest"));
+        local_features.insert(String::from("wss"));
+        local_features.insert(String::from("unknown_x"));
+        let mut remote_features = std::collections::BTreeSet::new();
+        remote_features.insert(String::from("wss"));
+        remote_features.insert(String::from("grpc"));
+        let local = CapabilityManifest {
+            protocol_version: v_hi,
+            min_supported_version: ProtocolVersion::new(2, 0, 0),
+            max_frame_bytes: 4_096,
+            max_concurrent_streams: 16,
+            features: local_features,
+        };
+        let remote = CapabilityManifest {
+            protocol_version: ProtocolVersion::new(
+                2,
+                u16::try_from(idx % 10).unwrap_or(0),
+                5,
+            ),
+            min_supported_version: ProtocolVersion::new(2, 0, 0),
+            max_frame_bytes: 4_096,
+            max_concurrent_streams: 16,
+            features: remote_features,
+        };
+        let agreed = local.intersect(&remote).expect("compatible manifest");
+        assert!(agreed.features.contains("wss"));
+
+        let header = StreamFrameHeader {
+            stream_id: rng.next_u64(),
+            seq: idx,
+            timestamp_ms: clock.get_ms(),
+            payload_len: idx % 4_096,
+            kind: StreamFrameKind::Data,
+            priority: Priority::Normal,
+        };
+        assert_eq!(
+            StreamFrameHeader::decode_le(&header.encode_le()).expect("roundtrip"),
+            header
+        );
+        clock.advance_ms(1);
+    }
+
+    assert!(DecodedStr::parse("   ", MaxBytes::new(128), &[Constraint::NonBlank]).is_err());
+    assert!(
+        Constraint::Length { min: 3, max: 100 }
+            .validate_str("ab")
+            .is_err()
+    );
+    let shrunk = Shrinker::shrink_u64(100);
+    assert_eq!(shrunk.first(), Some(&0));
+    assert!(shrunk.iter().all(|n| *n < 100 || *n == 0));
+}
+
+#[test]
+fn portable_atomic_and_monotonic_clock_ports_hold() {
+    use orion_contracts::{MonotonicClockPort, PortableAtomicU64};
+
+    struct StubEpochClock(u64);
+    impl MonotonicClockPort for StubEpochClock {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+    assert_eq!(StubEpochClock(1_250).now_ms(), 1_250);
+
+    let counter = PortableAtomicU64::new(0);
+    assert_eq!(counter.load(), 0);
+    assert_eq!(counter.fetch_add(41), 0);
+    counter.store(7);
+    assert_eq!(counter.load(), 7);
+}
+
+#[test]
+fn operation_invoker_stub_roundtrip_and_peer_credentials() {
+    use core::future::Future;
+    use std::task::{Context, Poll};
+    use orion_contracts::{
+        BoxFuture, CallContext, CancellationToken, CorrelationId, DomainError, OperationCall,
+        OperationInvoker, OperationOutput, PeerCredentials, ProjectionRole, ReadConsistency,
+        TenantScope, Uuid,
+    };
+
+    struct EchoInvoker;
+    impl OperationInvoker for EchoInvoker {
+        fn invoke<'a>(
+            &'a self,
+            _ctx: &'a CallContext,
+            call: OperationCall,
+        ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+            Box::pin(async move {
+                Ok(OperationOutput {
+                    status: 200,
+                    payload: call.payload,
+                    metadata: call.metadata,
+                })
+            })
+        }
+    }
+
+    fn poll_once<Fut: Future>(fut: Fut) -> Fut::Output {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut pinned = core::pin::pin!(fut);
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("stub invoker must resolve immediately"),
+        }
+    }
+
+    let ctx = CallContext::new(
+        TenantScope::Global,
+        CorrelationId::new(Uuid::new_v4_from_entropy([7_u8; 16])),
+        CancellationToken::new(),
+        ReadConsistency::Primary,
+        ProjectionRole::Public,
+    );
+    let call = OperationCall {
+        operation: String::from("orders.create"),
+        payload: b"{}".to_vec(),
+        metadata: std::collections::BTreeMap::new(),
+    };
+    let out = poll_once(EchoInvoker.invoke(&ctx, call)).expect("invoke");
+    assert_eq!(out.status, 200);
+    assert_eq!(out.payload, b"{}");
+
+    let creds = PeerCredentials { uid: 1000, gid: 1000, pid: Some(42) };
+    assert_eq!(creds.uid, 1000);
+    assert_eq!(creds, PeerCredentials { uid: 1000, gid: 1000, pid: Some(42) });
+}
+

@@ -4,19 +4,19 @@ Technical operating rules for this Rust repository.
 
 ## 1. Repository Scope
 
-- Protocol-agnostic universal Rust service framework and factored domain schemas (`orion-core`).
-- Pure-Cargo workspace (`crates/core` library + `crates/xtask` automation runner); no Node.js or Python runtime tooling (`package.json`, `pnpm-lock.yaml`, `husky`, `.prettierrc` are forbidden).
+- Protocol-agnostic universal Rust service framework and factored domain schemas.
+- Pure-Cargo hexagonal multi-crate workspace (`crates/contracts`, `crypto`, `codec`, `wire`, `auth`, `security`, `resilience`, `runtime`, `data`, `embedded`, `transport-rest`, `transport-wss`, `transport-grpc`, `transport-h3`, `facade`, `gen`, `xtask`, `apps/cli`); no Node.js or Python runtime tooling (`package.json`, `pnpm-lock.yaml`, `husky`, `.prettierrc` are forbidden).
 
 ## 2. Toolchain & Validation
 
 - Minimum Supported Rust Version (MSRV): **`rust-version = "1.85"`** (Rust 2024 edition).
 - Enable hooks locally with `git config core.hooksPath .githooks` and run `cargo xtask validate` (`TOTAL PASS=8 FAIL=0`) before opening or updating any pull request.
-- Clippy policy (`[workspace.lints]` in `Cargo.toml` and `clippy.toml` with `max-fn-params-bools = 0`) is enforced via `cargo clippy --workspace --all-targets --all-features -- -D warnings`; rustdoc policy (`[workspace.lints.rustdoc]`) via `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`, and every public item carries a runnable doc example (`cargo test --workspace --doc`). `unsafe_code = "forbid"` must never be weakened to `warn` or `allow`; immutable policy and public-API trait contracts (`Send + Sync`, `Debug`, `Error`, `#[non_exhaustive]`) live in `crates/core/tests/architecture.rs`.
+- Clippy policy (`[workspace.lints]` in `Cargo.toml` and `clippy.toml` with `max-fn-params-bools = 0`) is enforced via `cargo clippy --workspace --all-targets --all-features -- -D warnings`; rustdoc policy (`[workspace.lints.rustdoc]`) via `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`, and every public item carries a runnable doc example (`cargo test --workspace --doc`). `unsafe_code = "forbid"` must never be weakened to `warn` or `allow`; immutable policy and public-API trait contracts live in `crates/xtask/tests/architecture.rs`.
 - Do not run `cargo fmt` or automated code formatters in hooks, CI, or pre-commit steps.
 
 ## 3. Code Layout & Architecture
 
-- Organize domain logic under `crates/core/src/modules/<domain>/` as a six-file layered modular layout (`entity.rs`, `dto.rs`, `repository.rs`, `service.rs`, `controller.rs`, `mod.rs`).
+- Organize each crate as a focused single-purpose unit with unidirectional dependencies (`contracts`/`crypto` tier 0, `codec`/`wire`/`auth`/`security`/`resilience` tier 1, `runtime`/`data`/`embedded` tier 2, `transport-*` tier 3, `facade`/`gen`/`xtask`/`cli` tier 4).
 - Enforce unidirectional imports: `controller` calls `service` and `dto` (never `repository`); `entity` and `dto` must not import `service`, `repository`, or `controller`.
 - Keep sibling constellations completely decoupled: never add another constellation crate to `Cargo.toml`; communicate strictly over wire protocols (REST, WebSocket/WSS, gRPC).
 - Keep every source and documentation file at or below **500 lines**.

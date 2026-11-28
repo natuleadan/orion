@@ -16,6 +16,8 @@ pub enum RestError {
     UnsupportedMediaType,
     /// `Accept` negotiation rejected all available formats (`406`).
     NotAcceptable,
+    /// Request target exceeded the configured URI ceiling (`414`).
+    UriTooLong,
     /// Header block or continuation exceeded limits (`431`).
     HeadersTooLarge,
     /// Request or response exceeded configured byte limits (`413` / `500`).
@@ -36,6 +38,7 @@ impl RestError {
             Self::BadRequest(_) => 400,
             Self::UnsupportedMediaType => 415,
             Self::NotAcceptable => 406,
+            Self::UriTooLong => 414,
             Self::HeadersTooLarge => 431,
             Self::PayloadLimitExceeded => 413,
             Self::RateLimited => 429,
@@ -52,6 +55,7 @@ impl RestError {
             Self::BadRequest(msg) => ("Bad Request", *msg),
             Self::UnsupportedMediaType => ("Unsupported Media Type", "unsupported content-type"),
             Self::NotAcceptable => ("Not Acceptable", "no acceptable media type"),
+            Self::UriTooLong => ("URI Too Long", "request target exceeds limit"),
             Self::HeadersTooLarge => ("Request Header Fields Too Large", "headers exceed limit"),
             Self::PayloadLimitExceeded => ("Payload Too Large", "payload or response exceeds cap"),
             Self::RateLimited => ("Too Many Requests", "rate limit exceeded"),

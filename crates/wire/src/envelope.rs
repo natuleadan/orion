@@ -198,6 +198,16 @@ impl<'a> Envelope<'a> {
         Ok(30 + self.payload.len())
     }
 
+    /// Returns `true` when `now_ms - sent_ms >= deadline_ms` (`stale-drop`).
+    ///
+    /// A `deadline_ms` of `0` means no deadline and never goes stale.
+    pub fn is_stale(&self, now_ms: u64, sent_ms: u64) -> bool {
+        if self.deadline_ms == 0 {
+            return false;
+        }
+        now_ms.saturating_sub(sent_ms) >= u64::from(self.deadline_ms)
+    }
+
     /// Decodes an [`Envelope`] zero-copy from `buf`, enforcing `min_proto` anti-rollback.
     ///
     /// # Errors
@@ -259,11 +269,15 @@ impl ReplayWindow64 {
     }
 
     /// Accepts `seq` if unseen and within the 64-packet sliding window; rejects duplicates/old packets.
+    /// Sequence `0` is reserved and always rejected as required by the portable envelope contract.
     ///
     /// # Errors
     ///
-    /// Returns [`WireError::ReplayDetected`] on duplicate or too-old sequence numbers.
+    /// Returns [`WireError::ReplayDetected`] on `0`, duplicate, or too-old sequence numbers.
     pub const fn check_and_record(&mut self, seq: u64) -> Result<(), WireError> {
+        if seq == 0 {
+            return Err(WireError::ReplayDetected);
+        }
         if !self.initialized {
             self.initialized = true;
             self.highest_seq = seq;

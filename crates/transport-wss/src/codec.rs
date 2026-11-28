@@ -4,6 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+use orion_contracts::{DomainError, ErrorKind};
 use orion_crypto::rfc_compat::sha1;
 
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -27,6 +28,29 @@ impl fmt::Display for WssError {
             Self::ProtocolError => f.write_str("websocket protocol error (1002)"),
             Self::MessageTooBig => f.write_str("websocket frame exceeds max size (1009)"),
         }
+    }
+}
+
+impl From<WssError> for DomainError {
+    fn from(err: WssError) -> Self {
+        let (kind, code, msg) = match err {
+            WssError::Incomplete => (
+                ErrorKind::InvalidInput,
+                "WSS_INCOMPLETE",
+                "incomplete websocket frame",
+            ),
+            WssError::ProtocolError => (
+                ErrorKind::InvalidInput,
+                "WSS_PROTOCOL",
+                "websocket protocol error",
+            ),
+            WssError::MessageTooBig => (
+                ErrorKind::InvalidInput,
+                "WSS_MESSAGE_TOO_BIG",
+                "websocket frame exceeds max size",
+            ),
+        };
+        Self::new(kind, code, msg)
     }
 }
 

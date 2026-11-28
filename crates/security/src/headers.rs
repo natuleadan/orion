@@ -39,9 +39,9 @@ impl AllowedHosts {
         }
         let allowed = self.patterns.iter().any(|pat| {
             if let Some(suffix) = pat.strip_prefix("*.") {
-                host == suffix
-                    || (host.ends_with(suffix)
-                        && host.as_bytes().get(host.len() - suffix.len() - 1) == Some(&b'.'))
+                host.len() > suffix.len()
+                    && host.ends_with(suffix)
+                    && host.as_bytes().get(host.len() - suffix.len() - 1) == Some(&b'.')
             } else {
                 host == *pat
             }
@@ -137,9 +137,13 @@ fn is_untrusted_identity_header(name: &str) -> bool {
         "x-user-id"
             | "x-org-id"
             | "x-user-role"
+            | "x-tenant-id"
             | "x-forwarded-for"
             | "x-forwarded-host"
             | "x-forwarded-proto"
+            | "x-forwarded-port"
+            | "x-original-url"
+            | "x-rewrite-url"
             | "x-real-ip"
             | "forwarded"
     )

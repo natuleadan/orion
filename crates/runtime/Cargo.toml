@@ -18,5 +18,8 @@ parallel = []
 [dependencies]
 orion-contracts = { path = "../contracts", features = ["std"] }
 
+[dev-dependencies]
+orion-contracts = { path = "../contracts", features = ["std", "test-util"] }
+
 [lints]
 workspace = true

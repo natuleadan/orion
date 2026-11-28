@@ -1,6 +1,9 @@
 //! SSRF-guarded outbound clients, SPKI pinning, UDS peer credentials, and SSE client.
 
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use orion_contracts::{DomainError, ErrorKind, PeerCredentials};
 use orion_security::{SecurityError, SsrfPolicy};
@@ -109,6 +112,156 @@ impl OutboundHttpClient {
             pins.verify_fingerprint(presented_pin)?;
         }
         Ok(())
+    }
+
+    /// Performs a bounded plain-HTTP `GET`, validating every resolved address before connecting.
+    ///
+    /// The verified [`SocketAddr`] is pinned for the connection while `Host` carries the original
+    /// authority, preventing DNS rebinding between validation and connect. HTTPS is delegated to
+    /// the trusted proxy by default; TLS pinning stays available through [`Self::verify_spki`].
+    /// Callers on an async runtime must run this blocking call via `spawn_blocking`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] on rejected targets, resolution/connect failures, invalid status,
+    /// or an oversized response body.
+    pub fn fetch(
+        &self,
+        target: &ClientTarget,
+        max_response_bytes: u64,
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>, DomainError> {
+        self.validate_target(target)?;
+        let ClientTarget::Url(url) = target else {
+            return Err(Self::error(ErrorKind::InvalidInput, "FACADE_UNSUPPORTED_FETCH", "unix sockets require a dedicated transport"));
+        };
+        let (authority, path) = Self::split_url(url)?;
+        let addresses: Vec<SocketAddr> = authority.to_socket_addrs().map_err(|_e| {
+            Self::error(ErrorKind::Unavailable, "FACADE_DNS_FAILED", "outbound resolution failed")
+        })?.collect();
+        if addresses.is_empty() {
+            return Err(Self::error(
+                ErrorKind::Unavailable,
+                "FACADE_DNS_EMPTY",
+                "outbound resolution returned no addresses",
+            ));
+        }
+        for address in &addresses {
+            self.ssrf.validate_ip(address.ip()).map_err(DomainError::from)?;
+        }
+        let timeout = Duration::from_millis(timeout_ms);
+        let mut stream = TcpStream::connect_timeout(&addresses[0], timeout).map_err(|_e| {
+            Self::error(ErrorKind::Unavailable, "FACADE_CONNECT_FAILED", "outbound connect failed")
+        })?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nAccept: */*\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).map_err(|_e| {
+            Self::error(ErrorKind::Unavailable, "FACADE_WRITE_FAILED", "outbound request failed")
+        })?;
+        let max_header_bytes: usize = 16_384;
+        let body_cap = usize::try_from(max_response_bytes).unwrap_or(usize::MAX);
+        let total_cap = max_header_bytes.saturating_add(body_cap);
+        let mut received: Vec<u8> = Vec::new();
+        let mut chunk = [0_u8; 8_192];
+        while received.len() <= total_cap {
+            let read = stream.read(&mut chunk).map_err(|_e| {
+                Self::error(ErrorKind::Unavailable, "FACADE_READ_FAILED", "outbound response failed")
+            })?;
+            if read == 0 {
+                break;
+            }
+            received.extend_from_slice(&chunk[..read]);
+        }
+        let split = received
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .ok_or_else(|| {
+                Self::error(ErrorKind::InvalidInput, "FACADE_MALFORMED_RESPONSE", "missing header terminator")
+            })?;
+        if split > max_header_bytes {
+            return Err(Self::error(
+                ErrorKind::InvalidInput,
+                "FACADE_HEADER_TOO_LARGE",
+                "outbound response headers exceed cap",
+            ));
+        }
+        let head = String::from_utf8_lossy(&received[..split]);
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .ok_or_else(|| {
+                Self::error(ErrorKind::InvalidInput, "FACADE_MALFORMED_STATUS", "missing status code")
+            })?
+            .parse::<u16>()
+            .map_err(|_e| {
+                Self::error(ErrorKind::InvalidInput, "FACADE_MALFORMED_STATUS", "invalid status code")
+            })?;
+        if (300..400).contains(&status) {
+            return Err(Self::error(
+                ErrorKind::Forbidden,
+                "FACADE_REDIRECT_BLOCKED",
+                "outbound redirect rejected by no-follow policy",
+            ));
+        }
+        if status != 200 {
+            return Err(Self::error(
+                ErrorKind::Unavailable,
+                "FACADE_HTTP_STATUS",
+                "outbound response status is not 200",
+            ));
+        }
+        let body = received[split + 4..].to_vec();
+        if u64::try_from(body.len()).unwrap_or(u64::MAX) > max_response_bytes {
+            return Err(Self::error(
+                ErrorKind::InvalidInput,
+                "FACADE_RESPONSE_TOO_LARGE",
+                "outbound response exceeds cap",
+            ));
+        }
+        Ok(body)
+    }
+
+    fn split_url(url: &str) -> Result<(String, String), DomainError> {
+        if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(Self::error(
+                ErrorKind::InvalidInput,
+                "FACADE_CRLF_REJECTED",
+                "control characters are forbidden in outbound urls",
+            ));
+        }
+        let (scheme, rest) = url.split_once("://").ok_or_else(|| {
+            Self::error(ErrorKind::InvalidInput, "FACADE_INVALID_URL", "missing url scheme")
+        })?;
+        if !scheme.eq_ignore_ascii_case("http") {
+            return Err(Self::error(
+                ErrorKind::Forbidden,
+                "FACADE_TLS_DELEGATED",
+                "tls transport is delegated to the trusted proxy",
+            ));
+        }
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(authority_end);
+        if authority.is_empty() || authority.contains('@') {
+            return Err(Self::error(
+                ErrorKind::InvalidInput,
+                "FACADE_INVALID_AUTHORITY",
+                "invalid outbound authority",
+            ));
+        }
+        let tail_no_frag = tail.split_once('#').map_or(tail, |(before, _)| before);
+        let path = if tail_no_frag.starts_with('/') {
+            tail_no_frag.to_owned()
+        } else {
+            format!("/{tail_no_frag}")
+        };
+        Ok((authority.to_owned(), path))
+    }
+
+    fn error(kind: ErrorKind, code: &'static str, message: &'static str) -> DomainError {
+        DomainError::new(kind, code, message)
     }
 }
 

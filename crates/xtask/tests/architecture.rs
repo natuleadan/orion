@@ -228,6 +228,7 @@ fn workspace_locks_immutable_lint_policy() {
     let required_entries = [
         "rust-version = \"1.85\"",
         "unsafe_code = \"forbid\"",
+        "unsafe_op_in_unsafe_fn = \"warn\"",
         "missing_debug_implementations = \"warn\"",
         "missing_docs = \"warn\"",
         "unreachable_pub = \"warn\"",
@@ -244,6 +245,12 @@ fn workspace_locks_immutable_lint_policy() {
         "allow_attributes_without_reason = \"warn\"",
         "undocumented_unsafe_blocks = \"warn\"",
         "multiple_unsafe_ops_per_block = \"warn\"",
+        "expect_used = \"allow\"",
+        "module_name_repetitions = \"allow\"",
+        "must_use_candidate = \"allow\"",
+        "needless_pass_by_value = \"warn\"",
+        "module_inception = \"allow\"",
+        "enum_glob_use = \"allow\"",
         "fn_params_excessive_bools = \"warn\"",
         "struct_excessive_bools = \"warn\"",
         "clone_on_ref_ptr = \"warn\"",
@@ -350,4 +357,51 @@ fn xtask_locks_doc_and_doctest_gates() {
         !content.contains("cargo fmt") && !content.contains("\"fmt\""),
         "formatters must never run in xtask validate"
     );
+}
+
+#[test]
+fn lints_dir_mirrors_wired_policy() {
+    let root = workspace_root();
+    let wired_clippy = fs::read(root.join("clippy.toml")).expect("read wired clippy.toml");
+    let canonical_clippy =
+        fs::read(root.join("lints/clippy.toml")).expect("read lints/clippy.toml");
+    assert_eq!(
+        canonical_clippy, wired_clippy,
+        "lints/clippy.toml must mirror root clippy.toml byte for byte"
+    );
+
+    let wired_manifest = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
+    let canonical = fs::read_to_string(root.join("lints/lints.toml")).expect("read lints.toml");
+    let mut checked = 0_usize;
+    for line in canonical.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        assert!(
+            wired_manifest.contains(line),
+            "lints/lints.toml entry missing from workspace Cargo.toml: {line}"
+        );
+        checked += 1;
+    }
+    assert!(checked > 60, "lints/lints.toml must hold the full lint table");
+    let mut in_workspace_lints = false;
+    for line in wired_manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_workspace_lints = line.starts_with("[workspace.lints");
+            continue;
+        }
+        if !in_workspace_lints
+            || line.is_empty()
+            || line.starts_with('#')
+            || !(line.contains("= \"warn\"")
+                || line.contains("= \"forbid\"")
+                || line.contains("= \"allow\""))
+        {
+            continue;
+        }
+        assert!(
+            canonical.contains(line),
+            "workspace Cargo.toml lint missing from lints/lints.toml: {line}"
+        );
+    }
 }

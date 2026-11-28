@@ -144,6 +144,30 @@ pub struct ServerTlsConfig {
     pub client_ca_pem: Option<Vec<u8>>,
 }
 
+/// Slow-read / slow-drain guard for long-lived streams.
+///
+/// `timeout_ms == 0` disables the guard. Otherwise a chunk or drain step
+/// taking `elapsed_ms >= timeout_ms` must abort the stream and free the
+/// socket, `Bulkhead` slot, and cursor, including steps exempt from the
+/// global `request_timeout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteChunkTimeout {
+    /// Per-chunk ceiling in milliseconds (`0` disables).
+    pub timeout_ms: u64,
+}
+
+impl WriteChunkTimeout {
+    /// Creates a [`WriteChunkTimeout`].
+    pub const fn new(timeout_ms: u64) -> Self {
+        Self { timeout_ms }
+    }
+
+    /// Returns `true` when `elapsed_ms` exceeds the per-chunk ceiling.
+    pub const fn should_abort(&self, elapsed_ms: u64) -> bool {
+        self.timeout_ms != 0 && elapsed_ms >= self.timeout_ms
+    }
+}
+
 /// Validates and builds an internal TLS acceptor under `feature = "tls"`.
 ///
 /// # Errors

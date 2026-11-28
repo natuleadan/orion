@@ -18,6 +18,8 @@ pub use codec::{
     MAX_TLV_DEPTH, TlvWireType, crc32c, decode_varint_u32, decode_varint_u64, encode_varint_u64,
     validate_tlv_slice, zigzag_decode_i64, zigzag_encode_i64,
 };
+#[cfg(feature = "hmac")]
+pub use codec::frame_hmac;
 pub use envelope::{Envelope, FrameClass, ReplayWindow64, WireStatus};
 pub use error::WireError;
 #[cfg(feature = "alloc")]

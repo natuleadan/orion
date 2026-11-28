@@ -10,6 +10,8 @@ extern crate std;
 pub mod error;
 #[cfg(feature = "json")]
 pub mod json;
+#[cfg(feature = "json")]
+pub mod safe;
 #[cfg(feature = "openapi")]
 pub mod openapi;
 #[cfg(feature = "sse-decode")]
@@ -25,6 +27,8 @@ pub use json::{
     JsonLimits, JsonValue, NdjsonDecoder, fuzz_parse_json, parse_json, parse_json_with_limits,
     to_json_string,
 };
+#[cfg(feature = "json")]
+pub use safe::{SafeStr, escape_html};
 #[cfg(feature = "openapi")]
 pub use openapi::{OpenApiDocument, OperationSpec};
 #[cfg(feature = "sse-decode")]
@@ -38,4 +42,6 @@ pub use toml::{
     fuzz_parse_toml, parse_byte_size, parse_toml,
 };
 #[cfg(feature = "compression")]
-pub use compression::{fuzz_parse_gzip, gzip_compress, gzip_decompress_bounded};
+pub use compression::{
+    GzipStreamDecoder, GzipStreamEncoder, fuzz_parse_gzip, gzip_compress, gzip_decompress_bounded,
+};

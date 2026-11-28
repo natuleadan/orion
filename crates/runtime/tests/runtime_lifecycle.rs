@@ -3,13 +3,17 @@
 use std::any::TypeId;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
+use orion_contracts::test_util::Xoshiro256StarStar;
 use orion_contracts::{BoxFuture, DistributedLockPort, DomainError, Priority};
 use orion_runtime::{
-    CronExpr, TopicBus, JobLane, JobQueue, LatestValueChannel, LifecycleHook, ModuleCondition,
-    ModuleGraph, PipelineStage, RuntimeError, Scheduler, Scope, SeqReconciler, ProviderCatalog,
-    TieredCache, TwoLaneQueue, fuzz_parse_cron,
+    ALL_HOOKS, CronExpr, TopicBus, HookRegistry, JobLane, JobQueue, LatestValueChannel, LifecycleHook,
+    ModuleCondition, ModuleGraph, OrionPlugin, PipelineStage, ExtensionFault, ExtensionDescriptor,
+    RuntimeError, Scheduler, Scope, SeqReconciler, ProviderCatalog, TieredCache, TwoLaneQueue,
+    fuzz_parse_cron,
 };
 
 #[derive(Debug)]
@@ -168,4 +172,213 @@ fn job_queue_event_bus_scheduler_and_l1_tiered_cache() {
         poll_ready_once(cache.get("k")).expect("get"),
         Some(b"v".to_vec())
     );
+}
+
+#[derive(Debug)]
+struct RecordingPlugin {
+    name: &'static str,
+    configure_result: Result<(), ExtensionFault>,
+    register_result: Result<(), ExtensionFault>,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl OrionPlugin for RecordingPlugin {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn configure(&self) -> Result<(), ExtensionFault> {
+        if let Ok(mut log) = self.log.lock() {
+            log.push(format!("{}:configure", self.name));
+        }
+        self.configure_result
+    }
+
+    fn register(&self) -> Result<(), ExtensionFault> {
+        if let Ok(mut log) = self.log.lock() {
+            log.push(format!("{}:register", self.name));
+        }
+        self.register_result
+    }
+
+    fn shutdown(&self) {
+        self.log
+            .lock()
+            .expect("plugin log lock")
+            .push(format!("{}:shutdown", self.name));
+    }
+}
+
+#[test]
+fn hooks_dispatch_in_canonical_sequence() {
+    let mut registry = HookRegistry::new();
+    let seen: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let subscriptions = [
+        ("configure", LifecycleHook::OnModuleConfigure),
+        ("init", LifecycleHook::OnModuleInit),
+        ("ready", LifecycleHook::ListenerReady),
+        ("destroy", LifecycleHook::OnModuleDestroy),
+        ("after", LifecycleHook::AfterShutdown),
+    ];
+    for (id, hook) in subscriptions {
+        let seen = Arc::clone(&seen);
+        registry.subscribe(id, hook, move |_| {
+            seen.lock().expect("hook log lock").push(id);
+        });
+    }
+    let startup: Vec<&str> = registry
+        .startup()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(startup, vec!["configure", "init", "ready"]);
+    let shutdown: Vec<&str> = registry
+        .shutdown()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(shutdown, vec!["destroy", "after"]);
+}
+
+#[test]
+fn all_fifteen_hooks_dispatch_in_canonical_order_under_fixed_seed() {
+    const IDS: [&str; 15] = [
+        "h00", "h01", "h02", "h03", "h04", "h05", "h06", "h07", "h08", "h09", "h10", "h11",
+        "h12", "h13", "h14",
+    ];
+    const EXPECTED_ORDER: [LifecycleHook; 15] = [
+        LifecycleHook::OnModuleConfigure,
+        LifecycleHook::AsyncModuleInit,
+        LifecycleHook::OnModuleInit,
+        LifecycleHook::OnApplicationBootstrap,
+        LifecycleHook::ListenerReady,
+        LifecycleHook::OnRequestInit,
+        LifecycleHook::OnError,
+        LifecycleHook::OnGuardDenied,
+        LifecycleHook::OnRequestDestroy,
+        LifecycleHook::BeforeShutdown,
+        LifecycleHook::OnModuleDestroy,
+        LifecycleHook::OnAppShutdown,
+        LifecycleHook::AfterShutdown,
+        LifecycleHook::OnModuleLoad,
+        LifecycleHook::OnModuleUnload,
+    ];
+    assert_eq!(ALL_HOOKS, EXPECTED_ORDER);
+    assert_eq!(ALL_HOOKS.len(), IDS.len());
+    let mut rng = Xoshiro256StarStar::from_env_or_default(0x15_0000_0001);
+    for _ in 0..128 {
+        let mut registry = HookRegistry::new();
+        let mut expected = Vec::new();
+        for (id, hook) in IDS.iter().zip(ALL_HOOKS) {
+            if rng.next_bool() {
+                registry.subscribe(id, hook, |_| {});
+                expected.push(*id);
+            }
+        }
+        let fired: Vec<&str> = ALL_HOOKS
+            .iter()
+            .flat_map(|hook| registry.emit(*hook))
+            .collect();
+        assert_eq!(fired, expected);
+    }
+}
+
+#[test]
+fn plugin_boot_rolls_back_fatal_and_skips_degradable() {
+    let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = ExtensionDescriptor::new();
+    registry.add(Arc::new(RecordingPlugin {
+        name: "core",
+        configure_result: Ok(()),
+        register_result: Ok(()),
+        log: Arc::clone(&log),
+    }));
+    registry.add(Arc::new(RecordingPlugin {
+        name: "core2",
+        configure_result: Ok(()),
+        register_result: Ok(()),
+        log: Arc::clone(&log),
+    }));
+    registry.add(Arc::new(RecordingPlugin {
+        name: "broken",
+        configure_result: Ok(()),
+        register_result: Err(ExtensionFault::Fatal),
+        log: Arc::clone(&log),
+    }));
+    assert_eq!(registry.boot(), Err(RuntimeError::PluginFatal));
+    assert_eq!(
+        log.lock().expect("fatal log").as_slice(),
+        [
+            "core:configure",
+            "core:register",
+            "core2:configure",
+            "core2:register",
+            "broken:configure",
+            "broken:register",
+            "core2:shutdown",
+            "core:shutdown",
+        ]
+    );
+    registry.shutdown();
+    assert_eq!(log.lock().expect("idempotent log").len(), 8);
+    assert_eq!(registry.boot(), Err(RuntimeError::PluginFatal));
+    assert_eq!(log.lock().expect("terminal failure log").len(), 8);
+
+    let degraded_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut degraded = ExtensionDescriptor::new();
+    degraded.add(Arc::new(RecordingPlugin {
+        name: "optional",
+        configure_result: Err(ExtensionFault::Degradable),
+        register_result: Ok(()),
+        log: Arc::clone(&degraded_log),
+    }));
+    degraded.add(Arc::new(RecordingPlugin {
+        name: "required",
+        configure_result: Ok(()),
+        register_result: Ok(()),
+        log: Arc::clone(&degraded_log),
+    }));
+    assert!(degraded.boot().is_ok());
+    assert_eq!(
+        degraded_log.lock().expect("degraded log").as_slice(),
+        ["optional:configure", "required:configure", "required:register"]
+    );
+    degraded.shutdown();
+    assert_eq!(
+        degraded_log.lock().expect("degraded shutdown").last().map(String::as_str),
+        Some("required:shutdown")
+    );
+    assert_eq!(degraded.boot(), Err(RuntimeError::ShutdownTriggered));
+}
+
+#[test]
+fn seq_reconciler_acceptance_is_strictly_monotonic_under_fixed_seed() {
+    let mut rng = Xoshiro256StarStar::from_env_or_default(0x5e_0000_0001);
+    for _ in 0..128 {
+        let mut reconciler = SeqReconciler::new();
+        let mut highest: Option<u64> = None;
+        for _ in 0..32 {
+            let candidate = rng.gen_u64_below(64);
+            let accepted = reconciler.accept(candidate);
+            assert_eq!(
+                accepted,
+                highest.is_none_or(|previous| candidate > previous),
+                "candidate {candidate} after {highest:?}"
+            );
+            if accepted {
+                highest = Some(candidate);
+            }
+        }
+    }
+}
+
+#[test]
+fn lazy_modules_are_activated_on_demand() {
+    let mut graph = ModuleGraph::new();
+    graph.add_module("db", vec![]);
+    graph.declare_deferred("reporting", vec!["db"]);
+    assert_eq!(graph.boot_order().expect("base dag"), vec!["db"]);
+    assert_eq!(graph.activate_lazy("reporting"), Ok(()));
+    assert_eq!(graph.activate_lazy("missing"), Err(RuntimeError::ProviderNotFound));
+    assert_eq!(graph.boot_order().expect("expanded dag"), vec!["db", "reporting"]);
 }

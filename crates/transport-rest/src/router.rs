@@ -165,12 +165,87 @@ pub fn parse_constrained_param<'a>(
 pub fn parse_query_strict(query: &str) -> Result<BTreeMap<String, String>, RestError> {
     let mut map = BTreeMap::new();
     for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if map.insert(String::from(k), String::from(v)).is_some() {
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = decode_component(raw_key).map_err(|_err| RestError::BadRequest("invalid query parameter"))?;
+        let value = decode_component(raw_value).map_err(|_err| RestError::BadRequest("invalid query parameter"))?;
+        if map.insert(key, value).is_some() {
             return Err(RestError::BadRequest("duplicate query parameter rejected"));
         }
     }
     Ok(map)
+}
+
+/// Policy for repeated keys in `application/x-www-form-urlencoded` payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DuplicateParamPolicy {
+    /// Reject any repeated key (`400`) to prevent HPP.
+    Reject,
+    /// Collect repeated values only where the caller explicitly opted in.
+    Collect,
+}
+
+/// Parses `application/x-www-form-urlencoded` with explicit HPP policy.
+///
+/// # Errors
+///
+/// Returns [`RestError::BadRequest`] on duplicate keys under [`DuplicateParamPolicy::Reject`]
+/// or on malformed percent escapes.
+pub fn parse_form_urlencoded(
+    input: &str,
+    policy: DuplicateParamPolicy,
+) -> Result<BTreeMap<String, Vec<String>>, RestError> {
+    let mut values: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for pair in input.split('&').filter(|part| !part.is_empty()) {
+        let (key, raw) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = decode_component(key)?;
+        let value = decode_component(raw)?;
+        let entry = values.entry(key).or_default();
+        if !entry.is_empty() && policy == DuplicateParamPolicy::Reject {
+            return Err(RestError::BadRequest("duplicate form parameter rejected"));
+        }
+        entry.push(value);
+    }
+    Ok(values)
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_component(raw: &str) -> Result<String, RestError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' => {
+                if index + 2 >= bytes.len() {
+                    return Err(RestError::BadRequest("malformed percent escape"));
+                }
+                let high = hex_digit(bytes[index + 1])
+                    .ok_or(RestError::BadRequest("malformed percent escape"))?;
+                let low = hex_digit(bytes[index + 2])
+                    .ok_or(RestError::BadRequest("malformed percent escape"))?;
+                out.push(high * 16 + low);
+                index += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_e| RestError::BadRequest("invalid utf-8 parameter"))
 }
 
 /// Enforces strict `Content-Type` without MIME sniffing (`415` on mismatch).

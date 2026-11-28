@@ -7,7 +7,7 @@ license.workspace = true
 description = "Core zero-dependency domain contracts and deterministic test utilities."
 
 [features]
-default = ["alloc"]
+default = []
 alloc = []
 std = ["alloc"]
 test-util = ["alloc"]

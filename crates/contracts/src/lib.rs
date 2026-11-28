@@ -23,9 +23,11 @@ pub mod validation;
 pub mod test_util;
 
 pub use audit::{SecurityAuditEvent, SecurityAuditKind};
-pub use context::{Clock, CorrelationId, EntropySource, ProjectionRole, ReadConsistency, TenantScope};
+pub use context::{Clock, CorrelationId, EntropySource, MonotonicClockPort, ProjectionRole, ReadConsistency, TenantScope};
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub use context::{CallContext, CancellationToken};
+#[cfg(any(target_has_atomic = "64", feature = "std"))]
+pub use context::PortableAtomicU64;
 pub use error::{DomainError, ErrorKind, ErrorText, DomainErrorExt};
 pub use limits::{ByteQuota, MaxBytes, Offset64, PageRequest};
 pub use patch::Patch;
@@ -33,10 +35,12 @@ pub use patch::Patch;
 pub use ports::BoxFuture;
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub use ports::{
-    CacheStore, DistributedLockPort, ErrorTranslator, HealthProbe, OperationCall,
-    OperationInvoker, OperationOutput, UnitOfWork,
+    AssetStore, AsyncTimerPort, CacheStore, DistributedLockPort, ErrorTranslator, HealthProbe,
+    IdempotencyStore, JobQueuePort, OperationCall, OperationInvoker, OperationOutput,
+    OutboundGrpcPort, OutboundHttpPort, OutboundSsePort, OutboundWssPort, PubSubPort,
+    RateLimitStore, TaskSpawnerPort, UnitOfWork,
 };
-pub use ports::{PoolHealth, PoolHealthState};
+pub use ports::{Decoder, Encoder, PoolHealth, PoolHealthState, RecordDecode, RecordEncode, SyncRunner};
 #[cfg(feature = "alloc")]
 pub use protocol::CapabilityManifest;
 pub use protocol::{

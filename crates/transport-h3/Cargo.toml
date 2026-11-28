@@ -14,9 +14,9 @@ http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn"]
 orion-contracts = { path = "../contracts", features = ["std"] }
 http = { version = "=1.5.0", default-features = false, features = ["std"] }
 bytes = { version = "=1.12.2", default-features = false, features = ["std"] }
-quinn = { version = "0.11.12", optional = true }
-h3 = { version = "0.0.8", optional = true }
-h3-quinn = { version = "0.0.10", optional = true }
+quinn = { version = "=0.11.12", optional = true, default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+h3 = { version = "=0.0.8", optional = true }
+h3-quinn = { version = "=0.0.10", optional = true }
 
 [lints]
 workspace = true

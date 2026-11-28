@@ -1,6 +1,7 @@
 //! `ProtocolMux`: HTTP/Stream/Datagram adapters, H2 Rapid Reset, MCP guard, and drain.
 
 use orion_contracts::{DomainError, ErrorKind};
+use orion_runtime::ModuleGraph;
 
 /// Sniffing decision returned by [`StreamProtocolAdapter::sniff`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +95,91 @@ impl RapidResetGuard {
     }
 }
 
+/// MCP per-tool access mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(clippy::exhaustive_enums, reason = "binary tool access mode")]
+pub enum ToolAccess {
+    /// Only read-only tool calls are allowed.
+    ReadOnly,
+    /// Read and write tool calls are allowed.
+    ReadWrite,
+}
+
+/// MCP tool call kind evaluated against [`ToolPolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(clippy::exhaustive_enums, reason = "binary tool call kind")]
+pub enum ToolCallKind {
+    /// Read-only tool call.
+    Read,
+    /// Mutating tool call.
+    Write,
+}
+
+/// MCP per-tool policy: role gate, read-only flag, and payload cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolPolicy {
+    /// Required caller role (`None` allows any authenticated role).
+    pub required_role: Option<String>,
+    /// Tool access mode.
+    pub access: ToolAccess,
+    /// Maximum accepted tool payload in bytes (`u64`).
+    pub max_payload_bytes: u64,
+}
+
+impl ToolPolicy {
+    /// Creates a [`ToolPolicy`].
+    pub fn new(
+        required_role: Option<impl Into<String>>,
+        access: ToolAccess,
+        max_payload_bytes: u64,
+    ) -> Self {
+        Self {
+            required_role: required_role.map(Into::into),
+            access,
+            max_payload_bytes,
+        }
+    }
+
+    /// Validates a tool call against role, mutability, and payload cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] (`Forbidden`) on role mismatch or write call
+    /// against a read-only tool, and (`InvalidInput`) on oversized payload.
+    pub fn check(
+        &self,
+        caller_role: Option<&str>,
+        kind: ToolCallKind,
+        payload_len: u64,
+    ) -> Result<(), DomainError> {
+        if let Some(required) = self.required_role.as_deref() {
+            let ok = caller_role.is_some_and(|r| r == required);
+            if !ok {
+                return Err(DomainError::new(
+                    ErrorKind::Forbidden,
+                    "MCP_TOOL_ROLE_DENIED",
+                    "tool requires a different role",
+                ));
+            }
+        }
+        if self.access == ToolAccess::ReadOnly && kind == ToolCallKind::Write {
+            return Err(DomainError::new(
+                ErrorKind::Forbidden,
+                "MCP_TOOL_READ_ONLY",
+                "tool is read-only",
+            ));
+        }
+        if payload_len > self.max_payload_bytes {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "MCP_TOOL_PAYLOAD_TOO_LARGE",
+                "tool payload exceeds limit",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// MCP origin, `Host`, and session-binding guard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpOriginGuard {
@@ -165,6 +251,44 @@ pub fn sniff_preface(prefix: &[u8]) -> DetectedProtocol {
         return DetectedProtocol::Http1;
     }
     DetectedProtocol::Unknown
+}
+
+/// Computes topological boot order for protocol adapters from `(adapter, dependencies)`.
+///
+/// Reuses [`ModuleGraph`] so adapter startup follows the same DAG rules as the runtime;
+/// shutdown (drain) must use the reverse order from [`adapter_shutdown_order`].
+///
+/// # Errors
+///
+/// Returns [`DomainError`] (`Internal`) when the adapter graph contains a cycle.
+pub fn adapter_boot_order(
+    defs: &[(&'static str, &[&'static str])],
+) -> Result<Vec<&'static str>, DomainError> {
+    let mut graph = ModuleGraph::new();
+    for (name, deps) in defs {
+        graph.add_module(name, deps.to_vec());
+    }
+    match graph.boot_order() {
+        Ok(order) => Ok(order),
+        Err(_) => Err(DomainError::new(
+            ErrorKind::Internal,
+            "ADAPTER_CYCLE",
+            "adapter dependency cycle rejected",
+        )),
+    }
+}
+
+/// Computes unified adapter shutdown (drain) order: strict reverse of boot order.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] (`Internal`) when the adapter graph contains a cycle.
+pub fn adapter_shutdown_order(
+    defs: &[(&'static str, &[&'static str])],
+) -> Result<Vec<&'static str>, DomainError> {
+    let mut order = adapter_boot_order(defs)?;
+    order.reverse();
+    Ok(order)
 }
 
 /// Fuzz-target entry helper for `fuzz_mux_preface`.

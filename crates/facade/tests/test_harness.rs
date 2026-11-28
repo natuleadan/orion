@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use orion_contracts::test_util::Xoshiro256StarStar;
 use orion_contracts::ErrorKind;
 use orion_facade::{
     ClientTarget, ClientTlsConfig, OutboundHttpClient, PinConfig, SseClient, TestHarness,
@@ -67,17 +68,114 @@ fn sse_client_tracks_last_event_id_and_reconnect_backoff() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "current_thread")]
-async fn unix_stream_peer_credentials_and_zero_leak_harness_shutdown() {
-    let (a, _b) = tokio::net::UnixStream::pair().expect("uds pair");
-    let creds = orion_facade::extract_unix_peer_credentials(&a).expect("peer cred");
-    assert!(creds.pid.is_some() || creds.uid < u32::MAX);
+#[test]
+fn unix_stream_peer_credentials_and_zero_leak_harness_shutdown() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current-thread runtime")
+        .block_on(async {
+            let (a, _b) = tokio::net::UnixStream::pair().expect("uds pair");
+            let creds = orion_facade::extract_unix_peer_credentials(&a).expect("peer cred");
+            assert!(creds.pid.is_some() || creds.uid < u32::MAX);
 
-    let mut harness = TestHarness::new().with_override("mode", "isolated");
-    assert_eq!(harness.get_override("mode"), Some("isolated"));
-    let mut rx = harness.subscribe_shutdown();
-    harness.spawn_tracked(async move {
-        let _ = rx.changed().await;
+            let mut harness = TestHarness::new().with_override("mode", "isolated");
+            assert_eq!(harness.get_override("mode"), Some("isolated"));
+            let mut rx = harness.subscribe_shutdown();
+            harness.spawn_tracked(async move {
+                let _ = rx.changed().await;
+            });
+            harness.shutdown().await;
+        });
+}
+
+#[test]
+fn outbound_fetch_pins_verified_address_and_delivers_bounded_body() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+    let port = listener.local_addr().expect("local addr").port();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut request = [0_u8; 1_024];
+        let _ = stream.read(&mut request);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong")
+            .expect("response");
     });
-    harness.shutdown().await;
+    let policy = SsrfPolicy {
+        allow_plain_http: true,
+        allow_private_ips: true,
+        allow_loopback: true,
+    };
+    let client = OutboundHttpClient::new(policy, ClientTlsConfig::default());
+    let url = format!("http://127.0.0.1:{port}/ping");
+    assert_eq!(
+        client.fetch(&ClientTarget::Url(url), 1_024, 2_000).expect("fetch"),
+        b"pong"
+    );
+    server.join().expect("server thread");
+    assert_eq!(
+        client
+            .fetch(
+                &ClientTarget::Url(String::from("https://api.example.com/v1")),
+                1_024,
+                100
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Forbidden
+    );
+    assert_eq!(
+        client
+            .fetch(
+                &ClientTarget::Url(String::from("http://127.0.0.1:1?x=1")),
+                1_024,
+                100
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unavailable
+    );
+}
+
+#[test]
+fn spki_pin_decisions_match_membership_under_fixed_seed() {
+    let allowed = String::from("sha256/allowed");
+    let pins = PinConfig {
+        allowed_pins: vec![allowed.clone()],
+    };
+    let mut rng = Xoshiro256StarStar::from_env_or_default(0xfa_0000_0001);
+    for _ in 0..128 {
+        let candidate = if rng.next_bool() {
+            allowed.clone()
+        } else {
+            format!("sha256/{}", rng.next_alphanumeric(12))
+        };
+        assert_eq!(pins.verify_fingerprint(&candidate).is_ok(), candidate == allowed);
+    }
+}
+
+#[test]
+fn harness_drain_reports_leaks_instead_of_hanging() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current-thread runtime")
+        .block_on(async {
+            let mut harness = TestHarness::new();
+            for _ in 0..2 {
+                harness.spawn_tracked(async {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                });
+            }
+            assert_eq!(
+                harness.drain(20).await.unwrap_err().kind(),
+                ErrorKind::Unavailable
+            );
+        });
 }

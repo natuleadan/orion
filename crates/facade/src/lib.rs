@@ -12,5 +12,6 @@ pub use client::{ClientTarget, ClientTlsConfig, OutboundHttpClient, PinConfig};
 pub use harness::TestHarness;
 pub use mux::{
     DatagramProtocolAdapter, DetectedProtocol, HttpProtocolAdapter, MatchPriority, McpOriginGuard,
-    RapidResetGuard, SniffDecision, StreamProtocolAdapter, fuzz_parse_mux, sniff_preface,
+    RapidResetGuard, SniffDecision, StreamProtocolAdapter, ToolAccess, ToolCallKind, ToolPolicy,
+    adapter_boot_order, adapter_shutdown_order, fuzz_parse_mux, sniff_preface,
 };

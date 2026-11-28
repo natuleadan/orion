@@ -1,0 +1,276 @@
+//! CORS, CSRF, CSP, Referrer-Policy, and Permissions-Policy guards (`#![no_std] + alloc`).
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use orion_crypto::ct_eq;
+
+use crate::error::SecurityError;
+use crate::headers::has_crlf_or_nul;
+
+/// Whether a CORS policy permits credentials (`Access-Control-Allow-Credentials`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CredentialsMode {
+    /// Credentials are omitted; wildcard `*` origins are permitted.
+    Omit,
+    /// Credentials are allowed; wildcard `*` origins are strictly rejected.
+    Include,
+}
+
+/// Strict Cross-Origin Resource Sharing policy rejecting wildcard `*` with credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorsPolicy {
+    allowed_origins: Vec<String>,
+    credentials: CredentialsMode,
+    allowed_methods: Vec<String>,
+    allowed_headers: Vec<String>,
+}
+
+impl CorsPolicy {
+    /// Creates a new strict CORS policy for explicit origins.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecurityError::InvalidUrl`] if [`CredentialsMode::Include`] is paired with `*`.
+    pub fn new(
+        allowed_origins: impl IntoIterator<Item = impl Into<String>>,
+        credentials: CredentialsMode,
+    ) -> Result<Self, SecurityError> {
+        let origins: Vec<String> = allowed_origins.into_iter().map(Into::into).collect();
+        if matches!(credentials, CredentialsMode::Include)
+            && origins.iter().any(|o| o.trim() == "*")
+        {
+            return Err(SecurityError::InvalidUrl);
+        }
+        Ok(Self {
+            allowed_origins: origins,
+            credentials,
+            allowed_methods: alloc::vec![
+                String::from("GET"),
+                String::from("POST"),
+                String::from("PUT"),
+                String::from("PATCH"),
+                String::from("DELETE"),
+            ],
+            allowed_headers: alloc::vec![
+                String::from("content-type"),
+                String::from("authorization"),
+                String::from("x-csrf-token"),
+            ],
+        })
+    }
+
+    /// Evaluates whether an incoming `Origin` header is permitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecurityError::CrlfInjection`] or [`SecurityError::UntrustedHost`] if rejected.
+    pub fn evaluate_origin<'a>(&self, origin: &'a str) -> Result<&'a str, SecurityError> {
+        if has_crlf_or_nul(origin) {
+            return Err(SecurityError::CrlfInjection);
+        }
+        if self
+            .allowed_origins
+            .iter()
+            .any(|o| o == "*" || o.eq_ignore_ascii_case(origin))
+        {
+            Ok(origin)
+        } else {
+            Err(SecurityError::UntrustedHost)
+        }
+    }
+
+    /// Emits CORS response headers for a validated origin.
+    pub fn response_headers(&self, validated_origin: &str) -> Vec<(&'static str, String)> {
+        let mut out = alloc::vec![
+            ("access-control-allow-origin", String::from(validated_origin)),
+            ("vary", String::from("Origin")),
+            ("access-control-allow-methods", self.allowed_methods.join(", ")),
+            ("access-control-allow-headers", self.allowed_headers.join(", ")),
+        ];
+        if matches!(self.credentials, CredentialsMode::Include) {
+            out.push(("access-control-allow-credentials", String::from("true")));
+        }
+        out
+    }
+}
+
+/// Transport mechanism carrying the primary authentication credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AuthTransport {
+    /// Credential arrived via browser `Cookie` header (CSRF required on mutations).
+    Cookie,
+    /// Credential arrived via explicit `Authorization` or API-key header (CSRF bypassed).
+    HeaderToken,
+}
+
+/// Synchronizer/double-submit CSRF guard enforced only for cookie-authenticated requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CsrfGuard {
+    min_token_len: usize,
+}
+
+impl CsrfGuard {
+    /// Creates a [`CsrfGuard`] requiring tokens of at least `min_token_len` bytes.
+    pub const fn new(min_token_len: usize) -> Self {
+        Self { min_token_len }
+    }
+
+    /// Verifies CSRF token when `transport` is [`AuthTransport::Cookie`] and method mutates state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecurityError::CsrfRejected`] if cookie auth is used with missing or mismatched tokens.
+    pub fn verify(
+        &self,
+        method: &str,
+        transport: AuthTransport,
+        cookie_token: Option<&str>,
+        header_token: Option<&str>,
+    ) -> Result<(), SecurityError> {
+        if matches!(transport, AuthTransport::HeaderToken)
+            || matches!(method, "GET" | "HEAD" | "OPTIONS")
+        {
+            return Ok(());
+        }
+        let (Some(cookie), Some(header)) = (cookie_token, header_token) else {
+            return Err(SecurityError::CsrfRejected);
+        };
+        if cookie.len() < self.min_token_len || !ct_eq(cookie.as_bytes(), header.as_bytes()) {
+            return Err(SecurityError::CsrfRejected);
+        }
+        Ok(())
+    }
+}
+
+/// Content-Security-Policy header builder with secure defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CspBuilder {
+    directives: Vec<String>,
+}
+
+impl CspBuilder {
+    /// Creates a baseline `default-src 'self'` CSP builder.
+    pub fn strict() -> Self {
+        Self {
+            directives: alloc::vec![
+                String::from("default-src 'self'"),
+                String::from("object-src 'none'"),
+                String::from("frame-ancestors 'none'"),
+            ],
+        }
+    }
+
+    /// Appends a custom directive (rejecting CRLF bytes).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecurityError::CrlfInjection`] if `directive` contains CR/LF/NUL.
+    pub fn directive(mut self, directive: &str) -> Result<Self, SecurityError> {
+        if has_crlf_or_nul(directive) {
+            return Err(SecurityError::CrlfInjection);
+        }
+        self.directives.push(String::from(directive));
+        Ok(self)
+    }
+
+    /// Renders the serialized `Content-Security-Policy` header value.
+    pub fn build(&self) -> String {
+        self.directives.join("; ")
+    }
+}
+
+/// `Referrer-Policy` header values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ReferrerPolicy {
+    /// `no-referrer`
+    NoReferrer,
+    /// `strict-origin-when-cross-origin`
+    #[default]
+    StrictOriginWhenCrossOrigin,
+    /// `same-origin`
+    SameOrigin,
+}
+
+impl ReferrerPolicy {
+    /// Returns the canonical HTTP header value.
+    pub const fn as_header_value(self) -> &'static str {
+        match self {
+            Self::NoReferrer => "no-referrer",
+            Self::StrictOriginWhenCrossOrigin => "strict-origin-when-cross-origin",
+            Self::SameOrigin => "same-origin",
+        }
+    }
+}
+
+/// `Permissions-Policy` header builder restricting browser capabilities.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PermissionsPolicy {
+    features: Vec<String>,
+}
+
+impl PermissionsPolicy {
+    /// Creates a policy disabling geolocation, microphone, and camera by default.
+    pub fn restrictive() -> Self {
+        Self {
+            features: alloc::vec![
+                String::from("geolocation=()"),
+                String::from("microphone=()"),
+                String::from("camera=()"),
+            ],
+        }
+    }
+
+    /// Renders the serialized `Permissions-Policy` header value.
+    pub fn build(&self) -> String {
+        self.features.join(", ")
+    }
+}
+
+/// `Strict-Transport-Security` header configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HstsOptions {
+    max_age_seconds: u64,
+    include_subdomains: bool,
+    preload: bool,
+}
+
+impl HstsOptions {
+    /// Creates an [`HstsOptions`] with the given `max_age_seconds`.
+    pub const fn new(max_age_seconds: u64) -> Self {
+        Self {
+            max_age_seconds,
+            include_subdomains: false,
+            preload: false,
+        }
+    }
+
+    /// Enables `includeSubDomains`.
+    #[must_use]
+    pub const fn with_subdomains(mut self) -> Self {
+        self.include_subdomains = true;
+        self
+    }
+
+    /// Enables `preload`.
+    #[must_use]
+    pub const fn with_preload(mut self) -> Self {
+        self.preload = true;
+        self
+    }
+
+    /// Formats the `Strict-Transport-Security` header value.
+    pub fn format_header(self) -> String {
+        let mut value = format!("max-age={}", self.max_age_seconds);
+        if self.include_subdomains {
+            value.push_str("; includeSubDomains");
+        }
+        if self.preload {
+            value.push_str("; preload");
+        }
+        value
+    }
+}

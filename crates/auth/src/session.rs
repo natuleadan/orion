@@ -20,12 +20,23 @@ pub trait AsymmetricSignatureVerifier: Send + Sync {
 }
 
 /// HMAC-SHA256 M2M signature verifier with timestamp skew, nonce anti-replay, and `grace_until` rotation.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SignatureVerifier {
     active_secret: Vec<u8>,
     previous_secret: Option<(Vec<u8>, u64)>,
     max_skew_secs: u64,
     seen_nonces: BTreeSet<String>,
+}
+
+impl core::fmt::Debug for SignatureVerifier {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SignatureVerifier")
+            .field("active_secret", &"[REDACTED]")
+            .field("previous_secret", &self.previous_secret.as_ref().map(|(_, exp)| exp))
+            .field("max_skew_secs", &self.max_skew_secs)
+            .field("seen_nonces", &self.seen_nonces.len())
+            .finish()
+    }
 }
 
 impl SignatureVerifier {
@@ -208,10 +219,19 @@ pub fn validate_cookie_policy(
 }
 
 /// RFC 6238 TOTP verifier with monotonic compare-and-swap anti-replay protection.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TotpVerifier {
     secret: Vec<u8>,
     last_accepted_step: Option<u64>,
+}
+
+impl core::fmt::Debug for TotpVerifier {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TotpVerifier")
+            .field("secret", &"[REDACTED]")
+            .field("last_accepted_step", &self.last_accepted_step)
+            .finish()
+    }
 }
 
 impl TotpVerifier {
@@ -240,9 +260,13 @@ impl TotpVerifier {
     ///
     /// Returns [`AccessFailure::ReplayDetected`] or [`AccessFailure::Unauthorized`].
     pub fn verify(&mut self, code: u32, now_secs: u64) -> Result<(), AccessFailure> {
+        if code >= 1_000_000 {
+            return Err(AccessFailure::Unauthorized);
+        }
         let center = now_secs / 30;
         for step in [center.saturating_sub(1), center, center.saturating_add(1)] {
-            if self.code_for_step(step) == code {
+            let expected = self.code_for_step(step);
+            if ct_eq(&expected.to_be_bytes(), &code.to_be_bytes()) {
                 if let Some(last) = self.last_accepted_step
                     && step <= last
                 {

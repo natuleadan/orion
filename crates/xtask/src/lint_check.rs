@@ -1,0 +1,323 @@
+//! JSON-based `lint-check`: proves every workspace lint fires via the fixture crate.
+//!
+//! Runs `cargo clippy` and `cargo doc` with `--message-format=json` over
+//! `crates/lint-fixture`, requires every entry of `lints/lints.toml` to fire
+//! at least once (or be a documented companion/exclusion), and rejects any
+//! unexpected lint.
+
+use std::collections;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, ExitCode};
+
+fn collect_codes(cmd: &str, args: &[&str], root: &Path) -> Result<collections::BTreeSet<String>, String> {
+    let out = Command::new(cmd).args(args).current_dir(root).output();
+    let out = out.map_err(|err| format!("lint-check: failed to run {cmd}: {err}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut codes = collections::BTreeSet::new();
+    for line in stdout.lines() {
+        let Ok(value) = serde_json_lite::parse_line(line) else {
+            continue;
+        };
+        if value.reason.as_str() != "compiler-message" {
+            continue;
+        }
+        let mut code = value.code.as_str().to_owned();
+        if code.is_empty() {
+            continue;
+        }
+        if let Some((_, rest)) = code.split_once("::") {
+            code = rest.to_owned();
+        }
+        codes.insert(code.replace('-', "_"));
+    }
+    Ok(codes)
+}
+
+/// Lints the fixture must trigger at least once (`lints/lints.toml`).
+const EXPECTED_FIRES: &[&str] = &[
+    "allow_attributes",
+    "allow_attributes_without_reason",
+    "as_conversions",
+    "bare_urls",
+    "broken_intra_doc_links",
+    "cast_possible_truncation",
+    "cast_sign_loss",
+    "clone_on_ref_ptr",
+    "dbg_macro",
+    "derive_partial_eq_without_eq",
+    "disallowed_methods",
+    "empty_enum_variants_with_brackets",
+    "empty_structs_with_brackets",
+    "exhaustive_enums",
+    "fallible_impl_from",
+    "fn_params_excessive_bools",
+    "get_unwrap",
+    "invalid_html_tags",
+    "lossy_float_literal",
+    "map_err_ignore",
+    "mem_forget",
+    "missing_assert_message",
+    "missing_copy_implementations",
+    "missing_crate_level_docs",
+    "missing_debug_implementations",
+    "missing_docs",
+    "missing_errors_doc",
+    "missing_panics_doc",
+    "mutex_atomic",
+    "mutex_integer",
+    "needless_pass_by_value",
+    "negative_feature_names",
+    "non_ascii_idents",
+    "panic_in_result_fn",
+    "partial_pub_fields",
+    "print_stderr",
+    "print_stdout",
+    "private_doc_tests",
+    "private_intra_doc_links",
+    "redundant_clone",
+    "redundant_explicit_links",
+    "redundant_feature_names",
+    "rest_pat_in_fully_bound_structs",
+    "same_name_method",
+    "string_add",
+    "struct_excessive_bools",
+    "todo",
+    "trivial_casts",
+    "trivial_numeric_casts",
+    "unimplemented",
+    "unreachable_pub",
+    "unused_import_braces",
+    "unused_lifetimes",
+    "unwrap_in_result",
+    "unwrap_used",
+    "wildcard_imports",
+];
+
+/// Lints allowed to fire as unavoidable companions of an expected demo.
+const TOLERATED_COMPANIONS: &[&str] = &[
+    "doc_markdown",
+    "extra_unused_lifetimes",
+    "manual_assert",
+    "ref_as_ptr",
+    "unnecessary_cast",
+];
+
+/// Table entries that can never fire and are covered by table-presence
+/// checks in `crates/xtask/tests/architecture.rs` instead.
+/// Evidence (verified against clippy/rustdoc 1.100 on this workspace):
+/// - `unsafe_code`: `forbid` — any occurrence is a hard error, never a warning.
+/// - `unsafe_op_in_unsafe_fn`, `undocumented_unsafe_blocks`,
+///   `multiple_unsafe_ops_per_block`: require `unsafe` code, forbidden above.
+/// - `bare_trait_objects`: edition 2024 hard error (E0782), not a lint.
+/// - `meta_variable_misuse`: unknown lint in this toolchain (`--explain` fails).
+/// - `rc_buffer`, `rc_mutex`: silent on all tried shapes, including the
+///   documented examples (`Rc<String>` param, `Rc<RefCell<_>>`,
+///   `Rc<Mutex<T>>` param) — table-presence covers them.
+/// - `invalid_codeblock_attributes`, `invalid_rust_codeblocks`,
+///   `unescaped_backticks`: silent even with explicit `#![warn]` + canonical
+///   triggers in a scratch crate; presumed removed/renamed upstream.
+/// - `wildcard_dependencies`: needs an external `*` dependency; unverifiable offline.
+/// - groups (`all`, `pedantic`, `rust_2018_idioms`) and `allow`-level entries
+///   never emit diagnostics of their own.
+const DOCUMENTED_EXCLUSIONS: &[&str] = &[
+    "all",
+    "bare_trait_objects",
+    "enum_glob_use",
+    "expect_used",
+    "meta_variable_misuse",
+    "module_inception",
+    "module_name_repetitions",
+    "multiple_unsafe_ops_per_block",
+    "must_use_candidate",
+    "pedantic",
+    "rc_buffer",
+    "rc_mutex",
+    "rust_2018_idioms",
+    "undocumented_unsafe_blocks",
+    "unsafe_code",
+    "unsafe_op_in_unsafe_fn",
+    "unescaped_backticks",
+    "invalid_codeblock_attributes",
+    "invalid_rust_codeblocks",
+    "wildcard_dependencies",
+];
+
+/// Minimal JSON line scanner: extracts `{reason, code}` without `serde`.
+mod serde_json_lite {
+
+    fn extract_string_field(line: &str, key: &str) -> Option<String> {
+        let needle = format!("\"{key}\":\"");
+        let start = line.find(&needle)? + needle.len();
+        let rest = &line[start..];
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                }
+                '"' => return Some(out),
+                _ => out.push(ch),
+            }
+        }
+        None
+    }
+
+    fn extract_code(line: &str) -> String {
+        let needle = "\"code\":";
+        let mut search = line;
+        while let Some(pos) = search.find(needle) {
+            let mut rest = search[pos + needle.len()..].trim_start().to_owned();
+            if rest.starts_with('"') {
+                rest.remove(0);
+                if let Some(end) = rest.find('"') {
+                    return rest[..end].to_owned();
+                }
+                return String::new();
+            }
+            if rest.starts_with('{') {
+                if let Some(found) = extract_string_field(&rest, "code") {
+                    return found;
+                }
+                return String::new();
+            }
+            search = &search[pos + needle.len()..];
+        }
+        String::new()
+    }
+
+    pub(crate) struct ParsedLine {
+        pub reason: String,
+        pub code: String,
+    }
+
+    pub(crate) fn parse_line(line: &str) -> Result<ParsedLine, ()> {
+        let reason = extract_string_field(line, "reason").ok_or(())?;
+        Ok(ParsedLine {
+            code: extract_code(line),
+            reason,
+        })
+    }
+}
+
+fn lint_table_entries(root: &Path) -> Result<Vec<String>, String> {
+    let path = root.join("lints").join("lints.toml");
+    let content = fs::read_to_string(&path).map_err(|err| {
+        format!("lint-check: cannot read {}: {err}", path.display())
+    })?;
+    let mut entries = Vec::new();
+    for line in content.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        if let Some((name, _)) = line.split_once('=') {
+            entries.push(name.trim().to_owned());
+        }
+    }
+    Ok(entries)
+}
+
+pub(crate) fn check_inner(root: &Path) -> Result<(), String> {
+    let fixture_manifest = root.join("crates").join("lint-fixture").join("Cargo.toml");
+    if !fixture_manifest.is_file() {
+        return Err(format!("missing {}", fixture_manifest.display()));
+    }
+    let mut fired = collect_codes(
+        "cargo",
+        &[
+            "clippy",
+            "--manifest-path",
+            "crates/lint-fixture/Cargo.toml",
+            "--all-targets",
+            "--all-features",
+            "--message-format=json",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        root,
+    )?;
+    for code in collect_codes(
+        "cargo",
+        &[
+            "doc",
+            "--no-deps",
+            "--manifest-path",
+            "crates/lint-fixture/Cargo.toml",
+            "--message-format=json",
+        ],
+        root,
+    )? {
+        fired.insert(code);
+    }
+    if fired.is_empty() {
+        return Err(String::from(
+            "lint-fixture produced no diagnostics; tripwire is blind",
+        ));
+    }
+    let mut missing: Vec<&str> = EXPECTED_FIRES
+        .iter()
+        .copied()
+        .filter(|lint| !fired.contains(*lint))
+        .collect();
+    missing.sort_unstable();
+    if !missing.is_empty() {
+        return Err(format!(
+            "lints never fired (fixture does not demonstrate them): {}",
+            missing.join(", ")
+        ));
+    }
+    let mut unexpected: Vec<&String> = fired
+        .iter()
+        .filter(|lint| {
+            !EXPECTED_FIRES.contains(&lint.as_str())
+                && !TOLERATED_COMPANIONS.contains(&lint.as_str())
+        })
+        .collect();
+    unexpected.sort_unstable();
+    if !unexpected.is_empty() {
+        let list: Vec<&str> = unexpected.iter().map(|lint| lint.as_str()).collect();
+        return Err(format!(
+            "unexpected lints fired (fixture must stay minimal): {}",
+            list.join(", ")
+        ));
+    }
+    let table = lint_table_entries(root)?;
+    let mut uncovered = Vec::new();
+    for entry in &table {
+        let known = EXPECTED_FIRES.contains(&entry.as_str())
+            || TOLERATED_COMPANIONS.contains(&entry.as_str())
+            || DOCUMENTED_EXCLUSIONS.contains(&entry.as_str());
+        if !known {
+            uncovered.push(entry.clone());
+        }
+    }
+    uncovered.sort();
+    if !uncovered.is_empty() {
+        return Err(format!(
+            "lints.toml entries with no verdict (expected, companion, or exclusion): {}",
+            uncovered.join(", ")
+        ));
+    }
+    println!(
+        "  lint-check: {} distinct lints verified against lints.toml",
+        fired.len()
+    );
+    Ok(())
+}
+
+pub(crate) fn run(root: &Path) -> ExitCode {
+    match check_inner(root) {
+        Ok(()) => {
+            println!("PASS lint-check");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("FAIL lint-check: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}

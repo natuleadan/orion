@@ -1,5 +1,6 @@
 //! Code-first schema descriptors and `define_dto!` macro.
 
+use crate::context::ProjectionRole;
 use crate::validation::Constraint;
 
 /// Primitive wire/schema type classification.
@@ -101,6 +102,30 @@ pub struct FieldDescriptor {
     pub sensitivity: Sensitivity,
     /// Declarative validation constraints.
     pub constraints: &'static [Constraint],
+    /// Optional serialized default value.
+    pub default_value: Option<&'static str>,
+    /// Minimum [`ProjectionRole`] required to expose this field.
+    pub min_role: ProjectionRole,
+}
+
+impl FieldDescriptor {
+    /// Returns `true` if `role` is allowed to observe this field (secrets are never projected).
+    #[must_use]
+    pub const fn is_visible_to(&self, role: ProjectionRole) -> bool {
+        if matches!(self.sensitivity, Sensitivity::Secret) {
+            return false;
+        }
+        role_rank(role) >= role_rank(self.min_role)
+    }
+}
+
+const fn role_rank(role: ProjectionRole) -> u8 {
+    match role {
+        ProjectionRole::Public => 0,
+        ProjectionRole::Authenticated => 1,
+        ProjectionRole::Operator => 2,
+        ProjectionRole::Admin => 3,
+    }
 }
 
 /// Metadata for a single enum variant.
@@ -148,6 +173,10 @@ macro_rules! define_dto {
     ) => {
         $(#[$meta])*
         #[derive(Debug, Clone, PartialEq)]
+        #[expect(
+            clippy::derive_partial_eq_without_eq,
+            reason = "DTOs may hold f64 payloads, which cannot implement Eq"
+        )]
         $vis struct $name {
             $(
                 $(#[$fmeta])*
@@ -166,6 +195,8 @@ macro_rules! define_dto {
                             presence: $fpresence,
                             sensitivity: $fsensitivity,
                             constraints: $fconstraints,
+                            default_value: None,
+                            min_role: $crate::context::ProjectionRole::Public,
                         },
                     )*
                 ];

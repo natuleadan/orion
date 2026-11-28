@@ -13,3 +13,6 @@ std = ["alloc"]
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+orion-contracts = { path = "../contracts", features = ["test-util"] }

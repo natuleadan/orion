@@ -18,6 +18,10 @@ pub enum SecurityError {
     BidiForbidden,
     /// URL syntax or scheme is invalid.
     InvalidUrl,
+    /// Webhook HMAC signature is missing, stale, reused, or mismatched.
+    InvalidWebhookSignature,
+    /// Cookie-authenticated state-changing request failed CSRF validation.
+    CsrfRejected,
 }
 
 impl fmt::Display for SecurityError {
@@ -28,6 +32,8 @@ impl fmt::Display for SecurityError {
             Self::CrlfInjection => f.write_str("CRLF or NUL byte rejected"),
             Self::BidiForbidden => f.write_str("bidirectional control character rejected"),
             Self::InvalidUrl => f.write_str("invalid URL syntax or scheme"),
+            Self::InvalidWebhookSignature => f.write_str("webhook signature rejected"),
+            Self::CsrfRejected => f.write_str("CSRF validation failed"),
         }
     }
 }
@@ -52,6 +58,14 @@ impl From<SecurityError> for DomainError {
             }
             SecurityError::InvalidUrl => {
                 (ErrorKind::InvalidInput, "SEC_INVALID_URL", "invalid URL syntax or scheme")
+            }
+            SecurityError::InvalidWebhookSignature => (
+                ErrorKind::Forbidden,
+                "SEC_INVALID_WEBHOOK_SIGNATURE",
+                "webhook signature rejected",
+            ),
+            SecurityError::CsrfRejected => {
+                (ErrorKind::Forbidden, "SEC_CSRF_REJECTED", "CSRF validation failed")
             }
         };
         Self::new(kind, code, msg)

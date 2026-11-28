@@ -1,5 +1,8 @@
 //! Safe query specifications, `camelCase` filter translation, and `TableContract`.
 
+use std::collections::BTreeMap;
+
+use orion_codec::JsonValue;
 use orion_contracts::{DomainError, ErrorKind, SchemaNode};
 
 /// Supported filter comparison operators.
@@ -217,6 +220,61 @@ impl QuerySpec {
         let column = camel_to_snake_whitelisted(camel_field, &table.allowed_columns)?;
         self.sorts.push(SortSpec { column, direction });
         Ok(())
+    }
+
+    /// Renders this specification as a [`JsonValue`] for logging, `TestHarness`
+    /// fixtures, and driver debugging (never as a SQL string).
+    pub fn to_json_value(&self) -> JsonValue {
+        let filters = self
+            .filters
+            .iter()
+            .map(|f| {
+                let mut obj = BTreeMap::new();
+                obj.insert(String::from("column"), JsonValue::String(f.column.clone()));
+                obj.insert(
+                    String::from("op"),
+                    JsonValue::String(String::from(match f.op {
+                        FilterOp::Eq => "eq",
+                        FilterOp::Ne => "ne",
+                        FilterOp::Gt => "gt",
+                        FilterOp::Gte => "gte",
+                        FilterOp::Lt => "lt",
+                        FilterOp::Lte => "lte",
+                        FilterOp::Contains => "contains",
+                    })),
+                );
+                obj.insert(String::from("value"), JsonValue::String(f.value.clone()));
+                JsonValue::Object(obj)
+            })
+            .collect();
+        let sorts = self
+            .sorts
+            .iter()
+            .map(|s| {
+                let mut obj = BTreeMap::new();
+                obj.insert(String::from("column"), JsonValue::String(s.column.clone()));
+                obj.insert(
+                    String::from("direction"),
+                    JsonValue::String(String::from(match s.direction {
+                        SortDirection::Asc => "asc",
+                        SortDirection::Desc => "desc",
+                    })),
+                );
+                JsonValue::Object(obj)
+            })
+            .collect();
+        let mut obj = BTreeMap::new();
+        obj.insert(String::from("filters"), JsonValue::Array(filters));
+        obj.insert(String::from("sorts"), JsonValue::Array(sorts));
+        obj.insert(
+            String::from("limit"),
+            JsonValue::Integer(i64::from(self.limit)),
+        );
+        obj.insert(
+            String::from("offset"),
+            JsonValue::Integer(i64::try_from(self.offset).unwrap_or(i64::MAX)),
+        );
+        JsonValue::Object(obj)
     }
 }
 

@@ -67,3 +67,17 @@ fn replay_frozen_wss_frames_corpus_without_panics() {
     }
     assert!(count >= 4, "corpus/frames must have at least 4 seeds");
 }
+
+#[test]
+fn wss_error_maps_to_domain_error() {
+    use orion_contracts::{DomainError, ErrorKind};
+    use orion_transport_wss::WssError;
+
+    let mapped = DomainError::from(WssError::ProtocolError);
+    assert_eq!(mapped.kind(), ErrorKind::InvalidInput);
+    assert_eq!(mapped.code(), "WSS_PROTOCOL");
+    let incomplete = DomainError::from(WssError::Incomplete);
+    assert_eq!(incomplete.code(), "WSS_INCOMPLETE");
+    let big = DomainError::from(WssError::MessageTooBig);
+    assert_eq!(big.code(), "WSS_MESSAGE_TOO_BIG");
+}

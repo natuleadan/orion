@@ -25,10 +25,19 @@ pub struct TokenClaims {
 }
 
 /// Strict HS256 JWT issuer and verifier with key-id pinning.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TokenIssuer {
     key_id: String,
     secret: Vec<u8>,
+}
+
+impl core::fmt::Debug for TokenIssuer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TokenIssuer")
+            .field("key_id", &self.key_id)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl TokenIssuer {
@@ -208,11 +217,11 @@ pub fn b64url_encode(input: &[u8]) -> String {
     out
 }
 
-/// Decodes unpadded Base64url.
+/// Decodes unpadded Base64url, rejecting non-canonical trailing bits.
 ///
 /// # Errors
 ///
-/// Returns [`AccessFailure::InvalidToken`] on invalid characters or lengths.
+/// Returns [`AccessFailure::InvalidToken`] on invalid characters, lengths, or non-zero padding bits.
 pub fn b64url_decode(input: &str) -> Result<Vec<u8>, AccessFailure> {
     if input.len() % 4 == 1 {
         return Err(AccessFailure::InvalidToken);
@@ -224,9 +233,15 @@ pub fn b64url_decode(input: &str) -> Result<Vec<u8>, AccessFailure> {
         let chunk_len = (bytes.len() - idx).min(4);
         let s0 = decode_b64_char(bytes[idx])?;
         let s1 = decode_b64_char(bytes[idx + 1])?;
+        if chunk_len == 2 && (s1 & 0x0f) != 0 {
+            return Err(AccessFailure::InvalidToken);
+        }
         out.push((s0 << 2) | (s1 >> 4));
         if chunk_len >= 3 {
             let s2 = decode_b64_char(bytes[idx + 2])?;
+            if chunk_len == 3 && (s2 & 0x03) != 0 {
+                return Err(AccessFailure::InvalidToken);
+            }
             out.push((s1 << 4) | (s2 >> 2));
             if chunk_len == 4 {
                 let s3 = decode_b64_char(bytes[idx + 3])?;

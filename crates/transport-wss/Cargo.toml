@@ -12,6 +12,7 @@ alloc = ["orion-crypto/alloc", "orion-resilience/alloc"]
 std = ["alloc", "orion-crypto/std", "orion-resilience/std"]
 
 [dependencies]
+orion-contracts = { path = "../contracts", default-features = false }
 orion-crypto = { path = "../crypto", default-features = false }
 orion-resilience = { path = "../resilience", default-features = false }
 

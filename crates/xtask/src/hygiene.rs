@@ -67,6 +67,8 @@ fn walk(root: &Path, dir: &Path, errors: &mut Vec<String>) {
         if name_str != "hygiene.rs" && content.contains("/Users/") {
             errors.push(format!("{rel} contains hardcoded '/Users/' path"));
         }
+        if name_str != "hygiene.rs" {
+        }
         if ext == "md" {
             check_md_hyphens(&rel.to_string(), &content, errors);
         }

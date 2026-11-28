@@ -109,7 +109,7 @@ Requests from any target device or client enter through a transport `controller`
 ├── .github/                 # Issue templates, dependabot config, and CI workflows
 ├── apps/cli/                # Operational CLI (`start`, `routes`, `openapi`, `proto`, `graph`, `doctor`, `gen`)
 ├── crates/                  # Hexagonal microkernel crates (`contracts`..`facade`, `gen`, `xtask`, `lint-fixture`)
-├── fuzz/                    # Excluded fuzzing workspace (13 active targets + corpus replay)
+├── fuzz/                    # Excluded fuzzing workspace (14 active targets + corpus replay)
 ├── .env.example             # Environment contract template (copy to git-ignored .env)
 ├── Cargo.toml               # Workspace manifest (rust-version = "1.85", [workspace.lints])
 ├── clippy.toml              # Strict Clippy policy (max-fn-params-bools = 0)

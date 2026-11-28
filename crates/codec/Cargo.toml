@@ -18,7 +18,7 @@ compression = ["alloc", "dep:miniz_oxide"]
 
 [dependencies]
 orion-contracts = { path = "../contracts", default-features = false }
-miniz_oxide = { version = "0.8", optional = true, default-features = false, features = ["with-alloc"] }
+miniz_oxide = { version = "=0.9.1", optional = true, default-features = false, features = ["with-alloc"] }
 
 [dev-dependencies]
 orion-codec = { path = ".", features = ["toml", "openapi", "sse-decode", "compression"] }
