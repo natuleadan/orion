@@ -65,15 +65,15 @@ cargo test --workspace       # Execute unit, integration, and architecture tests
 
 ## 5. Use Cases
 
-- **Decoupled service backbone**: Expose protocol-agnostic endpoints (REST, WSS, gRPC) alongside Andromeda to power Pulsar agent swarms without direct crate coupling.
-- **Robotic & multi-hardware control services**: Provide factored schemas and service patterns for Pleaides robotic mobility and diverse microcontrollers and edge chips.
+- **Decoupled service backbone**: Expose protocol-agnostic endpoints (REST, WSS, gRPC) to power distributed service hosts and agent orchestrators without direct crate coupling.
+- **Robotic & multi-hardware control services**: Provide factored schemas and service patterns for deterministic actuators, diverse microcontrollers, and edge chips.
 - **Third-party & web integrations**: Expose deterministic, type-safe endpoints for external applications and distributed services.
 
 ## 6. How It Works
 
 ```mermaid
 sequenceDiagram
-    participant Target as Web / Embedded / IoT / Pulsar
+    participant Target as Web / Embedded / IoT / Peer Service
     participant Ctrl as Transport Controller
     participant Svc as Domain Service
     participant Repo as Repository Port
@@ -142,7 +142,7 @@ Requests from any target device or client enter through a transport `controller`
 
 ## 10. Ecosystem & Community
 
-Orion provides the protocol-agnostic service framework and factored patterns of Natuleadan, interoperating over decoupled wire protocols (REST, WSS, gRPC) with Andromeda, Aurora, Pleaides, Pulsar, Caelum, Lyra, and Skills.
+Orion provides the protocol-agnostic service framework and factored patterns of Natuleadan, interoperating strictly over decoupled wire protocols (REST, WSS, gRPC) with external and sibling services.
 
 <p align="left">
   <a href="https://github.com/natuleadan"><img src="https://avatars.githubusercontent.com/u/287601518?v=4&s=48" width="48" height="48" alt="natuleadan" title="natuleadan"/></a>

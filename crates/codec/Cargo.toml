@@ -22,6 +22,7 @@ miniz_oxide = { version = "=0.9.1", optional = true, default-features = false, f
 
 [dev-dependencies]
 orion-codec = { path = ".", features = ["toml", "openapi", "sse-decode", "compression"] }
+orion-contracts = { path = "../contracts", features = ["test-util"] }
 
 [lints]
 workspace = true

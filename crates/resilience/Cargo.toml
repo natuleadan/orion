@@ -16,3 +16,6 @@ orion-contracts = { path = "../contracts", default-features = false }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+orion-contracts = { path = "../contracts", features = ["test-util"] }
