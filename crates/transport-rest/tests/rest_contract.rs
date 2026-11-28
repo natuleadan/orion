@@ -98,7 +98,7 @@ fn full_body_collect_limited_enforces_cap() {
 }
 
 #[test]
-fn replay_frozen_rest_extractors_corpus_without_panics() {
+fn replay_frozen_rest_extractors_corpus_with_assertions() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/extractors");
     let mut count = 0_usize;
     for entry in fs::read_dir(&dir).expect("corpus/extractors").flatten() {
@@ -109,6 +109,9 @@ fn replay_frozen_rest_extractors_corpus_without_panics() {
         }
     }
     assert!(count >= 4, "corpus/extractors must have at least 4 seeds");
+    let win_res = fs::read(dir.join("seed_05_windows_reserved.txt")).expect("win reserved");
+    let s = core::str::from_utf8(&win_res).expect("utf8");
+    assert!(orion_transport_rest::assets::validate_platform_asset_key(s.trim()).is_err());
 }
 
 #[test]

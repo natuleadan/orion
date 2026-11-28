@@ -45,7 +45,7 @@ fn grpc_frame_4mib_cap_and_per_method_breaker_4xx_isolation() {
 }
 
 #[test]
-fn replay_frozen_grpc_frames_corpus_without_panics() {
+fn replay_frozen_grpc_frames_corpus_with_assertions() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/frames");
     let mut count = 0_usize;
     for entry in fs::read_dir(&dir).expect("corpus/frames").flatten() {
@@ -56,4 +56,10 @@ fn replay_frozen_grpc_frames_corpus_without_panics() {
         }
     }
     assert!(count >= 4, "corpus/frames must have at least 4 seeds");
+    let ok_seed = fs::read(dir.join("seed_04_ok.bin")).expect("seed_04_ok");
+    let (comp, payload) = decode_grpc_frame(&ok_seed, 1_024).expect("valid frame");
+    assert!(!comp);
+    assert_eq!(payload, b"ping");
+    let bad_flag = fs::read(dir.join("seed_05_bad_comp_flag.bin")).expect("seed_05");
+    assert!(decode_grpc_frame(&bad_flag, 1_024).is_err());
 }

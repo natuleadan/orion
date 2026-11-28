@@ -86,17 +86,27 @@ fn latest_value_two_lane_seq_reconciler_and_cron_impossible_dates() {
 }
 
 #[test]
-fn replay_frozen_cron_corpus_without_panics() {
+fn replay_frozen_cron_corpus_with_assertions() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/cron");
     let mut count = 0_usize;
+    let mut parsed_ok = 0_usize;
+    let mut rejected = 0_usize;
     for entry in fs::read_dir(&dir).expect("corpus/cron").flatten() {
         if entry.path().is_file() {
             let bytes = fs::read(entry.path()).expect("seed");
             fuzz_parse_cron(&bytes);
+            if let Ok(s) = core::str::from_utf8(&bytes) {
+                if CronExpr::parse(s.trim()).is_ok() {
+                    parsed_ok += 1;
+                } else {
+                    rejected += 1;
+                }
+            }
             count += 1;
         }
     }
     assert!(count >= 4, "corpus/cron must have at least 4 seeds");
+    assert!(parsed_ok >= 1 && rejected >= 1, "corpus/cron must include valid and invalid seeds");
 }
 
 struct StubLock;

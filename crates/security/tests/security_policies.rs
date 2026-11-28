@@ -150,17 +150,25 @@ fn allowed_hosts_crlf_bidi_strip_untrusted_and_security_headers() {
 }
 
 #[test]
-fn replay_frozen_ssrf_corpus_without_panics() {
+fn replay_frozen_ssrf_corpus_with_assertions() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/ssrf");
     let mut count = 0_usize;
+    let policy = SsrfPolicy::default();
+    let mut rejected = 0_usize;
     for entry in fs::read_dir(&dir).expect("corpus/ssrf").flatten() {
         if entry.path().is_file() {
             let bytes = fs::read(entry.path()).expect("seed");
             fuzz_parse_ssrf(&bytes);
+            if let Ok(url) = core::str::from_utf8(&bytes)
+                && policy.validate_url(url.trim()).is_err()
+            {
+                rejected += 1;
+            }
             count += 1;
         }
     }
     assert!(count >= 4, "corpus/ssrf must have at least 4 seeds");
+    assert!(rejected >= 3, "hostile SSRF seeds must be rejected");
 }
 
 #[test]

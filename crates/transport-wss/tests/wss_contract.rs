@@ -55,7 +55,7 @@ fn rfc6455_accept_key_unmasked_rejection_and_fragmentation_roundtrip() {
 }
 
 #[test]
-fn replay_frozen_wss_frames_corpus_without_panics() {
+fn replay_frozen_wss_frames_corpus_with_assertions() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/frames");
     let mut count = 0_usize;
     for entry in fs::read_dir(&dir).expect("corpus/frames").flatten() {
@@ -66,6 +66,13 @@ fn replay_frozen_wss_frames_corpus_without_panics() {
         }
     }
     assert!(count >= 4, "corpus/frames must have at least 4 seeds");
+    let server = WssFrameCodec::new(WssRole::Server, 4_096);
+    let masked = fs::read(dir.join("seed_04_masked.bin")).expect("masked");
+    let (frame, used) = server.decode(&masked).expect("valid masked frame");
+    assert_eq!(used, masked.len());
+    assert_eq!(frame.payload, b"hello");
+    let unmasked = fs::read(dir.join("seed_01_unmasked.bin")).expect("unmasked");
+    assert!(server.decode(&unmasked).is_err());
 }
 
 #[test]

@@ -189,16 +189,23 @@ fn aead_property_deterministic_roundtrip_and_aad_injectivity() {
 }
 
 #[test]
-fn replay_frozen_aead_corpus_without_panics() {    let corpus_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/aead");
+fn replay_frozen_aead_corpus_with_assertions() {
+    let corpus_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/aead");
     let entries = fs::read_dir(&corpus_dir).expect("read corpus/aead");
     let mut count = 0_usize;
+    let cipher = AeadCipher::new(1, SecretBytes::new([0x11_u8; 32]));
+    let mut rejected = 0_usize;
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_file() {
             let bytes = fs::read(&path).expect("read seed");
             fuzz_parse(&bytes);
+            if cipher.open(&bytes, b"aad").is_err() {
+                rejected += 1;
+            }
             count += 1;
         }
     }
     assert!(count >= 4, "corpus/aead must contain at least 4 seeds");
+    assert_eq!(rejected, count, "corrupt/truncated AEAD seeds must fail authentication");
 }

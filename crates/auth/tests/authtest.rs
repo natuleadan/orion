@@ -174,15 +174,23 @@ fn m2m_signatures_asymmetric_port_sessions_cookies_totp_and_roles() {
 }
 
 #[test]
-fn replay_frozen_jwt_corpus_without_panics() {
+fn replay_frozen_jwt_corpus_with_assertions() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/jwt");
     let mut count = 0_usize;
+    let verifier = TokenIssuer::new("k1", b"test-secret-0123456789abcdef");
+    let mut rejected = 0_usize;
     for entry in fs::read_dir(&dir).expect("corpus/jwt").flatten() {
         if entry.path().is_file() {
             let bytes = fs::read(entry.path()).expect("seed");
             fuzz_parse_jwt(&bytes);
+            if let Ok(tok) = core::str::from_utf8(&bytes)
+                && verifier.verify(tok.trim(), "access", 1_000).is_err()
+            {
+                rejected += 1;
+            }
             count += 1;
         }
     }
     assert!(count >= 4, "corpus/jwt must have at least 4 seeds");
+    assert!(rejected >= 3, "hostile jwt seeds must be rejected");
 }

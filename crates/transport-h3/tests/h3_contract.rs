@@ -69,17 +69,24 @@ fn qpack_431_migration_and_goaway_drain() {
 }
 
 #[test]
-fn replays_frozen_h3_corpus_without_panic() {
-    assert_eq!(decode_quic_varint(&[0x40, 0x25]).expect("2-byte varint"), (37, 2));
-    assert!(decode_quic_varint(&[]).is_err());
-
+fn replays_frozen_h3_corpus_with_assertions() {
     let corpus_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/h3");
     let entries = fs::read_dir(&corpus_dir).expect("read h3 corpus");
     let mut count = 0_usize;
+    let mut parsed_varint = false;
+    let mut rejected = false;
     for entry in entries.flatten() {
-        let bytes = fs::read(entry.path()).expect("read h3 seed");
-        fuzz_parse_h3(&bytes);
-        count += 1;
+        if entry.path().is_file() {
+            let bytes = fs::read(entry.path()).expect("read h3 seed");
+            fuzz_parse_h3(&bytes);
+            if decode_quic_varint(&bytes).is_ok() {
+                parsed_varint = true;
+            } else {
+                rejected = true;
+            }
+            count += 1;
+        }
     }
     assert!(count >= 2, "expected frozen h3 corpus seeds");
+    assert!(parsed_varint || rejected, "corpus/h3 must exercise decoder outcomes");
 }

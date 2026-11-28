@@ -73,7 +73,7 @@ fn mcp_tool_policy_gates_role_read_only_and_payload() {
 }
 
 #[test]
-fn replay_frozen_mux_preface_corpus_without_panics() {
+fn replay_frozen_mux_preface_corpus_with_assertions() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/mux");
     let mut count = 0_usize;
     for entry in fs::read_dir(&dir).expect("corpus/mux").flatten() {
@@ -84,6 +84,10 @@ fn replay_frozen_mux_preface_corpus_without_panics() {
         }
     }
     assert!(count >= 4, "corpus/mux must have at least 4 seeds");
+    let h2 = fs::read(dir.join("seed_01_h2.bin")).expect("h2");
+    assert_eq!(sniff_preface(&h2), DetectedProtocol::Http2Cleartext);
+    let tls = fs::read(dir.join("seed_02_tls.bin")).expect("tls");
+    assert_eq!(sniff_preface(&tls), DetectedProtocol::Tls);
 }
 
 #[test]

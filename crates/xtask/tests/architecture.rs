@@ -14,21 +14,20 @@ fn workspace_root() -> PathBuf {
 fn crate_tier(name: &str) -> Option<u8> {
     match name {
         "orion-contracts" | "orion-crypto" => Some(0),
-        "orion-codec" | "orion-wire" | "orion-auth" | "orion-security" | "orion-resilience" => {
-            Some(1)
-        }
-        "orion-runtime" | "orion-data" | "orion-embedded" => Some(2),
+        "orion-codec" | "orion-wire" => Some(1),
+        "orion-auth" | "orion-security" | "orion-resilience" => Some(2),
+        "orion-runtime" | "orion-data" | "orion-embedded" => Some(3),
         "orion-transport-rest"
         | "orion-transport-wss"
         | "orion-transport-grpc"
-        | "orion-transport-h3" => Some(3),
-        "orion-facade" => Some(4),
-        "orion-gen" | "orion-xtask" | "xtask" => Some(5),
+        | "orion-transport-h3" => Some(4),
+        "orion-facade" => Some(5),
+        "orion-gen" | "orion-xtask" | "xtask" => Some(6),
         _ => None,
     }
 }
 
-fn parse_dependencies(manifest: &str) -> Vec<(String, bool)> {
+fn parse_dependencies(manifest: &str) -> Vec<(String, bool, String)> {
     let mut deps = Vec::new();
     let mut in_deps = false;
     for raw_line in manifest.lines() {
@@ -47,7 +46,7 @@ fn parse_dependencies(manifest: &str) -> Vec<(String, bool)> {
         if let Some((key, rest)) = line.split_once('=') {
             let dep_name = key.trim().trim_matches('"').to_owned();
             let is_optional = rest.contains("optional = true");
-            deps.push((dep_name, is_optional));
+            deps.push((dep_name, is_optional, rest.trim().to_owned()));
         }
     }
     deps
@@ -116,7 +115,7 @@ fn hexagonal_dag_and_layer_rules_hold() {
             panic!("unclassified crate in workspace: {pkg_name}");
         };
 
-        for (dep, _optional) in parse_dependencies(&manifest) {
+        for (dep, _optional, _spec) in parse_dependencies(&manifest) {
             assert!(
                 dep != "xtask" && dep != "orion-xtask" && dep != "orion-lint-fixture",
                 "{pkg_name} must never depend on {dep}"
@@ -174,11 +173,15 @@ fn whitelist_dependencies_and_anti_olla_rest_profile() {
         }
         let manifest = fs::read_to_string(&manifest_path).expect("read crate Cargo.toml");
         let pkg_name = parse_package_name(&manifest).expect("package name");
-        for (dep, _optional) in parse_dependencies(&manifest) {
+        for (dep, _optional, spec) in parse_dependencies(&manifest) {
             if !dep.starts_with("orion-") {
                 assert!(
                     allowed_external.contains(&dep.as_str()),
                     "{pkg_name} depends on non-whitelisted external crate: {dep}"
+                );
+                assert!(
+                    spec.contains("\"="),
+                    "{pkg_name} external dependency {dep} must use exact '=' version pin, got: {spec}"
                 );
             }
         }
@@ -190,18 +193,17 @@ fn whitelist_dependencies_and_anti_olla_rest_profile() {
         let forbidden_rest_deps = [
             "orion-wire",
             "orion-embedded",
+            "orion-auth",
             "orion-transport-wss",
             "orion-transport-grpc",
             "orion-transport-h3",
             "orion-data",
         ];
-        for (dep, optional) in parse_dependencies(&content) {
-            if !optional {
-                assert!(
-                    !forbidden_rest_deps.contains(&dep.as_str()),
-                    "transport-rest must not pull {dep} as a mandatory dependency"
-                );
-            }
+        for (dep, _optional, _spec) in parse_dependencies(&content) {
+            assert!(
+                !forbidden_rest_deps.contains(&dep.as_str()),
+                "transport-rest must never depend on {dep}"
+            );
         }
     }
 
@@ -245,7 +247,6 @@ fn workspace_locks_immutable_lint_policy() {
         "allow_attributes_without_reason = \"warn\"",
         "undocumented_unsafe_blocks = \"warn\"",
         "multiple_unsafe_ops_per_block = \"warn\"",
-        "expect_used = \"allow\"",
         "module_name_repetitions = \"allow\"",
         "must_use_candidate = \"allow\"",
         "needless_pass_by_value = \"warn\"",
@@ -402,6 +403,45 @@ fn lints_dir_mirrors_wired_policy() {
         assert!(
             canonical.contains(line),
             "workspace Cargo.toml lint missing from lints/lints.toml: {line}"
+        );
+    }
+}
+
+#[test]
+fn fuzz_targets_and_corpora_are_in_sync() {
+    let root = workspace_root();
+    let fuzz_lib = fs::read_to_string(root.join("fuzz/src/lib.rs")).expect("fuzz/src/lib.rs");
+    let fuzz_toml = fs::read_to_string(root.join("fuzz/Cargo.toml")).expect("fuzz/Cargo.toml");
+    assert!(
+        fuzz_lib.contains("EXPECTED_TARGET_COUNT: usize = 14"),
+        "fuzz/src/lib.rs must declare 14 active targets"
+    );
+    let expected = [
+        ("fuzz_json_parser", "crates/codec/tests/corpus/json"),
+        ("fuzz_toml_parser", "crates/codec/tests/corpus/toml"),
+        ("fuzz_gzip_inflate", "crates/codec/tests/corpus/gzip"),
+        ("fuzz_sse_decoder", "crates/codec/tests/corpus/sse"),
+        ("fuzz_wire_reassembler", "crates/wire/tests/corpus/reassembler"),
+        ("fuzz_aead_blob", "crates/crypto/tests/corpus/aead"),
+        ("fuzz_jwt_verify", "crates/auth/tests/corpus/jwt"),
+        ("fuzz_ssrf_url", "crates/security/tests/corpus/ssrf"),
+        ("fuzz_rest_extractors", "crates/transport-rest/tests/corpus/extractors"),
+        ("fuzz_wss_frames", "crates/transport-wss/tests/corpus/frames"),
+        ("fuzz_grpc_frames", "crates/transport-grpc/tests/corpus/frames"),
+        ("fuzz_mux_preface", "crates/facade/tests/corpus/mux"),
+        ("fuzz_cron_expr", "crates/runtime/tests/corpus/cron"),
+        ("fuzz_h3_frames", "crates/transport-h3/tests/corpus/h3"),
+    ];
+    for (bin, corpus_rel) in expected {
+        assert!(fuzz_lib.contains(bin), "fuzz/src/lib.rs missing {bin}");
+        assert!(fuzz_toml.contains(bin), "fuzz/Cargo.toml missing {bin}");
+        assert!(
+            root.join("fuzz/fuzz_targets").join(format!("{bin}.rs")).is_file(),
+            "missing fuzz target file for {bin}"
+        );
+        assert!(
+            root.join(corpus_rel).is_dir(),
+            "missing corpus directory {corpus_rel}"
         );
     }
 }

@@ -137,7 +137,7 @@ fn gzip_roundtrip_and_anti_bomb_limit() {
 }
 
 #[test]
-fn replay_frozen_codec_corpora_without_panics() {
+fn replay_frozen_codec_corpora_with_assertions() {
     type FuzzRunner = fn(&[u8]);
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
     let suites: [(&str, FuzzRunner); 4] = [
@@ -158,4 +158,23 @@ fn replay_frozen_codec_corpora_without_panics() {
         }
         assert!(count >= 3, "corpus/{dir} must contain at least 3 seeds");
     }
+
+    let gz_bad = fs::read(base.join("gzip/seed_01_bad.bin")).expect("gz bad");
+    assert!(gzip_decompress_bounded(&gz_bad, 1_024).is_err());
+    let gz_corrupt = fs::read(base.join("gzip/seed_03_corrupt.bin")).expect("gz corrupt");
+    assert!(gzip_decompress_bounded(&gz_corrupt, 1_024).is_err());
+    let sse_dir = base.join("sse");
+    let mut sse_dec = SseFrameDecoder::new(4_096);
+    let mut saw_sse_event = false;
+    for entry in fs::read_dir(&sse_dir).expect("sse").flatten() {
+        if entry.path().is_file() {
+            let bytes = fs::read(entry.path()).expect("seed");
+            if let Ok(events) = sse_dec.push(&bytes)
+                && !events.is_empty()
+            {
+                saw_sse_event = true;
+            }
+        }
+    }
+    assert!(saw_sse_event, "corpus/sse must yield at least one parsed SSE event");
 }
