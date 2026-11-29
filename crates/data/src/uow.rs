@@ -64,15 +64,32 @@ impl Default for InMemoryUnitOfWork {
 impl UnitOfWork for InMemoryUnitOfWork {
     fn commit(mut self: Box<Self>) -> BoxFuture<'static, Result<(), DomainError>> {
         Box::pin(async move {
+            let mut targets: Vec<Arc<Mutex<Vec<OutboxRecord>>>> = Vec::new();
+            let mut buckets: Vec<Vec<OutboxRecord>> = Vec::new();
             for (target, record) in self.staged_outbox.drain(..) {
-                let mut guard = target.lock().map_err(|_poison| {
+                let index = if let Some(index) =
+                    targets.iter().position(|known| Arc::ptr_eq(known, &target))
+                {
+                    index
+                } else {
+                    targets.push(target);
+                    buckets.push(Vec::new());
+                    targets.len() - 1
+                };
+                buckets[index].push(record);
+            }
+            let mut guards = Vec::with_capacity(targets.len());
+            for target in &targets {
+                guards.push(target.lock().map_err(|_poison| {
                     DomainError::new(
                         ErrorKind::Internal,
                         "ORION_DATA_OUTBOX_LOCK",
                         "outbox lock poisoned",
                     )
-                })?;
-                guard.push(record);
+                })?);
+            }
+            for (guard, records) in guards.iter_mut().zip(buckets) {
+                guard.extend(records);
             }
             self.committed.store(true, Ordering::SeqCst);
             Ok(())

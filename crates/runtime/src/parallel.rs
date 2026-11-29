@@ -30,6 +30,9 @@ impl ParallelExecutor {
     }
 
     /// Executes `f` across `items` in bounded chunks of `max_concurrency`, preserving input order.
+    ///
+    /// # Panics
+    /// Propagates a panic from any worker task with its original payload.
     pub fn map_bounded<T, R, F>(&self, items: Vec<T>, f: F) -> Vec<R>
     where
         T: Send,
@@ -57,8 +60,9 @@ impl ParallelExecutor {
                 }
                 let mut out = Vec::with_capacity(handles.len());
                 for handle in handles {
-                    if let Ok(val) = handle.join() {
-                        out.push(val);
+                    match handle.join() {
+                        Ok(val) => out.push(val),
+                        Err(payload) => std::panic::resume_unwind(payload),
                     }
                 }
                 out

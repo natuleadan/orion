@@ -22,6 +22,8 @@ pub enum RuntimeError {
     QueueFull,
  /// Runtime shutdown already triggered.
     ShutdownTriggered,
+ /// Requested pipeline stage does not exist in the chain.
+    InvalidStage,
 }
 
 impl fmt::Display for RuntimeError {
@@ -34,6 +36,7 @@ impl fmt::Display for RuntimeError {
             Self::InvalidCronExpr => f.write_str("invalid cron expression"),
             Self::QueueFull => f.write_str("bounded runtime queue is full"),
             Self::ShutdownTriggered => f.write_str("runtime shutdown already triggered"),
+            Self::InvalidStage => f.write_str("pipeline stage not found"),
         }
     }
 }
@@ -63,6 +66,9 @@ impl From<RuntimeError> for DomainError {
             }
             RuntimeError::ShutdownTriggered => {
                 (ErrorKind::Unavailable, "RT_SHUTDOWN", "runtime shutdown triggered")
+            }
+            RuntimeError::InvalidStage => {
+                (ErrorKind::InvalidInput, "RT_INVALID_STAGE", "pipeline stage not found")
             }
         };
         Self::new(kind, code, msg)

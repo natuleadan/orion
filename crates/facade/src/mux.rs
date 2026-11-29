@@ -4,8 +4,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Read};
 
 use orion_contracts::{
-    BoxFuture, CallContext, DomainError, ErrorKind, OperationCall, OperationInvoker,
-    OperationOutput,
+    BoxFuture, CallContext, DomainError, ErrorKind, OperationCall, OperationInvoker, OperationOutput,
 };
 use orion_runtime::ModuleGraph;
 
@@ -33,12 +32,49 @@ pub enum MatchPriority {
     Dedicated = 2,
 }
 
+/// HTTP response produced by a protocol adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpAdapterResponse {
+ /// Canonical status code.
+    pub status: u16,
+ /// Serialized response body.
+    pub body: Vec<u8>,
+ /// Additional response headers.
+    pub headers: BTreeMap<String, String>,
+}
+
+/// Response produced by a stream protocol adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamResponse {
+ /// Adapter that handled the stream.
+    pub adapter: &'static str,
+ /// Bytes consumed from the preface.
+    pub consumed: usize,
+ /// Serialized stream payload.
+    pub payload: Vec<u8>,
+}
+
 /// Edge HTTP adapter contract.
 pub trait HttpProtocolAdapter: Send + Sync {
  /// Adapter name.
     fn name(&self) -> &'static str;
  /// Evaluates whether this adapter handles `(method, path, upgrade_header)`.
     fn matches_http(&self, method: &str, path: &str, upgrade: Option<&str>) -> MatchPriority;
+ /// Declares `(method, path)` pairs served by this adapter.
+    fn routes_metadata(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
+ /// Executes the adapter for a matched request when it owns HTTP bodies.
+    fn handle_http(
+        &self,
+        _method: &str,
+        _path: &str,
+        _body: &[u8],
+        _headers: &BTreeMap<String, String>,
+        _invoker: Option<&dyn OperationInvoker>,
+    ) -> Option<Result<HttpAdapterResponse, DomainError>> {
+        None
+    }
  /// Executes graceful drain within `timeout_ms`.
     fn drain(&self, _timeout_ms: u64) -> BoxFuture<'_, ()> {
         Box::pin(async {})
@@ -51,6 +87,10 @@ pub trait StreamProtocolAdapter: Send + Sync {
     fn name(&self) -> &'static str;
  /// Non-blocking prefix sniffer.
     fn sniff(&self, prefix: &[u8]) -> SniffDecision;
+ /// Executes the adapter for a matched stream prefix.
+    fn handle_stream(&self, _prefix: &[u8]) -> Option<Result<StreamResponse, DomainError>> {
+        None
+    }
  /// Executes graceful drain within `timeout_ms` (e.g. `1001 Going Away`).
     fn drain(&self, _timeout_ms: u64) -> BoxFuture<'_, ()> {
         Box::pin(async {})
@@ -65,77 +105,13 @@ pub trait DatagramProtocolAdapter: Send + Sync {
     fn max_datagram_size(&self) -> usize;
  /// Matches incoming datagram prefix.
     fn matches_datagram(&self, prefix: &[u8]) -> MatchPriority;
-}
-
-/// HTTP/2 `GOAWAY` frame emitted when `RapidResetGuard` trips (`ENHANCE_YOUR_CALM = 0x0b`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GoAwayFrame {
- /// Last processed stream identifier.
-    pub last_stream_id: u32,
- /// HTTP/2 error code (`0x0b` = `ENHANCE_YOUR_CALM`).
-    pub error_code: u32,
-}
-
-/// HTTP/2 `Rapid Reset` (CVE-2023-44487) per-connection burst guard emitting `GOAWAY ENHANCE_YOUR_CALM`.
-#[derive(Debug, Clone, Copy)]
-pub struct RapidResetGuard {
-    max_resets_per_window: u32,
-    window_ms: u64,
-    window_start_ms: u64,
-    resets: u32,
-}
-
-impl RapidResetGuard {
- /// Creates a [`RapidResetGuard`].
-    pub const fn new(max_resets_per_window: u32, window_ms: u64) -> Self {
-        Self {
-            max_resets_per_window,
-            window_ms,
-            window_start_ms: 0,
-            resets: 0,
-        }
-    }
-
- /// Records an `RST_STREAM` frame at `now_ms`, returning `Err(GoAwayFrame)` when burst trips.
- ///
- /// # Errors
- ///
- /// Returns [`GoAwayFrame`] with `error_code = 0x0b` (`ENHANCE_YOUR_CALM`) when exceeded.
-    pub const fn record_reset_or_goaway(
-        &mut self,
-        now_ms: u64,
-        last_stream_id: u32,
-    ) -> Result<(), GoAwayFrame> {
-        if now_ms.saturating_sub(self.window_start_ms) >= self.window_ms {
-            self.window_start_ms = now_ms;
-            self.resets = 0;
-        }
-        self.resets += 1;
-        if self.resets > self.max_resets_per_window {
-            return Err(GoAwayFrame {
-                last_stream_id,
-                error_code: 0x0b,
-            });
-        }
-        Ok(())
-    }
-
- /// Records an `RST_STREAM` frame at `now_ms`, returning [`DomainError`] (`RateLimited`) on trip.
- ///
- /// # Errors
- ///
- /// Returns [`DomainError`] (`RateLimited`) when reset storm threshold is exceeded.
-    pub const fn record_reset(&mut self, now_ms: u64) -> Result<(), DomainError> {
-        if self.record_reset_or_goaway(now_ms, 0).is_err() {
-            return Err(DomainError::new(
-                ErrorKind::RateLimited,
-                "H2_RAPID_RESET",
-                "excessive HTTP/2 stream resets rejected",
-            ));
-        }
-        Ok(())
+ /// Executes the adapter for a matched datagram, returning its response bytes.
+    fn handle_datagram(&self, _packet: &[u8]) -> Option<Result<Vec<u8>, DomainError>> {
+        None
     }
 }
+
+pub use crate::mux_guard::{GoAwayFrame, RapidResetGuard};
 
 /// Protocol multiplexer sniffing stream prefaces (HTTP/2 `PRI * HTTP/2.0`, TLS `0x16`, HTTP/1.x).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,57 +229,12 @@ pub fn sniff_preface(prefix: &[u8]) -> DetectedProtocol {
     DetectedProtocol::Unknown
 }
 
-/// Per-IP UDP anti-amplification quota.
-#[derive(Debug, Default)]
-pub struct UdpAntiAmplificationGuard {
-    rx_bytes: BTreeMap<String, u64>,
-    tx_bytes: BTreeMap<String, u64>,
-    max_factor: u64,
-}
-
-impl UdpAntiAmplificationGuard {
- /// Creates a [`UdpAntiAmplificationGuard`] enforcing `tx <= rx * max_factor` before address validation.
-    pub fn new(max_factor: u64) -> Self {
-        Self {
-            rx_bytes: BTreeMap::new(),
-            tx_bytes: BTreeMap::new(),
-            max_factor: max_factor.max(1),
-        }
-    }
-
- /// Records `bytes` received from `peer_ip`.
-    pub fn record_rx(&mut self, peer_ip: &str, bytes: u64) {
-        let entry = self.rx_bytes.entry(String::from(peer_ip)).or_insert(0);
-        *entry = entry.saturating_add(bytes);
-    }
-
- /// Checks and records `bytes` sent to `peer_ip`, rejecting amplification exceeding `max_factor`.
- ///
- /// # Errors
- ///
- /// Returns [`DomainError`] (`RateLimited`) if outbound bytes would exceed `rx * max_factor`.
-    pub fn try_tx(&mut self, peer_ip: &str, bytes: u64) -> Result<(), DomainError> {
-        let rx = *self.rx_bytes.get(peer_ip).unwrap_or(&0);
-        let tx = *self.tx_bytes.get(peer_ip).unwrap_or(&0);
-        let cap = rx.saturating_mul(self.max_factor);
-        if tx.saturating_add(bytes) > cap {
-            return Err(DomainError::new(
-                ErrorKind::RateLimited,
-                "UDP_ANTI_AMPLIFICATION",
-                "udp response exceeds anti-amplification budget",
-            ));
-        }
-        self.tx_bytes.insert(String::from(peer_ip), tx + bytes);
-        Ok(())
-    }
-}
-
 /// Unified [`ProtocolMux`] dispatching HTTP/Stream/Datagram adapters and draining in reverse boot order.
 #[derive(Default)]
 pub struct ProtocolMux {
-    http: Vec<Box<dyn HttpProtocolAdapter>>,
-    stream: Vec<Box<dyn StreamProtocolAdapter>>,
-    datagram: Vec<Box<dyn DatagramProtocolAdapter>>,
+    pub(crate) http: Vec<Box<dyn HttpProtocolAdapter>>,
+    pub(crate) stream: Vec<Box<dyn StreamProtocolAdapter>>,
+    pub(crate) datagram: Vec<Box<dyn DatagramProtocolAdapter>>,
 }
 
 impl std::fmt::Debug for ProtocolMux {
@@ -347,6 +278,44 @@ impl ProtocolMux {
             })
             .max_by_key(|(prio, _)| *prio)
             .map(|(_, name)| name)
+    }
+
+ /// Dispatches an HTTP request to the highest-priority adapter that owns bodies.
+    pub fn dispatch_http(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        headers: &BTreeMap<String, String>,
+    ) -> Option<Result<HttpAdapterResponse, DomainError>> {
+        self.select_http(method, path)
+            .and_then(|adapter| adapter.handle_http(method, path, body, headers, None))
+    }
+
+    fn select_http(&self, method: &str, path: &str) -> Option<&dyn HttpProtocolAdapter> {
+        let mut best = MatchPriority::NoMatch;
+        let mut selected = None;
+        for adapter in &self.http {
+            let prio = adapter.matches_http(method, path, None);
+            if prio > best {
+                best = prio;
+                selected = Some(adapter.as_ref());
+            }
+        }
+        selected
+    }
+
+ /// Dispatches HTTP with an operation invoker available to adapters.
+    pub fn dispatch_http_with(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        headers: &BTreeMap<String, String>,
+        invoker: &dyn OperationInvoker,
+    ) -> Option<Result<HttpAdapterResponse, DomainError>> {
+        self.select_http(method, path)
+            .and_then(|adapter| adapter.handle_http(method, path, body, headers, Some(invoker)))
     }
 
  /// Selects the matching [`StreamProtocolAdapter`] name for `prefix`.
@@ -405,11 +374,12 @@ pub enum ProbeState {
     Draining,
 }
 
-/// Executes an [`OperationInvoker`] through the canonical multi-stage pipeline.
+/// Executes an [`OperationInvoker`] with cancellation and direct dispatch.
 ///
 /// # Errors
 ///
-/// Returns [`DomainError`] if cancellation, pre-flight, or operation execution fails.
+/// Returns [`DomainError`] if cancellation or operation execution fails.
+#[cfg(not(feature = "resilience"))]
 pub async fn invoke_operation_pipeline(
     ctx: &CallContext,
     invoker: &dyn OperationInvoker,
@@ -423,6 +393,30 @@ pub async fn invoke_operation_pipeline(
         ));
     }
     invoker.invoke(ctx, call).await
+}
+
+/// Executes an [`OperationInvoker`] through the canonical multi-stage pipeline.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] if cancellation, pre-flight, or operation execution fails.
+#[cfg(feature = "resilience")]
+pub async fn invoke_operation_pipeline(
+    ctx: &CallContext,
+    invoker: &dyn OperationInvoker,
+    call: OperationCall,
+) -> Result<OperationOutput, DomainError> {
+    if ctx.cancellation().is_cancelled() {
+        return Err(DomainError::new(
+            ErrorKind::Unavailable,
+            "OP_CANCELLED",
+            "operation context cancelled before dispatch",
+        ));
+    }
+    let headers = BTreeMap::new();
+    let request =
+        crate::pipeline::PipelineRequest::new(ctx, &call, invoker, &headers, "POST", "/");
+    crate::pipeline::Pipeline::new().invoke(request).await
 }
 
 /// Computes topological boot order for protocol adapters from `(adapter, dependencies)`.

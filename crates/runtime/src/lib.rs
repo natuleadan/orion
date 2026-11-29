@@ -12,6 +12,7 @@ pub mod hooks;
 #[cfg(feature = "work")]
 pub mod jobs;
 pub mod lifecycle;
+pub mod pipeline_chain;
 #[cfg(feature = "parallel")]
 pub mod parallel;
 #[cfg(feature = "scheduler")]
@@ -32,6 +33,9 @@ pub use jobs::{JobLane, JobQueue, JobRecord, JobStatus, JobStatusEvent};
 pub use lifecycle::{
     LifecycleHook, ModuleCondition, ModuleGraph, OrionPlugin, PipelineStage, ExtensionFault, Scope,
     ProviderCatalog,
+};
+pub use pipeline_chain::{
+    CANONICAL_STAGES, ChainDecision, StageChain,
 };
 #[cfg(feature = "parallel")]
 pub use parallel::ParallelExecutor;

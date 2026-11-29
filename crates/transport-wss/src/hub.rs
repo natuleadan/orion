@@ -248,6 +248,11 @@ impl WssClient {
         self.reconnect.next_delay_ms()
     }
 
+ /// Returns `true` while the reconnect policy still allows another attempt.
+    pub const fn has_reconnect_budget(&self) -> bool {
+        self.reconnect.has_budget()
+    }
+
  /// Resets reconnect backoff after a healthy connection.
     pub const fn reset_reconnect(&mut self) {
         self.reconnect.reset();

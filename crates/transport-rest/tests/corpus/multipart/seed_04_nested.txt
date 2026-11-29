@@ -1,0 +1,8 @@
+--b
+Content-Disposition: form-data; name="a"
+
+--b
+Content-Disposition: form-data; name="b"
+
+nested-boundary-like
+--b--

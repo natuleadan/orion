@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use orion_contracts::{
-    BoxFuture, CallContext, DomainError, ErrorKind, ProjectionRole, SchemaNode, TenantScope,
-    UnitOfWork,
+    BoxFuture, CallContext, Decimal, DomainError, ErrorKind, ProjectionRole, ReadConsistency,
+    SchemaNode, TenantScope, UnitOfWork, Uuid,
 };
 
 use crate::query::{CrudOperation, FilterOp, QuerySpec, SortDirection, TableContract};
@@ -40,6 +40,10 @@ pub enum DataValue {
     Text(String),
     /// Opaque byte buffer.
     Bytes(Vec<u8>),
+    /// 128-bit UUID bytes.
+    Uuid([u8; 16]),
+    /// Unix timestamp in milliseconds.
+    Timestamp(i64),
 }
 
 /// A single row returned by [`DriverPort::execute_query`].
@@ -72,6 +76,7 @@ pub trait DriverPort: Send + Sync {
 #[derive(Debug, Default)]
 pub struct InMemoryDriver {
     tables: Arc<Mutex<BTreeMap<String, Vec<DriverRow>>>>,
+    replica_tables: Arc<Mutex<BTreeMap<String, Vec<DriverRow>>>>,
     audit_entries: Arc<Mutex<Vec<String>>>,
 }
 
@@ -92,6 +97,22 @@ impl InMemoryDriver {
                 ErrorKind::Internal,
                 "ORION_DATA_LOCK_POISONED",
                 "driver lock poisoned",
+            )
+        })?;
+        guard.entry(table_name.to_owned()).or_default().push(row);
+        Ok(())
+    }
+
+    /// Seeds a row into the read-replica store for `ReadConsistency::Replica` tests.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if the internal lock is poisoned.
+    pub fn insert_replica_row(&self, table_name: &str, row: DriverRow) -> Result<(), DomainError> {
+        let mut guard = self.replica_tables.lock().map_err(|_poison| {
+            DomainError::new(
+                ErrorKind::Internal,
+                "ORION_DATA_LOCK_POISONED",
+                "driver replica lock poisoned",
             )
         })?;
         guard.entry(table_name.to_owned()).or_default().push(row);
@@ -137,21 +158,34 @@ impl InMemoryDriver {
                 "no matching row to delete",
             ));
         }
-        if table.audit_log
-            && let Ok(mut log) = self.audit_entries.lock()
-        {
+        if table.audit_log {
+            let mut log = self.audit_entries.lock().map_err(|_poison| {
+                DomainError::new(
+                    ErrorKind::Internal,
+                    "ORION_DATA_LOCK_POISONED",
+                    "driver audit lock poisoned",
+                )
+            })?;
             log.push(format!("soft_delete:{}:{count}", table.table_name));
         }
         Ok(count)
     }
 
     /// Returns recorded audit log entries.
-    #[must_use]
-    pub fn audit_snapshot(&self) -> Vec<String> {
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if the audit lock is poisoned.
+    pub fn audit_snapshot(&self) -> Result<Vec<String>, DomainError> {
         self.audit_entries
             .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+            .map(|guard| guard.clone())
+            .map_err(|_poison| {
+                DomainError::new(
+                    ErrorKind::Internal,
+                    "ORION_DATA_LOCK_POISONED",
+                    "driver audit lock poisoned",
+                )
+            })
     }
 }
 
@@ -179,8 +213,20 @@ impl DriverPort for InMemoryDriver {
                 ));
             }
             table.crud_policy.ensure_allowed(CrudOperation::Read)?;
-            let _consistency = ctx.consistency();
             let allow_deleted = spec.include_deleted && ctx.role() == ProjectionRole::Admin;
+
+            let use_replica = ctx.consistency() == ReadConsistency::Replica;
+            let replica_guard = if use_replica {
+                Some(self.replica_tables.lock().map_err(|_poison| {
+                    DomainError::new(
+                        ErrorKind::Internal,
+                        "ORION_DATA_LOCK_POISONED",
+                        "driver replica lock poisoned",
+                    )
+                })?)
+            } else {
+                None
+            };
 
             let guard = self.tables.lock().map_err(|_poison| {
                 DomainError::new(
@@ -189,7 +235,12 @@ impl DriverPort for InMemoryDriver {
                     "driver lock poisoned",
                 )
             })?;
-            let rows = guard.get(&table.table_name).map_or(&[][..], Vec::as_slice);
+            let rows: &[DriverRow] = match &replica_guard {
+                Some(replica) => replica
+                    .get(&table.table_name)
+                    .map_or(&[][..], Vec::as_slice),
+                None => guard.get(&table.table_name).map_or(&[][..], Vec::as_slice),
+            };
 
             let mut matched: Vec<DriverRow> = rows
                 .iter()
@@ -248,6 +299,42 @@ fn tenant_matches(ctx: &CallContext, row: &DriverRow) -> bool {
     }
 }
 
+fn parse_decimal(raw: &str) -> Option<Decimal> {
+    let (sign, body) = raw
+        .strip_prefix('-')
+        .map_or((1_i128, raw), |rest| (-1_i128, rest));
+    let (whole, fraction) = body.split_once('.').unwrap_or((body, ""));
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let whole_value: i128 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().ok()?
+    };
+    let fraction_value: i128 = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse().ok()?
+    };
+    let scale = u8::try_from(fraction.len()).ok()?;
+    let factor = 10_i128.checked_pow(u32::from(scale))?;
+    let mantissa = whole_value
+        .checked_mul(factor)?
+        .checked_add(fraction_value)?
+        .checked_mul(sign)?;
+    Decimal::new(mantissa, scale).ok()
+}
+
+fn cmp_decimal_values(left: (i128, u8), right: (i128, u8)) -> Option<Ordering> {
+    let lhs = Decimal::new(left.0, left.1).ok()?;
+    let rhs = Decimal::new(right.0, right.1).ok()?;
+    let scale = lhs.scale().max(rhs.scale());
+    let lhs = lhs.checked_rescale(scale).ok()?;
+    let rhs = rhs.checked_rescale(scale).ok()?;
+    Some(lhs.mantissa().cmp(&rhs.mantissa()))
+}
+
 fn eval_filter(cell: Option<&DataValue>, op: FilterOp, raw: &str) -> bool {
     match cell {
         Some(DataValue::Text(s)) => match op {
@@ -259,7 +346,7 @@ fn eval_filter(cell: Option<&DataValue>, op: FilterOp, raw: &str) -> bool {
             FilterOp::Lte => s.as_str() <= raw,
             FilterOp::Contains => s.contains(raw),
         },
-        Some(DataValue::I64(n)) => {
+        Some(DataValue::I64(n) | DataValue::Timestamp(n)) => {
             let Ok(rhs) = raw.parse::<i64>() else {
                 return false;
             };
@@ -273,17 +360,36 @@ fn eval_filter(cell: Option<&DataValue>, op: FilterOp, raw: &str) -> bool {
                 FilterOp::Contains => false,
             }
         }
-        Some(DataValue::Decimal(v, _scale)) => {
-            let Ok(rhs) = raw.parse::<i128>() else {
+        Some(DataValue::Uuid(bytes)) => {
+            let Ok(rhs) = Uuid::parse_str(raw) else {
+                return false;
+            };
+            let lhs = Uuid::from_bytes(*bytes);
+            match op {
+                FilterOp::Eq => lhs == rhs,
+                FilterOp::Ne => lhs != rhs,
+                FilterOp::Gt => lhs > rhs,
+                FilterOp::Gte => lhs >= rhs,
+                FilterOp::Lt => lhs < rhs,
+                FilterOp::Lte => lhs <= rhs,
+                FilterOp::Contains => false,
+            }
+        }
+        Some(DataValue::Decimal(value, scale)) => {
+            let Some(rhs) = parse_decimal(raw) else {
+                return false;
+            };
+            let Some(ordering) = cmp_decimal_values((*value, *scale), (rhs.mantissa(), rhs.scale()))
+            else {
                 return false;
             };
             match op {
-                FilterOp::Eq => *v == rhs,
-                FilterOp::Ne => *v != rhs,
-                FilterOp::Gt => *v > rhs,
-                FilterOp::Gte => *v >= rhs,
-                FilterOp::Lt => *v < rhs,
-                FilterOp::Lte => *v <= rhs,
+                FilterOp::Eq => ordering.is_eq(),
+                FilterOp::Ne => !ordering.is_eq(),
+                FilterOp::Gt => ordering.is_gt(),
+                FilterOp::Gte => ordering.is_ge(),
+                FilterOp::Lt => ordering.is_lt(),
+                FilterOp::Lte => ordering.is_le(),
                 FilterOp::Contains => false,
             }
         }
@@ -294,8 +400,12 @@ fn eval_filter(cell: Option<&DataValue>, op: FilterOp, raw: &str) -> bool {
 fn compare_rows(a: &DriverRow, b: &DriverRow, sorts: &[crate::query::SortSpec]) -> Ordering {
     for s in sorts {
         let ord = match (a.get(&s.column), b.get(&s.column)) {
-            (Some(DataValue::I64(x)), Some(DataValue::I64(y))) => x.cmp(y),
-            (Some(DataValue::Decimal(x, _)), Some(DataValue::Decimal(y, _))) => x.cmp(y),
+            (Some(DataValue::I64(x)), Some(DataValue::I64(y)))
+            | (Some(DataValue::Timestamp(x)), Some(DataValue::Timestamp(y))) => x.cmp(y),
+            (Some(DataValue::Uuid(x)), Some(DataValue::Uuid(y))) => x.cmp(y),
+            (Some(DataValue::Decimal(x, xs)), Some(DataValue::Decimal(y, ys))) => {
+                cmp_decimal_values((*x, *xs), (*y, *ys)).unwrap_or(Ordering::Equal)
+            }
             (Some(DataValue::Text(x)), Some(DataValue::Text(y))) => x.cmp(y),
             (Some(_), None) => Ordering::Greater,
             (None, Some(_)) => Ordering::Less,
@@ -318,7 +428,7 @@ fn project_row(
     spec: &QuerySpec,
 ) -> DriverRow {
     let SchemaNode::Object(schema_desc) = table.schema else {
-        return row;
+        return DriverRow::new();
     };
     row.into_iter()
         .filter(|(col, _)| {
@@ -328,7 +438,7 @@ fn project_row(
                 .fields
                 .iter()
                 .find(|f| f.name == col.as_str())
-                .is_none_or(|f| f.is_visible_to(ctx.role()));
+                .is_some_and(|f| f.is_visible_to(ctx.role()));
             allowed_by_spec && allowed_by_role
         })
         .collect()

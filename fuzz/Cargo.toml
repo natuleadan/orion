@@ -13,12 +13,12 @@ description = "Standalone fuzzing harness workspace excluded from the main works
 orion-auth = { path = "../crates/auth", features = ["std"] }
 orion-codec = { path = "../crates/codec", features = ["std", "json", "toml", "sse-decode", "compression"] }
 orion-crypto = { path = "../crates/crypto", features = ["alloc"] }
-orion-facade = { path = "../crates/facade" }
+orion-facade = { path = "../crates/facade", features = ["mcp"] }
 orion-runtime = { path = "../crates/runtime" }
 orion-security = { path = "../crates/security", features = ["std"] }
 orion-transport-grpc = { path = "../crates/transport-grpc", features = ["wire-gateway"] }
 orion-transport-h3 = { path = "../crates/transport-h3", features = ["http3"] }
-orion-transport-rest = { path = "../crates/transport-rest", features = ["assets"] }
+orion-transport-rest = { path = "../crates/transport-rest", features = ["assets", "crypto", "multipart", "sse"] }
 orion-transport-wss = { path = "../crates/transport-wss" }
 orion-wire = { path = "../crates/wire", features = ["alloc", "hmac"] }
 
@@ -77,6 +77,22 @@ path = "fuzz_targets/fuzz_cron_expr.rs"
 [[bin]]
 name = "fuzz_h3_frames"
 path = "fuzz_targets/fuzz_h3_frames.rs"
+
+[[bin]]
+name = "fuzz_mcp_jsonrpc"
+path = "fuzz_targets/fuzz_mcp_jsonrpc.rs"
+
+[[bin]]
+name = "fuzz_multipart"
+path = "fuzz_targets/fuzz_multipart.rs"
+
+[[bin]]
+name = "fuzz_post_sse"
+path = "fuzz_targets/fuzz_post_sse.rs"
+
+[[bin]]
+name = "fuzz_presign_url"
+path = "fuzz_targets/fuzz_presign_url.rs"
 
 [lints.rust]
 unsafe_code = "forbid"

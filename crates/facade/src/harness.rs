@@ -315,11 +315,11 @@ impl TestHarness {
         Ok(handler(raw))
     }
 
- /// Executes an in-memory WebSocket frame exchange through `handler`, rejecting calls after shutdown.
+ /// Executes an in-memory WebSocket frame exchange through `handler` and `WssFrameCodec`, rejecting calls after shutdown.
  ///
  /// # Errors
  ///
- /// Returns [`DomainError`] (`Unavailable`) if the harness was shut down.
+ /// Returns [`DomainError`] (`Unavailable`) if the harness was shut down or [`ErrorKind::InvalidInput`] on invalid frames.
     pub fn request_wss<F>(
         &self,
         path: &str,
@@ -330,14 +330,14 @@ impl TestHarness {
         F: FnOnce(&str, &[Vec<u8>]) -> Vec<Vec<u8>>,
     {
         self.ensure_active()?;
-        Ok(handler(path, outbound_frames))
+        crate::test_client::dispatch_wss_codec(path, outbound_frames, handler)
     }
 
- /// Executes an in-memory Server-Sent Events stream exchange through `handler`, rejecting calls after shutdown.
+ /// Executes an in-memory Server-Sent Events stream exchange through `handler` and [`crate::SseClient`], rejecting calls after shutdown.
  ///
  /// # Errors
  ///
- /// Returns [`DomainError`] (`Unavailable`) if the harness was shut down.
+ /// Returns [`DomainError`] (`Unavailable`) if the harness was shut down or [`ErrorKind::InvalidInput`] on invalid SSE frames.
     pub fn request_sse<F>(
         &self,
         path: &str,
@@ -348,14 +348,14 @@ impl TestHarness {
         F: FnOnce(&str, Option<&str>) -> Vec<String>,
     {
         self.ensure_active()?;
-        Ok(handler(path, last_event_id))
+        crate::test_client::dispatch_sse_codec(path, last_event_id, handler)
     }
 
- /// Executes an in-memory gRPC unary call through `handler`, rejecting calls after shutdown.
+ /// Executes an in-memory gRPC unary call through `handler` and `orion-transport-grpc` framing, rejecting calls after shutdown.
  ///
  /// # Errors
  ///
- /// Returns [`DomainError`] (`Unavailable`) if the harness was shut down.
+ /// Returns [`DomainError`] (`Unavailable`) if the harness was shut down or [`ErrorKind::InvalidInput`] on framing overflow.
     pub fn request_grpc<F>(
         &self,
         service: &str,
@@ -367,7 +367,7 @@ impl TestHarness {
         F: FnOnce(&str, &str, &[u8]) -> HarnessResponse,
     {
         self.ensure_active()?;
-        Ok(handler(service, method, payload))
+        crate::test_client::dispatch_grpc_codec(service, method, payload, handler)
     }
 
  /// Runs `n` concurrent async tasks synchronized on a [`Barrier`].

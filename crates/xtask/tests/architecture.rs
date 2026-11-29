@@ -413,8 +413,8 @@ fn fuzz_targets_and_corpora_are_in_sync() {
     let fuzz_lib = fs::read_to_string(root.join("fuzz/src/lib.rs")).expect("fuzz/src/lib.rs");
     let fuzz_toml = fs::read_to_string(root.join("fuzz/Cargo.toml")).expect("fuzz/Cargo.toml");
     assert!(
-        fuzz_lib.contains("EXPECTED_TARGET_COUNT: usize = 14"),
-        "fuzz/src/lib.rs must declare 14 active targets"
+        fuzz_lib.contains("EXPECTED_TARGET_COUNT: usize = 18"),
+        "fuzz/src/lib.rs must declare 18 active targets"
     );
     let expected = [
         ("fuzz_json_parser", "crates/codec/tests/corpus/json"),
@@ -431,6 +431,10 @@ fn fuzz_targets_and_corpora_are_in_sync() {
         ("fuzz_mux_preface", "crates/facade/tests/corpus/mux"),
         ("fuzz_cron_expr", "crates/runtime/tests/corpus/cron"),
         ("fuzz_h3_frames", "crates/transport-h3/tests/corpus/h3"),
+        ("fuzz_mcp_jsonrpc", "crates/facade/tests/corpus/mcp"),
+        ("fuzz_multipart", "crates/transport-rest/tests/corpus/multipart"),
+        ("fuzz_post_sse", "crates/transport-rest/tests/corpus/post_sse"),
+        ("fuzz_presign_url", "crates/transport-rest/tests/corpus/presign"),
     ];
     for (bin, corpus_rel) in expected {
         assert!(fuzz_lib.contains(bin), "fuzz/src/lib.rs missing {bin}");

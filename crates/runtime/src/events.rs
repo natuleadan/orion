@@ -30,7 +30,20 @@ pub struct BusEvent {
 
 type SubscriberHandler = Arc<dyn Fn(&BusEvent) -> Result<(), String> + Send + Sync>;
 
+/// Opaque subscription identifier returned by [`TopicBus::subscribe_with_handle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SubscriptionId(u64);
+
+impl SubscriptionId {
+    /// Returns the numeric identifier.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
 struct Subscriber {
+    id: SubscriptionId,
     name: String,
     topic: String,
     policy: SlowConsumerPolicy,
@@ -59,6 +72,7 @@ pub struct TopicBus {
     max_dlq: usize,
     max_published: usize,
     shutting_down: bool,
+    next_sub_id: u64,
 }
 
 impl Default for TopicBus {
@@ -68,7 +82,7 @@ impl Default for TopicBus {
 }
 
 impl TopicBus {
- /// Creates an [`TopicBus`] with a bounded DLQ size of `max_dlq`.
+ /// Creates a [`TopicBus`] with a bounded DLQ size of `max_dlq`.
     pub fn new(max_dlq: usize) -> Self {
         Self {
             published: VecDeque::new(),
@@ -77,7 +91,37 @@ impl TopicBus {
             max_dlq: max_dlq.max(1),
             max_published: 1_024,
             shutting_down: false,
+            next_sub_id: 1,
         }
+    }
+
+    /// Configures the maximum number of retained published events (`>= 1`).
+    #[must_use]
+    pub fn with_max_retained(mut self, max_retained: usize) -> Self {
+        self.max_published = max_retained.max(1);
+        self
+    }
+
+ /// Registers a buffered subscriber for `topic` and returns its [`SubscriptionId`].
+    pub fn subscribe_with_handle(
+        &mut self,
+        name: impl Into<String>,
+        topic: impl Into<String>,
+        capacity: usize,
+        policy: SlowConsumerPolicy,
+    ) -> SubscriptionId {
+        let id = SubscriptionId(self.next_sub_id);
+        self.next_sub_id = self.next_sub_id.saturating_add(1);
+        self.subscribers.push(Subscriber {
+            id,
+            name: name.into(),
+            topic: topic.into(),
+            policy,
+            capacity: capacity.max(1),
+            inbox: VecDeque::new(),
+            handler: None,
+        });
+        id
     }
 
  /// Registers a buffered subscriber for `topic` with a bounded `capacity` and [`SlowConsumerPolicy`].
@@ -88,14 +132,31 @@ impl TopicBus {
         capacity: usize,
         policy: SlowConsumerPolicy,
     ) {
+        let _ = self.subscribe_with_handle(name, topic, capacity, policy);
+    }
+
+ /// Registers an inline callback subscriber with `catch_unwind` isolation and returns its handle.
+    pub fn subscribe_handler_with_handle<F>(
+        &mut self,
+        name: impl Into<String>,
+        topic: impl Into<String>,
+        handler: F,
+    ) -> SubscriptionId
+    where
+        F: Fn(&BusEvent) -> Result<(), String> + Send + Sync + 'static,
+    {
+        let id = SubscriptionId(self.next_sub_id);
+        self.next_sub_id = self.next_sub_id.saturating_add(1);
         self.subscribers.push(Subscriber {
+            id,
             name: name.into(),
             topic: topic.into(),
-            policy,
-            capacity: capacity.max(1),
+            policy: SlowConsumerPolicy::DropOldest,
+            capacity: 64,
             inbox: VecDeque::new(),
-            handler: None,
+            handler: Some(Arc::new(handler)),
         });
+        id
     }
 
  /// Registers an inline callback subscriber executed with `catch_unwind` panic isolation.
@@ -107,15 +168,45 @@ impl TopicBus {
     ) where
         F: Fn(&BusEvent) -> Result<(), String> + Send + Sync + 'static,
     {
-        self.subscribers.push(Subscriber {
-            name: name.into(),
-            topic: topic.into(),
-            policy: SlowConsumerPolicy::DropOldest,
-            capacity: 64,
-            inbox: VecDeque::new(),
-            handler: Some(Arc::new(handler)),
-        });
+        let _ = self.subscribe_handler_with_handle(name, topic, handler);
     }
+
+    /// Removes the subscriber identified by `id`, returning `true` when found.
+    pub fn unsubscribe(&mut self, id: SubscriptionId) -> bool {
+        let before = self.subscribers.len();
+        self.subscribers.retain(|sub| sub.id != id);
+        self.subscribers.len() != before
+    }
+
+    /// Returns the number of active subscribers registered on this bus.
+    #[must_use]
+    pub fn subscriber_count(&self) -> usize {
+        self.subscribers.len()
+    }
+
+ /// Returns the error that would block `topic`, without mutating state.
+ #[must_use]
+ pub fn publish_blocker(&self, topic: &str) -> Option<RuntimeError> {
+     if self.shutting_down {
+         return Some(RuntimeError::ShutdownTriggered);
+     }
+     if self
+         .subscribers
+         .iter()
+         .any(|sub| Self::matches_topic(sub, topic) && Self::is_block_full(sub))
+     {
+         return Some(RuntimeError::QueueFull);
+     }
+     None
+ }
+
+ fn matches_topic(sub: &Subscriber, topic: &str) -> bool {
+     sub.topic == topic || sub.topic == "*"
+ }
+
+ fn is_block_full(sub: &Subscriber) -> bool {
+     sub.policy == SlowConsumerPolicy::Block && sub.inbox.len() >= sub.capacity
+ }
 
  /// Publishes an event to matching subscribers, isolating subscriber errors/panics into the DLQ.
  ///
@@ -124,10 +215,10 @@ impl TopicBus {
  /// Returns [`RuntimeError::ShutdownTriggered`] after shutdown or [`RuntimeError::QueueFull`]
  /// if a subscriber uses [`SlowConsumerPolicy::Block`] and is full.
     pub fn publish(&mut self, topic: impl Into<String>, payload: &[u8]) -> Result<(), RuntimeError> {
-        if self.shutting_down {
-            return Err(RuntimeError::ShutdownTriggered);
-        }
         let topic_str = topic.into();
+        if let Some(blocker) = self.publish_blocker(&topic_str) {
+            return Err(blocker);
+        }
         let event = BusEvent {
             topic: topic_str.clone(),
             payload: payload.to_vec(),
@@ -139,7 +230,7 @@ impl TopicBus {
 
         let mut failed_deliveries: Vec<(String, Vec<u8>)> = Vec::new();
         for sub in &mut self.subscribers {
-            if sub.topic != topic_str && sub.topic != "*" {
+            if !Self::matches_topic(sub, &topic_str) {
                 continue;
             }
             if let Some(ref handler) = sub.handler {
@@ -191,6 +282,27 @@ impl TopicBus {
  /// Returns the bounded dead-letter queue entries.
     pub fn dlq(&self) -> &VecDeque<(String, Vec<u8>)> {
         &self.dlq
+    }
+
+    /// Drains all entries currently held in the bounded dead-letter queue.
+    pub fn drain_failed(&mut self) -> Vec<(String, Vec<u8>)> {
+        self.dlq.drain(..).collect()
+    }
+
+    /// Returns a snapshot of retained published events in FIFO order.
+    #[must_use]
+    pub fn retained_events(&self) -> Vec<BusEvent> {
+        self.published.iter().cloned().collect()
+    }
+
+    /// Returns retained published events matching `topic` in FIFO order.
+    #[must_use]
+    pub fn retained_for_topic(&self, topic: &str) -> Vec<BusEvent> {
+        self.published
+            .iter()
+            .filter(|event| event.topic == topic)
+            .cloned()
+            .collect()
     }
 
  /// Transitions the bus to shutdown and returns remaining buffered subscriber messages.

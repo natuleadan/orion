@@ -17,6 +17,7 @@ pub struct H3ProtocolAdapter {
     alt_svc: AltSvcConfig,
     qpack: QpackGuard,
     conn: Mutex<QuicConnectionState>,
+    last_stream_id: std::sync::atomic::AtomicU64,
 }
 
 impl Default for H3ProtocolAdapter {
@@ -37,6 +38,32 @@ impl H3ProtocolAdapter {
             },
             qpack: QpackGuard::default(),
             conn: Mutex::new(QuicConnectionState::new(addr)),
+            last_stream_id: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Registers an accepted HTTP/3 stream ID on the adapter connection state.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if `GOAWAY` was issued or the lock is poisoned.
+    pub fn accept_stream(&self, stream_id: u64) -> Result<(), DomainError> {
+        let mut guard = self.conn.lock().map_err(|_p| {
+            DomainError::new(
+                orion_contracts::ErrorKind::Internal,
+                "ORION_H3_ADAPTER_LOCK",
+                "h3 adapter lock poisoned",
+            )
+        })?;
+        guard.accept_stream(stream_id)?;
+        self.last_stream_id
+            .fetch_max(stream_id, std::sync::atomic::Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Marks an active HTTP/3 stream as completed.
+    pub fn finish_stream(&self) {
+        if let Ok(mut guard) = self.conn.lock() {
+            guard.finish_stream();
         }
     }
 
@@ -77,6 +104,11 @@ impl H3ProtocolAdapter {
                 "h3 adapter lock poisoned",
             )
         })?;
+        self.last_stream_id
+            .fetch_max(last_stream_id, std::sync::atomic::Ordering::AcqRel);
+        let last_stream_id = self
+            .last_stream_id
+            .load(std::sync::atomic::Ordering::Acquire);
         guard.drain(last_stream_id, timeout_ms, elapsed_ms)
     }
 }
@@ -96,7 +128,53 @@ impl HttpProtocolAdapter for H3ProtocolAdapter {
 
     fn drain(&self, timeout_ms: u64) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            let _ = self.drain_goaway(0, timeout_ms, 0);
+            use std::time::{Duration, Instant};
+
+            let started = Instant::now();
+            loop {
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let drained = {
+                    let Ok(mut guard) = self.conn.lock() else {
+                        return;
+                    };
+                    let last_id = self
+                        .last_stream_id
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    let _ = guard.drain(last_id, timeout_ms, elapsed);
+                    guard.is_drained()
+                };
+                if drained || elapsed >= timeout_ms {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn drain_waits_for_active_streams_then_returns_immediately() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime")
+            .block_on(async {
+                let adapter = H3ProtocolAdapter::new(9_443);
+                adapter.accept_stream(7).expect("accept stream");
+                let started = Instant::now();
+                HttpProtocolAdapter::drain(&adapter, 80).await;
+                assert!(started.elapsed() >= Duration::from_millis(60));
+
+                adapter.finish_stream();
+                let finished = Instant::now();
+                HttpProtocolAdapter::drain(&adapter, 500).await;
+                assert!(finished.elapsed() < Duration::from_millis(100));
+            });
     }
 }

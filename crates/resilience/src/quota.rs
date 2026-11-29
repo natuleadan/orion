@@ -295,6 +295,11 @@ impl ReconnectStateMachine {
         Some(if raw > self.max_delay_ms { self.max_delay_ms } else { raw })
     }
 
+ /// Returns `true` while another reconnection attempt is still allowed.
+    pub const fn has_budget(&self) -> bool {
+        self.attempts < self.max_attempts
+    }
+
  /// Resets attempt counter after a healthy connection.
     pub const fn reset(&mut self) {
         self.attempts = 0;

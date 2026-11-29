@@ -1,5 +1,6 @@
 //! Transactional outbox contract coordinated with [`UnitOfWork`] and [`DistributedLockPort`].
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use orion_contracts::{BoxFuture, DistributedLockPort, DomainError, ErrorKind, UnitOfWork};
@@ -10,76 +11,103 @@ use crate::uow::InMemoryUnitOfWork;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum OutboxStatus {
- /// Persisted and awaiting dispatch.
+
+    /// Persisted and awaiting dispatch.
     Pending,
- /// Successfully published.
+
+    /// Claimed by a worker lease and currently being dispatched.
+    InFlight,
+
+    /// Successfully published.
     Dispatched,
- /// Exhausted retries and moved to dead-letter queue.
+
+    /// Exhausted retries and moved to dead-letter queue.
     DeadLetter,
 }
 
 /// Outbox message persisted atomically with domain state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxRecord {
- /// Unique event identifier.
+
+    /// Unique event identifier.
     pub id: String,
- /// Aggregate identifier.
+
+    /// Aggregate identifier.
     pub aggregate_id: String,
- /// Target topic or channel.
+
+    /// Target topic or channel.
     pub topic: String,
- /// Serialized event payload.
+
+    /// Serialized event payload.
     pub payload: Vec<u8>,
- /// Current dispatch status.
+
+    /// Current dispatch status.
     pub status: OutboxStatus,
- /// Delivery attempt counter.
+
+    /// Delivery attempt counter.
     pub attempts: u32,
- /// Creation timestamp in milliseconds.
+
+    /// Creation timestamp in milliseconds.
     pub created_ms: u64,
+    /// Lease token assigned while the record is in flight.
+    pub lease_token: Option<u64>,
+    /// Monotonic deadline after which an in-flight lease may be reclaimed.
+    pub leased_until_ms: Option<u64>,
 }
+
+/// Lease duration granted to an outbox claim in milliseconds.
+pub const OUTBOX_LEASE_TTL_MS: u64 = 5_000;
 
 /// Engine-agnostic transactional outbox port.
 pub trait OutboxContract: Send + Sync {
- /// Enqueues an outbox record within the active [`UnitOfWork`].
- ///
- /// # Errors
- /// Returns [`DomainError`] if persistence fails.
+
+    /// Enqueues an outbox record within the active [`UnitOfWork`].
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if persistence fails.
     fn append_in_tx(
         &self,
         uow: &mut dyn UnitOfWork,
         record: OutboxRecord,
     ) -> Result<(), DomainError>;
 
- /// Claims up to `limit` pending records using a [`DistributedLockPort`] lease.
+
+    /// Claims up to `limit` pending records using a [`DistributedLockPort`] lease.
     fn claim_pending<'a>(
         &'a self,
         lock: &'a dyn DistributedLockPort,
         limit: usize,
+        now_ms: u64,
     ) -> BoxFuture<'a, Result<Vec<OutboxRecord>, DomainError>>;
 
- /// Marks a claimed record as dispatched.
- ///
- /// # Errors
- /// Returns [`DomainError`] if the record does not exist.
-    fn mark_dispatched(&self, id: &str) -> Result<(), DomainError>;
+
+    /// Marks a claimed record as dispatched.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if the record does not exist.
+    fn mark_dispatched(&self, id: &str, token: u64) -> Result<(), DomainError>;
 }
 
 /// In-memory [`OutboxContract`] implementation for deterministic testing.
 #[derive(Debug, Default)]
 pub struct InMemoryOutbox {
     records: Arc<Mutex<Vec<OutboxRecord>>>,
+    leases: Arc<Mutex<BTreeMap<String, u64>>>,
 }
 
 impl InMemoryOutbox {
- /// Creates an empty in-memory outbox store.
+
+    /// Creates an empty in-memory outbox store.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
- /// Returns a snapshot of stored records.
- ///
- /// # Errors
- /// Returns [`DomainError`] if the internal lock is poisoned.
+
+    /// Returns a snapshot of stored records.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if the internal lock is poisoned.
     pub fn snapshot(&self) -> Result<Vec<OutboxRecord>, DomainError> {
         let guard = self
             .records
@@ -92,6 +120,103 @@ impl InMemoryOutbox {
                 )
             })?;
         Ok(guard.clone())
+    }
+
+
+    /// Returns an in-flight record to [`OutboxStatus::Pending`] (or [`OutboxStatus::DeadLetter`] at `max_attempts`).
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if the record is missing, not in flight, the token is stale, or locks are poisoned.
+    pub fn requeue_in_flight(
+        &self,
+        id: &str,
+        token: u64,
+        max_attempts: u32,
+    ) -> Result<OutboxStatus, DomainError> {
+        let mut guard = self.records.lock().map_err(|_poison| {
+            DomainError::new(
+                ErrorKind::Internal,
+                "ORION_DATA_OUTBOX_LOCK",
+                "outbox lock poisoned",
+            )
+        })?;
+        let mut lease_guard = self.leases.lock().map_err(|_poison| {
+            DomainError::new(
+                ErrorKind::Internal,
+                "ORION_DATA_OUTBOX_LOCK",
+                "outbox lease lock poisoned",
+            )
+        })?;
+        let Some(rec) = guard.iter_mut().find(|r| r.id == id) else {
+            return Err(DomainError::new(
+                ErrorKind::NotFound,
+                "ORION_DATA_OUTBOX_NOT_FOUND",
+                "outbox record not found",
+            ));
+        };
+        if rec.status != OutboxStatus::InFlight || lease_guard.get(id) != Some(&token) {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "ORION_DATA_OUTBOX_LEASE",
+                "record is not held by the supplied lease",
+            ));
+        }
+        rec.attempts = rec.attempts.saturating_add(1);
+        rec.status = if rec.attempts >= max_attempts {
+            OutboxStatus::DeadLetter
+        } else {
+            OutboxStatus::Pending
+        };
+        rec.lease_token = None;
+        rec.leased_until_ms = None;
+        lease_guard.remove(id);
+        Ok(rec.status)
+    }
+
+    /// Reclaims in-flight leases whose deadline has passed.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if either internal lock is poisoned.
+    pub fn reclaim_expired(
+        &self,
+        now_ms: u64,
+        max_attempts: u32,
+    ) -> Result<usize, DomainError> {
+        let mut guard = self.records.lock().map_err(|_poison| {
+            DomainError::new(
+                ErrorKind::Internal,
+                "ORION_DATA_OUTBOX_LOCK",
+                "outbox lock poisoned",
+            )
+        })?;
+        let mut lease_guard = self.leases.lock().map_err(|_poison| {
+            DomainError::new(
+                ErrorKind::Internal,
+                "ORION_DATA_OUTBOX_LOCK",
+                "outbox lease lock poisoned",
+            )
+        })?;
+        let mut reclaimed = 0;
+        for rec in guard.iter_mut() {
+            let expired = rec.status == OutboxStatus::InFlight
+                && rec
+                    .leased_until_ms
+                    .is_some_and(|deadline| deadline <= now_ms);
+            if !expired {
+                continue;
+            }
+            rec.attempts = rec.attempts.saturating_add(1);
+            rec.status = if rec.attempts >= max_attempts {
+                OutboxStatus::DeadLetter
+            } else {
+                OutboxStatus::Pending
+            };
+            rec.lease_token = None;
+            rec.leased_until_ms = None;
+            lease_guard.remove(&rec.id);
+            reclaimed += 1;
+        }
+        Ok(reclaimed)
     }
 }
 
@@ -108,7 +233,28 @@ impl OutboxContract for InMemoryOutbox {
                 "outbox requires InMemoryUnitOfWork",
             ));
         };
-        tx.stage_outbox(Arc::clone(&self.records), record);
+        let existing = self.records.lock().map_err(|_poison| {
+            DomainError::new(
+                ErrorKind::Internal,
+                "ORION_DATA_OUTBOX_LOCK",
+                "outbox lock poisoned",
+            )
+        })?;
+        if existing.iter().any(|stored| stored.id == record.id) {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "ORION_DATA_OUTBOX_DUPLICATE",
+                "outbox record id already exists",
+            ));
+        }
+        drop(existing);
+        let normalized = OutboxRecord {
+            status: OutboxStatus::Pending,
+            attempts: 0,
+            lease_token: None,
+            ..record
+        };
+        tx.stage_outbox(Arc::clone(&self.records), normalized);
         Ok(())
     }
 
@@ -116,32 +262,78 @@ impl OutboxContract for InMemoryOutbox {
         &'a self,
         lock: &'a dyn DistributedLockPort,
         limit: usize,
+        now_ms: u64,
     ) -> BoxFuture<'a, Result<Vec<OutboxRecord>, DomainError>> {
         Box::pin(async move {
             let Some(token) = lock.try_acquire("orion:outbox:dispatch", 5_000).await? else {
                 return Ok(Vec::new());
             };
             let claimed = {
-                let guard = self.records.lock().map_err(|_poison| {
+                let mut guard = self.records.lock().map_err(|_poison| {
                     DomainError::new(
                         ErrorKind::Internal,
                         "ORION_DATA_OUTBOX_LOCK",
                         "outbox lock poisoned",
                     )
                 })?;
-                guard
-                    .iter()
-                    .filter(|r| r.status == OutboxStatus::Pending)
-                    .take(limit)
-                    .cloned()
-                    .collect()
+                let mut lease_guard = self.leases.lock().map_err(|_poison| {
+                    DomainError::new(
+                        ErrorKind::Internal,
+                        "ORION_DATA_OUTBOX_LOCK",
+                        "outbox lease lock poisoned",
+                    )
+                })?;
+                let mut out = Vec::new();
+                for rec in guard.iter_mut() {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    if rec.status == OutboxStatus::Pending {
+                        rec.status = OutboxStatus::InFlight;
+                        rec.lease_token = Some(token);
+                        rec.leased_until_ms = Some(now_ms.saturating_add(OUTBOX_LEASE_TTL_MS));
+                        lease_guard.insert(rec.id.clone(), token);
+                        out.push(rec.clone());
+                    }
+                }
+                out
             };
-            lock.release("orion:outbox:dispatch", token).await?;
+            if let Err(error) = lock.release("orion:outbox:dispatch", token).await {
+                let mut guard = self.records.lock().map_err(|_poison| {
+                    DomainError::new(
+                        ErrorKind::Internal,
+                        "ORION_DATA_OUTBOX_LOCK",
+                        "outbox lock poisoned",
+                    )
+                })?;
+                let mut lease_guard = self.leases.lock().map_err(|_poison| {
+                    DomainError::new(
+                        ErrorKind::Internal,
+                        "ORION_DATA_OUTBOX_LOCK",
+                        "outbox lease lock poisoned",
+                    )
+                })?;
+                let claimed_ids: Vec<&str> = claimed.iter().map(|rec| rec.id.as_str()).collect();
+                for rec in guard.iter_mut() {
+                    if claimed_ids.contains(&rec.id.as_str())
+                        && rec.status == OutboxStatus::InFlight
+                        && rec.lease_token == Some(token)
+                    {
+                        rec.status = OutboxStatus::Pending;
+                        rec.lease_token = None;
+                        rec.leased_until_ms = None;
+                    }
+                }
+                for id in claimed_ids {
+                    lease_guard.remove(id);
+                }
+                return Err(error);
+            }
             Ok(claimed)
         })
     }
 
-    fn mark_dispatched(&self, id: &str) -> Result<(), DomainError> {
+    fn mark_dispatched(&self, id: &str, token: u64) -> Result<(), DomainError> {
         let mut guard = self
             .records
             .lock()
@@ -152,6 +344,13 @@ impl OutboxContract for InMemoryOutbox {
                     "outbox lock poisoned",
                 )
             })?;
+        let mut lease_guard = self.leases.lock().map_err(|_poison| {
+            DomainError::new(
+                ErrorKind::Internal,
+                "ORION_DATA_OUTBOX_LOCK",
+                "outbox lease lock poisoned",
+            )
+        })?;
         let Some(rec) = guard.iter_mut().find(|r| r.id == id) else {
             return Err(DomainError::new(
                 ErrorKind::NotFound,
@@ -159,8 +358,18 @@ impl OutboxContract for InMemoryOutbox {
                 "outbox record not found",
             ));
         };
+        if rec.status != OutboxStatus::InFlight || lease_guard.get(id) != Some(&token) {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "ORION_DATA_OUTBOX_LEASE",
+                "record is not held by the supplied lease",
+            ));
+        }
         rec.status = OutboxStatus::Dispatched;
         rec.attempts = rec.attempts.saturating_add(1);
+        rec.lease_token = None;
+        rec.leased_until_ms = None;
+        lease_guard.remove(id);
         Ok(())
     }
 }

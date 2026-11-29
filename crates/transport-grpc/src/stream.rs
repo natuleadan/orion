@@ -235,6 +235,11 @@ impl GrpcClient {
             && now_ms.saturating_sub(self.last_activity_ms) >= self.max_connection_idle_ms
     }
 
+ /// Refreshes the last-activity timestamp after outbound carrier traffic.
+    pub fn touch(&mut self, now_ms: u64) {
+        self.last_activity_ms = now_ms;
+    }
+
  /// Checks whether a call to `method` (e.g. `"/orion.v1.Auth/Verify"`) is allowed at `now_ms`.
  ///
  /// # Errors

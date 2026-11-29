@@ -2,12 +2,21 @@
 
 #[cfg(feature = "assets")]
 pub mod assets;
+#[cfg(feature = "crypto")]
+pub mod presign;
 pub mod error;
+#[cfg(feature = "multipart")]
+pub mod multipart;
+#[cfg(feature = "sse")]
+pub mod sse;
 pub mod extract;
 pub mod pipeline;
 pub mod response;
 pub mod router;
 pub mod server;
+#[cfg(feature = "tls")]
+pub mod tls_reload;
+pub mod versioning;
 
 #[cfg(feature = "assets")]
 pub use assets::{AssetStore, InMemoryAssetStore};
@@ -27,6 +36,19 @@ pub use router::{
     parse_constrained_param, parse_form_urlencoded, parse_query_strict, parse_uuid_param, require_content_type,
     sanitize_csv_cell,
 };
+#[cfg(feature = "crypto")]
+pub use presign::{
+    PresignedUrl, fuzz_parse_presign, presign_asset_url, verify_asset_signature,
+};
+#[cfg(feature = "multipart")]
+pub use multipart::{MultipartLimits, MultipartPart, fuzz_parse_multipart, parse_multipart};
+#[cfg(feature = "sse")]
+pub use sse::{SSE_PING, PostSseBody, SseEvent, fuzz_parse_post_sse, parse_post_sse};
+pub use versioning::{
+    ApiVersion, MediaType, deprecation_headers, negotiate_version, parse_media_type,
+};
 #[cfg(feature = "tls")]
 pub use server::build_tls_acceptor;
+#[cfg(feature = "tls")]
+pub use tls_reload::ReloadableTlsAcceptor;
 pub use server::{FullBody, ServerTlsConfig, TokioIo, WriteChunkTimeout, collect_limited};

@@ -291,7 +291,7 @@ fn quic_h3_server_loopback_handshake_and_request() {
 
         server.close();
         client_ep.close(quinn::VarInt::from_u32(0), b"done");
-        let _ = server_task.await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), server_task).await.expect("server task must finish before the deadline").expect("server task must not panic");
         driver_task.abort();
     });
 }

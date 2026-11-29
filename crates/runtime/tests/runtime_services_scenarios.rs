@@ -200,12 +200,12 @@ fn parallel_executor_bounds_concurrency_preserves_order_and_sequences_waves() {
     let out = exec.map_bounded(vec![10, 20, 30, 40, 50], |x| {
         let now = active.fetch_add(1, Ordering::AcqRel) + 1;
         peak.fetch_max(now, Ordering::AcqRel);
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(x.try_into().unwrap_or(5)));
         active.fetch_sub(1, Ordering::AcqRel);
         x * 2
     });
     assert_eq!(out, vec![20, 40, 60, 80, 100]);
-    assert!(peak.load(Ordering::Acquire) <= 2);
+    assert_eq!(peak.load(Ordering::Acquire), 2);
 
     let wave_log = std::sync::Mutex::new(Vec::new());
     let waves_out = exec.run_waves(vec![vec![1, 2], vec![3, 4]], |v| {
@@ -218,4 +218,17 @@ fn parallel_executor_bounds_concurrency_preserves_order_and_sequences_waves() {
     let logged = wave_log.lock().expect("wave log");
     assert!(logged[..2].iter().all(|v| *v <= 2));
     assert!(logged[2..].iter().all(|v| *v >= 3));
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+#[should_panic(expected = "worker panic propagates")]
+fn parallel_executor_propagates_worker_panics() {
+    use orion_runtime::ParallelExecutor;
+
+    let exec = ParallelExecutor::new(2);
+    let _ = exec.map_bounded(vec![1, 2], |x| {
+        assert!(x != 2, "worker panic propagates");
+        x
+    });
 }

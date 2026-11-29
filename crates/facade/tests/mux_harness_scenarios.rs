@@ -216,6 +216,11 @@ fn protocol_mux_registers_h3_adapter_and_emits_goaway() {
     let goaway = adapter.drain_goaway(4, 1_000, 10).expect("goaway");
     assert_eq!(goaway, vec![0x07, 0x01, 0x04]);
 
+    adapter.accept_stream(4).expect("accept stream 4");
+    adapter.finish_stream();
+    let frame = adapter.drain_goaway(4, 100, 10).expect("goaway frame");
+    assert_ne!(frame, Vec::new(), "GOAWAY frame must not be empty");
+    assert!(adapter.accept_stream(8).is_err());
     let mut mux = ProtocolMux::new();
     mux.register_http(Box::new(adapter));
     assert_eq!(mux.route_http("GET", "/h3/ping", None), Some("http3"));

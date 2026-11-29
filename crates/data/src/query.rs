@@ -14,30 +14,40 @@ pub const MAX_QUERY_OFFSET: u64 = 100_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FilterOp {
- /// Equality comparison.
+
+    /// Equality comparison.
     Eq,
- /// Inequality comparison.
+
+    /// Inequality comparison.
     Ne,
- /// Greater than.
+
+    /// Greater than.
     Gt,
- /// Greater than or equal.
+
+    /// Greater than or equal.
     Gte,
- /// Less than.
+
+    /// Less than.
     Lt,
- /// Less than or equal.
+
+    /// Less than or equal.
     Lte,
- /// Substring match.
+
+    /// Substring match.
     Contains,
 }
 
 /// Validated filter expression against a whitelisted column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilterExpr {
- /// Canonical `snake_case` column name.
+
+    /// Canonical `snake_case` column name.
     pub column: String,
- /// Comparison operator.
+
+    /// Comparison operator.
     pub op: FilterOp,
- /// Parameterized string value.
+
+    /// Parameterized string value.
     pub value: String,
 }
 
@@ -45,25 +55,30 @@ pub struct FilterExpr {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum SortDirection {
- /// Ascending order.
+
+    /// Ascending order.
     Asc,
- /// Descending order.
+
+    /// Descending order.
     Desc,
 }
 
 /// Validated sort specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SortSpec {
- /// Canonical `snake_case` column name.
+
+    /// Canonical `snake_case` column name.
     pub column: String,
- /// Sort direction.
+
+    /// Sort direction.
     pub direction: SortDirection,
 }
 
 /// Whitelisted column projection.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Projection {
- /// Selected `snake_case` columns.
+
+    /// Selected `snake_case` columns.
     pub columns: Vec<String>,
 }
 
@@ -71,13 +86,17 @@ pub struct Projection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum CrudOperation {
- /// Create operation.
+
+    /// Create operation.
     Create,
- /// Read operation.
+
+    /// Read operation.
     Read,
- /// Update operation.
+
+    /// Update operation.
     Update,
- /// Delete operation.
+
+    /// Delete operation.
     Delete,
 }
 
@@ -93,7 +112,8 @@ impl CrudPolicy {
     const UPDATE_BIT: u8 = 1 << 2;
     const DELETE_BIT: u8 = 1 << 3;
 
- /// Enables all CRUD operations.
+
+    /// Enables all CRUD operations.
     #[must_use]
     pub const fn all() -> Self {
         Self {
@@ -101,7 +121,8 @@ impl CrudPolicy {
         }
     }
 
- /// Creates a policy with explicit per-operation permissions.
+
+    /// Creates a policy with explicit per-operation permissions.
     #[must_use]
     pub const fn from_operations(ops: &[CrudOperation]) -> Self {
         let mut mask = 0_u8;
@@ -150,28 +171,37 @@ impl Default for CrudPolicy {
 /// Table contract with schema metadata, column whitelist, and lifecycle flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableContract {
- /// Table identifier.
+
+    /// Table identifier.
     pub table_name: String,
- /// Structural schema node describing columns.
+
+    /// Structural schema node describing columns.
     pub schema: SchemaNode,
- /// Allowed `snake_case` column names for filtering/sorting/projection.
+
+    /// Allowed `snake_case` column names for filtering/sorting/projection.
     pub allowed_columns: Vec<String>,
- /// Enables logical soft-deletion instead of physical delete.
+
+    /// Enables logical soft-deletion instead of physical delete.
     pub soft_delete: bool,
- /// Enables audit trail emission on mutations.
+
+    /// Enables audit trail emission on mutations.
     pub audit_log: bool,
- /// Per-operation CRUD policy.
+
+    /// Per-operation CRUD policy.
     pub crud_policy: CrudPolicy,
 }
 
 /// Parameterized, bounds-checked query specification.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct QuerySpec {
- /// Validated filter predicates.
+
+    /// Validated filter predicates.
     pub filters: Vec<FilterExpr>,
- /// Validated sort clauses.
+
+    /// Validated sort clauses.
     pub sorts: Vec<SortSpec>,
- /// Selected columns.
+
+    /// Selected columns.
     pub projection: Projection,
     /// Maximum returned rows.
     pub limit: u32,
@@ -214,10 +244,11 @@ impl QuerySpec {
         self.offset.min(MAX_QUERY_OFFSET)
     }
 
- /// Adds a filter using a `camelCase` field name validated against `table.allowed_columns`.
- ///
- /// # Errors
- /// Returns [`DomainError`] if the translated column is not in `table.allowed_columns`.
+
+    /// Adds a filter using a `camelCase` field name validated against `table.allowed_columns`.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if the translated column is not in `table.allowed_columns`.
     pub fn add_camel_filter(
         &mut self,
         table: &TableContract,
@@ -234,10 +265,11 @@ impl QuerySpec {
         Ok(())
     }
 
- /// Adds a sort clause using a `camelCase` field name validated against `table.allowed_columns`.
- ///
- /// # Errors
- /// Returns [`DomainError`] if the translated column is not in `table.allowed_columns`.
+
+    /// Adds a sort clause using a `camelCase` field name validated against `table.allowed_columns`.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if the translated column is not in `table.allowed_columns`.
     pub fn add_camel_sort(
         &mut self,
         table: &TableContract,
@@ -249,8 +281,9 @@ impl QuerySpec {
         Ok(())
     }
 
- /// Renders this specification as a [`JsonValue`] for logging, `TestHarness`
- /// fixtures, and driver debugging (never as a SQL string).
+
+    /// Renders this specification as a [`JsonValue`] for logging, `TestHarness`
+    /// fixtures, and driver debugging (never as a SQL string).
     pub fn to_json_value(&self) -> JsonValue {
         let filters = self
             .filters

@@ -246,10 +246,17 @@ pub fn execute<W: Write>(
     match cmd {
         CliCommand::Version => {
             let ver = escape_json_str(env!("CARGO_PKG_VERSION"));
+            let pkg = escape_json_str(env!("CARGO_PKG_NAME"));
+            let sha = escape_json_str(option_env!("ORION_GIT_SHA").unwrap_or("unknown"));
+            let rustc = escape_json_str(option_env!("ORION_RUSTC_VERSION").unwrap_or("unknown"));
+            let features = escape_json_str(option_env!("ORION_FEATURES").unwrap_or(""));
             match format {
-                OutputFormat::Json => writeln!(writer, "{{\"version\":\"{ver}\"}}")?,
+                OutputFormat::Json => writeln!(
+                    writer,
+                    "{{\"package\":\"{pkg}\",\"version\":\"{ver}\",\"rustc\":\"{rustc}\",\"features\":\"{features}\",\"git_sha\":\"{sha}\"}}"
+                )?,
                 OutputFormat::Text | OutputFormat::Table | OutputFormat::Dot => {
-                    writeln!(writer, "orion {ver}")?;
+                    writeln!(writer, "orion {ver} ({pkg}, rustc {rustc}, features {features}, sha {sha})")?;
                 }
             }
         }

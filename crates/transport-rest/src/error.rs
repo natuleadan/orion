@@ -24,6 +24,8 @@ pub enum RestError {
     PayloadLimitExceeded,
  /// Rate limit exceeded (`429`).
     RateLimited,
+ /// Requested API version was retired (`410`).
+    Gone,
  /// TLS configuration or handshake error.
     TlsConfigError,
  /// Underlying domain error.
@@ -42,6 +44,7 @@ impl RestError {
             Self::HeadersTooLarge => 431,
             Self::PayloadLimitExceeded => 413,
             Self::RateLimited => 429,
+            Self::Gone => 410,
             Self::TlsConfigError => 500,
             Self::Domain(d) => d.kind().http_status(),
         }
@@ -59,6 +62,7 @@ impl RestError {
             Self::HeadersTooLarge => ("Request Header Fields Too Large", "headers exceed limit"),
             Self::PayloadLimitExceeded => ("Payload Too Large", "payload or response exceeds cap"),
             Self::RateLimited => ("Too Many Requests", "rate limit exceeded"),
+            Self::Gone => ("Gone", "requested api version is retired"),
             Self::TlsConfigError => ("Internal Server Error", "internal server error"),
             Self::Domain(d) => {
                 if d.kind() == ErrorKind::Internal {

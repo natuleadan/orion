@@ -1,0 +1,427 @@
+//! Transport parity profiles derived from the canonical capability matrix.
+
+use orion_resilience::{Bulkhead, TripGate, IdempotencyGuard, RateLimiter};
+use orion_runtime::PipelineStage;
+
+use crate::admission::ConnectionAdmission;
+use crate::pipeline::Pipeline;
+
+/// Transport family whose parity is verified by the pipeline profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TransportFamily {
+    /// HTTP/1.1 and HTTP/2 REST.
+    Rest,
+    /// RFC 6455 WebSocket over TCP or H2.
+    Wss,
+    /// gRPC over HTTP/2.
+    Grpc,
+    /// `no_std` embedded binary transport.
+    Embedded,
+}
+
+impl TransportFamily {
+    /// Returns the canonical name used in parity reports.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Rest => "rest",
+            Self::Wss => "wss",
+            Self::Grpc => "grpc",
+            Self::Embedded => "embedded",
+        }
+    }
+
+    /// Returns the maximum accepted request or frame payload.
+    pub const fn max_payload_bytes(self) -> u64 {
+        match self {
+            Self::Rest => 1024 * 1024,
+            Self::Wss => 64 * 1024,
+            Self::Grpc => 4 * 1024 * 1024,
+            Self::Embedded => 4 * 1024,
+        }
+    }
+
+    /// Returns whether the transport validates `Origin` on the upgrade.
+    pub const fn requires_origin_check(self) -> bool {
+        matches!(self, Self::Rest | Self::Wss)
+    }
+
+    /// Reports whether credentials travel in per-call metadata.
+    pub const fn advertises_call_metadata(self) -> bool {
+        matches!(self, Self::Grpc)
+    }
+
+    /// Returns whether the transport supports idempotency digests.
+    pub const fn supports_idempotency(self) -> bool {
+        !matches!(self, Self::Embedded)
+    }
+
+    /// Returns the minimum MTU for datagram-oriented profiles.
+    pub const fn min_mtu(self) -> usize {
+        match self {
+            Self::Embedded => 256,
+            _ => 1_200,
+        }
+    }
+}
+
+/// Concrete pipeline settings for one transport family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransportProfile {
+    family: TransportFamily,
+    max_payload_bytes: u64,
+    max_connections: usize,
+    in_flight: usize,
+    rate_limit: u32,
+    allowed_origins: Vec<String>,
+}
+
+impl TransportProfile {
+    /// Builds the canonical profile for `family`.
+    #[must_use]
+    pub const fn for_family(family: TransportFamily) -> Self {
+        let (max_connections, in_flight, rate_limit) = match family {
+            TransportFamily::Rest => (1_024, 256, 600),
+            TransportFamily::Wss => (512, 128, 300),
+            TransportFamily::Grpc => (256, 64, 1_200),
+            TransportFamily::Embedded => (1, 1, 0),
+        };
+        Self {
+            family,
+            max_payload_bytes: family.max_payload_bytes(),
+            max_connections,
+            in_flight,
+            rate_limit,
+            allowed_origins: Vec::new(),
+        }
+    }
+
+    /// Sets the origins accepted by the edge stage.
+    #[must_use]
+    pub fn with_origins(mut self, origins: Vec<String>) -> Self {
+        self.allowed_origins = origins;
+        self
+    }
+
+    /// Builds the orthogonal socket/request admission controller.
+    #[must_use]
+    pub fn admission(&self) -> ConnectionAdmission {
+        ConnectionAdmission::new(self.max_connections, self.in_flight.max(1))
+    }
+
+    /// Returns the transport family.
+    pub const fn family(&self) -> TransportFamily {
+        self.family
+    }
+
+    /// Returns the payload ceiling.
+    pub const fn max_payload_bytes(&self) -> u64 {
+        self.max_payload_bytes
+    }
+
+    /// Returns the socket ceiling.
+    pub const fn max_connections(&self) -> usize {
+        self.max_connections
+    }
+
+    /// Returns the in-flight request ceiling.
+    pub const fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
+    /// Returns the per-window rate limit.
+    pub const fn rate_limit(&self) -> u32 {
+        self.rate_limit
+    }
+
+    /// Applies this profile to a pipeline using Sans-IO policies.
+    #[must_use]
+    pub fn configure(&self, mut pipeline: Pipeline) -> Pipeline {
+        pipeline = pipeline
+            .with_max_body_bytes(self.max_payload_bytes)
+            .with_bulkhead(Bulkhead::new(self.in_flight.max(1)))
+            .with_breaker(TripGate::new(3, 30_000));
+        if self.rate_limit > 0 {
+            pipeline = pipeline.with_pre_rate_limit(RateLimiter::new(self.rate_limit, 60_000));
+        }
+        if self.family.supports_idempotency() {
+            pipeline = pipeline.with_idempotency(IdempotencyGuard::new(60_000));
+        }
+        if !self.allowed_origins.is_empty() {
+            pipeline = pipeline.with_allowed_origins(self.allowed_origins.clone());
+        }
+        pipeline
+    }
+}
+
+/// Verifies that a pipeline execution includes the stages required for parity.
+#[must_use]
+pub fn has_parity_stages(stages: &[PipelineStage]) -> bool {
+    let required = [
+        PipelineStage::Ingress,
+        PipelineStage::Security,
+        PipelineStage::Auth,
+        PipelineStage::AccessGate,
+        PipelineStage::Resilience,
+        PipelineStage::Handler,
+        PipelineStage::Egress,
+    ];
+    required.iter().all(|stage| stages.contains(stage))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FAMILIES: [TransportFamily; 4] = [
+        TransportFamily::Rest,
+        TransportFamily::Wss,
+        TransportFamily::Grpc,
+        TransportFamily::Embedded,
+    ];
+
+    #[test]
+    fn all_families_have_a_canonical_profile() {
+        for family in FAMILIES {
+            let profile = TransportProfile::for_family(family);
+            assert_eq!(profile.family(), family);
+            assert!(
+                profile.max_payload_bytes() >= u64::try_from(family.min_mtu()).unwrap_or(u64::MAX)
+            );
+            assert!(profile.in_flight() >= 1);
+        }
+    }
+
+    #[test]
+    fn payload_limits_match_the_matrix() {
+        assert_eq!(TransportProfile::for_family(TransportFamily::Grpc).max_payload_bytes(), 4 * 1024 * 1024);
+        assert_eq!(TransportProfile::for_family(TransportFamily::Wss).max_payload_bytes(), 64 * 1024);
+        assert_eq!(TransportProfile::for_family(TransportFamily::Embedded).max_payload_bytes(), 4 * 1024);
+    }
+
+    #[test]
+    fn origin_and_metadata_rules_are_orthogonal() {
+        assert!(TransportFamily::Rest.requires_origin_check());
+        assert!(TransportFamily::Wss.requires_origin_check());
+        assert!(!TransportFamily::Grpc.requires_origin_check());
+        assert!(TransportFamily::Grpc.advertises_call_metadata());
+        assert!(!TransportFamily::Rest.advertises_call_metadata());
+    }
+
+    #[test]
+    fn embedded_disables_rate_limit_and_idempotency() {
+        let profile = TransportProfile::for_family(TransportFamily::Embedded);
+        assert_eq!(profile.rate_limit(), 0);
+        assert!(!TransportFamily::Embedded.supports_idempotency());
+        assert!(TransportFamily::Rest.supports_idempotency());
+    }
+
+    #[test]
+    fn profiles_enforce_their_payload_ceiling() {
+        use std::collections::BTreeMap;
+
+        use orion_contracts::{
+            BoxFuture, CallContext, CancellationToken, CorrelationId, DomainError, ErrorKind,
+            OperationCall, OperationInvoker, OperationOutput, ProjectionRole, ReadConsistency,
+            TenantScope, Uuid,
+        };
+        use tokio::runtime::Builder;
+
+        #[derive(Debug)]
+        struct Echo;
+
+        impl OperationInvoker for Echo {
+            fn invoke<'a>(
+                &'a self,
+                _ctx: &'a CallContext,
+                call: OperationCall,
+            ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+                Box::pin(async move {
+                    Ok(OperationOutput {
+                        status: 200,
+                        payload: call.payload,
+                        metadata: BTreeMap::new(),
+                    })
+                })
+            }
+        }
+
+        let rt = Builder::new_current_thread().enable_all().build().expect("runtime");
+        rt.block_on(async {
+            let profile = TransportProfile::for_family(TransportFamily::Rest);
+            let mut pipeline = profile.configure(Pipeline::new());
+            let ctx = CallContext::new(
+                TenantScope::Global,
+                CorrelationId::new(Uuid::from_bytes([4; 16])),
+                CancellationToken::new(),
+                ReadConsistency::Primary,
+                ProjectionRole::Public,
+            );
+            let call = OperationCall {
+                operation: String::from("orders.create"),
+                payload: Vec::new(),
+                metadata: BTreeMap::new(),
+            };
+            let oversized = BTreeMap::from([(
+                String::from("content-length"),
+                String::from("999999999"),
+            )]);
+            let request = crate::PipelineRequest::new(
+                &ctx,
+                &call,
+                &Echo,
+                &oversized,
+                "POST",
+                "/orders",
+            )
+            .with_host("localhost");
+            let err = pipeline.invoke(request).await.expect_err("too large");
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        });
+    }
+
+    #[test]
+    fn parity_check_requires_all_seven_stages() {
+        let all = [
+            PipelineStage::Ingress,
+            PipelineStage::Security,
+            PipelineStage::Auth,
+            PipelineStage::AccessGate,
+            PipelineStage::Resilience,
+            PipelineStage::Handler,
+            PipelineStage::Egress,
+        ];
+        assert!(has_parity_stages(&all));
+        assert!(!has_parity_stages(&all[..6]));
+    }
+
+    #[test]
+    fn origin_allowlist_is_enforced_at_the_edge() {
+        use std::collections::BTreeMap;
+
+        use orion_contracts::{
+            BoxFuture, CallContext, CancellationToken, CorrelationId, DomainError, ErrorKind,
+            OperationCall, OperationInvoker, OperationOutput, ProjectionRole, ReadConsistency,
+            TenantScope, Uuid,
+        };
+        use tokio::runtime::Builder;
+
+        #[derive(Debug)]
+        struct Echo;
+        impl OperationInvoker for Echo {
+            fn invoke<'a>(
+                &'a self,
+                _ctx: &'a CallContext,
+                call: OperationCall,
+            ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+                Box::pin(async move {
+                    Ok(OperationOutput {
+                        status: 200,
+                        payload: call.payload,
+                        metadata: BTreeMap::new(),
+                    })
+                })
+            }
+        }
+
+        let rt = Builder::new_current_thread().enable_all().build().expect("runtime");
+        rt.block_on(async {
+            let profile = TransportProfile::for_family(TransportFamily::Wss)
+                .with_origins(vec![String::from("https://app.example.com")]);
+            let mut pipeline = profile.configure(Pipeline::new());
+            let ctx = CallContext::new(
+                TenantScope::Global,
+                CorrelationId::new(Uuid::from_bytes([5; 16])),
+                CancellationToken::new(),
+                ReadConsistency::Primary,
+                ProjectionRole::Public,
+            );
+            let call = OperationCall {
+                operation: String::from("orders.create"),
+                payload: Vec::new(),
+                metadata: BTreeMap::new(),
+            };
+            let hostile = BTreeMap::from([(
+                String::from("origin"),
+                String::from("https://evil.example.org"),
+            )]);
+            let request =
+                crate::PipelineRequest::new(&ctx, &call, &Echo, &hostile, "POST", "/orders")
+                    .with_host("localhost");
+            let err = pipeline.invoke(request).await.expect_err("origin rejected");
+            assert_eq!(err.kind(), ErrorKind::Forbidden);
+            assert_eq!(err.code(), "EDGE_ORIGIN_FORBIDDEN");
+        });
+    }
+
+    #[test]
+    fn idempotent_profile_replays_without_handler() {
+        use std::collections::BTreeMap;
+
+        use orion_contracts::{
+            BoxFuture, CallContext, CancellationToken, CorrelationId, DomainError, OperationCall,
+            OperationInvoker, OperationOutput, ProjectionRole, ReadConsistency, TenantScope, Uuid,
+        };
+        use tokio::runtime::Builder;
+
+        #[derive(Debug)]
+        struct Echo;
+        impl OperationInvoker for Echo {
+            fn invoke<'a>(
+                &'a self,
+                _ctx: &'a CallContext,
+                call: OperationCall,
+            ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+                Box::pin(async move {
+                    Ok(OperationOutput {
+                        status: 200,
+                        payload: call.payload,
+                        metadata: BTreeMap::new(),
+                    })
+                })
+            }
+        }
+
+        let rt = Builder::new_current_thread().enable_all().build().expect("runtime");
+        rt.block_on(async {
+            let profile = TransportProfile::for_family(TransportFamily::Rest);
+            let mut pipeline = profile.configure(Pipeline::new());
+            let ctx = CallContext::new(
+                TenantScope::Global,
+                CorrelationId::new(Uuid::from_bytes([6; 16])),
+                CancellationToken::new(),
+                ReadConsistency::Primary,
+                ProjectionRole::Public,
+            );
+            let call = OperationCall {
+                operation: String::from("orders.create"),
+                payload: b"same".to_vec(),
+                metadata: BTreeMap::new(),
+            };
+            let headers = BTreeMap::new();
+            let first =
+                crate::PipelineRequest::new(&ctx, &call, &Echo, &headers, "POST", "/orders");
+            let out = pipeline.invoke(first).await.expect("first");
+            assert_eq!(out.payload, b"same");
+            let second =
+                crate::PipelineRequest::new(&ctx, &call, &Echo, &headers, "POST", "/orders");
+            let replay = pipeline.invoke(second).await.expect("replay");
+            assert_eq!(replay.payload, b"same");
+            assert!(!pipeline.stages().contains(&PipelineStage::Handler));
+        });
+    }
+
+    #[test]
+    fn admission_limits_are_orthogonal_per_profile() {
+        let profile = TransportProfile::for_family(TransportFamily::Embedded);
+        let admission = profile.admission();
+        let socket = admission.accept().expect("socket");
+        let request = admission.start_request().expect("request");
+        assert!(admission.accept().is_err());
+        assert!(admission.start_request().is_err());
+        drop(socket);
+        drop(request);
+        assert!(admission.accept().is_ok());
+        assert!(admission.start_request().is_ok());
+    }
+}

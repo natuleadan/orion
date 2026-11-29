@@ -277,3 +277,40 @@ fn test_harness_rejects_wss_sse_grpc_when_shutdown_flag_is_set() {
             harness.shutdown().await;
         });
 }
+
+#[cfg(feature = "outbound-sse")]
+#[test]
+fn test_client_sse_preserves_colon_payloads_and_multiline_data() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current-thread runtime")
+        .block_on(async {
+            let harness = TestHarness::new();
+            let metric = harness
+                .request_sse("/metrics", None, |_, _| vec!["metadata: ok".to_owned()])
+                .expect("metric event");
+            assert_eq!(metric, vec!["metadata: ok".to_owned()]);
+
+            let multiline = harness
+                .request_sse("/log", None, |_, _| vec!["a\nb".to_owned()])
+                .expect("multiline event");
+            assert_eq!(multiline, vec!["a\nb".to_owned()]);
+            harness.shutdown().await;
+        });
+}
+
+#[cfg(feature = "grpc")]
+#[test]
+fn harness_grpc_rejects_oversized_frame_through_real_codec() {
+    let harness = TestHarness::new();
+    let oversized = vec![0_u8; orion_transport_grpc::DEFAULT_MAX_GRPC_MESSAGE_BYTES + 1];
+    let error = harness
+        .request_grpc("svc", "method", &oversized, |_, _, _| HarnessResponse {
+            status: 0,
+            headers: std::collections::BTreeMap::new(),
+            body: Vec::new(),
+        })
+        .expect_err("oversized frame must be rejected");
+    assert_eq!(error.code(), "HARNESS_GRPC_FRAME");
+}

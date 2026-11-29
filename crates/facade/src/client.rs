@@ -5,7 +5,9 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use orion_contracts::{DomainError, ErrorKind, PeerCredentials};
+use orion_contracts::{DomainError, ErrorKind};
+#[cfg(all(unix, feature = "uds"))]
+use orion_contracts::PeerCredentials;
 use orion_security::{SecurityError, SsrfPolicy};
 
 /// Target endpoint for outbound clients.
@@ -270,7 +272,7 @@ impl OutboundHttpClient {
 /// # Errors
 ///
 /// Returns [`DomainError`] (`Unauthorized`) if peer credentials cannot be retrieved.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "uds"))]
 pub fn extract_unix_peer_credentials(
     stream: &tokio::net::UnixStream,
 ) -> Result<PeerCredentials, DomainError> {

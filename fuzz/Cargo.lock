@@ -423,6 +423,7 @@ version = "0.2.0"
 name = "orion-facade"
 version = "0.2.0"
 dependencies = [
+ "orion-codec",
  "orion-contracts",
  "orion-runtime",
  "orion-security",
@@ -488,6 +489,9 @@ dependencies = [
  "http",
  "orion-contracts",
  "quinn",
+ "rustls",
+ "rustls-pki-types",
+ "tokio",
 ]
 
 [[package]]
@@ -500,6 +504,7 @@ dependencies = [
  "hyper",
  "orion-codec",
  "orion-contracts",
+ "orion-crypto",
  "orion-resilience",
  "tokio",
 ]
@@ -788,7 +793,19 @@ dependencies = [
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
+ "tokio-macros",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tokio-macros"
+version = "2.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]

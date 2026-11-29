@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Operational inspection, code generation, and diagnostics CLI for Orion."
 
+[features]
+default = ["cli"]
+cli = []
+
 [[bin]]
 name = "orion"
 path = "src/main.rs"

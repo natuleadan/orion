@@ -1,0 +1,144 @@
+//! Transport-agnostic bidirectional session with two lanes and cooperative cancellation.
+//!
+//! The outbound carrier is admitted through [`BidiCarrier`], the reliable
+//! `Control` lane preempts the volatile `Data` lane, and one
+//! [`CancellationToken`] is shared by every peer node.
+
+use orion_contracts::{CancellationToken, Priority};
+use orion_runtime::{RuntimeError, TwoLaneQueue};
+
+/// Admission state of the outbound carrier attached to a session.
+pub trait BidiCarrier {
+    /// Returns `true` while the carrier can still carry traffic at `now_ms`.
+    fn can_carry(&self, now_ms: u64) -> bool;
+
+    /// Records outbound activity at `now_ms` after a successful send.
+    fn record_activity(&mut self, now_ms: u64);
+}
+
+#[cfg(feature = "wss")]
+impl BidiCarrier for orion_transport_wss::WssClient {
+    fn can_carry(&self, _now_ms: u64) -> bool {
+        self.has_reconnect_budget()
+    }
+
+    fn record_activity(&mut self, _now_ms: u64) {}
+}
+
+#[cfg(feature = "grpc")]
+impl BidiCarrier for orion_transport_grpc::GrpcClient {
+    fn can_carry(&self, now_ms: u64) -> bool {
+        !self.is_idle_expired(now_ms)
+    }
+
+    fn record_activity(&mut self, now_ms: u64) {
+        self.touch(now_ms);
+    }
+}
+
+/// Bidirectional session keeping `Control` ahead of `Data` across peer nodes.
+#[derive(Debug)]
+pub struct BidiSession<T, C> {
+    queue: TwoLaneQueue<T>,
+    cancellation: CancellationToken,
+    carrier: C,
+}
+
+impl<T, C: BidiCarrier> BidiSession<T, C> {
+    /// Creates a session with a fresh cancellation token.
+    #[must_use]
+    pub fn new(capacity: usize, carrier: C) -> Self {
+        Self::with_cancellation(capacity, carrier, CancellationToken::new())
+    }
+
+    /// Creates a session sharing `cancellation` with peer nodes.
+    #[must_use]
+    pub const fn with_cancellation(
+        capacity: usize,
+        carrier: C,
+        cancellation: CancellationToken,
+    ) -> Self {
+        Self {
+            queue: TwoLaneQueue::new(capacity),
+            cancellation,
+            carrier,
+        }
+    }
+
+    /// Returns the token shared with every peer node.
+    #[must_use]
+    pub fn cancellation(&self) -> CancellationToken {
+        self.cancellation.clone()
+    }
+
+    /// Returns the attached outbound carrier.
+    #[must_use]
+    pub const fn carrier(&self) -> &C {
+        &self.carrier
+    }
+
+    /// Returns `true` once any peer requested cancellation.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
+    }
+
+    /// Requests cancellation observable by every peer sharing the token.
+    pub fn cancel(&self) {
+        self.cancellation.cancel();
+    }
+
+    /// Reports whether the carrier can still carry traffic at `now_ms`.
+    #[must_use]
+    pub fn can_carry(&self, now_ms: u64) -> bool {
+        self.carrier.can_carry(now_ms)
+    }
+
+    /// Enqueues `item` on the reliable `Control` lane.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::ShutdownTriggered`] when the session is cancelled
+    /// or the carrier is exhausted, and [`RuntimeError::QueueFull`] at capacity.
+    pub fn send_control(&mut self, item: T, now_ms: u64) -> Result<(), RuntimeError> {
+        self.send(Priority::Control, item, now_ms)
+    }
+
+    /// Enqueues `item` on the volatile `Data` lane.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::ShutdownTriggered`] when the session is cancelled
+    /// or the carrier is exhausted, and [`RuntimeError::QueueFull`] at capacity.
+    pub fn send_data(&mut self, item: T, now_ms: u64) -> Result<(), RuntimeError> {
+        self.send(Priority::Bulk, item, now_ms)
+    }
+
+    /// Pops the highest-priority item unless cancellation was requested.
+    #[must_use]
+    pub fn recv(&mut self) -> Option<T> {
+        if self.is_cancelled() {
+            return None;
+        }
+        self.queue.pop()
+    }
+
+    /// Drains all queued items in priority order, stopping at cancellation.
+    #[must_use]
+    pub fn drain(&mut self) -> Vec<T> {
+        let mut items = Vec::new();
+        while let Some(item) = self.recv() {
+            items.push(item);
+        }
+        items
+    }
+
+    fn send(&mut self, priority: Priority, item: T, now_ms: u64) -> Result<(), RuntimeError> {
+        if self.is_cancelled() || !self.carrier.can_carry(now_ms) {
+            return Err(RuntimeError::ShutdownTriggered);
+        }
+        self.queue.push(priority, item)?;
+        self.carrier.record_activity(now_ms);
+        Ok(())
+    }
+}
