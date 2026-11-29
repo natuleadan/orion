@@ -262,6 +262,22 @@ impl TestHarness {
         )
     }
 
+    fn ensure_active(&self) -> Result<(), DomainError> {
+        if self.shut_down.load(Ordering::Acquire) {
+            return Err(DomainError::new(
+                ErrorKind::Unavailable,
+                "HARNESS_SHUT_DOWN",
+                "test harness has been shut down",
+            ));
+        }
+        Ok(())
+    }
+
+ /// Returns a [`crate::TestClient`] bound to this harness.
+    pub const fn client(&self) -> crate::TestClient<'_> {
+        crate::TestClient::new(self)
+    }
+
  /// Executes an in-memory REST request through `handler`, rejecting calls after shutdown.
  ///
  /// # Errors
@@ -277,13 +293,7 @@ impl TestHarness {
     where
         F: FnOnce(&str, &str, &[u8]) -> HarnessResponse,
     {
-        if self.shut_down.load(Ordering::Acquire) {
-            return Err(DomainError::new(
-                ErrorKind::Unavailable,
-                "HARNESS_SHUT_DOWN",
-                "test harness has been shut down",
-            ));
-        }
+        self.ensure_active()?;
         let resp = handler(method, path, body);
         if self.redirect_policy == HarnessRedirectPolicy::NoFollow && (300..400).contains(&resp.status)
         {
@@ -301,14 +311,63 @@ impl TestHarness {
     where
         F: FnOnce(&[u8]) -> Vec<u8>,
     {
-        if self.shut_down.load(Ordering::Acquire) {
-            return Err(DomainError::new(
-                ErrorKind::Unavailable,
-                "HARNESS_SHUT_DOWN",
-                "test harness has been shut down",
-            ));
-        }
+        self.ensure_active()?;
         Ok(handler(raw))
+    }
+
+ /// Executes an in-memory WebSocket frame exchange through `handler`, rejecting calls after shutdown.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] (`Unavailable`) if the harness was shut down.
+    pub fn request_wss<F>(
+        &self,
+        path: &str,
+        outbound_frames: &[Vec<u8>],
+        handler: F,
+    ) -> Result<Vec<Vec<u8>>, DomainError>
+    where
+        F: FnOnce(&str, &[Vec<u8>]) -> Vec<Vec<u8>>,
+    {
+        self.ensure_active()?;
+        Ok(handler(path, outbound_frames))
+    }
+
+ /// Executes an in-memory Server-Sent Events stream exchange through `handler`, rejecting calls after shutdown.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] (`Unavailable`) if the harness was shut down.
+    pub fn request_sse<F>(
+        &self,
+        path: &str,
+        last_event_id: Option<&str>,
+        handler: F,
+    ) -> Result<Vec<String>, DomainError>
+    where
+        F: FnOnce(&str, Option<&str>) -> Vec<String>,
+    {
+        self.ensure_active()?;
+        Ok(handler(path, last_event_id))
+    }
+
+ /// Executes an in-memory gRPC unary call through `handler`, rejecting calls after shutdown.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] (`Unavailable`) if the harness was shut down.
+    pub fn request_grpc<F>(
+        &self,
+        service: &str,
+        method: &str,
+        payload: &[u8],
+        handler: F,
+    ) -> Result<HarnessResponse, DomainError>
+    where
+        F: FnOnce(&str, &str, &[u8]) -> HarnessResponse,
+    {
+        self.ensure_active()?;
+        Ok(handler(service, method, payload))
     }
 
  /// Runs `n` concurrent async tasks synchronized on a [`Barrier`].

@@ -12,6 +12,8 @@ pub mod hooks;
 #[cfg(feature = "work")]
 pub mod jobs;
 pub mod lifecycle;
+#[cfg(feature = "parallel")]
+pub mod parallel;
 #[cfg(feature = "scheduler")]
 pub mod scheduler;
 
@@ -31,5 +33,7 @@ pub use lifecycle::{
     LifecycleHook, ModuleCondition, ModuleGraph, OrionPlugin, PipelineStage, ExtensionFault, Scope,
     ProviderCatalog,
 };
+#[cfg(feature = "parallel")]
+pub use parallel::ParallelExecutor;
 #[cfg(feature = "scheduler")]
 pub use scheduler::{OverlapPolicy, Scheduler, cron_matches_utc};

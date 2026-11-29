@@ -520,6 +520,9 @@ dependencies = [
  "http",
  "orion-contracts",
  "quinn",
+ "rustls",
+ "rustls-pki-types",
+ "tokio",
 ]
 
 [[package]]

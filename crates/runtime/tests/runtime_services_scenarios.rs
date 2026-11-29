@@ -182,3 +182,40 @@ fn tiered_cache_defenses_and_properties() {
         assert!((9_500..=10_500).contains(&j));
     }
 }
+
+#[cfg(feature = "parallel")]
+#[test]
+fn parallel_executor_bounds_concurrency_preserves_order_and_sequences_waves() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use orion_runtime::ParallelExecutor;
+
+    let exec = ParallelExecutor::new(2);
+    assert_eq!(exec.max_concurrency(), 2);
+    assert_eq!(ParallelExecutor::new(0).max_concurrency(), 1);
+
+    let active = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
+    let out = exec.map_bounded(vec![10, 20, 30, 40, 50], |x| {
+        let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+        peak.fetch_max(now, Ordering::AcqRel);
+        std::thread::sleep(Duration::from_millis(5));
+        active.fetch_sub(1, Ordering::AcqRel);
+        x * 2
+    });
+    assert_eq!(out, vec![20, 40, 60, 80, 100]);
+    assert!(peak.load(Ordering::Acquire) <= 2);
+
+    let wave_log = std::sync::Mutex::new(Vec::new());
+    let waves_out = exec.run_waves(vec![vec![1, 2], vec![3, 4]], |v| {
+        if let Ok(mut guard) = wave_log.lock() {
+            guard.push(v);
+        }
+        v + 10
+    });
+    assert_eq!(waves_out, vec![vec![11, 12], vec![13, 14]]);
+    let logged = wave_log.lock().expect("wave log");
+    assert!(logged[..2].iter().all(|v| *v <= 2));
+    assert!(logged[2..].iter().all(|v| *v >= 3));
+}

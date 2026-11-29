@@ -92,6 +92,217 @@ fn quinn_endpoint_transport_config_builds_cleanly() {
     assert!(cfg.build_transport_config().is_ok());
 }
 
+#[cfg(feature = "http3")]
+#[derive(Debug)]
+struct PinnedTestCertVerifier {
+    expected_der: Vec<u8>,
+    provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
+}
+
+#[cfg(feature = "http3")]
+impl rustls::client::danger::ServerCertVerifier for PinnedTestCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls_pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _server_name: &rustls_pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if end_entity.as_ref() == self.expected_der.as_slice() {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[cfg(feature = "http3")]
+fn ephemeral_server_identity() -> (Vec<u8>, Vec<u8>) {
+    let dir = std::env::temp_dir().join(format!("orion-tls-ephemeral-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("ephemeral tls dir");
+    let config_path = dir.join("openssl.cnf");
+    fs::write(
+        &config_path,
+        "[req]\ndistinguished_name = dn\nx509_extensions = v3_ext\nprompt = no\n[dn]\nCN = localhost\n[v3_ext]\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always\nbasicConstraints = CA:true\nkeyUsage = digitalSignature, keyEncipherment\nsubjectAltName = DNS:localhost, IP:127.0.0.1\n",
+    )
+    .expect("openssl config");
+    let key_path = dir.join("key.pem");
+    let cert_path = dir.join("cert.pem");
+    let output = std::process::Command::new("openssl")
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048",
+            "-keyout", key_path.to_str().expect("key path utf8"),
+            "-out", cert_path.to_str().expect("cert path utf8"),
+            "-days", "1", "-nodes", "-config", config_path.to_str().expect("config path utf8"),
+        ])
+        .output()
+        .expect("openssl must be available for ephemeral test identity");
+    assert!(
+        output.status.success(),
+        "openssl identity generation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cert = fs::read(&cert_path).expect("ephemeral cert");
+    let key = fs::read(&key_path).expect("ephemeral key");
+    let _ = fs::remove_dir_all(&dir);
+    (cert, key)
+}
+
+#[test]
+#[cfg(feature = "http3")]
+fn quic_h3_server_loopback_handshake_and_request() {
+    use std::sync::Arc;
+
+    use bytes::{Buf, Bytes};
+    use http::{Request, Response};
+    use orion_transport_h3::quic::{QuicEndpointConfig, QuicServer};
+    use rustls_pki_types::CertificateDer;
+    use rustls_pki_types::pem::PemObject;
+
+    let (cert_pem, key_pem) = ephemeral_server_identity();
+    let cert_der = CertificateDer::from_pem_slice(&cert_pem)
+        .expect("parse cert")
+        .as_ref()
+        .to_vec();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async move {
+        let cfg = QuicEndpointConfig {
+            bind: BindAddressUdp {
+                addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            },
+            ..QuicEndpointConfig::default()
+        };
+        let server = Arc::new(QuicServer::bind(&cfg, &cert_pem, &key_pem).expect("bind quic server"));
+        let addr = server.local_addr();
+
+        let server_task = tokio::spawn({
+            let server = Arc::clone(&server);
+            async move {
+                let mut h3_conn = server.accept_one_h3().await.expect("accept h3");
+                while let Ok(Some(resolver)) = h3_conn.accept().await {
+                    let (_req, mut stream) = resolver.resolve_request().await.expect("resolve req");
+                    let (hname, hval) = (AltSvcConfig {
+                        port: addr.port(),
+                        max_age_secs: 300,
+                    })
+                    .to_http_header()
+                    .expect("alt-svc");
+                    let mut resp = Response::builder()
+                        .status(StatusCode::OK)
+                        .body(())
+                        .expect("resp");
+                    resp.headers_mut().insert(hname, hval);
+                    stream.send_response(resp).await.expect("send_response");
+                    stream.send_data(Bytes::from_static(b"h3-ok")).await.expect("send_data");
+                    stream.finish().await.expect("finish");
+                }
+            }
+        });
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = Arc::new(PinnedTestCertVerifier {
+            expected_der: cert_der,
+            provider: Arc::clone(&provider),
+        });
+        let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("tls13")
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        client_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_client_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls)
+            .expect("quic client tls");
+        let mut client_ep = quinn::Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .expect("client endpoint");
+        client_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_client_cfg)));
+
+        let quic_conn = client_ep
+            .connect(addr, "localhost")
+            .expect("connect")
+            .await
+            .expect("handshake");
+        let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(quic_conn))
+            .await
+            .expect("h3 client");
+        let driver_task = tokio::spawn(async move {
+            futures_util_poll_fn_or_wait(&mut driver).await;
+        });
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("https://localhost/health")
+            .body(())
+            .expect("req");
+        let mut req_stream = send_req.send_request(req).await.expect("send_request");
+        req_stream.finish().await.expect("finish req");
+        let resp = req_stream.recv_response().await.expect("recv_response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().contains_key("alt-svc"));
+        let mut body = Vec::new();
+        while let Some(mut chunk) = req_stream.recv_data().await.expect("recv_data") {
+            let len = chunk.remaining();
+            body.extend_from_slice(chunk.chunk());
+            chunk.advance(len);
+        }
+        assert_eq!(body, b"h3-ok");
+
+        server.close();
+        client_ep.close(quinn::VarInt::from_u32(0), b"done");
+        let _ = server_task.await;
+        driver_task.abort();
+    });
+}
+
+#[cfg(feature = "http3")]
+async fn futures_util_poll_fn_or_wait(
+    driver: &mut h3::client::Connection<h3_quinn::Connection, bytes::Bytes>,
+) {
+    let _ = core::future::poll_fn(|cx| driver.poll_close(cx)).await;
+}
+
 #[test]
 fn replays_frozen_h3_corpus_with_per_seed_assertions() {
     let corpus_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/h3");

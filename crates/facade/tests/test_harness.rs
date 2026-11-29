@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use orion_contracts::test_util::Xoshiro256StarStar;
 use orion_contracts::ErrorKind;
 use orion_facade::{
-    ClientTarget, ClientTlsConfig, OutboundHttpClient, PinConfig, SseClient, TestHarness,
+    ClientTarget, ClientTlsConfig, HarnessResponse, OutboundHttpClient, PinConfig, SseClient,
+    TestHarness, TokenForger,
 };
 use orion_security::SsrfPolicy;
 
@@ -177,5 +178,102 @@ fn harness_drain_reports_leaks_instead_of_hanging() {
                 harness.drain(20).await.unwrap_err().kind(),
                 ErrorKind::Unavailable
             );
+        });
+}
+
+#[test]
+fn test_client_dispatches_rest_wss_sse_grpc_and_rejects_after_shutdown() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current-thread runtime")
+        .block_on(async {
+            let harness = TestHarness::new();
+            let token = TokenForger::bearer_for("alice", "admin");
+            let client = harness.client().with_bearer(token.clone());
+            assert_eq!(client.bearer_token(), Some(token.as_str()));
+
+            let rest = client
+                .rest("GET", "/orders", b"", |method, path, _body| HarnessResponse {
+                    status: 200,
+                    headers: std::collections::BTreeMap::new(),
+                    body: format!("{method}:{path}").into_bytes(),
+                })
+                .expect("rest");
+            assert_eq!(rest.status, 200);
+            assert_eq!(rest.body, b"GET:/orders");
+
+            let wss = client
+                .wss("/ws", &[b"ping".to_vec()], |path, frames| {
+                    assert_eq!(path, "/ws");
+                    frames.to_vec()
+                })
+                .expect("wss");
+            assert_eq!(wss, vec![b"ping".to_vec()]);
+
+            let sse = client
+                .sse("/events", Some("42"), |path, last_id| {
+                    vec![format!("{path}:{}", last_id.unwrap_or("none"))]
+                })
+                .expect("sse");
+            assert_eq!(sse, vec![String::from("/events:42")]);
+
+            let grpc = client
+                .grpc("orders.v1.Orders", "Get", b"\x01\x02", |svc, m, req| HarnessResponse {
+                    status: 0,
+                    headers: std::collections::BTreeMap::new(),
+                    body: format!("{svc}/{m}:{}", req.len()).into_bytes(),
+                })
+                .expect("grpc");
+            assert_eq!(grpc.body, b"orders.v1.Orders/Get:2");
+
+            let shutdown_flag = harness.shutdown_handle();
+            harness.shutdown().await;
+            assert!(shutdown_flag.load(std::sync::atomic::Ordering::Acquire));
+
+            let closed = TestHarness::new();
+            let flag = closed.shutdown_handle();
+            let _ = closed.drain(10).await;
+            assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+        });
+}
+
+#[test]
+fn test_harness_rejects_wss_sse_grpc_when_shutdown_flag_is_set() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current-thread runtime")
+        .block_on(async {
+            let harness = TestHarness::new();
+            let flag = harness.shutdown_handle();
+            flag.store(true, std::sync::atomic::Ordering::Release);
+
+            assert_eq!(
+                harness
+                    .request_wss("/ws", &[], |_, _| Vec::new())
+                    .unwrap_err()
+                    .code(),
+                "HARNESS_SHUT_DOWN"
+            );
+            assert_eq!(
+                harness
+                    .request_sse("/events", None, |_, _| Vec::new())
+                    .unwrap_err()
+                    .code(),
+                "HARNESS_SHUT_DOWN"
+            );
+            assert_eq!(
+                harness
+                    .request_grpc("svc", "m", b"", |_, _, _| HarnessResponse {
+                        status: 0,
+                        headers: std::collections::BTreeMap::new(),
+                        body: Vec::new(),
+                    })
+                    .unwrap_err()
+                    .code(),
+                "HARNESS_SHUT_DOWN"
+            );
+            harness.shutdown().await;
         });
 }

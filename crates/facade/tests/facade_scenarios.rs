@@ -121,3 +121,33 @@ fn test_harness_drain_aborts_leaked_tasks() {
         assert_eq!(err.code(), "FACADE_HARNESS_TASK_LEAK");
     });
 }
+
+#[cfg(feature = "data")]
+#[test]
+fn facade_data_feature_exposes_unit_of_work_and_driver() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use orion_contracts::UnitOfWork;
+    use orion_facade::data::{DataValue, DriverKind, DriverPort, InMemoryDriver, InMemoryUnitOfWork};
+
+    let driver = InMemoryDriver::default();
+    assert_eq!(driver.driver_kind(), DriverKind::Relational);
+    let mut row = std::collections::BTreeMap::new();
+    row.insert(String::from("id"), DataValue::I64(1));
+    driver.insert_row("orders", row).expect("insert row");
+
+    let committed = Arc::new(AtomicBool::new(false));
+    let rolled_back = Arc::new(AtomicBool::new(false));
+    let uow = InMemoryUnitOfWork::with_flags(Arc::clone(&committed), Arc::clone(&rolled_back));
+    assert_eq!(uow.tx_tag(), "in-memory-tx");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async {
+        Box::new(uow).commit().await.expect("commit uow");
+    });
+    assert!(committed.load(Ordering::Acquire));
+    assert!(!rolled_back.load(Ordering::Acquire));
+}

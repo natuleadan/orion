@@ -8,7 +8,7 @@ description = "Opt-in HTTP/3 QUIC transport adapter with 0-RTT idempotency, QPAC
 
 [features]
 default = []
-http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn"]
+http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn", "dep:rustls", "dep:rustls-pki-types", "dep:tokio"]
 
 [dependencies]
 orion-contracts = { path = "../contracts", features = ["std"] }
@@ -17,6 +17,9 @@ bytes = { version = "=1.12.2", default-features = false, features = ["std"] }
 quinn = { version = "=0.11.12", optional = true, default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 h3 = { version = "=0.0.8", optional = true }
 h3-quinn = { version = "=0.0.10", optional = true }
+rustls = { version = "=0.23.46", optional = true, default-features = false, features = ["ring", "std"] }
+rustls-pki-types = { version = "=1.16.0", optional = true, features = ["std"] }
+tokio = { version = "=1.54.1", optional = true, default-features = false, features = ["rt-multi-thread", "net", "time", "sync"] }
 
 [lints]
 workspace = true

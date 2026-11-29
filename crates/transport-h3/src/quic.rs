@@ -1,9 +1,13 @@
 //! Opt-in `quinn` + `h3` + `h3-quinn` QUIC transport configuration and wiring.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use orion_contracts::{DomainError, ErrorKind};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::BindAddressUdp;
 
@@ -64,6 +68,153 @@ impl QuicEndpointConfig {
         cfg.max_idle_timeout(Some(timeout));
         cfg.max_concurrent_bidi_streams(quinn::VarInt::from_u32(self.max_concurrent_bidi_streams));
         Ok(cfg)
+    }
+
+    /// Builds a [`quinn::ServerConfig`] backed by `rustls` (`ring` provider) and `self.alpn`.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if certificate/key PEM parsing or TLS config construction fails.
+    pub fn build_server_config(
+        &self,
+        cert_pem: &[u8],
+        key_pem: &[u8],
+    ) -> Result<quinn::ServerConfig, DomainError> {
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_e| {
+                DomainError::new(
+                    ErrorKind::InvalidInput,
+                    "ORION_H3_CERT_PEM",
+                    "invalid QUIC server certificate PEM",
+                )
+            })?;
+        if certs.is_empty() {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "ORION_H3_CERT_EMPTY",
+                "missing QUIC server certificate PEM",
+            ));
+        }
+        let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|_e| {
+            DomainError::new(
+                ErrorKind::InvalidInput,
+                "ORION_H3_KEY_PEM",
+                "invalid QUIC server private key PEM",
+            )
+        })?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|_e| {
+                DomainError::new(
+                    ErrorKind::InvalidInput,
+                    "ORION_H3_TLS13",
+                    "failed to configure TLS 1.3 for QUIC",
+                )
+            })?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|_e| {
+                DomainError::new(
+                    ErrorKind::InvalidInput,
+                    "ORION_H3_CERT_KEY",
+                    "QUIC certificate and key mismatch",
+                )
+            })?;
+        tls_cfg.alpn_protocols = vec![self.alpn.to_vec()];
+        let quic_tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg).map_err(|_e| {
+            DomainError::new(
+                ErrorKind::InvalidInput,
+                "ORION_H3_QUIC_TLS",
+                "failed to build QUIC server TLS config",
+            )
+        })?;
+        let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
+        server_cfg.transport_config(Arc::new(self.build_transport_config()?));
+        Ok(server_cfg)
+    }
+}
+
+/// Live `quinn` UDP QUIC listener accepting HTTP/3 connections.
+#[derive(Debug)]
+pub struct QuicServer {
+    endpoint: quinn::Endpoint,
+    local_addr: SocketAddr,
+}
+
+impl QuicServer {
+    /// Binds a live QUIC [`quinn::Endpoint::server`] on `config.bind.addr`.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if TLS configuration or UDP socket binding fails.
+    pub fn bind(
+        config: &QuicEndpointConfig,
+        cert_pem: &[u8],
+        key_pem: &[u8],
+    ) -> Result<Self, DomainError> {
+        let server_cfg = config.build_server_config(cert_pem, key_pem)?;
+        let endpoint = quinn::Endpoint::server(server_cfg, config.bind.addr).map_err(|_e| {
+            DomainError::new(
+                ErrorKind::Unavailable,
+                "ORION_H3_BIND",
+                "failed to bind QUIC UDP endpoint",
+            )
+        })?;
+        let local_addr = endpoint.local_addr().map_err(|_e| {
+            DomainError::new(
+                ErrorKind::Unavailable,
+                "ORION_H3_LOCAL_ADDR",
+                "failed to read bound QUIC UDP address",
+            )
+        })?;
+        Ok(Self {
+            endpoint,
+            local_addr,
+        })
+    }
+
+    /// Returns the bound UDP socket address.
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Accepts the next incoming QUIC connection and upgrades it to an HTTP/3 server connection.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if the endpoint is closed, the QUIC handshake fails, or HTTP/3 setup fails.
+    pub async fn accept_one_h3(
+        &self,
+    ) -> Result<h3::server::Connection<h3_quinn::Connection, Bytes>, DomainError> {
+        let incoming = self.endpoint.accept().await.ok_or_else(|| {
+            DomainError::new(
+                ErrorKind::Unavailable,
+                "ORION_H3_CLOSED",
+                "QUIC endpoint closed before accepting connection",
+            )
+        })?;
+        let conn = incoming.await.map_err(|_e| {
+            DomainError::new(
+                ErrorKind::Unavailable,
+                "ORION_H3_HANDSHAKE",
+                "QUIC server handshake failed",
+            )
+        })?;
+        h3::server::builder()
+            .build(h3_quinn::Connection::new(conn))
+            .await
+            .map_err(|_e| {
+                DomainError::new(
+                    ErrorKind::Unavailable,
+                    "ORION_H3_SERVER_INIT",
+                    "HTTP/3 server connection setup failed",
+                )
+            })
+    }
+
+    /// Closes the underlying QUIC endpoint.
+    pub fn close(&self) {
+        self.endpoint.close(quinn::VarInt::from_u32(0), b"shutdown");
     }
 }
 
