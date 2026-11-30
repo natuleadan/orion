@@ -1,10 +1,10 @@
 //! Standalone fuzzing harness workspace excluded from the main workspace lockfile.
 
-/// Expected number of fuzz targets across all protocol and parser domains (18 active targets).
-pub const EXPECTED_TARGET_COUNT: usize = 18;
+/// Expected number of fuzz targets across all protocol and parser domains (19 active targets).
+pub const EXPECTED_TARGET_COUNT: usize = 19;
 
-/// Active fuzz target names across all 18 domains (Phases 1 through 6).
-pub const ACTIVE_TARGETS: [&str; 18] = [
+/// Active fuzz target names across all 19 domains (Phases 1 through 6).
+pub const ACTIVE_TARGETS: [&str; 19] = [
     "fuzz_json_parser",
     "fuzz_toml_parser",
     "fuzz_gzip_inflate",
@@ -23,6 +23,7 @@ pub const ACTIVE_TARGETS: [&str; 18] = [
     "fuzz_multipart",
     "fuzz_post_sse",
     "fuzz_presign_url",
+    "fuzz_webhook_verify",
 ];
 
 /// Returns the expected number of fuzz targets for harness verification.

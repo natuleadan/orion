@@ -1,6 +1,7 @@
 //! Ergonomic facade, `ProtocolMux`, SSRF-guarded outbound clients, UDS peer credentials, and isolated `TestHarness`.
 
 pub mod admission;
+pub mod audit_bridge;
 pub mod bidi_session;
 #[cfg(feature = "resilience")]
 pub mod builder;
@@ -54,6 +55,8 @@ pub mod pipeline_auth;
 pub mod reload;
 pub mod test_client;
 pub mod udp;
+#[cfg(any(feature = "wss", feature = "grpc"))]
+pub mod wire_session;
 
 pub use admission::{
     ConnectionAdmission, ConnectionGuard, ProviderVitals, RequestGuard,
@@ -61,6 +64,7 @@ pub use admission::{
 pub use bidi_session::{BidiCarrier, BidiSession};
 #[cfg(feature = "resilience")]
 pub use builder::{App, AppBuilder, BindAddress, StartMode};
+pub use audit_bridge::AuditBridge;
 #[cfg(all(unix, feature = "uds"))]
 pub use client::extract_unix_peer_credentials;
 #[cfg(feature = "outbound-sse")]
@@ -116,4 +120,12 @@ pub use reload::{
     ReloadSource, Reloadable, SignalReceiver,
 };
 pub use test_client::TestClient;
+#[cfg(feature = "udp")]
+pub use mux_udp::UdpGuardedAdapter;
 pub use udp::UdpAntiAmplificationGuard;
+#[cfg(any(feature = "wss", feature = "grpc"))]
+pub use wire_session::{DecodesWireFrames, WireSession, WireSignal};
+#[cfg(feature = "grpc")]
+pub use wire_session::GrpcWireDecoder;
+#[cfg(feature = "wss")]
+pub use wire_session::WssWireDecoder;

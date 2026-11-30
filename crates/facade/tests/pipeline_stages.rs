@@ -192,7 +192,7 @@ fn non_canonical_path_is_rejected() {
         let request = PipelineRequest::new(&ctx, &call, &invoker, &hdrs, "GET", "/a/../b");
         let mut pipeline = Pipeline::new();
         let err = pipeline.invoke(request).await.expect_err("path rejected");
-        assert_eq!(err.code(), "PIPELINE_PATH_NOT_CANONICAL");
+        assert_eq!(err.code(), "SEC_INVALID_URL");
     });
 }
 
@@ -210,6 +210,52 @@ fn skip_path_bypasses_auth_and_guard() {
             .with_guard(Box::new(DenyGuard));
         let output = pipeline.invoke(request).await.expect("skipped");
         assert_eq!(output.payload, b"ok");
+    });
+}
+
+#[test]
+fn encoded_traversal_cannot_bypass_a_skip_path() {
+    run(async {
+        let invoker = EchoInvoker;
+        let ctx = context();
+        let call = call("health.get", b"ok");
+        let hdrs = headers();
+        let request = PipelineRequest::new(
+            &ctx,
+            &call,
+            &invoker,
+            &hdrs,
+            "GET",
+            "/public/%2e%2e/admin",
+        );
+        let mut pipeline = Pipeline::new()
+            .with_skip_path("/public")
+            .with_auth(Box::new(DenyAuth))
+            .with_guard(Box::new(DenyGuard));
+        assert!(pipeline.invoke(request).await.is_err());
+    });
+}
+
+#[test]
+fn double_encoded_traversal_is_rejected_even_on_skip_paths() {
+    run(async {
+        let invoker = EchoInvoker;
+        let ctx = context();
+        let call = call("health.get", b"ok");
+        let hdrs = headers();
+        let request = PipelineRequest::new(
+            &ctx,
+            &call,
+            &invoker,
+            &hdrs,
+            "GET",
+            "/public/%252e%252e/admin",
+        );
+        let mut pipeline = Pipeline::new()
+            .with_skip_path("/public")
+            .with_auth(Box::new(DenyAuth))
+            .with_guard(Box::new(DenyGuard));
+        assert!(pipeline.invoke(request).await.is_err());
     });
 }
 

@@ -110,6 +110,162 @@ fn adapter_boot_and_shutdown_order_follow_dag() {
 }
 
 #[test]
+fn wss_wire_frames_propagate_data_and_close_between_distinct_peers() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    use orion_facade::{BidiSession, DecodesWireFrames, WireSession, WssWireDecoder};
+    use orion_transport_wss::{WssClient, WssFrame, WssFrameCodec, WssOpcode, WssRole};
+
+    fn feed<D: DecodesWireFrames<String>>(
+        peer: &mut WireSession<String, WssClient, D>,
+        stream: &mut TcpStream,
+        pending: &mut Vec<u8>,
+    ) -> usize {
+        let mut chunk = [0_u8; 1_024];
+        loop {
+            let read = stream.read(&mut chunk).expect("read wire frame");
+            assert!(read > 0, "peer closed before sending frame");
+            pending.extend_from_slice(&chunk[..read]);
+            let count = peer.ingest_wire(pending, 0).expect("ingest wire frame");
+            if count > 0 {
+                pending.clear();
+                return count;
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let addr = listener.local_addr().expect("local addr");
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let codec = WssFrameCodec::new(WssRole::Server, 4_096);
+        let mut peer = WireSession::new(
+            BidiSession::<String, WssClient>::new(4, WssClient::new(4_096, 50, 400, 2)),
+            WssWireDecoder::new(WssRole::Server, 4_096),
+        );
+        let mut pending = Vec::new();
+        assert_eq!(feed(&mut peer, &mut stream, &mut pending), 1);
+        assert_eq!(peer.session_mut().recv().as_deref(), Some("bulk-1"));
+        assert!(!peer.session().is_cancelled());
+        let control = codec.encode(
+            &WssFrame {
+                fin: true,
+                opcode: WssOpcode::Text,
+                payload: b"control-back".to_vec(),
+            },
+            None,
+        );
+        stream.write_all(&control).expect("send control");
+        assert_eq!(feed(&mut peer, &mut stream, &mut pending), 1);
+        assert!(peer.session().is_cancelled());
+        assert_eq!(peer.session_mut().recv(), None);
+    });
+
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    let codec = WssFrameCodec::new(WssRole::Client, 4_096);
+    let mut session = WireSession::new(
+        BidiSession::<String, WssClient>::new(4, WssClient::new(4_096, 50, 400, 2)),
+        WssWireDecoder::new(WssRole::Client, 4_096),
+    );
+    let data = codec.encode(
+        &WssFrame {
+            fin: true,
+            opcode: WssOpcode::Text,
+            payload: b"bulk-1".to_vec(),
+        },
+        Some([1, 2, 3, 4]),
+    );
+    stream.write_all(&data).expect("send data");
+    let mut pending = Vec::new();
+    assert_eq!(feed(&mut session, &mut stream, &mut pending), 1);
+    assert_eq!(session.session_mut().recv().as_deref(), Some("control-back"));
+    let close = codec.encode(
+        &WssFrame {
+            fin: true,
+            opcode: WssOpcode::Close,
+            payload: vec![0x03, 0xe9, b'b', b'y', b'e'],
+        },
+        Some([5, 6, 7, 8]),
+    );
+    stream.write_all(&close).expect("send close");
+    peer.join().expect("peer");
+}
+
+#[test]
+fn grpc_wire_trailers_cancel_peer_without_shared_token() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    use orion_facade::{BidiSession, GrpcWireDecoder, WireSession};
+    use orion_transport_grpc::{
+        GrpcClient, GrpcCompression, GrpcStatus, build_trailers_only_headers, encode_grpc_frame,
+    };
+
+    fn feed(
+        peer: &mut WireSession<String, GrpcClient, GrpcWireDecoder>,
+        stream: &mut TcpStream,
+        pending: &mut Vec<u8>,
+    ) -> usize {
+        let mut chunk = [0_u8; 1_024];
+        loop {
+            let read = stream.read(&mut chunk).expect("read wire bytes");
+            assert!(read > 0, "peer closed before sending frame");
+            pending.extend_from_slice(&chunk[..read]);
+            let count = peer.ingest_wire(pending, 0).expect("ingest wire frame");
+            if count > 0 {
+                pending.clear();
+                return count;
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let addr = listener.local_addr().expect("local addr");
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut peer = WireSession::new(
+            BidiSession::<String, GrpcClient>::new(4, GrpcClient::new(16, 1_000)),
+            GrpcWireDecoder::new(1_024),
+        );
+        let mut pending = Vec::new();
+        assert_eq!(feed(&mut peer, &mut stream, &mut pending), 1);
+        assert_eq!(peer.session_mut().recv().as_deref(), Some("grpc-bulk"));
+        assert!(!peer.session().is_cancelled());
+        let reply = encode_grpc_frame(GrpcCompression::Uncompressed, b"grpc-control", 1_024)
+            .expect("encode");
+        stream.write_all(&reply).expect("reply");
+        assert_eq!(feed(&mut peer, &mut stream, &mut pending), 1);
+        assert!(peer.session().is_cancelled());
+        assert_eq!(peer.session_mut().recv(), None);
+    });
+
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut session = WireSession::new(
+        BidiSession::<String, GrpcClient>::new(4, GrpcClient::new(16, 1_000)),
+        GrpcWireDecoder::new(1_024),
+    );
+    let mut pending = Vec::new();
+    let data = encode_grpc_frame(GrpcCompression::Uncompressed, b"grpc-bulk", 1_024).expect("encode");
+    stream.write_all(&data).expect("send data");
+    assert_eq!(feed(&mut session, &mut stream, &mut pending), 1);
+    assert_eq!(session.session_mut().recv().as_deref(), Some("grpc-control"));
+    let headers = build_trailers_only_headers(GrpcStatus::Cancelled, "cancelled");
+    let mut wire = String::from("HTTP/2 200\r\n");
+    for (name, value) in headers {
+        wire.push_str(name);
+        wire.push_str(": ");
+        wire.push_str(&value);
+        wire.push_str("\r\n");
+    }
+    wire.push_str("\r\n");
+    stream.write_all(wire.as_bytes()).expect("send trailers");
+    peer.join().expect("peer");
+}
+
+#[test]
 fn bidirectional_sessions_keep_two_lanes_and_share_cancellation() {
     use orion_contracts::CancellationToken;
     use orion_facade::BidiSession;

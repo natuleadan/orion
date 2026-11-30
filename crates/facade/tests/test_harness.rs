@@ -314,3 +314,59 @@ fn harness_grpc_rejects_oversized_frame_through_real_codec() {
         .expect_err("oversized frame must be rejected");
     assert_eq!(error.code(), "HARNESS_GRPC_FRAME");
 }
+
+#[test]
+fn outbound_response_guards_location_content_type_and_gzip() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use orion_codec::GzipStreamEncoder;
+
+    let mut valid = GzipStreamEncoder::new();
+    valid.write(b"ok");
+    let mut bomb = GzipStreamEncoder::new();
+    bomb.write(&vec![b'A'; 4_096]);
+    let responses: Vec<Vec<u8>> = vec![
+        b"HTTP/1.1 302 Found\r\nLocation: https://ok.example/\r\n\r\n".to_vec(),
+        b"HTTP/1.1 302 Found\r\nLocation: https://ok.example/%0d%0aX:1\r\n\r\n".to_vec(),
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\nbody".to_vec(),
+        [
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\n\r\n".as_slice(),
+            valid.finish().as_slice(),
+        ]
+        .concat(),
+        [
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\n\r\n".as_slice(),
+            bomb.finish().as_slice(),
+        ]
+        .concat(),
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let addr = listener.local_addr().expect("local addr");
+    let server = thread::spawn(move || {
+        for response in responses {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0_u8; 1_024];
+            let _ = stream.read(&mut buf).expect("read request");
+            stream.write_all(&response).expect("write response");
+        }
+    });
+    let client = OutboundHttpClient::new(
+        SsrfPolicy {
+            allow_plain_http: true,
+            allow_private_ips: true,
+            allow_loopback: true,
+        },
+        ClientTlsConfig::default(),
+    );
+    let fetch = |path: &str, cap: u64| {
+        client.fetch(&ClientTarget::Url(format!("http://{addr}/{path}")), cap, 2_000)
+    };
+    assert_eq!(fetch("safe", 1_024).unwrap_err().code(), "FACADE_REDIRECT_BLOCKED");
+    assert_eq!(fetch("injected", 1_024).unwrap_err().code(), "FACADE_LOCATION_UNSAFE");
+    assert_eq!(fetch("html", 1_024).unwrap_err().code(), "FACADE_CONTENT_TYPE_REJECTED");
+    assert_eq!(fetch("gzip-ok", 8).expect("valid gzip"), b"ok");
+    assert_eq!(fetch("gzip-bomb", 8).unwrap_err().code(), "FACADE_GZIP_BOMB");
+    server.join().expect("server");
+}

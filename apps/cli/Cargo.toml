@@ -15,6 +15,7 @@ name = "orion"
 path = "src/main.rs"
 
 [dependencies]
+orion-contracts = { path = "../../crates/contracts", features = ["std"] }
 orion-gen = { path = "../../crates/gen" }
 
 [lints]

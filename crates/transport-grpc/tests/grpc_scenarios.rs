@@ -208,3 +208,22 @@ fn grpc_mtls_alpn_h2_and_client_cert_enforcement() {
     assert_eq!(peer.subject, "CN=svc-a");
     assert_eq!(peer.fingerprint_sha256, "ab".repeat(32));
 }
+
+#[test]
+fn touch_never_moves_last_activity_backwards() {
+    let mut client = GrpcClient::new(2, 1_000).with_max_connection_idle_ms(100);
+    client.touch(500);
+    client.touch(100);
+    assert!(!client.is_idle_expired(550));
+    client.touch(700);
+    assert!(!client.is_idle_expired(750));
+    assert!(client.is_idle_expired(850));
+
+    client
+        .allow_method("/orion.v1.Probe/Check", 900)
+        .expect("method allowed");
+    client
+        .allow_method("/orion.v1.Probe/Check", 800)
+        .expect("method allowed");
+    assert!(!client.is_idle_expired(950));
+}

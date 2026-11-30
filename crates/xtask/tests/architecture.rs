@@ -413,8 +413,8 @@ fn fuzz_targets_and_corpora_are_in_sync() {
     let fuzz_lib = fs::read_to_string(root.join("fuzz/src/lib.rs")).expect("fuzz/src/lib.rs");
     let fuzz_toml = fs::read_to_string(root.join("fuzz/Cargo.toml")).expect("fuzz/Cargo.toml");
     assert!(
-        fuzz_lib.contains("EXPECTED_TARGET_COUNT: usize = 18"),
-        "fuzz/src/lib.rs must declare 18 active targets"
+        fuzz_lib.contains("EXPECTED_TARGET_COUNT: usize = 19"),
+        "fuzz/src/lib.rs must declare 19 active targets"
     );
     let expected = [
         ("fuzz_json_parser", "crates/codec/tests/corpus/json"),
@@ -435,7 +435,28 @@ fn fuzz_targets_and_corpora_are_in_sync() {
         ("fuzz_multipart", "crates/transport-rest/tests/corpus/multipart"),
         ("fuzz_post_sse", "crates/transport-rest/tests/corpus/post_sse"),
         ("fuzz_presign_url", "crates/transport-rest/tests/corpus/presign"),
+        ("fuzz_webhook_verify", "crates/security/tests/corpus/webhook"),
     ];
+    assert_eq!(expected.len(), 19, "tripwire must enumerate 19 pairs");
+    assert_eq!(
+        fuzz_lib.matches("\"fuzz_").count(),
+        19,
+        "ACTIVE_TARGETS must declare 19 unique names"
+    );
+    let bin_names: Vec<&str> = fuzz_toml
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("name = \"")
+                .and_then(|name| name.strip_suffix('"'))
+        })
+        .filter(|name| name.starts_with("fuzz_"))
+        .collect();
+    assert_eq!(bin_names.len(), 19, "fuzz/Cargo.toml must declare 19 bins");
+    let mut unique_bins = bin_names.clone();
+    unique_bins.sort_unstable();
+    unique_bins.dedup();
+    assert_eq!(unique_bins.len(), 19, "fuzz bin names must be unique");
     for (bin, corpus_rel) in expected {
         assert!(fuzz_lib.contains(bin), "fuzz/src/lib.rs missing {bin}");
         assert!(fuzz_toml.contains(bin), "fuzz/Cargo.toml missing {bin}");

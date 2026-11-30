@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use orion_codec::json::{JsonValue, parse_json};
-use orion_contracts::{DomainError, ErrorKind};
+use orion_contracts::{DomainError, ErrorKind, UnknownFieldsPolicy};
 use orion_facade::{
     EchoToolHandler, McpAdapter, McpOriginGuard, ProtocolMux, ToolAccess, ToolPolicy,
 };
@@ -140,6 +140,40 @@ fn unknown_method_returns_method_not_found() {
 }
 
 #[test]
+fn unknown_tool_argument_field_returns_invalid_params() {
+    let payload = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"echo","arguments":{"x":1},"surprise":true}}"#;
+    let response = rpc(&body(payload), &headers());
+    assert_eq!(code(&response), -32_602);
+}
+
+#[test]
+fn unknown_field_ignore_policy_accepts_extra_tool_argument() {
+    let adapter = McpAdapter::new(McpOriginGuard::new(["https://app.example.com"]))
+        .with_tool(
+            "echo",
+            ToolPolicy::new(None::<&str>, ToolAccess::ReadWrite, 4_096)
+                .with_unknown_fields(UnknownFieldsPolicy::Ignore),
+        )
+        .with_handler(Box::new(EchoToolHandler));
+    let payload = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"echo","arguments":{"x":1},"surprise":true}}"#;
+    let result = adapter.handle(&body(payload), &headers()).expect("guard accepts");
+    let value = parse_json(std::str::from_utf8(&result.body).expect("utf-8")).expect("json response");
+    let JsonValue::Object(fields) = value else {
+        panic!("expected object");
+    };
+    assert!(fields.contains_key("result"));
+}
+
+#[test]
+fn unknown_field_returns_invalid_params() {
+    let response = rpc(
+        &body(r#"{"jsonrpc":"2.0","id":6,"method":"tools/list","surprise":true}"#),
+        &headers(),
+    );
+    assert_eq!(code(&response), -32_602);
+}
+
+#[test]
 fn wrong_version_returns_invalid_request() {
     let response = rpc(
         &body(r#"{"jsonrpc":"1.0","id":5,"method":"tools/list"}"#),
@@ -187,7 +221,7 @@ fn batch_over_limit_is_rejected_before_dispatch() {
 fn single_request_with_many_fields_is_not_batch_limited() {
     let fields: Vec<String> = (0..20).map(|i| format!("\"f{i}\":{i}")).collect();
     let payload = format!(
-        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",{}}}",
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{{{}}}}}",
         fields.join(",")
     );
     let response = rpc(&body(&payload), &headers());

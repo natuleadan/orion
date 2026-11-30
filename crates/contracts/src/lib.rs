@@ -12,6 +12,8 @@ pub mod context;
 pub mod decimal;
 pub mod error;
 pub mod limits;
+#[cfg(any(target_has_atomic = "64", feature = "std"))]
+pub mod metrics;
 pub mod patch;
 pub mod ports;
 pub mod protocol;
@@ -30,6 +32,8 @@ pub use context::{CallContext, CancellationToken};
 pub use context::PortableAtomicU64;
 pub use error::{DomainError, ErrorKind, ErrorText, DomainErrorExt};
 pub use limits::{ByteQuota, MaxBytes, Offset64, PageRequest};
+#[cfg(any(target_has_atomic = "64", feature = "std"))]
+pub use metrics::{HTTP_ERRORS_TOTAL, HttpErrorCounter, http_errors_total, record_http_error};
 pub use patch::Patch;
 #[cfg(feature = "alloc")]
 pub use ports::BoxFuture;
@@ -48,7 +52,7 @@ pub use protocol::{
     WireFlags,
 };
 pub use schema::{
-    DescribeSchema, FieldDescriptor, Presence, PrimitiveKind, SchemaDescriptor, SchemaNode,
+    DescribeSchema, FieldDescriptor, ParamKind, Presence, PrimitiveKind, SchemaDescriptor, SchemaNode,
     Sensitivity, UnknownFieldsPolicy, VariantDescriptor,
 };
 pub use types::{Decimal, Timestamp, Uuid};

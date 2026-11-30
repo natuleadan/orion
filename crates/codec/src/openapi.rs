@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use crate::error::CodecError;
 use crate::json::{JsonValue, to_json_string};
 use orion_contracts::{
-    Constraint, FieldDescriptor, Presence, PrimitiveKind, SchemaDescriptor, SchemaNode,
+    Constraint, FieldDescriptor, ParamKind, Presence, PrimitiveKind, SchemaDescriptor, SchemaNode,
     Sensitivity,
 };
 
@@ -212,4 +212,30 @@ fn project_node(node: &SchemaNode) -> BTreeMap<String, JsonValue> {
         }
     }
     map
+}
+
+/// Projects a neutral [`ParamKind`] into an `OpenAPI` 3.1 schema type.
+#[must_use]
+pub const fn project_param_kind(kind: ParamKind) -> &'static str {
+    match kind {
+        ParamKind::ParseInt | ParamKind::DefaultValue => "integer",
+        ParamKind::ParseBool => "boolean",
+        _ => "string",
+    }
+}
+
+#[cfg(test)]
+mod param_kind_tests {
+    use orion_contracts::ParamKind;
+
+    use super::project_param_kind;
+
+    #[test]
+    fn all_param_kinds_project_to_schema_types() {
+        assert_eq!(project_param_kind(ParamKind::ParseInt), "integer");
+        assert_eq!(project_param_kind(ParamKind::ParseBool), "boolean");
+        assert_eq!(project_param_kind(ParamKind::ParseUuid), "string");
+        assert_eq!(project_param_kind(ParamKind::DefaultValue), "integer");
+        assert_eq!(project_param_kind(ParamKind::Trim), "string");
+    }
 }

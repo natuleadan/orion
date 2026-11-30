@@ -11,6 +11,28 @@ use orion_contracts::test_util::Xoshiro256StarStar;
 use orion_facade::{
     ClientTarget, ClientTlsConfig, OutboundHttpClient, PinConfig, TestHarness,
 };
+
+#[test]
+fn ssrf_rejections_emit_neutral_audit_records() {
+    let policy = SsrfPolicy {
+        allow_plain_http: true,
+        allow_private_ips: false,
+        allow_loopback: false,
+    };
+    let client = OutboundHttpClient::new(policy, ClientTlsConfig::default());
+    assert!(client
+        .validate_target(&ClientTarget::Url(String::from("http://127.0.0.1/admin")))
+        .is_err());
+    assert!(client
+        .validate_target(&ClientTarget::Url(String::from("http://169.254.169.254/latest")))
+        .is_err());
+    let records = client.audit_records();
+    assert_eq!(records.len(), 2);
+    assert!(client.audit_head().is_some());
+    let line = String::from_utf8_lossy(&records[0]);
+    assert!(!line.contains("127.0.0.1"));
+    assert!(!line.contains("169.254.169.254"));
+}
 use orion_security::SsrfPolicy;
 
 #[test]

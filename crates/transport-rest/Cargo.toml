@@ -20,6 +20,7 @@ multipart = []
 orion-contracts = { path = "../contracts", features = ["std"] }
 orion-codec = { path = "../codec", features = ["std", "json"] }
 orion-resilience = { path = "../resilience", features = ["std"] }
+orion-security = { path = "../security", features = ["std"] }
 orion-crypto = { path = "../crypto", features = ["alloc"], optional = true }
 tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "io-util", "sync"] }
 hyper = { version = "=1.12.0", default-features = false, features = ["http1", "http2", "server"] }

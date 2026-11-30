@@ -194,6 +194,26 @@ pub fn render_proto<W: Write>(
     }
 }
 
+fn write_modules_json<W: Write>(modules: &[ModuleNode], writer: &mut W) -> io::Result<()> {
+    write!(writer, "[")?;
+    for (idx, m) in modules.iter().enumerate() {
+        if idx > 0 {
+            write!(writer, ",")?;
+        }
+        let name = escape_json_str(&m.name);
+        write!(writer, "{{\"name\":\"{name}\",\"deps\":[")?;
+        for (d_idx, dep) in m.deps.iter().enumerate() {
+            if d_idx > 0 {
+                write!(writer, ",")?;
+            }
+            let esc_dep = escape_json_str(dep);
+            write!(writer, "\"{esc_dep}\"")?;
+        }
+        write!(writer, "]}}")?;
+    }
+    write!(writer, "]")
+}
+
 /// Renders the module graph in the requested output format.
 ///
 /// # Errors
@@ -220,23 +240,8 @@ pub fn render_graph<W: Write>(
             writeln!(writer, "}}")
         }
         OutputFormat::Json => {
-            write!(writer, "[")?;
-            for (idx, m) in modules.iter().enumerate() {
-                if idx > 0 {
-                    write!(writer, ",")?;
-                }
-                let name = escape_json_str(&m.name);
-                write!(writer, "{{\"name\":\"{name}\",\"deps\":[")?;
-                for (d_idx, dep) in m.deps.iter().enumerate() {
-                    if d_idx > 0 {
-                        write!(writer, ",")?;
-                    }
-                    let esc_dep = escape_json_str(dep);
-                    write!(writer, "\"{esc_dep}\"")?;
-                }
-                write!(writer, "]}}")?;
-            }
-            writeln!(writer, "]")
+            write_modules_json(modules, writer)?;
+            writeln!(writer)
         }
         OutputFormat::Table | OutputFormat::Text => {
             for m in modules {
@@ -245,6 +250,25 @@ pub fn render_graph<W: Write>(
             Ok(())
         }
     }
+}
+
+/// Renders the dependency graph together with operational counters.
+///
+/// # Errors
+///
+/// Returns an I/O error when writing to `writer` fails.
+pub fn render_graph_with_metrics<W: Write>(
+    modules: &[ModuleNode],
+    http_errors: u64,
+    format: OutputFormat,
+    writer: &mut W,
+) -> io::Result<()> {
+    if format != OutputFormat::Json {
+        return render_graph(modules, format, writer);
+    }
+    write!(writer, "{{\"modules\":")?;
+    write_modules_json(modules, writer)?;
+    writeln!(writer, ",\"orion_http_errors_total\":{http_errors}}}")
 }
 
 /// Renders `doctor` security posture findings.
@@ -285,6 +309,27 @@ pub fn render_doctor<W: Write>(
                 }
                 Ok(())
             }
+        }
+    }
+}
+
+/// Renders operational counters.
+///
+/// # Errors
+///
+/// Returns an I/O error when writing to `writer` fails.
+pub fn render_metrics<W: Write>(
+    http_errors: u64,
+    format: OutputFormat,
+    writer: &mut W,
+) -> io::Result<()> {
+    match format {
+        OutputFormat::Json => writeln!(
+            writer,
+            "{{\"orion_http_errors_total\":{http_errors}}}"
+        ),
+        OutputFormat::Text | OutputFormat::Table | OutputFormat::Dot => {
+            writeln!(writer, "orion_http_errors_total {http_errors}")
         }
     }
 }

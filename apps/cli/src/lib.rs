@@ -10,7 +10,7 @@ use orion_gen::{DomainSpec, GenError, generate_to_dir};
 
 pub use render::{
     DoctorFinding, ModuleNode, RouteEntry, escape_json_str, render_doctor, render_graph,
-    render_openapi, render_proto, render_routes,
+    render_graph_with_metrics, render_metrics, render_openapi, render_proto, render_routes,
 };
 
 const SECRET_PATTERNS: &[&str] = &[
@@ -79,6 +79,8 @@ pub enum CliCommand {
         /// Target parent directory.
         out_dir: PathBuf,
     },
+    /// Prints operational counters such as `orion_http_errors_total`.
+    Metrics,
     /// Prints CLI and workspace version.
     Version,
 }
@@ -216,6 +218,7 @@ pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFa
         "proto" => CliCommand::Proto,
         "graph" => CliCommand::Graph,
         "doctor" => CliCommand::Doctor,
+        "metrics" => CliCommand::Metrics,
         "version" => CliCommand::Version,
         "gen" => {
             let Some(&domain) = positional.get(1) else {
@@ -244,6 +247,9 @@ pub fn execute<W: Write>(
     writer: &mut W,
 ) -> Result<(), CommandFailure> {
     match cmd {
+        CliCommand::Metrics => {
+            render_metrics(orion_contracts::http_errors_total(), format, writer)?;
+        }
         CliCommand::Version => {
             let ver = escape_json_str(env!("CARGO_PKG_VERSION"));
             let pkg = escape_json_str(env!("CARGO_PKG_NAME"));
@@ -272,7 +278,12 @@ pub fn execute<W: Write>(
         CliCommand::Routes => render_routes(&snapshot.routes, format, writer)?,
         CliCommand::OpenApi => render_openapi(&snapshot.routes, format, writer)?,
         CliCommand::Proto => render_proto(&snapshot.routes, format, writer)?,
-        CliCommand::Graph => render_graph(&snapshot.modules, format, writer)?,
+        CliCommand::Graph => render_graph_with_metrics(
+            &snapshot.modules,
+            orion_contracts::http_errors_total(),
+            format,
+            writer,
+        )?,
         CliCommand::Doctor => {
             let findings = audit_routes(&snapshot.routes);
             render_doctor(&findings, format, writer)?;

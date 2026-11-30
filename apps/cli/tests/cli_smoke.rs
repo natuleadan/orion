@@ -71,6 +71,8 @@ fn cli_renders_valid_proto_openapi_graph_and_escapes_json() {
     execute(&cmd, fmt, &snap, &mut out).expect("exec graph json");
     let graph_json = String::from_utf8(out).expect("utf8");
     assert!(graph_json.contains("\"deps\":[\"contracts\",\"codec\"]"));
+    assert!(graph_json.contains("\"modules\":["));
+    assert!(graph_json.contains("\"orion_http_errors_total\":"));
 
     let (cmd, fmt) = parse_args(&["graph", "--output=dot"]).expect("parse graph dot");
     let mut out = Vec::new();
@@ -138,4 +140,19 @@ fn compiled_binary_reports_non_empty_workspace_snapshot_and_generates_module() {
     assert!(tmp.join("invoices/mod.rs").is_file());
     let _ = fs::remove_dir_all(&tmp);
     assert_eq!(OutputFormat::parse("json").expect("fmt"), OutputFormat::Json);
+}
+
+#[test]
+fn metrics_command_exposes_http_error_counter() {
+    use orion_contracts::http_errors_total;
+
+    let (cmd, fmt) = parse_args(&["metrics", "--output=json"]).expect("parse metrics");
+    let snap = sample_snapshot();
+    let mut out = Vec::new();
+    execute(&cmd, fmt, &snap, &mut out).expect("exec metrics");
+    let text = String::from_utf8(out).expect("utf8");
+    assert_eq!(
+        text.trim(),
+        format!("{{\"orion_http_errors_total\":{}}}", http_errors_total())
+    );
 }

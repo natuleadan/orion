@@ -1,12 +1,9 @@
 //! Strict `#![no_std]` RFC 8259 JSON parser, serializer, and `NdjsonDecoder`.
-
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-
 use crate::error::CodecError;
-
 /// JSON value AST.
 #[derive(Debug, Clone, PartialEq)]
 #[expect(clippy::exhaustive_enums, reason = "closed RFC 8259 JSON value set")]
@@ -26,7 +23,6 @@ pub enum JsonValue {
  /// Sorted JSON object.
     Object(BTreeMap<String, Self>),
 }
-
 /// Resource and strictness limits for JSON parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JsonLimits {
@@ -37,7 +33,6 @@ pub struct JsonLimits {
  /// Reject duplicate keys in objects.
     pub reject_duplicate_keys: bool,
 }
-
 impl Default for JsonLimits {
     fn default() -> Self {
         Self {
@@ -47,7 +42,6 @@ impl Default for JsonLimits {
         }
     }
 }
-
 /// Parses a strict RFC 8259 JSON payload using default [`JsonLimits`].
 ///
 /// # Errors
@@ -57,7 +51,6 @@ impl Default for JsonLimits {
 pub fn parse_json(input: &str) -> Result<JsonValue, CodecError> {
     parse_json_with_limits(input, JsonLimits::default())
 }
-
 /// Parses a strict RFC 8259 JSON payload with explicit [`JsonLimits`].
 ///
 /// # Errors
@@ -84,7 +77,6 @@ pub fn parse_json_with_limits(input: &str, limits: JsonLimits) -> Result<JsonVal
     }
     Ok(value)
 }
-
 /// Serializes a [`JsonValue`] into compact RFC 8259 JSON text.
 ///
 /// # Errors
@@ -95,7 +87,6 @@ pub fn to_json_string(value: &JsonValue) -> Result<String, CodecError> {
     write_json_value(value, &mut out)?;
     Ok(out)
 }
-
 fn write_json_value(value: &JsonValue, out: &mut String) -> Result<(), CodecError> {
     match value {
         JsonValue::Null => out.push_str("null"),
@@ -134,7 +125,6 @@ fn write_json_value(value: &JsonValue, out: &mut String) -> Result<(), CodecErro
     }
     Ok(())
 }
-
 fn write_escaped_string(s: &str, out: &mut String) {
     out.push('"');
     for ch in s.chars() {
@@ -155,24 +145,20 @@ fn write_escaped_string(s: &str, out: &mut String) {
     }
     out.push('"');
 }
-
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
     limits: JsonLimits,
 }
-
 impl JsonParser<'_> {
     fn skip_ws(&mut self) {
         while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
             self.pos += 1;
         }
     }
-
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
-
     fn parse_value(&mut self, depth: usize) -> Result<JsonValue, CodecError> {
         if depth > self.limits.max_depth {
             return Err(CodecError::SizeLimitExceeded);
@@ -189,7 +175,6 @@ impl JsonParser<'_> {
             _ => Err(CodecError::InvalidJson),
         }
     }
-
     fn parse_literal(&mut self, expected: &[u8], val: JsonValue) -> Result<JsonValue, CodecError> {
         if self.bytes[self.pos..].starts_with(expected) {
             self.pos += expected.len();
@@ -198,7 +183,6 @@ impl JsonParser<'_> {
             Err(CodecError::InvalidJson)
         }
     }
-
     fn parse_array(&mut self, depth: usize) -> Result<JsonValue, CodecError> {
         self.pos += 1;
         self.skip_ws();
@@ -220,7 +204,6 @@ impl JsonParser<'_> {
             }
         }
     }
-
     fn parse_object(&mut self, depth: usize) -> Result<JsonValue, CodecError> {
         self.pos += 1;
         self.skip_ws();
@@ -256,7 +239,6 @@ impl JsonParser<'_> {
             }
         }
     }
-
     fn parse_string(&mut self) -> Result<String, CodecError> {
         self.pos += 1;
         let mut out = String::new();
@@ -295,7 +277,6 @@ impl JsonParser<'_> {
         }
         Err(CodecError::InvalidJson)
     }
-
     fn parse_unicode_escape(&mut self) -> Result<char, CodecError> {
         let code = self.read_hex4()?;
         if (0xd800..=0xdbff).contains(&code) {
@@ -317,7 +298,6 @@ impl JsonParser<'_> {
         }
         char::from_u32(u32::from(code)).ok_or(CodecError::InvalidJson)
     }
-
     fn read_hex4(&mut self) -> Result<u16, CodecError> {
         if self.pos + 4 > self.bytes.len() {
             return Err(CodecError::InvalidJson);
@@ -327,7 +307,6 @@ impl JsonParser<'_> {
         self.pos += 4;
         u16::from_str_radix(hex, 16).map_err(|_rad| CodecError::InvalidJson)
     }
-
     fn parse_number(&mut self) -> Result<JsonValue, CodecError> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
@@ -390,14 +369,12 @@ impl JsonParser<'_> {
         }
     }
 }
-
 /// Streaming Newline-Delimited JSON (NDJSON) decoder with bounded line buffering.
 #[derive(Debug, Clone)]
 pub struct NdjsonDecoder {
     buf: Vec<u8>,
     limits: JsonLimits,
 }
-
 impl NdjsonDecoder {
  /// Creates a new [`NdjsonDecoder`] with [`JsonLimits`].
     pub const fn new(limits: JsonLimits) -> Self {
@@ -406,7 +383,6 @@ impl NdjsonDecoder {
             limits,
         }
     }
-
  /// Feeds incoming bytes and parses any complete newline-terminated JSON objects.
  ///
  /// # Errors
@@ -434,7 +410,6 @@ impl NdjsonDecoder {
         }
         Ok(out)
     }
-
  /// Flushes any remaining trailing JSON line at EOF.
  ///
  /// # Errors
@@ -452,7 +427,6 @@ impl NdjsonDecoder {
         parse_json_with_limits(s, self.limits).map(Some)
     }
 }
-
 /// Fuzz-target entry helper for `fuzz_json_parser`.
 pub fn fuzz_parse_json(data: &[u8]) {
     if let Ok(s) = core::str::from_utf8(data) {
@@ -468,4 +442,32 @@ pub fn fuzz_parse_json(data: &[u8]) {
     let mut ndjson = NdjsonDecoder::new(JsonLimits::default());
     let _ = ndjson.push(data);
     let _ = ndjson.finish();
+}
+/// Rejects object fields outside `allowed` (`UnknownFieldsPolicy::Reject`).
+///
+/// # Errors
+///
+/// Returns [`CodecError::InvalidJson`] when an unknown field is present.
+pub fn reject_unknown_fields(value: &JsonValue, allowed: &[&str]) -> Result<(), CodecError> {
+    if let JsonValue::Object(fields) = value {
+        for name in fields.keys() {
+            if !allowed.iter().any(|expected| *expected == name) {
+                return Err(CodecError::InvalidJson);
+            }
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod unknown_fields_tests {
+    use alloc::string::String;
+    use super::{JsonValue, reject_unknown_fields};
+    #[test]
+    fn unknown_fields_are_rejected() {
+        let mut fields = alloc::collections::BTreeMap::new();
+        fields.insert(String::from("name"), JsonValue::Null);
+        let value = JsonValue::Object(fields);
+        assert!(reject_unknown_fields(&value, &["name"]).is_ok());
+        assert!(reject_unknown_fields(&value, &["id"]).is_err());
+    }
 }

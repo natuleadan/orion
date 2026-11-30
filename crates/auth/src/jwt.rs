@@ -1,4 +1,42 @@
-//! Strict `#![no_std]` JWT (`HS256`) issuer/verifier rejecting `alg::none`, `jku`/`x5u`, and confusion.
+//! Strict `#![no_std]` JWT (`HS256`) issuer/verifier rejecting unsafe headers and confusion.
+
+fn reject_unsafe_header(hdr: &BTreeMap<String, JsonValue>) -> Result<(), AccessFailure> {
+    if hdr.contains_key("jku")
+        || hdr.contains_key("x5u")
+        || hdr.contains_key("jwk")
+        || hdr.contains_key("crit")
+    {
+        return Err(AccessFailure::TokenAlgorithmRejected);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::collections::BTreeMap;
+    use alloc::string::String;
+
+    use orion_codec::JsonValue;
+
+    use super::reject_unsafe_header;
+    use crate::error::AccessFailure;
+
+    #[test]
+    fn unsafe_header_guard_is_the_only_rejection_path() {
+        let mut hdr = BTreeMap::new();
+        hdr.insert(String::from("alg"), JsonValue::String(String::from("HS256")));
+        assert_eq!(reject_unsafe_header(&hdr), Ok(()));
+        for forbidden in ["jku", "x5u", "jwk", "crit"] {
+            hdr.insert(String::from(forbidden), JsonValue::Bool(true));
+            assert_eq!(
+                reject_unsafe_header(&hdr),
+                Err(AccessFailure::TokenAlgorithmRejected),
+                "guard must reject {forbidden}"
+            );
+            hdr.remove(forbidden);
+        }
+    }
+}
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -112,9 +150,7 @@ impl TokenIssuer {
         let JsonValue::Object(hdr) = parse_json(hdr_str).map_err(|_e| AccessFailure::InvalidToken)? else {
             return Err(AccessFailure::InvalidToken);
         };
-        if hdr.contains_key("jku") || hdr.contains_key("x5u") {
-            return Err(AccessFailure::TokenAlgorithmRejected);
-        }
+        reject_unsafe_header(&hdr)?;
         match hdr.get("alg") {
             Some(JsonValue::String(alg)) if alg == "HS256" => {}
             _ => return Err(AccessFailure::TokenAlgorithmRejected),

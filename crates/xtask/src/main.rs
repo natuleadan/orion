@@ -4,26 +4,22 @@
 #![expect(clippy::print_stderr, reason = "xtask CLI prints diagnostic errors to stderr")]
 
 mod commit;
+mod gates;
 mod hygiene;
 mod lint_check;
 mod notices;
+mod policy;
 mod release;
 mod typecheck;
 mod workspace;
 
+use gates::{Step, run as run_gate};
 use notices::NoticesMode;
 use release::ReleaseMode;
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
-
-/// One external command executed as part of a validation gate.
-struct Step<'a> {
-    cmd: &'a str,
-    args: &'a [&'a str],
-    envs: &'a [(&'a str, &'a str)],
-}
+use std::process::ExitCode;
 
 fn repo_root() -> PathBuf {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -31,37 +27,6 @@ fn repo_root() -> PathBuf {
         .parent()
         .and_then(|p| p.parent())
         .map_or_else(|| PathBuf::from("."), PathBuf::from)
-}
-
-fn run_gate(name: &str, steps: &[Step<'_>], root: &Path) -> bool {
-    for step in steps {
-        let out = Command::new(step.cmd)
-            .args(step.args)
-            .envs(step.envs.iter().copied())
-            .current_dir(root)
-            .output();
-        match out {
-            Ok(res) if res.status.success() => {}
-            Ok(res) => {
-                println!("FAIL {name}");
-                let stderr = String::from_utf8_lossy(&res.stderr);
-                let stdout = String::from_utf8_lossy(&res.stdout);
-                if !stdout.trim().is_empty() {
-                    println!("{}", stdout.trim());
-                }
-                if !stderr.trim().is_empty() {
-                    println!("{}", stderr.trim());
-                }
-                return false;
-            }
-            Err(err) => {
-                println!("FAIL {name}: {err}");
-                return false;
-            }
-        }
-    }
-    println!("PASS {name}");
-    true
 }
 
 fn cmd_validate(root: &Path) -> ExitCode {
@@ -202,6 +167,13 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("validate") => cmd_validate(&root),
         Some("lint-check") => cmd_lint_check(&root),
+        Some("profiles") => {
+            if gates::run_profiles(&root, &policy::CONSUMER_PROFILES) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Some("hygiene") => {
             if hygiene::check(&root) {
                 ExitCode::SUCCESS
@@ -242,7 +214,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "Usage: cargo xtask <validate|lint-check|commit-check|notices [--check]|release [--check|--apply|--notes <path>]>"
+                "Usage: cargo xtask <validate|lint-check|profiles|commit-check|notices [--check]|release [--check|--apply|--notes <path>]>"
             );
             ExitCode::FAILURE
         }

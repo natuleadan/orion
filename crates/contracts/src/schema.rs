@@ -31,6 +31,22 @@ pub enum PrimitiveKind {
     Decimal,
 }
 
+/// Neutral parameter conversion taxonomy shared by transport and `OpenAPI` layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ParamKind {
+    /// Decimal integer conversion.
+    ParseInt,
+    /// Boolean literal conversion.
+    ParseBool,
+    /// UUID conversion.
+    ParseUuid,
+    /// Empty-input fallback.
+    DefaultValue,
+    /// Whitespace trimming.
+    Trim,
+}
+
 /// Field presence policy in DTO schemas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]

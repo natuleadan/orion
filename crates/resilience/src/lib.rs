@@ -18,5 +18,5 @@ pub use concurrency::{
 pub use error::ResilienceError;
 pub use quota::{
     BandwidthQuota, BruteForceProtector, IdempotencyGuard, RateLimiter, ReconnectStateMachine,
-    StreamMemoryBudget,
+    StreamBackpressure, StreamMemoryBudget,
 };

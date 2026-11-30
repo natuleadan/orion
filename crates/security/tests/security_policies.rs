@@ -6,7 +6,8 @@ use std::path::Path;
 
 use orion_security::{
     AllowedHosts, ProxyTrust, SecurityError, SecurityHeadersPolicy, SsrfPolicy, fuzz_parse_ssrf,
-    reject_bidi, reject_crlf, strip_untrusted_headers,
+    fuzz_parse_webhook, reject_bidi, reject_crlf, strip_untrusted_headers,
+    verify_webhook_signature,
 };
 
 #[test]
@@ -172,6 +173,33 @@ fn replay_frozen_ssrf_corpus_with_assertions() {
 }
 
 #[test]
+fn replay_frozen_webhook_corpus_with_hmac_assertions() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/webhook");
+    let mut count = 0_usize;
+    let mut accepted = 0_usize;
+    let mut rejected = 0_usize;
+    for entry in fs::read_dir(&dir).expect("corpus/webhook").flatten() {
+        if !entry.path().is_file() {
+            continue;
+        }
+        let bytes = fs::read(entry.path()).expect("seed");
+        assert!(bytes.len() >= 64, "frozen seed is too short");
+        fuzz_parse_webhook(&bytes);
+        let mut tag = [0_u8; 32];
+        tag.copy_from_slice(&bytes[..32]);
+        if verify_webhook_signature(&bytes[32..48], None, &bytes[48..], &tag).is_ok() {
+            accepted += 1;
+        } else {
+            rejected += 1;
+        }
+        count += 1;
+    }
+    assert!(count >= 4, "corpus/webhook must have at least 4 seeds");
+    assert!(accepted >= 1, "at least one frozen HMAC must verify");
+    assert!(rejected >= 2, "hostile tags must be rejected");
+}
+
+#[test]
 fn webhook_hmac_rotation_and_id_dedup() {
     use orion_crypto::hmac_sha256;
     use orion_security::{WebhookIdCache, verify_webhook_signature};
@@ -192,4 +220,35 @@ fn webhook_hmac_rotation_and_id_dedup() {
     assert!(!seen.check_and_insert("wh-2"));
     assert!(!seen.check_and_insert("wh-3"));
     assert_eq!(seen.len(), 2);
+}
+
+#[test]
+fn discard_and_documentation_prefixes_and_proxy_headers() {
+    let policy = SsrfPolicy::default();
+    for raw in [
+        "100::1",
+        "100:0:0:0:ffff::1",
+        "2001:db8::1",
+        "2001:db8:ffff:ffff::1",
+    ] {
+        let address: Ipv6Addr = raw.parse().expect("ipv6");
+        assert_eq!(
+            policy.validate_ip(IpAddr::V6(address)),
+            Err(SecurityError::SsrfBlocked)
+        );
+    }
+
+    let mut headers: Vec<(String, String)> = [
+        "X-Forwarded-Host",
+        "X-Forwarded-Proto",
+        "X-Forwarded-Port",
+        "Forwarded",
+        "X-Original-URL",
+        "X-Rewrite-URL",
+    ]
+    .into_iter()
+    .map(|name| (String::from(name), String::from("evil")))
+    .collect();
+    strip_untrusted_headers(&mut headers, ProxyTrust::Untrusted);
+    assert!(headers.is_empty(), "all proxy headers must be stripped");
 }

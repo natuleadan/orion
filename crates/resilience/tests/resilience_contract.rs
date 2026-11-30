@@ -2,7 +2,8 @@
 
 use orion_resilience::{
     BandwidthQuota, TripPhase, BruteForceProtector, CallOutcome, TripGate,
-    IdempotencyGuard, RateLimiter, ReconnectStateMachine, ResilienceError, StreamMemoryBudget,
+    IdempotencyGuard, RateLimiter, ReconnectStateMachine, ResilienceError, StreamBackpressure,
+    StreamMemoryBudget,
 };
 
 #[test]
@@ -87,4 +88,22 @@ fn idempotency_storm_rate_limit_brute_force_and_reconnect() {
     assert_eq!(rec.next_delay_ms(), Some(400));
     assert_eq!(rec.next_delay_ms(), Some(500));
     assert_eq!(rec.next_delay_ms(), None);
+}
+
+#[test]
+fn stream_backpressure_defer_preserves_budget_and_release_oldest_reclaims() {
+    let mut deferred = StreamMemoryBudget::new(10);
+    deferred.try_reserve(8).expect("initial reservation");
+    assert_eq!(
+        StreamBackpressure::Defer.apply(&mut deferred, 5),
+        Err(ResilienceError::MemoryBudgetExceeded)
+    );
+    assert_eq!(deferred.in_use(), 8);
+
+    let mut releasing = StreamMemoryBudget::new(10);
+    releasing.try_reserve(8).expect("initial reservation");
+    StreamBackpressure::ReleaseOldest
+        .apply(&mut releasing, 5)
+        .expect("reclaim and reserve");
+    assert_eq!(releasing.in_use(), 8);
 }

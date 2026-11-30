@@ -94,6 +94,10 @@ path = "fuzz_targets/fuzz_post_sse.rs"
 name = "fuzz_presign_url"
 path = "fuzz_targets/fuzz_presign_url.rs"
 
+[[bin]]
+name = "fuzz_webhook_verify"
+path = "fuzz_targets/fuzz_webhook_verify.rs"
+
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

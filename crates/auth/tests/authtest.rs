@@ -5,7 +5,8 @@ use std::path::Path;
 
 use orion_auth::{
     AsymmetricSignatureVerifier, AccessFailure, CookieFlags, VolatileSessionStore, RoleHierarchy,
-    SignatureVerifier, TokenClaims, TokenIssuer, TotpVerifier, anti_oracle_guard, b64url_encode,
+    SessionVaultPort, SignatureVerifier, TokenClaims, TokenIssuer, TotpVerifier, anti_oracle_guard,
+    b64url_encode,
     fuzz_parse_jwt, require_recent_auth, validate_cookie_policy,
 };
 
@@ -193,4 +194,40 @@ fn replay_frozen_jwt_corpus_with_assertions() {
     }
     assert!(count >= 4, "corpus/jwt must have at least 4 seeds");
     assert!(rejected >= 3, "hostile jwt seeds must be rejected");
+}
+
+#[test]
+fn embedded_jwk_and_unknown_crit_are_rejected() {
+    let issuer = TokenIssuer::new("k1", b"secret");
+    for header in [
+        br#"{"alg":"HS256","kid":"k1","jwk":{"kty":"oct"}}"#.as_slice(),
+        br#"{"alg":"HS256","kid":"k1","crit":["unknown"]}"#.as_slice(),
+    ] {
+        let token = format!(
+            "{}.{}.sig",
+            b64url_encode(header),
+            b64url_encode(br#"{"sub":"admin","purpose":"access","exp":99999}"#)
+        );
+        assert_eq!(
+            issuer.verify(&token, "access", 1_500),
+            Err(AccessFailure::TokenAlgorithmRejected)
+        );
+    }
+}
+
+#[test]
+fn session_store_upsert_flash_read_and_lru_eviction() {
+    let mut sessions = VolatileSessionStore::new(300, 3_600)
+        .with_max_sessions_per_subject(2);
+    sessions.create("s1", "alice", 1_000);
+    sessions.create("s2", "alice", 1_010);
+    assert_eq!(sessions.touch("s1", 1_020).expect("s1 active").subject, "alice");
+    sessions.create("s3", "alice", 1_030);
+    assert_eq!(sessions.touch("s2", 1_040), Err(AccessFailure::Unauthorized));
+
+    sessions.save("s3", "bob", 1_050);
+    assert_eq!(sessions.touch("s3", 1_060).expect("upsert").subject, "bob");
+    let flashed = SessionVaultPort::remove(&mut sessions, "s3").expect("flash read");
+    assert_eq!(flashed.subject, "bob");
+    assert_eq!(SessionVaultPort::remove(&mut sessions, "s3"), None);
 }

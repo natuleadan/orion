@@ -114,6 +114,34 @@ impl<T, C: BidiCarrier> BidiSession<T, C> {
         self.send(Priority::Bulk, item, now_ms)
     }
 
+    /// Enqueues a decoded inbound frame on the chosen lane.
+    ///
+    /// Wire adapters decode frames before calling this seam; the carrier is
+    /// recorded exactly as on an outbound send.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::ShutdownTriggered`] when cancelled, or
+    /// [`RuntimeError::QueueFull`] at capacity.
+    pub fn ingest_frame(
+        &mut self,
+        item: T,
+        priority: Priority,
+        now_ms: u64,
+    ) -> Result<(), RuntimeError> {
+        if self.is_cancelled() || !self.carrier.can_carry(now_ms) {
+            return Err(RuntimeError::ShutdownTriggered);
+        }
+        self.queue.push(priority, item)?;
+        self.carrier.record_activity(now_ms);
+        Ok(())
+    }
+
+    /// Applies a decoded peer close frame to this session's own token.
+    pub fn ingest_close(&self) {
+        self.cancel();
+    }
+
     /// Pops the highest-priority item unless cancellation was requested.
     #[must_use]
     pub fn recv(&mut self) -> Option<T> {

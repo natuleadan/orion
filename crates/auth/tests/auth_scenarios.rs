@@ -1,5 +1,8 @@
 //! Scenario, adversarial, and deterministic property tests for `orion-auth`.
 
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+
 use orion_auth::{
     AccessFailure, AuthRouter, CredentialSource, InMemoryTotpReplayStore, PasswordHasher,
     RefreshFamilyStore, RoleHierarchy, TokenClaims, TokenIssuer, TotpReplayStore,
@@ -133,4 +136,32 @@ fn auth_property_1000_cases_role_wildcard_and_totp_monotonicity() {
             Err(AccessFailure::ReplayDetected)
         );
     }
+}
+
+#[test]
+fn totp_step_claim_is_atomic_under_concurrent_replay() {
+    let store = Arc::new(Mutex::new(InMemoryTotpReplayStore::default()));
+    let barrier = Arc::new(Barrier::new(2));
+    let handles: Vec<_> = (0..2)
+        .map(|_| {
+            let shared = Arc::clone(&store);
+            let gate = Arc::clone(&barrier);
+            thread::spawn(move || {
+                gate.wait();
+                shared.lock().expect("lock").claim_step("racer", 7_000)
+            })
+        })
+        .collect();
+    let outcomes: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("worker"))
+        .collect();
+    assert_eq!(outcomes.iter().filter(|result| result.is_ok()).count(), 1);
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|result| matches!(result, Err(AccessFailure::ReplayDetected)))
+            .count(),
+        1
+    );
 }

@@ -408,6 +408,7 @@ dependencies = [
 name = "orion-cli"
 version = "0.2.0"
 dependencies = [
+ "orion-contracts",
  "orion-gen",
 ]
 
@@ -541,6 +542,7 @@ dependencies = [
  "orion-contracts",
  "orion-crypto",
  "orion-resilience",
+ "orion-security",
  "orion-transport-rest",
  "rustls",
  "rustls-pki-types",

@@ -8,12 +8,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use orion_contracts::test_util::Xoshiro256StarStar;
-use orion_contracts::{BoxFuture, DistributedLockPort, DomainError, Priority};
+use orion_contracts::{
+    BoxFuture, CorrelationId, DistributedLockPort, DomainError, Priority, SecurityAuditEvent,
+    SecurityAuditKind, Timestamp,
+};
 use orion_runtime::{
     ALL_HOOKS, CronExpr, TopicBus, HookRegistry, InMemoryCacheStore, JobLane, JobQueue,
     LatestValueChannel, LifecycleHook, ModuleCondition, ModuleGraph, OrionPlugin, PipelineStage,
-    ExtensionFault, ExtensionDescriptor, RuntimeError, Scheduler, Scope, SeqReconciler, ProviderCatalog,
-    TieredCache, TwoLaneQueue, fuzz_parse_cron,
+    ExtensionFault, ExtensionDescriptor, QueuePolicy, RuntimeError, Scheduler, Scope, SecurityAuditLog,
+    SeqReconciler, ProviderCatalog, SlowConsumerPolicy, TieredCache, TwoLaneQueue,
+    fuzz_parse_cron,
 };
 
 #[derive(Debug)]
@@ -73,6 +77,22 @@ fn latest_value_two_lane_seq_reconciler_and_cron_impossible_dates() {
     q.push(Priority::Emergency, "e1").expect("e1");
     assert_eq!(q.pop(), Some("e1"));
     assert_eq!(q.pop(), Some("n1"));
+
+    let mut volatile = TwoLaneQueue::new(1);
+    volatile.push(Priority::Normal, "old").expect("old");
+    assert_eq!(
+        volatile.push_with_policy(Priority::Bulk, "blocked", QueuePolicy::FailFast),
+        Err(RuntimeError::QueueFull)
+    );
+    volatile
+        .push_with_policy(Priority::Bulk, "fresh", QueuePolicy::DropOldest)
+        .expect("compact");
+    assert_eq!(volatile.pop(), Some("fresh"));
+    assert_eq!(volatile.pop(), None);
+    volatile
+        .push_with_policy(Priority::Control, "control", QueuePolicy::DropOldest)
+        .expect("reliable lane");
+    assert_eq!(volatile.pop(), Some("control"));
 
     let mut rec = SeqReconciler::new();
     assert!(rec.accept(10));
@@ -391,4 +411,66 @@ fn lazy_modules_are_activated_on_demand() {
     assert_eq!(graph.activate_lazy("reporting"), Ok(()));
     assert_eq!(graph.activate_lazy("missing"), Err(RuntimeError::ProviderNotFound));
     assert_eq!(graph.boot_order().expect("expanded dag"), vec!["db", "reporting"]);
+}
+
+#[test]
+fn audit_events_are_neutral_chained_and_atomically_emitted() {
+    let mut bus = TopicBus::new(4);
+    bus.subscribe("audit-sink", "security.audit", 8, SlowConsumerPolicy::DropOldest);
+    let event = SecurityAuditEvent::new(
+        SecurityAuditKind::GuardDenied,
+        Timestamp::from_unix_millis(1_700_000_000_000),
+        CorrelationId::default(),
+        [7_u8; 32],
+        "GUARD_DENIED",
+    );
+    let hostile = "alice@example.com 203.0.113.9\r\nroot\x1b[31m\0";
+    let mut log = SecurityAuditLog::new();
+    let head = log.record(&mut bus, &event, hostile).expect("audit record");
+
+    let emitted = bus.poll_subscriber("audit-sink");
+    assert_eq!(emitted.len(), 1);
+    assert_eq!(emitted[0].topic, "security.audit");
+    let payload = emitted[0].payload.clone();
+    let line = String::from_utf8(payload.clone()).expect("utf8 audit line");
+    assert!(line.starts_with("event=guard_denied "));
+    assert!(!line.contains("alice@example.com"));
+    assert!(!line.contains("203.0.113.9"));
+    assert!(line.bytes().all(|byte| byte >= 0x20 && byte != 0x7f));
+    assert_eq!(log.records(), std::slice::from_ref(&payload));
+    assert_eq!(log.head(), head);
+    assert_eq!(log.len(), 1);
+    assert!(log.verify(log.records()).is_ok());
+    let mut tampered = payload;
+    tampered.push(b'x');
+    assert!(log.verify(&[tampered]).is_err());
+
+    let clean_pii = "203.0.113.9 john.doe";
+    let second_head = log.record(&mut bus, &event, clean_pii).expect("clean PII record");
+    let second_line = String::from_utf8(bus.poll_subscriber("audit-sink")[0].payload.clone())
+        .expect("utf8 audit line");
+    assert!(!second_line.contains("203.0.113.9"));
+    assert!(!second_line.contains("john.doe"));
+    let detail_field = second_line
+        .split_whitespace()
+        .find(|field| field.starts_with("detail="))
+        .expect("detail field");
+    assert_eq!(detail_field.len(), 7 + 64);
+    assert!(detail_field[7..].bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_ne!(second_head, head);
+
+    let mut blocked = TopicBus::new(4);
+    blocked.subscribe("blocker", "security.audit", 1, SlowConsumerPolicy::Block);
+    blocked.subscribe("observer", "*", 8, SlowConsumerPolicy::DropOldest);
+    blocked.publish("security.audit", b"fill").expect("fill blocker");
+    assert_eq!(blocked.poll_subscriber("observer").len(), 1);
+    assert_eq!(log.record(&mut blocked, &event, "ok").unwrap_err(), RuntimeError::QueueFull);
+    assert_eq!(log.len(), 2);
+    assert_eq!(blocked.poll_subscriber("observer").len(), 0);
+
+    let mut unrelated = TopicBus::new(4);
+    unrelated.subscribe("orders", "orders.created", 1, SlowConsumerPolicy::Block);
+    unrelated.publish("orders.created", b"fill").expect("fill unrelated");
+    assert!(log.record(&mut unrelated, &event, "ok").is_ok());
+    assert_eq!(log.len(), 3);
 }

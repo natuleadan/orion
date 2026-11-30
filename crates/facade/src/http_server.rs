@@ -13,6 +13,7 @@ use orion_contracts::{
     CancellationToken, CallContext, CorrelationId, DomainError, ErrorKind, OperationCall,
     OperationInvoker, ProjectionRole, ReadConsistency, TenantScope, Uuid,
 };
+use orion_security::HeaderSanitize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -155,7 +156,15 @@ pub async fn write_response(
     let content_type = extra
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        .map_or("application/json", |(_, value)| value.as_str());
+        .map_or_else(
+            || String::from("application/json"),
+            |(_, value)| HeaderSanitize::sanitize_component(value),
+        );
+    let content_type = if content_type.is_empty() {
+        String::from("application/json")
+    } else {
+        content_type
+    };
     let mut head = format!(
         "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n",
         body.len()
@@ -164,7 +173,9 @@ pub async fn write_response(
         if name.eq_ignore_ascii_case("content-type") {
             continue;
         }
-        let _ = write!(head, "{name}: {value}\r\n");
+        let safe_name = HeaderSanitize::sanitize_component(name);
+        let safe_value = HeaderSanitize::sanitize_component(value);
+        let _ = write!(head, "{safe_name}: {safe_value}\r\n");
     }
     head.push_str("\r\n");
     stream
@@ -411,5 +422,54 @@ fn reason_phrase(status: u16) -> &'static str {
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "Unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+
+    use super::write_response;
+
+    #[test]
+    fn write_response_sanitizes_names_values_and_content_type() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let addr = listener.local_addr().expect("addr");
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            String::from("X-Evil"),
+            String::from("1\r\nInjected: 2\u{202e}"),
+        );
+        extra.insert(
+            String::from("Content-Type"),
+            String::from("application/json\r\nX: y"),
+        );
+        let write_extra = extra.clone();
+        let reader = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0_u8; 2_048];
+            let read = stream.read(&mut buf).expect("read");
+            String::from_utf8_lossy(&buf[..read]).into_owned()
+        });
+        let client = TcpStream::connect(addr).expect("connect");
+        client.set_nonblocking(true).expect("nonblocking");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let mut stream = tokio::net::TcpStream::from_std(client).expect("tokio stream");
+            write_response(&mut stream, 200, b"body", &write_extra)
+                .await
+                .expect("write");
+        });
+        let head = reader.join().expect("reader");
+        assert!(!head.contains("\r\nInjected:"));
+        assert!(!head.contains('\u{202e}'));
+        assert!(!head.contains("\r\nX: y"));
+        assert!(head.contains("content-type: application/jsonX: y\r\ncontent-length: 4"));
+        assert_eq!(head.matches("\r\n").count(), 6);
     }
 }

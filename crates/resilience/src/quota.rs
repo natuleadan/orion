@@ -92,6 +92,31 @@ impl StreamMemoryBudget {
     }
 }
 
+/// Reaction of a stream consumer when its memory budget is exhausted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(clippy::exhaustive_enums, reason = "closed backpressure policy")]
+pub enum StreamBackpressure {
+    /// Reject the new reservation without changing the budget (`Pause`).
+    Defer,
+    /// Free an equivalent older reservation before retrying (`DropOldest`).
+    ReleaseOldest,
+}
+
+impl StreamBackpressure {
+    /// Applies this policy to `budget` for `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResilienceError::MemoryBudgetExceeded`] when the reservation
+    /// cannot be satisfied even after the configured release.
+    pub fn apply(self, budget: &mut StreamMemoryBudget, bytes: u64) -> Result<(), ResilienceError> {
+        if matches!(self, Self::ReleaseOldest) {
+            budget.release(bytes);
+        }
+        budget.try_reserve(bytes)
+    }
+}
+
 /// Fixed-window in-memory rate limiter.
 #[derive(Debug, Clone)]
 pub struct RateLimiter {

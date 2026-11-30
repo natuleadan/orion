@@ -19,6 +19,6 @@ pub use router::{
 };
 pub use session::{
     AsymmetricSignatureVerifier, CookieFlags, VolatileSessionStore, RelationAuthzPort,
-    RoleHierarchy, SessionRecord, SignatureVerifier, TotpVerifier, anti_oracle_guard,
-    validate_cookie_policy,
+    RoleHierarchy, SessionRecord, SessionVaultPort, SignatureVerifier, TotpVerifier,
+    anti_oracle_guard, validate_cookie_policy,
 };

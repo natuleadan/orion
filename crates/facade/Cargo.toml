@@ -15,26 +15,26 @@ tls = ["orion-transport-rest?/tls", "orion-transport-grpc?/tls"]
 wss = ["dep:orion-transport-wss"]
 grpc = ["dep:orion-transport-grpc"]
 udp = []
-mcp = ["dep:orion-codec"]
+mcp = []
 uds = []
 outbound-http = ["dep:hyper"]
-outbound-sse = ["dep:orion-codec", "orion-codec?/sse-decode", "dep:orion-resilience"]
+outbound-sse = ["orion-codec/sse-decode", "dep:orion-resilience"]
 outbound-wss = ["dep:orion-transport-wss", "orion-transport-wss?/outbound-wss"]
 outbound-grpc = ["dep:orion-transport-grpc", "orion-transport-grpc?/outbound-grpc"]
 http3 = ["dep:orion-transport-h3"]
 data = ["dep:orion-data", "orion-data/crypto"]
-toml-config = ["dep:orion-codec", "orion-codec/toml"]
-crypto = ["dep:orion-crypto"]
+toml-config = ["orion-codec/toml"]
+crypto = []
 auth = ["dep:orion-auth", "orion-auth/std"]
 test-util = ["orion-contracts/test-util"]
 
 [dependencies]
 orion-contracts = { path = "../contracts", features = ["std"] }
-orion-runtime = { path = "../runtime" }
-orion-crypto = { path = "../crypto", features = ["std"], optional = true }
+orion-runtime = { path = "../runtime", features = ["work", "events"] }
+orion-crypto = { path = "../crypto", features = ["std"] }
 orion-auth = { path = "../auth", features = ["std"], optional = true }
 orion-data = { path = "../data", optional = true }
-orion-codec = { path = "../codec", optional = true, features = ["std", "json"] }
+orion-codec = { path = "../codec", features = ["std", "json", "compression"] }
 orion-security = { path = "../security", features = ["std"] }
 orion-resilience = { path = "../resilience", optional = true, features = ["std"] }
 orion-transport-rest = { path = "../transport-rest", optional = true }

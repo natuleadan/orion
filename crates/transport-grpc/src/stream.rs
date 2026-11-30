@@ -236,8 +236,11 @@ impl GrpcClient {
     }
 
  /// Refreshes the last-activity timestamp after outbound carrier traffic.
+    ///
+    /// The timestamp never moves backwards, so a non-monotonic clock cannot
+    /// reopen an already expired idle window.
     pub fn touch(&mut self, now_ms: u64) {
-        self.last_activity_ms = now_ms;
+        self.last_activity_ms = self.last_activity_ms.max(now_ms);
     }
 
  /// Checks whether a call to `method` (e.g. `"/orion.v1.Auth/Verify"`) is allowed at `now_ms`.
@@ -246,7 +249,7 @@ impl GrpcClient {
  ///
  /// Returns [`GrpcStatus::Unavailable`] if the per-method breaker is open.
     pub fn allow_method(&mut self, method: &str, now_ms: u64) -> Result<(), GrpcStatus> {
-        self.last_activity_ms = now_ms;
+        self.touch(now_ms);
         let cb = self
             .breakers
             .entry(String::from(method))

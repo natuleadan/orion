@@ -29,6 +29,16 @@ impl<T> LatestValueChannel<T> {
     }
 }
 
+/// Overflow policy for the volatile `Normal`/`Bulk` lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(clippy::exhaustive_enums, reason = "closed two-state queue policy")]
+pub enum QueuePolicy {
+    /// Reject the new item when the lane is full.
+    FailFast,
+    /// Drop the oldest volatile item and enqueue the new one.
+    DropOldest,
+}
+
 /// Bounded two-lane queue giving `Emergency`/`Control` preemption over `Normal`/`Bulk`.
 #[derive(Debug, Clone)]
 pub struct TwoLaneQueue<T> {
@@ -47,7 +57,10 @@ impl<T> TwoLaneQueue<T> {
         }
     }
 
- /// Enqueues `item` under `priority`, dropping stale normal items if `Emergency`.
+ /// Enqueues `item` under `priority` with fail-fast overflow.
+ ///
+ /// Use [`Self::push_with_policy`] with [`QueuePolicy::DropOldest`] to compact
+ /// the volatile lane under slow consumers.
  ///
  /// # Errors
  ///
@@ -69,6 +82,33 @@ impl<T> TwoLaneQueue<T> {
                 Ok(())
             }
         }
+    }
+
+ /// Enqueues `item` with an explicit overflow policy for the volatile lane.
+ ///
+ /// The reliable `Control` lane always fails fast when full.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`RuntimeError::QueueFull`] when a lane is full and the policy is
+ /// [`QueuePolicy::FailFast`], or the reliable lane is exhausted.
+    pub fn push_with_policy(
+        &mut self,
+        priority: Priority,
+        item: T,
+        policy: QueuePolicy,
+    ) -> Result<(), RuntimeError> {
+        if matches!(priority, Priority::Emergency | Priority::Control) {
+            return self.push(priority, item);
+        }
+        if self.normal.len() >= self.capacity {
+            if policy == QueuePolicy::FailFast {
+                return Err(RuntimeError::QueueFull);
+            }
+            self.normal.pop_front();
+        }
+        self.normal.push_back(item);
+        Ok(())
     }
 
  /// Pops the highest-priority available item.

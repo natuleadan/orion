@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use orion_contracts::{CallContext, DomainError, ErrorKind, OperationOutput};
 use orion_resilience::{Bulkhead, BulkheadPermit, CallOutcome, TripGate, IdempotencyGuard, RateLimiter};
 use orion_runtime::{PipelineStage, StageChain};
-use orion_security::AllowedHosts;
+use orion_security::{AllowedHosts, canonicalize_path};
 
 use crate::pipeline_edge::validate_edge as validate_edge_request;
 use crate::pipeline_hooks::{StageHook, run_hooks_before, run_remaining_hooks};
@@ -238,10 +238,11 @@ impl Pipeline {
             };
         }
         let mut executed_hooks = BTreeSet::new();
+        let canonical = canonicalize_path(req.path())?;
         let skip = self
             .skip_paths
             .iter()
-            .any(|prefix| req.path().starts_with(prefix));
+            .any(|prefix| canonical.starts_with(prefix));
         let mut subject = None;
         let mut fingerprint = [0_u8; 32];
         let mut idem_key = String::new();

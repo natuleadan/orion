@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use orion_contracts::{Constraint, DecodedStr, MaxBytes, Uuid};
 use orion_resilience::RateLimiter;
+use orion_security::HeaderSanitize;
 
 use crate::error::RestError;
 
@@ -379,7 +380,13 @@ pub fn build_pagination_link(next_url: Option<&str>, prev_url: Option<&str>) -> 
 
 /// Builds a `308 Permanent Redirect` HTTPS location for an HTTP request.
 pub fn https_redirect_location(host: &str, path_and_query: &str) -> String {
-    format!("https://{host}{path_and_query}")
+    let component = HeaderSanitize::sanitize_component(&format!("{host}{path_and_query}"));
+    let target = format!("https://{component}");
+    if component.contains('@') || HeaderSanitize::validate_location(&target).is_err() {
+        String::from("https://invalid/")
+    } else {
+        target
+    }
 }
 
 /// Applies per-key rate limiting inside the REST pipeline.

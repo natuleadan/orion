@@ -4,6 +4,8 @@
 pub mod bloom;
 #[cfg(feature = "cache")]
 pub mod cache;
+#[cfg(all(feature = "work", feature = "events"))]
+pub mod audit;
 pub mod channels;
 pub mod error;
 #[cfg(feature = "events")]
@@ -23,7 +25,11 @@ pub use cache::{
     BloomFilter, CacheRead, HttpCacheKey, HttpCacheMetadata, InMemoryCacheStore, TieredCache,
     apply_ttl_jitter, is_http_response_cacheable,
 };
-pub use channels::{CronExpr, LatestValueChannel, SeqReconciler, TwoLaneQueue, fuzz_parse_cron};
+#[cfg(all(feature = "work", feature = "events"))]
+pub use audit::SecurityAuditLog;
+pub use channels::{
+    CronExpr, LatestValueChannel, QueuePolicy, SeqReconciler, TwoLaneQueue, fuzz_parse_cron,
+};
 pub use error::RuntimeError;
 #[cfg(feature = "events")]
 pub use events::{BusEvent, TopicBus, SlowConsumerPolicy};

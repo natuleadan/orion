@@ -25,12 +25,12 @@ pub use error::CodecError;
 #[cfg(feature = "json")]
 pub use json::{
     JsonLimits, JsonValue, NdjsonDecoder, fuzz_parse_json, parse_json, parse_json_with_limits,
-    to_json_string,
+    reject_unknown_fields, to_json_string,
 };
 #[cfg(feature = "json")]
 pub use safe::{SafeStr, escape_html};
 #[cfg(feature = "openapi")]
-pub use openapi::{OpenApiDocument, OperationSpec};
+pub use openapi::{OpenApiDocument, OperationSpec, project_param_kind};
 #[cfg(feature = "sse-decode")]
 pub use sse::{SseEvent, SseFrameDecoder, fuzz_parse_sse};
 #[cfg(feature = "toml")]

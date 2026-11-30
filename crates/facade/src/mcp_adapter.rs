@@ -7,8 +7,10 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use orion_codec::json::{JsonLimits, JsonValue, parse_json_with_limits, to_json_string};
-use orion_contracts::{DomainError, ErrorKind};
+use orion_codec::json::{
+    JsonLimits, JsonValue, parse_json_with_limits, reject_unknown_fields, to_json_string,
+};
+use orion_contracts::{DomainError, ErrorKind, UnknownFieldsPolicy};
 use orion_security::AllowedHosts;
 
 use crate::mcp::{JsonRpcErrorCode, McpOriginGuard, ToolAccess, ToolCallKind, ToolPolicy};
@@ -187,6 +189,13 @@ impl McpAdapter {
     }
 
     fn dispatch(&self, message: &JsonValue) -> Option<JsonValue> {
+        if reject_unknown_fields(message, &["jsonrpc", "method", "params", "id"]).is_err() {
+            return Some(error_value(
+                JsonValue::Null,
+                JsonRpcErrorCode::InvalidParams,
+                "unknown field",
+            ));
+        }
         let JsonValue::Object(obj) = message else {
             return Some(error_value(
                 JsonValue::Null,
@@ -266,6 +275,11 @@ impl McpAdapter {
             return Err((JsonRpcErrorCode::InvalidParams, "invalid params"));
         };
         let policy = self.tools.get(name).ok_or((JsonRpcErrorCode::MethodNotFound, "tool not found"))?;
+        if policy.unknown_fields == UnknownFieldsPolicy::Reject
+            && reject_unknown_fields(params, &["name", "role", "arguments"]).is_err()
+        {
+            return Err((JsonRpcErrorCode::InvalidParams, "unknown tool field"));
+        }
         let kind = if matches!(name, "get" | "list" | "read") {
             ToolCallKind::Read
         } else {

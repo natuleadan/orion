@@ -1,6 +1,6 @@
 //! MCP security guards: `Origin`, `AllowedHosts`, `Mcp-Session-Id`, `ToolPolicy`, and JSON-RPC 2.0.
 
-use orion_contracts::{DomainError, ErrorKind};
+use orion_contracts::{DomainError, ErrorKind, UnknownFieldsPolicy};
 use orion_security::AllowedHosts;
 
 /// MCP per-tool access mode.
@@ -32,6 +32,8 @@ pub struct ToolPolicy {
     pub access: ToolAccess,
  /// Maximum accepted tool payload in bytes (`u64`).
     pub max_payload_bytes: u64,
+    /// Policy for unknown fields in tool arguments.
+    pub unknown_fields: UnknownFieldsPolicy,
 }
 
 impl ToolPolicy {
@@ -45,7 +47,15 @@ impl ToolPolicy {
             required_role: required_role.map(Into::into),
             access,
             max_payload_bytes,
+            unknown_fields: UnknownFieldsPolicy::Reject,
         }
+    }
+
+ /// Replaces the unknown-field policy for this tool.
+    #[must_use]
+    pub fn with_unknown_fields(mut self, policy: UnknownFieldsPolicy) -> Self {
+        self.unknown_fields = policy;
+        self
     }
 
  /// Validates a tool call against role, mutability, and payload cap.
