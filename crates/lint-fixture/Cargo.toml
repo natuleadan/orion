@@ -9,7 +9,9 @@ license = "Apache-2.0"
 publish = false
 
 [features]
+# demo:negative_feature_names
 no-fizz = []
+# demo:redundant_feature_names
 with-telemetry = []
 
 [lints.rust]

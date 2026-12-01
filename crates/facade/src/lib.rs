@@ -1,13 +1,19 @@
 //! Ergonomic facade, `ProtocolMux`, SSRF-guarded outbound clients, UDS peer credentials, and isolated `TestHarness`.
 
 pub mod admission;
+#[cfg(feature = "auth")]
+pub mod auth_audit;
 pub mod audit_bridge;
 pub mod bidi_session;
 #[cfg(feature = "resilience")]
 pub mod builder;
 pub mod client;
+pub mod dns_guard;
+pub mod header_sanitize;
 #[cfg(feature = "toml-config")]
 pub mod config_reload;
+#[cfg(feature = "toml-config")]
+pub mod config_resolve;
 pub mod app_reload;
 #[cfg(feature = "rest-formats")]
 pub mod formats;
@@ -73,6 +79,7 @@ pub mod pipeline_auth;
 pub mod reload;
 pub mod test_client;
 pub mod udp;
+pub mod webhook_ingress;
 #[cfg(any(feature = "wss", feature = "grpc"))]
 pub mod wire_session;
 #[cfg(feature = "wss")]
@@ -91,6 +98,11 @@ pub use bidi_session::{BidiCarrier, BidiSession};
 #[cfg(feature = "resilience")]
 pub use builder::{App, AppBuilder, BindAddress, StartMode};
 pub use audit_bridge::AuditBridge;
+#[cfg(feature = "auth")]
+pub use auth_audit::record_auth_failure;
+pub use dns_guard::validate_resolved;
+pub use header_sanitize::sanitize_inbound_headers;
+pub use webhook_ingress::{VerifiedWebhook, verify_ingress};
 pub use peer_auth::UdsPeerPolicy;
 #[cfg(feature = "wss")]
 pub use wss_gateway::{WssGateway, WssUpgrade};
@@ -106,6 +118,8 @@ pub use config_reload::{
     FlagGateGuard, FileConfigSource, OperationalConfig, apply_config_candidate,
     parse_operational_config, run_config_reload_loop,
 };
+#[cfg(feature = "toml-config")]
+pub use config_resolve::parse_operational_config_with;
 #[cfg(feature = "http3")]
 pub use h3_adapter::H3ProtocolAdapter;
 pub use harness::{

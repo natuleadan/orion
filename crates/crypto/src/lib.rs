@@ -34,9 +34,13 @@ pub mod chacha20_poly1305;
 pub mod ct;
 pub mod error;
 pub mod hmac;
+#[cfg(feature = "alloc")]
+pub mod keyring;
 pub mod rfc_compat;
 pub mod sha2;
 pub mod sha512;
+#[cfg(feature = "alloc")]
+pub mod spki;
 
 #[cfg(feature = "alloc")]
 pub use aad::AadBuilder;
@@ -57,5 +61,9 @@ pub use hmac::{
     hmac_sha256, hmac_sha384, hmac_sha512, verify_hmac_sha256, verify_hmac_sha384,
     verify_hmac_sha512,
 };
+#[cfg(feature = "alloc")]
+pub use keyring::{KeyRing, KeyRingError};
 pub use sha2::{DigestChain, Sha256Hasher, sha256};
+#[cfg(feature = "alloc")]
+pub use spki::{spki_fingerprint, verify_spki_pin};
 pub use sha512::{Sha384Hasher, Sha512Hasher, sha384, sha512};

@@ -1,45 +1,298 @@
 //! Asset responses with strong preconditions and RFC 9110 byte ranges.
 
-use crate::assets::AssetStore;
+use crate::assets::{AssetStore, safe_download_headers};
 use crate::error::RestError;
-use crate::pipeline::HttpPipeline;
-use crate::response::ResponseBody;
+use crate::pipeline::{CachePolicy, HttpPipeline, HttpRequest, HttpResponse};
 use crate::range::{range_response, unsatisfiable_range_response};
-use crate::router::{etag_matches, if_match_precondition, if_range_applies};
+use crate::router::{
+    check_max_response_bytes, etag_matches, if_match_precondition, if_range_applies,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcceptVary {
+    Absent,
+    Present,
+}
+
+impl AcceptVary {
+    fn from_coding(coding: Option<&str>) -> Self {
+        if coding.is_some() {
+            Self::Present
+        } else {
+            Self::Absent
+        }
+    }
+}
+
+/// Delivery policy for one asset response.
+///
+/// # Examples
+///
+/// ```
+/// use orion_transport_rest::asset_response::AssetDelivery;
+///
+/// let delivery = AssetDelivery::new().as_download().without_range();
+/// assert_eq!(delivery, delivery.clone());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssetDelivery {
+    precompressed: bool,
+    download: bool,
+    range_enabled: bool,
+}
+
+impl Default for AssetDelivery {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AssetDelivery {
+    /// Creates an inline, range-enabled delivery without content negotiation.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_transport_rest::asset_response::AssetDelivery;
+    ///
+    /// assert_eq!(AssetDelivery::default(), AssetDelivery::new());
+    /// ```
+    pub const fn new() -> Self {
+        Self {
+            precompressed: false,
+            download: false,
+            range_enabled: true,
+        }
+    }
+
+    /// Enables `.br`/`.gz` negotiation through the asset store.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_transport_rest::asset_response::AssetDelivery;
+    ///
+    /// let delivery = AssetDelivery::new().with_precompressed();
+    /// assert_ne!(delivery, AssetDelivery::new());
+    /// ```
+    #[must_use]
+    pub const fn with_precompressed(mut self) -> Self {
+        self.precompressed = true;
+        self
+    }
+
+    /// Emits RFC 5987 disposition headers and a sandbox policy.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_transport_rest::asset_response::AssetDelivery;
+    ///
+    /// let delivery = AssetDelivery::new().as_download();
+    /// assert_ne!(delivery, AssetDelivery::new());
+    /// ```
+    #[must_use]
+    pub const fn as_download(mut self) -> Self {
+        self.download = true;
+        self
+    }
+
+    /// Ignores byte-range requests and serves the complete entity.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_transport_rest::asset_response::AssetDelivery;
+    ///
+    /// let delivery = AssetDelivery::new().without_range();
+    /// assert_ne!(delivery, AssetDelivery::new());
+    /// ```
+    #[must_use]
+    pub const fn without_range(mut self) -> Self {
+        self.range_enabled = false;
+        self
+    }
+}
+
+/// Computes a strong entity tag for the bytes actually served.
+///
+/// # Examples
+///
+/// ```
+/// use orion_transport_rest::asset_response::asset_etag;
+///
+/// assert_eq!(asset_etag(b"a"), asset_etag(b"a"));
+/// assert_ne!(asset_etag(b"a"), asset_etag(b"b"));
+/// assert!(asset_etag(b"a").starts_with('"'));
+/// ```
+pub fn asset_etag(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("\"{hash:x}\"")
+}
 
 impl HttpPipeline {
+    fn build_asset_response(
+        &self,
+        status: u16,
+        body: Vec<u8>,
+        etag: &str,
+        coding: Option<&str>,
+        vary_accept_encoding: AcceptVary,
+        download_key: Option<&str>,
+    ) -> HttpResponse {
+        let mut response = HttpResponse::new(status);
+        response.push_header("ETag", etag);
+        response.push_header("Content-Type", "application/octet-stream");
+        let mut vary = String::new();
+        match self.cache_policy() {
+            CachePolicy::NoStore => {
+                response.push_header("Cache-Control", "no-store");
+                vary.push_str("Authorization, Cookie");
+            }
+            CachePolicy::Public => response.push_header("Cache-Control", "public, max-age=60"),
+        }
+        if let Some(link) = self.deprecation_link() {
+            response.push_header("Link", &format!("<{link}>; rel=\"deprecation\""));
+            response.push_header("Deprecation", "true");
+            response.push_header("Sunset", "Wed, 31 Dec 2031 23:59:59 GMT");
+        }
+        if vary_accept_encoding == AcceptVary::Present {
+            if !vary.is_empty() {
+                vary.push_str(", ");
+            }
+            vary.push_str("Accept-Encoding");
+        }
+        if let Some(value) = coding {
+            response.push_header("Content-Encoding", value);
+        }
+        if let Some(key) = download_key {
+            for (name, value) in safe_download_headers(key) {
+                response.push_header(name, &value);
+            }
+        }
+        if !vary.is_empty() {
+            response.push_header("Vary", &vary);
+        }
+        response.body = body;
+        response
+    }
+
     /// Serves an asset with strong preconditions and RFC 9110 byte-range responses.
-    pub fn serve_asset(
+    ///
+    /// # Errors
+    ///
+    /// Returns a mapped error response when guards, lookup, or limits reject the request.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_transport_rest::{
+    ///     HttpMethod, HttpRequest, PipelinePolicy, HttpPipeline,
+    ///     asset_response::AssetDelivery, InMemoryAssetStore,
+    /// };
+    ///
+    /// let store = InMemoryAssetStore::new();
+    /// let request = HttpRequest::new(
+    ///     HttpMethod::Get, "/a.txt", "",
+    ///     &[(String::from("host"), String::from("api.example.com"))], &[], 0,
+    /// );
+    /// let mut pipeline = HttpPipeline::new(PipelinePolicy::new());
+    /// let response = pipeline.serve_asset_with(&request, "a.txt", &store, &AssetDelivery::new());
+    /// assert_eq!(response.status(), 404);
+    /// ```
+    pub fn serve_asset_with(
         &mut self,
-        request: &crate::pipeline::HttpRequest,
+        request: &HttpRequest,
         key: &str,
         store: &dyn AssetStore,
-    ) -> crate::pipeline::HttpResponse {
+        delivery: &AssetDelivery,
+    ) -> HttpResponse {
         if let Err(response) = self.apply_request_guards(request) {
             return response;
         }
-        if let Err(error) = if_match_precondition(request.header("if-match"), &self.etag) {
+        let accept_encoding = request.header("accept-encoding").unwrap_or("");
+        let (coding, plain_bytes) = if delivery.precompressed {
+            match store.get_negotiated(key, accept_encoding, request.now_ms) {
+                Ok(value) => value,
+                Err(error) => return Self::error_response(&error),
+            }
+        } else {
+            match store.get_at(key, request.now_ms) {
+                Ok(bytes) => (None, bytes),
+                Err(error) => return Self::error_response(&error),
+            }
+        };
+        let mut body = plain_bytes.to_vec();
+        let mut coding = coding;
+        #[cfg(feature = "compression")]
+        if coding.is_none()
+            && accept_encoding.to_ascii_lowercase().contains("gzip")
+            && body.len() >= self.gzip_threshold()
+        {
+            body = orion_codec::gzip_compress(&body);
+            coding = Some("gzip");
+        }
+        let etag = asset_etag(&body);
+        if let Err(error) = if_match_precondition(request.header("if-match"), &etag) {
             return Self::error_response(&error);
         }
-        if etag_matches(request.header("if-none-match"), &self.etag) {
-            return self.success_response(request, 304, Vec::new(), ResponseBody::Absent);
+        if etag_matches(request.header("if-none-match"), &etag) {
+            return self.build_asset_response(
+                304,
+                Vec::new(),
+                &etag,
+                None,
+                AcceptVary::from_coding(coding),
+                None,
+            );
         }
-        let bytes = match store.get_at(key, request.now_ms) {
-            Ok(bytes) => bytes,
-            Err(error) => return Self::error_response(&error),
-        };
-        let total = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if let Err(error) = check_max_response_bytes(
+            u64::try_from(body.len()).unwrap_or(u64::MAX),
+            self.response_limit(),
+        ) {
+            return Self::error_response(&error);
+        }
+        let coded = coding.is_some();
+        let download_key = if delivery.download { Some(key) } else { None };
         let Some(range) = request.header("range") else {
-            return self.success_response(request, 200, bytes.to_vec(), ResponseBody::Present);
+            return self.build_asset_response(
+                200,
+                body,
+                &etag,
+                coding,
+                AcceptVary::from_coding(coding),
+                download_key,
+            );
         };
-        if !if_range_applies(request.header("if-range"), &self.etag) {
-            return self.success_response(request, 200, bytes.to_vec(), ResponseBody::Present);
+        if !delivery.range_enabled
+            || coded
+            || !if_range_applies(request.header("if-range"), &etag)
+        {
+            return self.build_asset_response(
+                200,
+                body,
+                &etag,
+                coding,
+                AcceptVary::from_coding(coding),
+                download_key,
+            );
         }
+        let total = u64::try_from(plain_bytes.len()).unwrap_or(u64::MAX);
         match store.get_range(key, range, request.now_ms) {
             Ok((start, end, slice)) => {
                 let (status, headers) = range_response(start, end, total);
-                let mut response =
-                    self.success_response(request, status, slice.to_vec(), ResponseBody::Present);
+                let mut response = self.build_asset_response(
+                    status,
+                    slice.to_vec(),
+                    &etag,
+                    None,
+                    AcceptVary::Absent,
+                    download_key,
+                );
                 for (name, value) in headers {
                     response.push_header(&name, &value);
                 }
@@ -54,5 +307,15 @@ impl HttpPipeline {
             }
             Err(error) => Self::error_response(&error),
         }
+    }
+
+    /// Serves an asset with the default inline, range-enabled delivery.
+    pub fn serve_asset(
+        &mut self,
+        request: &HttpRequest,
+        key: &str,
+        store: &dyn AssetStore,
+    ) -> HttpResponse {
+        self.serve_asset_with(request, key, store, &AssetDelivery::new())
     }
 }

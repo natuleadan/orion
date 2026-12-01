@@ -30,6 +30,7 @@ fn auth_router_refresh_family_and_bulk_revocation() {
             iat: 1_000,
             exp: 1_600,
             auth_time: 1_000,
+            ..Default::default()
         })
         .expect("sign access");
     let magic_jwt = issuer
@@ -39,6 +40,7 @@ fn auth_router_refresh_family_and_bulk_revocation() {
             iat: 1_000,
             exp: 1_600,
             auth_time: 1_000,
+            ..Default::default()
         })
         .expect("sign magic");
 

@@ -22,6 +22,10 @@ pub enum SecurityError {
     InvalidWebhookSignature,
  /// Cookie-authenticated state-changing request failed CSRF validation.
     CsrfRejected,
+    /// Trusted internal CIDR is malformed or unsupported.
+    InvalidCidr,
+    /// More than eight trusted internal CIDRs were supplied.
+    TooManyCidrs,
 }
 
 impl fmt::Display for SecurityError {
@@ -34,6 +38,8 @@ impl fmt::Display for SecurityError {
             Self::InvalidUrl => f.write_str("invalid URL syntax or scheme"),
             Self::InvalidWebhookSignature => f.write_str("webhook signature rejected"),
             Self::CsrfRejected => f.write_str("CSRF validation failed"),
+            Self::InvalidCidr => f.write_str("invalid trusted internal cidr"),
+            Self::TooManyCidrs => f.write_str("too many trusted internal cidrs"),
         }
     }
 }
@@ -66,6 +72,12 @@ impl From<SecurityError> for DomainError {
             ),
             SecurityError::CsrfRejected => {
                 (ErrorKind::Forbidden, "SEC_CSRF_REJECTED", "CSRF validation failed")
+            }
+            SecurityError::InvalidCidr => {
+                (ErrorKind::InvalidInput, "SEC_INVALID_CIDR", "invalid trusted internal cidr")
+            }
+            SecurityError::TooManyCidrs => {
+                (ErrorKind::InvalidInput, "SEC_TOO_MANY_CIDRS", "too many trusted internal cidrs")
             }
         };
         Self::new(kind, code, msg)

@@ -8,7 +8,7 @@ description = "Core runtime lifecycle, 15 hooks, DI scopes, plugins, bounded cha
 
 [features]
 default = []
-toml-config = []
+toml-config = ["dep:orion-codec"]
 cache = ["dep:orion-resilience"]
 events = []
 work = ["dep:orion-security", "dep:orion-resilience", "dep:orion-crypto"]
@@ -17,6 +17,7 @@ parallel = []
 
 [dependencies]
 orion-contracts = { path = "../contracts", features = ["std"] }
+orion-codec = { path = "../codec", optional = true, default-features = false, features = ["toml", "std"] }
 orion-crypto = { path = "../crypto", optional = true, features = ["alloc"] }
 orion-resilience = { path = "../resilience", optional = true, features = ["std"] }
 orion-security = { path = "../security", optional = true, features = ["std"] }

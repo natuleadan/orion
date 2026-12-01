@@ -351,3 +351,18 @@ pub fn xchacha20_poly1305_open_in_place(
     zeroize_slice(&mut subkey);
     res
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counter_wraps_without_panic_across_two_blocks() {
+        let key = [7_u8; 32];
+        let nonce = [0_u8; 12];
+        let mut data = [0_u8; 128];
+        chacha20_xor_in_place(&key, u32::MAX, &nonce, &mut data);
+        assert!(data[..64].iter().any(|byte| *byte != 0));
+        assert_ne!(&data[..64], &data[64..], "wrapped counter must advance the stream");
+    }
+}

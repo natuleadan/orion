@@ -223,18 +223,15 @@ impl CronExpr {
         }
         validate_cron_field(fields[0], 0, 59)?;
         validate_cron_field(fields[1], 0, 23)?;
-        let dom = validate_cron_field(fields[2], 1, 31)?;
-        let month = validate_cron_field(fields[3], 1, 12)?;
+        let days = validate_cron_field(fields[2], 1, 31)?;
+        let months = validate_cron_field(fields[3], 1, 12)?;
         validate_cron_field(fields[4], 0, 6)?;
 
-        if let (Some(d), Some(m)) = (dom, month) {
-            let max_days = match m {
-                2 => 29,
-                4 | 6 | 9 | 11 => 30,
-                _ => 31,
-            };
-            if d > max_days {
-                return Err(RuntimeError::InvalidCronExpr);
+        for day in &days {
+            for month in &months {
+                if *day > max_days(*month) {
+                    return Err(RuntimeError::InvalidCronExpr);
+                }
             }
         }
         Ok(Self {
@@ -246,19 +243,54 @@ impl CronExpr {
     pub fn as_str(&self) -> &str {
         &self.raw
     }
+
+ /// Evaluates this expression against UTC date components.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_runtime::CronExpr;
+ ///
+ /// let expr = CronExpr::parse("*/15 6 * * 1").expect("valid");
+ /// assert!(expr.matches_utc(30, 6, 10, 3, 1));
+ /// ```
+    pub fn matches_utc(
+        &self,
+        minute: u32,
+        hour: u32,
+        dom: u32,
+        month: u32,
+        dow: u32,
+    ) -> bool {
+        crate::cron::cron_matches_utc(&self.raw, minute, hour, dom, month, dow)
+    }
 }
 
-fn validate_cron_field(field: &str, min: u32, max: u32) -> Result<Option<u32>, RuntimeError> {
-    if field == "*" {
-        return Ok(None);
+fn max_days(month: u32) -> u32 {
+    match month {
+        2 => 29,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
     }
-    let mut single = None;
-    let parts: Vec<&str> = field.split(',').collect();
-    for part in &parts {
+}
+
+fn validate_cron_field(field: &str, min: u32, max: u32) -> Result<Vec<u32>, RuntimeError> {
+    if field == "*" {
+        return Ok(Vec::new());
+    }
+    let mut values = Vec::new();
+    for part in field.split(',') {
         if let Some(step) = part.strip_prefix("*/") {
-            let s: u32 = step.parse().map_err(|_e| RuntimeError::InvalidCronExpr)?;
-            if s == 0 || s > max {
+            let stride: u32 = step.parse().map_err(|_e| RuntimeError::InvalidCronExpr)?;
+            if stride == 0 || stride > max {
                 return Err(RuntimeError::InvalidCronExpr);
+            }
+            let mut value = min;
+            while value <= max {
+                if value % stride == 0 {
+                    values.push(value);
+                }
+                value += 1;
             }
         } else if let Some((start_s, end_s)) = part.split_once('-') {
             let start: u32 = start_s.parse().map_err(|_e| RuntimeError::InvalidCronExpr)?;
@@ -266,24 +298,23 @@ fn validate_cron_field(field: &str, min: u32, max: u32) -> Result<Option<u32>, R
             if start < min || end > max || start > end {
                 return Err(RuntimeError::InvalidCronExpr);
             }
+            values.extend(start..=end);
         } else {
-            let val: u32 = part.parse().map_err(|_e| RuntimeError::InvalidCronExpr)?;
-            if val < min || val > max {
+            let value: u32 = part.parse().map_err(|_e| RuntimeError::InvalidCronExpr)?;
+            if value < min || value > max {
                 return Err(RuntimeError::InvalidCronExpr);
             }
-            if parts.len() == 1 {
-                single = Some(val);
-            }
+            values.push(value);
         }
     }
-    Ok(single)
+    values.sort_unstable();
+    values.dedup();
+    Ok(values)
 }
 
 /// Fuzz-target entry helper for `fuzz_cron_expr`.
 pub fn fuzz_parse_cron(data: &[u8]) {
-    if let Ok(s) = core::str::from_utf8(data) {
-        let _ = CronExpr::parse(s);
-    }
+    let _ = crate::cron::replay_cron(data);
 }
 
 #[cfg(test)]

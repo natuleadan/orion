@@ -4,9 +4,12 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
+use orion_contracts::test_util::Xoshiro256StarStar;
 use orion_security::{
-    AllowedHosts, ProxyTrust, SecurityError, SecurityHeadersPolicy, SsrfPolicy, fuzz_parse_ssrf,
-    fuzz_parse_webhook, reject_bidi, reject_crlf, strip_untrusted_headers,
+    AllowedHosts, AuthTransport, CsrfBody, CsrfRoute, CorsOutcome, CorsPolicy, CredentialsMode,
+    ProxyTrust, SecurityError, SecurityHeadersPolicy, SsrfPolicy, TrustedCidrs, VlanSsrfPolicy,
+    fuzz_parse_ssrf, fuzz_parse_webhook, is_exempt_path, issue_csrf_cookie, nonce_from_entropy,
+    reject_bidi, reject_crlf, strip_untrusted_headers, verify_csrf_request,
     verify_webhook_signature,
 };
 
@@ -251,4 +254,150 @@ fn discard_and_documentation_prefixes_and_proxy_headers() {
     .collect();
     strip_untrusted_headers(&mut headers, ProxyTrust::Untrusted);
     assert!(headers.is_empty(), "all proxy headers must be stripped");
+}
+
+#[test]
+fn cors_wildcard_excludes_apex_siblings_and_credentials() {
+    let declared = ["https://*.example.com".to_owned()];
+    let policy = CorsPolicy::new(declared, CredentialsMode::Omit).expect("wildcard");
+    let requested = vec![
+        "content-type".to_owned(),
+        "x-unlisted".to_owned(),
+    ];
+    if let CorsOutcome::Allowed { headers, .. } = policy.evaluate_origin_rules(
+        "GET",
+        Some("https://api.example.com"),
+        &requested,
+    ) {
+        assert_eq!(headers, vec!["content-type".to_owned()]);
+    } else {
+        panic!("subdomain must be allowed");
+    }
+    for apex in ["https://example.com", "https://evil.example.com.attacker"] {
+        assert_eq!(
+            policy.evaluate_origin_rules("GET", Some(apex), &requested),
+            CorsOutcome::Denied,
+            "{apex} must not match the wildcard"
+        );
+    }
+    assert_eq!(
+        CorsPolicy::new(["*.example.com"], CredentialsMode::Include),
+        Err(SecurityError::InvalidUrl)
+    );
+}
+
+#[test]
+fn cors_rejects_preflight_without_origin_and_control_bytes() {
+    let policy = CorsPolicy::new(["https://example.com"], CredentialsMode::Omit).expect("policy");
+    let none = CorsOutcome::MethodNotAllowed;
+    assert_eq!(
+        policy.evaluate_origin_rules("OPTIONS", None, &[]),
+        none,
+        "no CORS echo without Origin"
+    );
+    for hostile in ["https://example.com\r\nSet-Cookie: x", "https://example.com\u{202e}"] {
+        assert_eq!(
+            policy.evaluate_origin_rules("GET", Some(hostile), &[]),
+            CorsOutcome::Denied
+        );
+    }
+}
+
+#[test]
+fn csrf_json_check_cookie_and_route_exemption() {
+    let token = "0123456789abcdef";
+    assert!(verify_csrf_request(
+        "POST",
+        AuthTransport::Cookie,
+        Some(token),
+        Some(token),
+        CsrfBody::Json,
+        Some("application/json"),
+        CsrfRoute::new("/orders", "/orders/:id"),
+    )
+    .is_ok());
+    assert_eq!(
+        verify_csrf_request(
+            "POST",
+            AuthTransport::Cookie,
+            Some(token),
+            Some(token),
+            CsrfBody::Json,
+            Some("text/plain"),
+            CsrfRoute::new("/orders", "/orders/:id"),
+        ),
+        Err(SecurityError::CsrfRejected)
+    );
+    let cookie = issue_csrf_cookie(token).expect("cookie");
+    assert!(cookie.contains("SameSite=Strict"));
+    assert!(is_exempt_path("/users/42", "/users/:id"));
+    assert!(verify_csrf_request(
+        "POST",
+        AuthTransport::Cookie,
+        None,
+        None,
+        CsrfBody::Other,
+        None,
+        CsrfRoute::new("/users/42", "/users/:id"),
+    )
+    .is_ok());
+    assert_eq!(
+        verify_csrf_request(
+            "POST",
+            AuthTransport::Cookie,
+            None,
+            None,
+            CsrfBody::Other,
+            None,
+            CsrfRoute::new("/users", "/users/:id"),
+        ),
+        Err(SecurityError::CsrfRejected)
+    );
+}
+
+#[test]
+fn vlan_profile_delegates_to_baseline_table() {
+    let cidrs = TrustedCidrs::try_from(["10.0.0.0/8"].as_slice()).expect("cidr");
+    let policy = VlanSsrfPolicy::new(&cidrs);
+    assert!(policy
+        .validate_ip("10.1.2.3".parse::<IpAddr>().expect("ip"))
+        .is_ok());
+    assert!(policy
+        .validate_ip("192.168.1.1".parse::<IpAddr>().expect("ip"))
+        .is_err());
+    assert!(policy
+        .validate_ip("169.254.169.254".parse::<IpAddr>().expect("ip"))
+        .is_err());
+    assert_eq!(
+        TrustedCidrs::try_from(["10.0.0.0/33"].as_slice()),
+        Err(SecurityError::InvalidCidr)
+    );
+}
+
+#[test]
+fn owasp_headers_cover_cross_origin_and_preload() {
+    let policy = SecurityHeadersPolicy {
+        hsts_preload: true,
+        ..SecurityHeadersPolicy::default()
+    };
+    let headers = policy.render_headers();
+    for name in [
+        "X-Content-Type-Options",
+        "X-Frame-Options",
+        "Cross-Origin-Opener-Policy",
+        "Cross-Origin-Embedder-Policy",
+        "Cross-Origin-Resource-Policy",
+    ] {
+        assert!(headers.iter().any(|(key, _)| key == name), "{name} missing");
+    }
+    assert!(headers.iter().any(|(_, value)| value.contains("preload")));
+}
+
+#[test]
+fn csp_nonce_comes_from_injected_entropy() {
+    let mut source = Xoshiro256StarStar::from_seed(0x5eed_c5a0);
+    let first = nonce_from_entropy(&mut source);
+    let second = nonce_from_entropy(&mut source);
+    assert_ne!(first, second);
+    assert_eq!(first.len(), 22);
 }

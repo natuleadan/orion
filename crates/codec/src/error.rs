@@ -26,6 +26,8 @@ pub enum CodecError {
     MissingEnvVar,
  /// Plaintext secret detected in operational configuration.
     PlaintextSecret,
+ /// Configuration key outside the operational allowlist.
+    UnknownKey,
  /// Malformed SSE event frame or oversized event buffer.
     InvalidSseFrame,
  /// Compressed payload is corrupt or exceeds the anti-bomb output cap.
@@ -44,6 +46,7 @@ impl fmt::Display for CodecError {
             Self::RecursiveEnvVar => f.write_str("recursive or invalid environment variable reference"),
             Self::MissingEnvVar => f.write_str("missing required environment variable"),
             Self::PlaintextSecret => f.write_str("plaintext secret forbidden in configuration"),
+            Self::UnknownKey => f.write_str("unknown configuration key"),
             Self::InvalidSseFrame => f.write_str("invalid or oversized SSE frame"),
             Self::DecompressionBomb => f.write_str("corrupt or oversized compressed payload"),
         }
@@ -76,6 +79,9 @@ impl From<CodecError> for DomainError {
             }
             CodecError::PlaintextSecret => {
                 (ErrorKind::InvalidInput, "CODEC_PLAINTEXT_SECRET", "plaintext secret forbidden")
+            }
+            CodecError::UnknownKey => {
+                (ErrorKind::InvalidInput, "CONFIG_UNKNOWN_KEY", "unknown configuration key")
             }
             CodecError::InvalidSseFrame => {
                 (ErrorKind::InvalidInput, "CODEC_SSE_FRAME", "invalid SSE frame")

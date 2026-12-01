@@ -1,6 +1,8 @@
 //! Operational inspection, code generation, and diagnostics CLI for Orion.
 
+mod redact;
 mod render;
+mod render_dot;
 
 use std::fmt;
 use std::io::Write;
@@ -8,6 +10,7 @@ use std::path::PathBuf;
 
 use orion_gen::{DomainSpec, GenError, generate_to_dir};
 
+pub use redact::redact_secret_literals;
 pub use render::{
     DoctorFinding, ModuleNode, RouteEntry, escape_json_str, render_doctor, render_graph,
     render_graph_with_metrics, render_metrics, render_openapi, render_proto, render_routes,

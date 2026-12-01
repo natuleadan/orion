@@ -20,6 +20,8 @@ pub enum CredentialSource {
     ApiKey,
  /// `X-Internal-Token` service-to-service secret
     InternalToken,
+ /// `Authorization: Basic <base64>` (handled only by [`AuthRouter::authenticate_basic`])
+    Basic,
 }
 
 /// Authenticated principal returned by [`AuthRouter`].
@@ -43,6 +45,7 @@ pub struct AuthRouter {
     api_keys: BTreeMap<String, String>,
     issuer: Option<TokenIssuer>,
     tokens_valid_after: BTreeMap<String, u64>,
+    basic_users: BTreeMap<String, String>,
 }
 
 impl AuthRouter {
@@ -54,7 +57,57 @@ impl AuthRouter {
             api_keys: BTreeMap::new(),
             issuer: None,
             tokens_valid_after: BTreeMap::new(),
+            basic_users: BTreeMap::new(),
         }
+    }
+
+    /// Registers Basic credentials; passwords are compared in constant time.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_auth::{CredentialSource, AuthRouter};
+    ///
+    /// let router = AuthRouter::new(vec![CredentialSource::Basic])
+    ///     .with_basic_user("user", "pass");
+    /// assert!(router.authenticate_basic(Some("Basic dXNlcjpwYXNz")).is_ok());
+    /// ```
+    #[must_use]
+    pub fn with_basic_user(mut self, user: &str, password: &str) -> Self {
+        self.basic_users
+            .insert(String::from(user), String::from(password));
+        self
+    }
+
+    /// Authenticates an RFC 7617 Basic header in constant time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccessFailure::Unauthorized`] if the header is absent or invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_auth::{CredentialSource, AuthRouter};
+    ///
+    /// let router = AuthRouter::new(vec![CredentialSource::Basic])
+    ///     .with_basic_user("user", "pass");
+    /// assert!(router.authenticate_basic(Some("Basic dXNlcjpwYXNz")).is_ok());
+    /// ```
+    pub fn authenticate_basic(&self, header: Option<&str>) -> Result<AuthPrincipal, AccessFailure> {
+        let header = header.ok_or(AccessFailure::Unauthorized)?;
+        let (user, _password) = crate::basic::parse_basic_header(header)?;
+        let stored = self
+            .basic_users
+            .get(&user)
+            .ok_or(AccessFailure::Unauthorized)?;
+        crate::basic::authenticate_basic_credentials(Some(header), &user, stored)?;
+        Ok(AuthPrincipal {
+            subject_id: user,
+            tenant_id: None,
+            source: CredentialSource::Basic,
+            requires_csrf: true,
+        })
     }
 
  /// Registers a non-empty `X-Internal-Token` secret.
@@ -125,6 +178,8 @@ impl AuthRouter {
                         });
                     }
                 }
+                // Basic is intentionally not handled here: use `authenticate_basic`.
+                CredentialSource::Basic => {}
                 CredentialSource::ApiKey => {
                     if let Some(key) = api_key
                         && !key.is_empty()

@@ -39,6 +39,35 @@ pub trait AssetStore: Send + Sync {
         range: &str,
         now_ms: u64,
     ) -> Result<(u64, u64, &[u8]), RestError>;
+
+ /// Negotiates a precompressed variant for `accept_encoding`.
+ ///
+ /// The default implementation returns the plain asset with no coding, so
+ /// existing stores remain valid without changes.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`RestError::BadRequest`] or [`RestError::NotFound`] from the lookup.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_transport_rest::{RestError, assets::{AssetStore, InMemoryAssetStore}};
+ ///
+ /// let store = InMemoryAssetStore::new();
+ /// let result: Result<(Option<&'static str>, &[u8]), RestError> =
+ ///     AssetStore::get_negotiated(&store, "missing", "gzip", 0);
+ /// assert!(result.is_err());
+ /// ```
+    fn get_negotiated(
+        &self,
+        key: &str,
+        accept_encoding: &str,
+        now_ms: u64,
+    ) -> Result<(Option<&'static str>, &[u8]), RestError> {
+        let _ = accept_encoding;
+        self.get_at(key, now_ms).map(|bytes| (None, bytes))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +167,7 @@ impl InMemoryAssetStore {
  /// # Errors
  ///
  /// Returns [`RestError::BadRequest`] or [`RestError::NotFound`].
+    #[expect(clippy::same_name_method, reason = "inherent API preserved; trait mirrors it")]
     pub fn get_negotiated(
         &self,
         key: &str,
@@ -227,6 +257,15 @@ impl AssetStore for InMemoryAssetStore {
         now_ms: u64,
     ) -> Result<(u64, u64, &[u8]), RestError> {
         InMemoryAssetStore::get_range(self, key, range, now_ms)
+    }
+
+    fn get_negotiated(
+        &self,
+        key: &str,
+        accept_encoding: &str,
+        now_ms: u64,
+    ) -> Result<(Option<&'static str>, &[u8]), RestError> {
+        InMemoryAssetStore::get_negotiated(self, key, accept_encoding, now_ms)
     }
 }
 

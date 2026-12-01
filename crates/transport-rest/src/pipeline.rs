@@ -269,6 +269,11 @@ impl HttpPipeline {
     pub fn set_deprecation_link(&mut self, url: &str) {
         self.deprecation_link = Some(String::from(url));
     }
+    pub(crate) fn response_limit(&self) -> u64 { self.policy.response_limit() }
+    pub(crate) const fn cache_policy(&self) -> CachePolicy { self.policy.cache }
+    pub(crate) fn deprecation_link(&self) -> Option<&str> { self.deprecation_link.as_deref() }
+    #[cfg(feature = "compression")]
+    pub(crate) const fn gzip_threshold(&self) -> usize { self.policy.gzip_threshold }
  /// Processes a request and always returns a concrete response, including error statuses.
     pub fn handle(&mut self, request: &HttpRequest) -> HttpResponse {
         let host = match self.guards(request) {

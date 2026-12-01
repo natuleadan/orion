@@ -1,10 +1,22 @@
 //! Adversarial and contract tests for `orion-resilience`.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use orion_resilience::{
-    BandwidthQuota, TripPhase, BruteForceProtector, CallOutcome, TripGate,
-    IdempotencyGuard, RateLimiter, ReconnectStateMachine, ResilienceError, StreamBackpressure,
-    StreamMemoryBudget,
+    BandwidthQuota, BreakerObserver, TripPhase, BruteForceProtector, CallOutcome, TripGate,
+    FailurePolicy, IdempotencyGuard, IdempotencyKey, IdempotencyPermit, RateLimiter,
+    ReconnectStateMachine, ResilienceError, StreamBackpressure, StreamMemoryBudget, DeadlineWheel,
+    decide,
 };
+
+struct CountingObserver(Arc<AtomicUsize>);
+
+impl BreakerObserver for CountingObserver {
+    fn on_transition(&self, _from: TripPhase, _to: TripPhase) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 #[test]
 fn circuit_breaker_never_opens_on_4xx_and_recovers_via_half_open() {
@@ -106,4 +118,64 @@ fn stream_backpressure_defer_preserves_budget_and_release_oldest_reclaims() {
         .apply(&mut releasing, 5)
         .expect("reclaim and reserve");
     assert_eq!(releasing.in_use(), 8);
+}
+
+#[test]
+fn observer_receives_every_breaker_transition() {
+    let counts = Arc::new(AtomicUsize::new(0));
+    let observer = CountingObserver(Arc::clone(&counts));
+    let mut breaker = TripGate::new(2, 1_000);
+    breaker.record_outcome(CallOutcome::ServerFailure, 100, Some(&observer));
+    breaker.record_outcome(CallOutcome::ServerFailure, 110, Some(&observer));
+    assert_eq!(breaker.state(), TripPhase::Open);
+    breaker.allow(1_110, Some(&observer)).expect("half-open");
+    breaker.record_outcome(CallOutcome::Success, 1_120, Some(&observer));
+    assert_eq!(breaker.state(), TripPhase::Closed);
+    assert_eq!(counts.load(Ordering::Relaxed), 3);
+    assert_eq!(breaker.transitions_total(), 3);
+    assert_eq!(breaker.transitions().len(), 3);
+}
+
+#[test]
+fn fail_open_enables_only_the_fallback_path() {
+    let mut fallback_calls = 0_usize;
+    let mut fallback = || fallback_calls += 1;
+    assert!(decide(TripPhase::Open, FailurePolicy::FailOpen).is_ok());
+    fallback();
+    assert_eq!(fallback_calls, 1);
+    assert_eq!(
+        decide(TripPhase::Open, FailurePolicy::FailClosed),
+        Err(ResilienceError::GateLatched)
+    );
+    assert_eq!(fallback_calls, 1, "FailClosed must not invoke the fallback");
+}
+
+#[test]
+fn idempotency_permit_releases_only_inflight_leases() {
+    let mut guard = IdempotencyGuard::new(1_000);
+    let key = IdempotencyKey::new("POST", "/orders", "tenant", "subject", [3_u8; 32]);
+    let canonical = key.canonical();
+    assert!(guard.acquire_key(&key, [3_u8; 32], 0).is_ok());
+    let permit = IdempotencyPermit::new(&mut guard, &canonical);
+    drop(permit);
+    assert!(guard.acquire_key(&key, [3_u8; 32], 1).is_ok());
+    guard.complete(&canonical, [3_u8; 32], vec![7], 2);
+    let permit = IdempotencyPermit::new(&mut guard, &canonical);
+    drop(permit);
+    assert_eq!(
+        guard.acquire_key(&key, [3_u8; 32], 3),
+        Ok(Some(vec![7])),
+        "completed responses must survive the permit drop"
+    );
+}
+
+#[test]
+fn timing_wheel_delivers_each_id_once() {
+    let mut wheel = DeadlineWheel::new();
+    assert!(wheel.schedule(10, "job-1"));
+    assert!(!wheel.schedule(20, "job-1"));
+    assert!(wheel.cancel("job-1"));
+    assert!(wheel.schedule(10, "job-2"));
+    assert_eq!(wheel.due(10), vec!["job-2"]);
+    assert_eq!(wheel.due(20).len(), 0);
 }

@@ -148,20 +148,7 @@ impl OutboundHttpClient {
  ///
  /// Returns [`DomainError`] when any resolved address is forbidden.
     fn validate_addresses(&self, addresses: &[SocketAddr]) -> Result<(), DomainError> {
-        let mut blocked = None;
-        for address in addresses {
-            if let Err(error) = self.ssrf.validate_ip(address.ip()) {
-                self.audit
-                    .record_ssrf_block(&address.to_string(), "ssrf_address_rejected");
-                if blocked.is_none() {
-                    blocked = Some(error);
-                }
-            }
-        }
-        match blocked {
-            Some(error) => Err(DomainError::from(error)),
-            None => Ok(()),
-        }
+        crate::dns_guard::validate_resolved(addresses, &self.ssrf, self.audit.as_ref())
     }
 
  /// Performs a bounded plain-HTTP `GET`, validating every resolved address before connecting.

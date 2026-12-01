@@ -102,6 +102,76 @@ pub fn reject_smuggling(headers: &[(String, String)]) -> Result<(), RestError> {
     Ok(())
 }
 
+/// Acceptance state of one REST parser during corpus replay.
+///
+/// # Examples
+///
+/// ```
+/// use orion_transport_rest::extract::RestParserOutcome;
+///
+/// assert_eq!(RestParserOutcome::Accepted, RestParserOutcome::Accepted);
+/// ```
+#[cfg(feature = "assets")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(clippy::exhaustive_enums, reason = "closed parser acceptance set")]
+pub enum RestParserOutcome {
+    /// The parser accepted the seed.
+    Accepted,
+    /// The parser rejected the seed.
+    Rejected,
+}
+
+/// Observable outcomes of one replayed REST extractor seed.
+///
+/// # Examples
+///
+/// ```
+/// use orion_transport_rest::extract::{RestParserOutcome, replay_rest};
+///
+/// let outcome = replay_rest(b"report.txt").expect("utf-8 seed");
+/// assert_eq!(outcome.asset_key, RestParserOutcome::Accepted);
+/// ```
+#[cfg(feature = "assets")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestReplayOutcome {
+    /// Whether the asset key passes cross-platform validation.
+    pub asset_key: RestParserOutcome,
+    /// Whether the seed parses as a bounded byte range.
+    pub byte_range: RestParserOutcome,
+    /// Whether the seed parses as a strict query string.
+    pub query: RestParserOutcome,
+}
+
+/// Replays one corpus seed and returns per-parser outcomes.
+///
+/// Returns `None` when the seed is not UTF-8.
+///
+/// # Examples
+///
+/// ```
+/// use orion_transport_rest::extract::{RestParserOutcome, replay_rest};
+///
+/// let outcome = replay_rest(b"CON.txt").expect("utf-8 seed");
+/// assert_eq!(outcome.asset_key, RestParserOutcome::Rejected);
+/// assert_eq!(replay_rest(&[0xff]), None);
+/// ```
+#[cfg(feature = "assets")]
+pub fn replay_rest(data: &[u8]) -> Option<RestReplayOutcome> {
+    let text = core::str::from_utf8(data).ok()?;
+    let outcome = |accepted: bool| {
+        if accepted {
+            RestParserOutcome::Accepted
+        } else {
+            RestParserOutcome::Rejected
+        }
+    };
+    Some(RestReplayOutcome {
+        asset_key: outcome(crate::assets::validate_platform_asset_key(text).is_ok()),
+        byte_range: outcome(parse_byte_range(text, 4_096).is_some()),
+        query: outcome(parse_query_strict(text).is_ok()),
+    })
+}
+
 /// Fuzz-target entry helper for `fuzz_rest_extractors`.
 pub fn fuzz_parse_rest(data: &[u8]) {
     if let Ok(s) = core::str::from_utf8(data) {

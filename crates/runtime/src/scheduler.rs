@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use orion_contracts::{Clock, DistributedLockPort, DomainError};
 
+use crate::channels::CronExpr;
+use crate::cron::utc_components;
 use crate::error::RuntimeError;
 
 /// Overlap policy when a scheduled job is still executing.
@@ -72,10 +74,21 @@ impl Scheduler {
         current_slot: u64,
         lock: &dyn DistributedLockPort,
     ) -> Result<bool, DomainError> {
+        self.trigger_no_catchup_with(job_name, current_slot, lock, OverlapPolicy::SkipIfRunning)
+            .await
+    }
+
+    async fn trigger_no_catchup_with(
+        &mut self,
+        job_name: &str,
+        current_slot: u64,
+        lock: &dyn DistributedLockPort,
+        overlap: OverlapPolicy,
+    ) -> Result<bool, DomainError> {
         if self.shut_down || self.paused {
             return Ok(false);
         }
-        if self.running_jobs.contains(job_name) {
+        if matches!(overlap, OverlapPolicy::SkipIfRunning) && self.running_jobs.contains(job_name) {
             return Ok(false);
         }
         if self.last_run_slot.get(job_name) == Some(&current_slot) {
@@ -109,53 +122,72 @@ impl Scheduler {
         }
         let millis = u64::try_from(clock.now().to_unix_millis()?.max(0)).unwrap_or(0);
         let minute_slot = millis / 60_000;
-        let ran = self.trigger_no_catchup(job_name, minute_slot, lock).await?;
+        let ran = self
+            .trigger_no_catchup_with(job_name, minute_slot, lock, overlap)
+            .await?;
         if ran && matches!(overlap, OverlapPolicy::SkipIfRunning) {
             self.running_jobs.insert(String::from(job_name));
         }
         Ok(ran)
     }
+
+ /// Triggers `job_name` when `expr` matches the current UTC minute.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] if distributed locking fails.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+ /// use std::task::{Context, Poll, Waker};
+ /// use orion_contracts::{BoxFuture, DistributedLockPort, DomainError};
+ /// use orion_contracts::test_util::SyntheticClock;
+ /// use orion_runtime::{CronExpr, OverlapPolicy, Scheduler};
+ ///
+ /// struct NoLock;
+ /// impl DistributedLockPort for NoLock {
+ ///     fn try_acquire<'a>(&'a self, _name: &'a str, _ttl: u64)
+ ///         -> BoxFuture<'a, Result<Option<u64>, DomainError>> {
+ ///         Box::pin(async { Ok(None) })
+ ///     }
+ ///     fn release<'a>(&'a self, _name: &'a str, _token: u64)
+ ///         -> BoxFuture<'a, Result<(), DomainError>> {
+ ///         Box::pin(async { Ok(()) })
+ ///     }
+ /// }
+ ///
+ /// let mut scheduler = Scheduler::new();
+ /// let expr = CronExpr::parse("* * * * *")?;
+ /// let clock = SyntheticClock::new(120_000);
+ /// let mut future = Box::pin(scheduler.schedule_cron(
+ ///     "job", &expr, &clock, OverlapPolicy::SkipIfRunning, &NoLock,
+ /// ));
+ /// let waker = Waker::noop();
+ /// let mut context = Context::from_waker(waker);
+ /// assert!(matches!(future.as_mut().poll(&mut context), Poll::Ready(Ok(false))));
+ /// # Ok(())
+ /// # }
+ /// ```
+    pub async fn schedule_cron(
+        &mut self,
+        job_name: &str,
+        expr: &CronExpr,
+        clock: &dyn Clock,
+        overlap: OverlapPolicy,
+        lock: &dyn DistributedLockPort,
+    ) -> Result<bool, DomainError> {
+        if self.shut_down || self.paused {
+            return Ok(false);
+        }
+        let millis = u64::try_from(clock.now_millis().max(0)).unwrap_or(0);
+        let (minute, hour, dom, month, dow) = utc_components(millis);
+        if !expr.matches_utc(minute, hour, dom, month, dow) {
+            return Ok(false);
+        }
+        self.tick_with_clock(job_name, clock, overlap, lock).await
+    }
 }
 
-/// Evaluates whether a UTC minute/hour/day/month/dow matches a parsed 5-field cron expression.
-///
-/// Supports `*`, `*/step`, single integers, ranges (`1-5`), and comma-separated lists (`1,15`).
-pub fn cron_matches_utc(expr: &str, minute: u32, hour: u32, dom: u32, month: u32, dow: u32) -> bool {
-    let fields: Vec<&str> = expr.split_whitespace().collect();
-    if fields.len() != 5 {
-        return false;
-    }
-    field_matches(fields[0], minute)
-        && field_matches(fields[1], hour)
-        && field_matches(fields[2], dom)
-        && field_matches(fields[3], month)
-        && field_matches(fields[4], dow)
-}
-
-fn field_matches(field: &str, value: u32) -> bool {
-    if field == "*" {
-        return true;
-    }
-    for part in field.split(',') {
-        if let Some(step_str) = part.strip_prefix("*/")
-            && let Ok(step) = step_str.parse::<u32>()
-            && step > 0
-            && value % step == 0
-        {
-            return true;
-        }
-        if let Some((start_s, end_s)) = part.split_once('-')
-            && let (Ok(start), Ok(end)) = (start_s.parse::<u32>(), end_s.parse::<u32>())
-            && value >= start
-            && value <= end
-        {
-            return true;
-        }
-        if let Ok(exact) = part.parse::<u32>()
-            && value == exact
-        {
-            return true;
-        }
-    }
-    false
-}
+pub use crate::cron::cron_matches_utc;

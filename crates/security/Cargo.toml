@@ -8,8 +8,8 @@ description = "Zero-dependency HTTP security headers, Bidi/host guards, and SSRF
 
 [features]
 default = ["alloc"]
-alloc = ["orion-contracts/alloc"]
-std = ["alloc", "orion-contracts/std"]
+alloc = ["orion-contracts/alloc", "orion-crypto/alloc"]
+std = ["alloc", "orion-contracts/std", "orion-crypto/std"]
 
 [dependencies]
 orion-contracts = { path = "../contracts", default-features = false }

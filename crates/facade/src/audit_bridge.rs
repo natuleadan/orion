@@ -24,19 +24,30 @@ impl AuditBridge {
         }
     }
 
-    /// Records a neutral audit event for a rejected outbound subject.
-    pub fn record_ssrf_block(&self, subject: &str, detail: &str) {
+    /// Records a neutral event with an explicit reason code and kind.
+    pub(crate) fn record(
+        &self,
+        kind: SecurityAuditKind,
+        subject: &str,
+        reason_code: &'static str,
+        detail: &str,
+    ) {
         let (Ok(mut bus), Ok(mut log)) = (self.bus.lock(), self.log.lock()) else {
             return;
         };
         let event = SecurityAuditEvent::new(
-            SecurityAuditKind::SsrfBlocked,
+            kind,
             Timestamp::from_unix_millis(now_millis()),
             CorrelationId::default(),
             sha256(subject.as_bytes()),
-            "SSRF_BLOCKED",
+            reason_code,
         );
         let _ = log.record(&mut bus, &event, detail);
+    }
+
+    /// Records a neutral audit event for a rejected outbound subject.
+    pub fn record_ssrf_block(&self, subject: &str, detail: &str) {
+        self.record(SecurityAuditKind::SsrfBlocked, subject, "SSRF_BLOCKED", detail);
     }
 
     /// Returns the exact bytes emitted and chained so far.

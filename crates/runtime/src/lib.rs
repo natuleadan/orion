@@ -7,10 +7,18 @@ pub mod cache;
 #[cfg(all(feature = "work", feature = "events"))]
 pub mod audit;
 pub mod channels;
+pub mod cron;
+pub mod deterministic;
+#[cfg(feature = "toml-config")]
+pub mod config;
 pub mod error;
 #[cfg(feature = "events")]
 pub mod events;
 pub mod hooks;
+#[cfg(feature = "work")]
+pub mod job_events;
+#[cfg(feature = "work")]
+pub mod job_shared;
 #[cfg(feature = "work")]
 pub mod jobs;
 pub mod lifecycle;
@@ -34,6 +42,10 @@ pub use error::RuntimeError;
 #[cfg(feature = "events")]
 pub use events::{BusEvent, TopicBus, SlowConsumerPolicy};
 pub use hooks::{ALL_HOOKS, HookRegistry, ExtensionDescriptor, STARTUP_HOOKS, SHUTDOWN_HOOKS};
+#[cfg(feature = "work")]
+pub use job_events::JobEventBroker;
+#[cfg(feature = "work")]
+pub use job_shared::SharedJobQueue;
 #[cfg(feature = "work")]
 pub use jobs::{JobLane, JobQueue, JobRecord, JobStatus, JobStatusEvent};
 pub use lifecycle::{

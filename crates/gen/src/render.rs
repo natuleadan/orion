@@ -5,12 +5,26 @@ use crate::{
     validate_route_prefix,
 };
 
-/// Renders the canonical module tree (`mod.rs` + `entity.rs`, `dto.rs`, `repository.rs`,
-/// `service.rs`, `controller.rs`, `module.rs`) in memory and verifies line limits.
+/// Renders the canonical module tree with an explicit per-file line ceiling.
 ///
 /// # Errors
-/// Returns [`GenError`] if `spec.name`, `spec.route_prefix`, or line counts are invalid.
-pub fn render_domain(spec: &DomainSpec) -> Result<Vec<GeneratedFile>, GenError> {
+/// Returns [`GenError`] if the spec is invalid or a rendered file exceeds `max_lines`.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use orion_gen::{DomainSpec, MAX_GENERATED_LINES, render_domain_with_limit};
+///
+/// let files = render_domain_with_limit(&DomainSpec::new("orders"), MAX_GENERATED_LINES)?;
+/// assert_eq!(files.len(), 7);
+/// # Ok(())
+/// # }
+/// ```
+pub fn render_domain_with_limit(
+    spec: &DomainSpec,
+    max_lines: usize,
+) -> Result<Vec<GeneratedFile>, GenError> {
     validate_domain_name(&spec.name)?;
     let pascal = to_pascal_case(&spec.name);
     let prefix = spec
@@ -51,14 +65,35 @@ pub fn render_domain(spec: &DomainSpec) -> Result<Vec<GeneratedFile>, GenError> 
     ];
     for f in &files {
         let lines = f.content.lines().count();
-        if lines > MAX_GENERATED_LINES {
+        if lines > max_lines {
             return Err(GenError::LineLimitExceeded {
                 file: f.file_name,
                 lines,
+                max: max_lines,
             });
         }
     }
     Ok(files)
+}
+
+/// Renders the canonical module tree using [`MAX_GENERATED_LINES`].
+///
+/// # Errors
+/// Returns [`GenError`] if the spec is invalid or a file exceeds the global ceiling.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use orion_gen::{DomainSpec, render_domain};
+///
+/// let files = render_domain(&DomainSpec::new("orders"))?;
+/// assert_eq!(files.len(), 7);
+/// # Ok(())
+/// # }
+/// ```
+pub fn render_domain(spec: &DomainSpec) -> Result<Vec<GeneratedFile>, GenError> {
+    render_domain_with_limit(spec, MAX_GENERATED_LINES)
 }
 
 fn to_pascal_case(snake: &str) -> String {

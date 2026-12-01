@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use orion_crypto::ct_eq;
 
 use crate::error::SecurityError;
-use crate::headers::has_crlf_or_nul;
+use crate::headers::{contains_bidi_control, has_crlf_or_nul};
 
 /// Whether a CORS policy permits credentials (`Access-Control-Allow-Credentials`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +16,31 @@ pub enum CredentialsMode {
     Omit,
  /// Credentials are allowed; wildcard `*` origins are strictly rejected.
     Include,
+}
+
+/// Result of evaluating an incoming CORS preflight or simple request.
+///
+/// # Examples
+///
+/// ```
+/// use orion_security::CorsOutcome;
+///
+/// assert_eq!(CorsOutcome::MethodNotAllowed, CorsOutcome::MethodNotAllowed);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CorsOutcome {
+    /// Request is permitted; carries only the allowed requested headers.
+    Allowed {
+        /// Validated origin echoed in the response.
+        origin: String,
+        /// Intersection of requested and configured headers.
+        headers: Vec<String>,
+    },
+    /// `OPTIONS` arrived without an `Origin`; no CORS headers may be echoed.
+    MethodNotAllowed,
+    /// Origin or requested headers failed validation.
+    Denied,
 }
 
 /// Strict Cross-Origin Resource Sharing policy rejecting wildcard `*` with credentials.
@@ -39,7 +64,11 @@ impl CorsPolicy {
     ) -> Result<Self, SecurityError> {
         let origins: Vec<String> = allowed_origins.into_iter().map(Into::into).collect();
         if matches!(credentials, CredentialsMode::Include)
-            && origins.iter().any(|o| o.trim() == "*")
+            && origins.iter().any(|o| {
+                let trimmed = o.trim();
+                let normalized = Self::host_of(trimmed).to_ascii_lowercase();
+                normalized == "*" || normalized.starts_with("*.")
+            })
         {
             return Err(SecurityError::InvalidUrl);
         }
@@ -93,6 +122,89 @@ impl CorsPolicy {
             out.push(("access-control-allow-credentials", String::from("true")));
         }
         out
+    }
+
+    /// Evaluates an origin and its requested headers under this policy.
+    ///
+    /// `OPTIONS` without an `Origin` yields [`CorsOutcome::MethodNotAllowed`]
+    /// and never echoes CORS headers. Wildcard `*.domain` excludes the apex,
+    /// sibling suffixes, and any wildcard when credentials are included.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_security::{CorsOutcome, CorsPolicy, CredentialsMode};
+    ///
+    /// if let Ok(policy) =
+    ///     CorsPolicy::new(["https://*.example.com"], CredentialsMode::Omit)
+    /// {
+    ///     let requested = vec!["content-type".to_owned()];
+    ///     if let CorsOutcome::Allowed { headers, .. } =
+    ///         policy.evaluate_origin_rules("GET", Some("https://api.example.com"), &requested)
+    ///     {
+    ///         assert_eq!(headers.len(), 1);
+    ///     }
+    /// }
+    /// ```
+    #[must_use]
+    pub fn evaluate_origin_rules(
+        &self,
+        method: &str,
+        origin: Option<&str>,
+        requested_headers: &[String],
+    ) -> CorsOutcome {
+        if method.eq_ignore_ascii_case("OPTIONS") && origin.is_none() {
+            return CorsOutcome::MethodNotAllowed;
+        }
+        let Some(origin) = origin else {
+            return CorsOutcome::Denied;
+        };
+        if has_crlf_or_nul(origin) || contains_bidi_control(origin) {
+            return CorsOutcome::Denied;
+        }
+        let host = Self::host_of(origin);
+        let permitted = self.allowed_origins.iter().any(|pattern| {
+            let pattern = Self::host_of(pattern.trim());
+            if pattern == "*" {
+                return !matches!(self.credentials, CredentialsMode::Include);
+            }
+            let lower = pattern.to_ascii_lowercase();
+            if let Some(suffix) = lower.strip_prefix("*.") {
+                return host.len() > suffix.len()
+                    && host.ends_with(suffix)
+                    && host.as_bytes().get(host.len() - suffix.len() - 1) == Some(&b'.');
+            }
+            lower == host
+        });
+        if !permitted {
+            return CorsOutcome::Denied;
+        }
+        let headers = requested_headers
+            .iter()
+            .filter(|requested| {
+                self.allowed_headers
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(requested.as_str()))
+            })
+            .cloned()
+            .collect();
+        CorsOutcome::Allowed {
+            origin: String::from(origin),
+            headers,
+        }
+    }
+
+    fn host_of(origin: &str) -> &str {
+        let without_scheme = origin
+            .strip_prefix("https://")
+            .or_else(|| origin.strip_prefix("http://"))
+            .unwrap_or(origin);
+        match without_scheme.rsplit_once(':') {
+            Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+                host
+            }
+            _ => without_scheme,
+        }
     }
 }
 

@@ -3,12 +3,24 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Arc, Barrier};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use orion_gen::{
     DomainSpec, GenError, MAX_GENERATED_LINES, TARGET_MAX_LINES, TARGET_MIN_LINES, WARN_MAX_LINES,
-    generate_to_dir, render_domain,
+    generate_to_dir, render_domain, render_domain_with_limit,
 };
+
+const GEN_LIB: &str = include_str!("../src/lib.rs");
+
+fn generated<'a>(files: &'a [orion_gen::GeneratedFile], name: &str) -> &'a str {
+    &files
+        .iter()
+        .find(|file| file.file_name == name)
+        .expect("generated file")
+        .content
+}
 
 #[test]
 fn rendered_orders_domain_matches_frozen_golden_fixtures_byte_for_byte() {
@@ -75,5 +87,115 @@ fn generate_to_dir_refuses_overwrite_and_compiles_with_rustc() {
         .expect("run rustc");
     assert!(status.success(), "generated scaffold must compile cleanly with rustc");
 
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn generator_uses_atomic_create_new_without_existence_probe() {
+    let start = GEN_LIB.find("pub fn generate_to_dir").expect("generate_to_dir");
+    let tail = &GEN_LIB[start..];
+    let opening = tail.find('{').expect("opening brace");
+    let mut depth = 0_usize;
+    let mut closing = None;
+    for (offset, character) in tail[opening..].char_indices() {
+        match character {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    closing = Some(opening + offset);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let gen_lib_body = &tail[..closing.expect("closing brace")];
+    assert!(gen_lib_body.contains("create_new(true)") && !gen_lib_body.contains("target.exists()"));
+}
+
+#[test]
+fn configurable_line_limit_rejects_with_exact_fields() {
+    let error = render_domain_with_limit(&DomainSpec::new("orders"), 7)
+        .expect_err("limit must fire");
+    if let GenError::LineLimitExceeded { file, lines, max } = &error {
+        assert_eq!((*file, *lines, *max), ("mod.rs", 8, 7));
+    } else {
+        panic!("unexpected error: {error:?}");
+    }
+    assert!(render_domain_with_limit(
+        &DomainSpec::new("orders"),
+        MAX_GENERATED_LINES
+    )
+    .is_ok());
+}
+
+#[test]
+fn custom_domain_name_and_route_prefix_appear_in_generated_content() {
+    let files = render_domain(
+        &DomainSpec::new("billing_items").with_route_prefix("/v1/billing-items"),
+    )
+    .expect("render");
+    let controller = generated(&files, "controller.rs");
+    assert!(controller.contains("BillingItems"));
+    assert!(controller.contains("/v1/billing-items"));
+    assert!(!controller.contains("Orders"));
+    assert!(!controller.contains("/orders"));
+    assert!(generated(&files, "module.rs").contains("BillingItems"));
+}
+
+#[test]
+fn invoices_domain_uses_its_own_identity_without_prefix() {
+    let files = render_domain(&DomainSpec::new("invoices")).expect("render");
+    let controller = generated(&files, "controller.rs");
+    assert!(controller.contains("Invoices"));
+    assert!(controller.contains("/invoices"));
+    assert!(!controller.contains("Orders"));
+    assert_eq!(files.len(), 7);
+}
+
+#[test]
+fn generated_controller_does_not_import_the_repository() {
+    let files = render_domain(&DomainSpec::new("billing_items")).expect("render");
+    let controller = generated(&files, "controller.rs");
+    assert!(!controller.lines().any(|line| line.contains("repository")));
+    let service = generated(&files, "service.rs");
+    assert!(service.lines().any(|line| line.contains("repository")));
+}
+
+#[test]
+fn concurrent_generation_has_exactly_one_owner() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("orion-gen-concurrent-{stamp}"));
+    let _ = fs::remove_dir_all(&base);
+    let spec = DomainSpec::new("concurrent_items");
+    let barrier = Arc::new(Barrier::new(4));
+    let spec_ref = &spec;
+    let base_ref = &base;
+    let outcomes = thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let barrier = Arc::clone(&barrier);
+            handles.push(scope.spawn(move || {
+                barrier.wait();
+                generate_to_dir(spec_ref, base_ref)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("worker"))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(outcomes.iter().filter(|result| result.is_ok()).count(), 1);
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|result| matches!(result, Err(GenError::AlreadyExists(_))))
+            .count(),
+        3
+    );
     let _ = fs::remove_dir_all(&base);
 }

@@ -1,13 +1,15 @@
 //! Adversarial, property-based, and corpus replay tests for `orion-codec`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use orion_codec::{
     CodecError, JsonLimits, JsonValue, MapEnvSource, NdjsonDecoder, OpenApiDocument, OperationSpec,
-    SseFrameDecoder, check_plaintext_secrets, expand_env_vars, fuzz_parse_gzip, fuzz_parse_json,
-    fuzz_parse_sse, fuzz_parse_toml, gzip_compress, gzip_decompress_bounded, parse_byte_size,
-    parse_json, parse_json_with_limits, parse_toml, to_json_string,
+    SseFrameDecoder, TomlValue, check_plaintext_secrets, expand_env_vars, fuzz_parse_gzip,
+    fuzz_parse_json, fuzz_parse_sse, fuzz_parse_toml, gzip_compress, gzip_decompress_bounded,
+    parse_byte_size, parse_cgroup_limit, parse_json, parse_json_with_limits, parse_toml,
+    reject_unknown_keys, replay_toml, resolve_operational_value, to_json_string, ParserOutcome,
 };
 
 #[test]
@@ -121,6 +123,81 @@ fn toml_env_recursion_plaintext_secrets_sizes_and_openapi_rfc9457() {
     assert!(spec.contains("\"/items\""));
     assert!(spec.contains("\"get\"") && spec.contains("\"post\""));
     assert!(spec.contains("#/components/schemas/ProblemDetails"));
+}
+
+#[test]
+fn toml_precedence_property_over_all_layer_combinations() {
+    for cli_set in [false, true] {
+        for env_set in [false, true] {
+            for profile_set in [false, true] {
+                let mut env = MapEnvSource::new();
+                if env_set {
+                    env.insert("ORION_MAX_CONNECTIONS", "48");
+                }
+                let mut cli = BTreeMap::new();
+                if cli_set {
+                    cli.insert(String::from("max_connections"), TomlValue::Integer(64));
+                }
+                let mut profile = BTreeMap::new();
+                if profile_set {
+                    profile.insert(String::from("max_connections"), TomlValue::Integer(32));
+                }
+                let resolved =
+                    resolve_operational_value("max_connections", &profile, &env, &cli);
+                let expected = if cli_set {
+                    Some(TomlValue::Integer(64))
+                } else if env_set {
+                    Some(TomlValue::Integer(48))
+                } else if profile_set {
+                    Some(TomlValue::Integer(32))
+                } else {
+                    None
+                };
+                assert_eq!(resolved, expected);
+            }
+        }
+    }
+
+    let mut malformed = MapEnvSource::new();
+    malformed.insert("ORION_MAX_CONNECTIONS", "not-a-number");
+    let empty = BTreeMap::new();
+    assert_eq!(
+        resolve_operational_value("max_connections", &empty, &malformed, &empty),
+        Some(TomlValue::String(String::from("not-a-number")))
+    );
+}
+
+#[test]
+fn toml_allowlist_and_cgroup_limit_are_strict() {
+    let table = parse_toml("max_connections = 32\nunexpected_flag = 1\n").expect("toml");
+    assert_eq!(
+        reject_unknown_keys(&table, &["max_connections"]),
+        Err(CodecError::UnknownKey)
+    );
+
+    assert_eq!(parse_cgroup_limit("max"), Some(u64::MAX));
+    assert_eq!(parse_cgroup_limit("64 KiB"), Some(65_536));
+    assert_eq!(parse_cgroup_limit("broken"), None);
+}
+
+#[test]
+fn toml_corpus_replay_exposes_per_seed_outcomes() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/toml");
+    let valid = fs::read(base.join("seed_01_valid.toml")).expect("valid seed");
+    let outcome = replay_toml(&valid).expect("utf-8");
+    assert_eq!(outcome.parsed, ParserOutcome::Accepted);
+    assert_eq!(outcome.expanded, ParserOutcome::Accepted);
+
+    let env_seed = fs::read(base.join("seed_02_env.toml")).expect("env seed");
+    let outcome = replay_toml(&env_seed).expect("utf-8");
+    assert_eq!(outcome.expanded, ParserOutcome::Rejected);
+
+    let bad_seed = fs::read(base.join("seed_03_bad.toml")).expect("bad seed");
+    let outcome = replay_toml(&bad_seed).expect("utf-8");
+    assert_eq!(outcome.parsed, ParserOutcome::Rejected);
+
+    let non_utf8 = replay_toml(&[0xff, 0xfe]);
+    assert_eq!(non_utf8, Err(CodecError::InvalidUtf8));
 }
 
 #[test]

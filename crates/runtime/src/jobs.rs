@@ -1,15 +1,18 @@
 //! Priority-laned `JobQueue` with `SsrfPolicy`, deduplication, reaper, TTL eviction, and HMAC callbacks.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
 
 use orion_contracts::{
-    CallContext, CancellationToken, CorrelationId, DomainError, ErrorKind, JobQueuePort,
-    OperationCall, OutboundHttpPort, ProjectionRole, ReadConsistency, TenantScope,
+    CallContext, CancellationToken, CorrelationId, DomainError, ErrorKind, OperationCall,
+    OutboundHttpPort, ProjectionRole, ReadConsistency, TenantScope,
 };
 use orion_crypto::hmac_sha256;
 use orion_resilience::{TripPhase, CallOutcome, TripGate};
 use orion_security::SsrfPolicy;
+
+use crate::job_events::JobEventBroker;
+
+pub use crate::job_shared::SharedJobQueue;
 
 /// Lifecycle state of a queued background job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +76,7 @@ pub struct JobQueue {
     standard: VecDeque<String>,
     dlq: VecDeque<String>,
     events: VecDeque<JobStatusEvent>,
+    pub(crate) broker: JobEventBroker,
     ssrf: SsrfPolicy,
     vip_cap: usize,
     standard_cap: usize,
@@ -98,6 +102,7 @@ impl JobQueue {
             standard: VecDeque::new(),
             dlq: VecDeque::new(),
             events: VecDeque::new(),
+            broker: JobEventBroker::new(),
             ssrf,
             vip_cap: vip_cap.max(1),
             standard_cap: standard_cap.max(1),
@@ -401,6 +406,25 @@ impl JobQueue {
                 metadata,
             };
             match http.send(&ctx, call).await {
+                Ok(out) if out.status == 429 || out.status >= 500 => {
+                    breaker.record_outcome(CallOutcome::ServerFailure, now_ms, None);
+                    if attempt >= max_retries || breaker.state() == TripPhase::Open {
+                        return Err(DomainError::new(
+                            ErrorKind::Unavailable,
+                            "JOB_CALLBACK_UNAVAILABLE",
+                            "callback unavailable",
+                        ));
+                    }
+                    attempt += 1;
+                }
+                Ok(out) if out.status >= 400 => {
+                    breaker.record_outcome(CallOutcome::ClientError, now_ms, None);
+                    return Err(DomainError::new(
+                        ErrorKind::InvalidInput,
+                        "JOB_CALLBACK_REJECTED",
+                        "callback rejected",
+                    ));
+                }
                 Ok(out) => {
                     breaker.record_outcome(CallOutcome::Success, now_ms, None);
                     return Ok(out.payload);
@@ -418,6 +442,14 @@ impl JobQueue {
                 }
             }
         }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.jobs.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
     }
 
  /// Returns a snapshot of a job by `id`.
@@ -445,39 +477,15 @@ impl JobQueue {
     }
 
     fn emit_event(&mut self, job_id: &str, status: JobStatus, detail: &str) {
-        if self.events.len() >= self.max_events {
-            let _ = self.events.pop_front();
-        }
-        self.events.push_back(JobStatusEvent {
+        let event = JobStatusEvent {
             job_id: job_id.to_string(),
             status,
             detail: detail.to_string(),
-        });
-    }
-}
-
-/// Thread-safe shared [`JobQueue`] implementing [`JobQueuePort`].
-#[derive(Debug, Clone, Default)]
-pub struct SharedJobQueue(pub Arc<Mutex<JobQueue>>);
-
-impl JobQueuePort for SharedJobQueue {
-    fn enqueue<'a>(
-        &'a self,
-        queue: &'a str,
-        payload: &'a [u8],
-    ) -> orion_contracts::BoxFuture<'a, Result<(), DomainError>> {
-        Box::pin(async move {
-            let mut guard = self.0.lock().map_err(|_e| {
-                DomainError::new(ErrorKind::Internal, "JOB_LOCK", "job queue lock poisoned")
-            })?;
-            let lane = if queue.eq_ignore_ascii_case("vip") {
-                JobLane::Vip
-            } else {
-                JobLane::Standard
-            };
-            let seq = guard.jobs.len();
-            let id = format!("{queue}-{seq}-{}", payload.len());
-            guard.enqueue(id, lane, None, 0)
-        })
+        };
+        if self.events.len() >= self.max_events {
+            let _ = self.events.pop_front();
+        }
+        self.events.push_back(event.clone());
+        self.broker.publish(&event);
     }
 }

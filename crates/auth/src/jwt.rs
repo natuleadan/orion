@@ -11,33 +11,6 @@ fn reject_unsafe_header(hdr: &BTreeMap<String, JsonValue>) -> Result<(), AccessF
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use alloc::collections::BTreeMap;
-    use alloc::string::String;
-
-    use orion_codec::JsonValue;
-
-    use super::reject_unsafe_header;
-    use crate::error::AccessFailure;
-
-    #[test]
-    fn unsafe_header_guard_is_the_only_rejection_path() {
-        let mut hdr = BTreeMap::new();
-        hdr.insert(String::from("alg"), JsonValue::String(String::from("HS256")));
-        assert_eq!(reject_unsafe_header(&hdr), Ok(()));
-        for forbidden in ["jku", "x5u", "jwk", "crit"] {
-            hdr.insert(String::from(forbidden), JsonValue::Bool(true));
-            assert_eq!(
-                reject_unsafe_header(&hdr),
-                Err(AccessFailure::TokenAlgorithmRejected),
-                "guard must reject {forbidden}"
-            );
-            hdr.remove(forbidden);
-        }
-    }
-}
-
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -46,27 +19,17 @@ use orion_codec::{JsonValue, parse_json, to_json_string};
 use orion_crypto::{ct_eq, hmac_sha256};
 
 use crate::error::AccessFailure;
+use crate::jwt_replay::{JwtReplay, replay_jwt};
 
-/// Validated JWT claims.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TokenClaims {
- /// Subject (`sub`).
-    pub sub: String,
- /// Token purpose (`"access"`, `"refresh"`, `"mfa"`).
-    pub purpose: String,
- /// Issued-at Unix timestamp in seconds.
-    pub iat: u64,
- /// Expiration Unix timestamp in seconds.
-    pub exp: u64,
- /// Authentication timestamp in seconds for `RequireRecentAuth`.
-    pub auth_time: u64,
-}
+pub use crate::jwt_claims::TokenClaims;
 
 /// Strict HS256 JWT issuer and verifier with key-id pinning.
 #[derive(Clone)]
 pub struct TokenIssuer {
     key_id: String,
     secret: Vec<u8>,
+    expected_issuer: Option<String>,
+    expected_audience: Option<String>,
 }
 
 impl core::fmt::Debug for TokenIssuer {
@@ -74,6 +37,8 @@ impl core::fmt::Debug for TokenIssuer {
         f.debug_struct("TokenIssuer")
             .field("key_id", &self.key_id)
             .field("secret", &"[REDACTED]")
+            .field("expected_issuer", &self.expected_issuer)
+            .field("expected_audience", &self.expected_audience)
             .finish()
     }
 }
@@ -84,7 +49,41 @@ impl TokenIssuer {
         Self {
             key_id: key_id.into(),
             secret: secret.into(),
+            expected_issuer: None,
+            expected_audience: None,
         }
+    }
+
+    /// Requires `iss` to equal `issuer` during verification.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_auth::TokenIssuer;
+    ///
+    /// let issuer = TokenIssuer::new("k1", b"secret".to_vec()).with_expected_issuer("orion");
+    /// assert!(issuer.verify("bad", "access", 1_000).is_err());
+    /// ```
+    #[must_use]
+    pub fn with_expected_issuer(mut self, issuer: impl Into<String>) -> Self {
+        self.expected_issuer = Some(issuer.into());
+        self
+    }
+
+    /// Requires `aud` to equal `audience` during verification.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_auth::TokenIssuer;
+    ///
+    /// let issuer = TokenIssuer::new("k1", b"secret".to_vec()).with_expected_audience("api");
+    /// assert!(issuer.verify("bad", "access", 1_000).is_err());
+    /// ```
+    #[must_use]
+    pub fn with_expected_audience(mut self, audience: impl Into<String>) -> Self {
+        self.expected_audience = Some(audience.into());
+        self
     }
 
  /// Issues a signed `HS256` JWT.
@@ -114,6 +113,18 @@ impl TokenIssuer {
             String::from("auth_time"),
             JsonValue::Integer(i64::try_from(claims.auth_time).unwrap_or(i64::MAX)),
         );
+        if let Some(ref issuer) = claims.iss {
+            pay.insert(String::from("iss"), JsonValue::String(issuer.clone()));
+        }
+        if let Some(ref audience) = claims.aud {
+            pay.insert(String::from("aud"), JsonValue::String(audience.clone()));
+        }
+        if let Some(not_before) = claims.nbf {
+            pay.insert(
+                String::from("nbf"),
+                JsonValue::Integer(i64::try_from(not_before).unwrap_or(i64::MAX)),
+            );
+        }
         let pay_json = to_json_string(&JsonValue::Object(pay)).map_err(|_e| AccessFailure::InvalidToken)?;
 
         let mut signing_input = b64url_encode(hdr_json.as_bytes());
@@ -191,12 +202,47 @@ impl TokenIssuer {
         let iat = extract_u64(&pay, "iat").unwrap_or(0);
         let auth_time = extract_u64(&pay, "auth_time").unwrap_or(iat);
 
+        let iss = match pay.get("iss") {
+            Some(JsonValue::String(value)) => Some(value.clone()),
+            None => None,
+            _ => return Err(AccessFailure::InvalidToken),
+        };
+        let aud = match pay.get("aud") {
+            Some(JsonValue::String(value)) => Some(value.clone()),
+            None => None,
+            _ => return Err(AccessFailure::InvalidToken),
+        };
+        let nbf = match pay.get("nbf") {
+            Some(value) => Some(as_u64(value)?),
+            None => None,
+        };
+        if nbf.is_some_and(|not_before| not_before > now_secs) {
+            return Err(AccessFailure::InvalidToken);
+        }
+        if self
+            .expected_issuer
+            .as_deref()
+            .is_some_and(|expected| iss.as_deref() != Some(expected))
+        {
+            return Err(AccessFailure::InvalidToken);
+        }
+        if self
+            .expected_audience
+            .as_deref()
+            .is_some_and(|expected| aud.as_deref() != Some(expected))
+        {
+            return Err(AccessFailure::InvalidToken);
+        }
+
         Ok(TokenClaims {
             sub,
             purpose,
             iat,
             exp,
             auth_time,
+            iss,
+            aud,
+            nbf,
         })
     }
 }
@@ -220,6 +266,13 @@ pub const fn require_recent_auth(
 fn extract_u64(map: &BTreeMap<String, JsonValue>, key: &str) -> Result<u64, AccessFailure> {
     match map.get(key) {
         Some(JsonValue::Integer(n)) => u64::try_from(*n).map_err(|_e| AccessFailure::InvalidToken),
+        _ => Err(AccessFailure::InvalidToken),
+    }
+}
+
+fn as_u64(value: &JsonValue) -> Result<u64, AccessFailure> {
+    match value {
+        JsonValue::Integer(n) => u64::try_from(*n).map_err(|_e| AccessFailure::InvalidToken),
         _ => Err(AccessFailure::InvalidToken),
     }
 }
@@ -301,9 +354,9 @@ const fn decode_b64_char(b: u8) -> Result<u8, AccessFailure> {
 }
 
 /// Fuzz-target entry helper for `fuzz_jwt_verify`.
-pub fn fuzz_parse_jwt(data: &[u8]) {
-    if let Ok(s) = core::str::from_utf8(data) {
-        let issuer = TokenIssuer::new("k1", b"fuzz-secret".to_vec());
-        let _ = issuer.verify(s, "access", 1_000);
-    }
+///
+/// Returns the observable replay outcome so frozen seeds can assert behavior.
+#[must_use]
+pub fn fuzz_parse_jwt(data: &[u8]) -> Option<JwtReplay> {
+    replay_jwt(data)
 }

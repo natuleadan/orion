@@ -112,7 +112,7 @@ pub fn parse_toml(input: &str) -> Result<BTreeMap<String, TomlValue>, CodecError
 
 /// Expands `${VAR}` placeholders once, failing fast on missing required variables and rejecting recursive `${...}` expansions.
 ///
-/// Supports `${VAR:-default}`, `${VAR::default}`, and `$$` literal `$` escaping.
+/// Supports `${VAR:-default}`, `${VAR:default}`, and `$$` literal `$` escaping. Colons after the first belong to the default value.
 ///
 /// # Errors
 ///
@@ -225,7 +225,7 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
-fn parse_toml_value(raw: &str) -> Result<TomlValue, CodecError> {
+pub(crate) fn parse_toml_value(raw: &str) -> Result<TomlValue, CodecError> {
     if raw == "true" {
         return Ok(TomlValue::Boolean(true));
     }
@@ -253,10 +253,5 @@ fn parse_toml_value(raw: &str) -> Result<TomlValue, CodecError> {
 
 /// Fuzz-target entry helper for `fuzz_toml_parser`.
 pub fn fuzz_parse_toml(data: &[u8]) {
-    if let Ok(s) = core::str::from_utf8(data) {
-        let _ = parse_toml(s);
-        let _ = parse_byte_size(s);
-        let env = MapEnvSource::new();
-        let _ = expand_env_vars(s, &env);
-    }
+    let _ = crate::toml_config::replay_toml(data);
 }

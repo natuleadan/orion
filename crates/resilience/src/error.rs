@@ -24,6 +24,8 @@ pub enum ResilienceError {
     IdempotencyConflict,
  /// Brute-force lock active for this `(endpoint, actor)`.
     BruteForceLocked,
+ /// Batch size of zero cannot make progress.
+    InvalidBatchSize,
 }
 
 impl fmt::Display for ResilienceError {
@@ -37,12 +39,12 @@ impl fmt::Display for ResilienceError {
             Self::IdempotencyInFlight => f.write_str("idempotency request already in flight"),
             Self::IdempotencyConflict => f.write_str("idempotency key payload mismatch"),
             Self::BruteForceLocked => f.write_str("endpoint temporarily locked after failures"),
+            Self::InvalidBatchSize => f.write_str("invalid batch size"),
         }
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ResilienceError {}
+impl core::error::Error for ResilienceError {}
 
 impl From<ResilienceError> for DomainError {
     fn from(err: ResilienceError) -> Self {
@@ -71,7 +73,21 @@ impl From<ResilienceError> for DomainError {
             ResilienceError::BruteForceLocked => {
                 (ErrorKind::RateLimited, "RES_BRUTE_FORCE_LOCKED", "actor temporarily locked")
             }
+            ResilienceError::InvalidBatchSize => {
+                (ErrorKind::InvalidInput, "RES_INVALID_BATCH_SIZE", "invalid batch size")
+            }
         };
         Self::new(kind, code, msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ResilienceError;
+
+    #[test]
+    fn resilience_error_implements_core_error_unconditionally() {
+        fn assert_core_error<T: core::error::Error>() {}
+        assert_core_error::<ResilienceError>();
     }
 }

@@ -7,6 +7,7 @@ use orion_crypto::rfc_compat::sha1;
 use orion_crypto::{
     AadBuilder, AeadCipher, DigestChain, SecretBytes, chacha20_poly1305_open_in_place,
     chacha20_poly1305_seal_in_place, fuzz_parse, hmac_sha256, sha256, verify_hmac_sha256,
+    xchacha20_poly1305_open_in_place, xchacha20_poly1305_seal_in_place,
 };
 
 #[test]
@@ -208,4 +209,24 @@ fn replay_frozen_aead_corpus_with_assertions() {
     }
     assert!(count >= 4, "corpus/aead must contain at least 4 seeds");
     assert_eq!(rejected, count, "corrupt/truncated AEAD seeds must fail authentication");
+}
+
+#[test]
+fn a_tag_mismatch_zeroizes_the_in_place_buffer() {
+    let key = [0x22_u8; 32];
+    let nonce = [0x33_u8; 24];
+    let mut buffer = b"classified payload".to_vec();
+    let good = xchacha20_poly1305_seal_in_place(&key, &nonce, b"aad", &mut buffer);
+    assert!(xchacha20_poly1305_open_in_place(&key, &nonce, b"aad", &mut buffer, &good).is_ok());
+    assert_eq!(&buffer, b"classified payload");
+
+    let good = xchacha20_poly1305_seal_in_place(&key, &nonce, b"aad", &mut buffer);
+    let mut bad = good;
+    bad[0] ^= 1;
+    let result = xchacha20_poly1305_open_in_place(&key, &nonce, b"aad", &mut buffer, &bad);
+    assert!(result.is_err(), "bad tag must be rejected");
+    assert!(
+        buffer.iter().all(|byte| *byte == 0),
+        "ciphertext must be zeroized on authentication failure"
+    );
 }

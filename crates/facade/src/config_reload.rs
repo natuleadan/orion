@@ -1,8 +1,9 @@
 //! Operational TOML configuration with live, validate-before-apply reload.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use orion_codec::toml::{OsEnvSource, TomlValue, check_plaintext_secrets, expand_env_vars, parse_toml};
+use orion_codec::toml::{OsEnvSource, TomlValue};
 use orion_contracts::{DomainError, ErrorKind};
 
 use crate::reload::{ReloadOutcome, ReloadSource, Reloadable};
@@ -87,11 +88,11 @@ impl Default for OperationalConfig {
     }
 }
 
-fn config_failure(code: &'static str) -> DomainError {
+pub(crate) fn config_failure(code: &'static str) -> DomainError {
     DomainError::new(ErrorKind::InvalidInput, code, "operational config rejected")
 }
 
-fn positive<T>(value: &TomlValue, code: &'static str) -> Result<T, DomainError>
+pub(crate) fn positive<T>(value: &TomlValue, code: &'static str) -> Result<T, DomainError>
 where
     T: TryFrom<i64>,
 {
@@ -101,7 +102,7 @@ where
     }
 }
 
-fn strings(value: &TomlValue, code: &'static str) -> Result<Vec<String>, DomainError> {
+pub(crate) fn strings(value: &TomlValue, code: &'static str) -> Result<Vec<String>, DomainError> {
     match value {
         TomlValue::Array(items) => items
             .iter()
@@ -120,42 +121,7 @@ fn strings(value: &TomlValue, code: &'static str) -> Result<Vec<String>, DomainE
 ///
 /// Returns [`DomainError`] on syntax errors, invalid values or plaintext secrets.
 pub fn parse_operational_config(input: &str) -> Result<OperationalConfig, DomainError> {
-    let expanded = expand_env_vars(input, &OsEnvSource).map_err(|_err| config_failure("CONFIG_EXPAND"))?;
-    let table = parse_toml(&expanded).map_err(|_err| config_failure("CONFIG_PARSE"))?;
-    check_plaintext_secrets(&table).map_err(|_err| config_failure("CONFIG_PLAINTEXT_SECRET"))?;
-    let defaults = OperationalConfig::default();
-    let max_connections = table
-        .get("max_connections")
-        .map(|value| positive(value, "CONFIG_MAX_CONNECTIONS"))
-        .transpose()?
-        .unwrap_or(defaults.max_connections());
-    let max_concurrent_requests = table
-        .get("max_concurrent_requests")
-        .map(|value| positive(value, "CONFIG_MAX_REQUESTS"))
-        .transpose()?
-        .unwrap_or(defaults.max_concurrent_requests());
-    let rate_limit_per_minute = table
-        .get("rate_limit_per_minute")
-        .map(|value| positive(value, "CONFIG_RATE_LIMIT"))
-        .transpose()?
-        .unwrap_or(defaults.rate_limit_per_minute());
-    let disabled_features = table
-        .get("disabled_features")
-        .map(|value| strings(value, "CONFIG_DISABLED_FEATURES"))
-        .transpose()?
-        .unwrap_or_default();
-    let cors_origins = table
-        .get("cors_origins")
-        .map(|value| strings(value, "CONFIG_CORS_ORIGINS"))
-        .transpose()?
-        .unwrap_or_default();
-    OperationalConfig::try_new(
-        max_connections,
-        max_concurrent_requests,
-        rate_limit_per_minute,
-        disabled_features,
-        cors_origins,
-    )
+    crate::config_resolve::parse_operational_config_with(input, &OsEnvSource, &BTreeMap::new())
 }
 
 /// Reads and validates operational TOML from disk on each reload.

@@ -77,7 +77,7 @@ fn facade_public_api_does_not_leak_transport_types() {
                 continue;
             }
             checked += 1;
- // UDS peer credentials require tokio::net::UnixStream.
+            // UDS peer credentials require tokio::net::UnixStream (port contract).
             if trimmed.contains("extract_unix_peer_credentials") {
                 continue;
             }
@@ -120,7 +120,7 @@ fn facade_direct_dependencies_respect_pay_for_what_you_use() {
     let manifest = fs::read_to_string(workspace_root().join("crates/facade/Cargo.toml"))
         .expect("facade Cargo.toml");
     let direct = facade_direct_orion_deps(&manifest);
-    // Seven of the eight items are covered here; crypto documents its own exception.
+    // Seven of the eight documented facade dependencies; crypto is the documented exception.
     let forbidden = [
         "orion-wire",
         "orion-embedded",

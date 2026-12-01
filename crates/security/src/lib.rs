@@ -7,11 +7,17 @@ extern crate alloc;
 extern crate std;
 
 pub mod canonical;
+#[cfg(feature = "alloc")]
+pub mod csp_nonce;
+#[cfg(feature = "alloc")]
+pub mod csrf_rules;
 pub mod error;
 pub mod headers;
 pub mod log;
 pub mod outbound;
 pub mod policies;
+#[cfg(feature = "alloc")]
+pub mod profiles;
 pub mod ssrf;
 pub mod webhook;
 
@@ -21,11 +27,19 @@ pub use headers::{
     reject_bidi, reject_crlf, strip_untrusted_headers,
 };
 pub use canonical::canonicalize_path;
+#[cfg(feature = "alloc")]
+pub use csp_nonce::{nonce_from_entropy, render_with_nonce};
+#[cfg(feature = "alloc")]
+pub use csrf_rules::{
+    CsrfBody, CsrfRoute, is_exempt_path, issue_csrf_cookie, verify_csrf_request,
+};
 pub use log::{escape_log_value, format_structured_log};
 pub use outbound::HeaderSanitize;
 pub use policies::{
-    AuthTransport, CorsPolicy, CredentialsMode, CspBuilder, CsrfGuard, HstsOptions,
+    AuthTransport, CorsOutcome, CorsPolicy, CredentialsMode, CspBuilder, CsrfGuard, HstsOptions,
     PermissionsPolicy, ReferrerPolicy,
 };
+#[cfg(feature = "alloc")]
+pub use profiles::{SsrfProfile, TrustedCidrs, VlanSsrfPolicy};
 pub use ssrf::{SsrfPolicy, fuzz_parse_ssrf};
 pub use webhook::{WebhookIdCache, fuzz_parse_webhook, verify_webhook_signature};

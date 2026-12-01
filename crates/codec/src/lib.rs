@@ -19,6 +19,8 @@ pub mod openapi;
 pub mod sse;
 #[cfg(feature = "toml")]
 pub mod toml;
+#[cfg(feature = "toml")]
+pub mod toml_config;
 #[cfg(feature = "compression")]
 pub mod compression;
 
@@ -42,6 +44,11 @@ pub use toml::OsEnvSource;
 pub use toml::{
     EnvSource, MapEnvSource, TomlValue, check_plaintext_secrets, expand_env_vars,
     fuzz_parse_toml, parse_byte_size, parse_toml,
+};
+#[cfg(feature = "toml")]
+pub use toml_config::{
+    ParserOutcome, ReplayOutcome, parse_cgroup_limit, reject_unknown_keys, replay_toml,
+    resolve_operational_value,
 };
 #[cfg(feature = "compression")]
 pub use compression::{

@@ -1,10 +1,13 @@
 //! Output formatters for CLI inspection commands with safe JSON/DOT/proto escaping.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
 use crate::OutputFormat;
+use crate::redact::redact_secret_literals;
+use crate::render_dot::{render_openapi_dot, render_routes_dot};
 
 /// Route descriptor used by `routes`, `openapi`, `proto`, and `doctor`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,12 +30,22 @@ pub struct ModuleNode {
 }
 
 /// Diagnostic finding emitted by `doctor`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DoctorFinding {
     /// Affected route label.
     pub route: String,
     /// Diagnostic explanation.
     pub message: String,
+}
+
+impl fmt::Debug for DoctorFinding {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DoctorFinding")
+            .field("route", &redact_secret_literals(&self.route))
+            .field("message", &redact_secret_literals(&self.message))
+            .finish()
+    }
 }
 
 /// Escapes a string for safe embedding inside a JSON string literal.
@@ -83,7 +96,7 @@ pub fn render_routes<W: Write>(
                 }
                 let auth = escape_json_str(r.auth_posture.as_deref().unwrap_or("unspecified"));
                 let method = escape_json_str(&r.method);
-                let path = escape_json_str(&r.path);
+                let path = escape_json_str(&redact_secret_literals(&r.path));
                 write!(
                     writer,
                     "{{\"method\":\"{method}\",\"path\":\"{path}\",\"auth\":\"{auth}\"}}"
@@ -95,17 +108,28 @@ pub fn render_routes<W: Write>(
             writeln!(writer, "METHOD\tPATH\tAUTH")?;
             for r in routes {
                 let auth = r.auth_posture.as_deref().unwrap_or("unspecified");
-                writeln!(writer, "{}\t{}\t{auth}", r.method, r.path)?;
+                writeln!(
+                    writer,
+                    "{}\t{}\t{auth}",
+                    r.method,
+                    redact_secret_literals(&r.path)
+                )?;
             }
             Ok(())
         }
-        OutputFormat::Text | OutputFormat::Dot => {
+        OutputFormat::Text => {
             for r in routes {
                 let auth = r.auth_posture.as_deref().unwrap_or("unspecified");
-                writeln!(writer, "{} {} [{auth}]", r.method, r.path)?;
+                writeln!(
+                    writer,
+                    "{} {} [{auth}]",
+                    r.method,
+                    redact_secret_literals(&r.path)
+                )?;
             }
             Ok(())
         }
+        OutputFormat::Dot => render_routes_dot(routes, writer),
     }
 }
 
@@ -121,14 +145,22 @@ pub fn render_openapi<W: Write>(
     if matches!(format, OutputFormat::Text | OutputFormat::Table) {
         writeln!(writer, "OpenAPI 3.1.0 ({} routes)", routes.len())?;
         for r in routes {
-            writeln!(writer, "  {} {}", r.method.to_ascii_uppercase(), r.path)?;
+            writeln!(
+                writer,
+                "  {} {}",
+                r.method.to_ascii_uppercase(),
+                redact_secret_literals(&r.path)
+            )?;
         }
         return Ok(());
+    }
+    if matches!(format, OutputFormat::Dot) {
+        return render_openapi_dot(routes, writer);
     }
     let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for r in routes {
         grouped
-            .entry(r.path.clone())
+            .entry(redact_secret_literals(&r.path))
             .or_default()
             .push(r.method.to_ascii_lowercase());
     }
@@ -175,7 +207,7 @@ pub fn render_proto<W: Write>(
     );
     for (idx, r) in routes.iter().enumerate() {
         let method = sanitize_comment(&r.method);
-        let path = sanitize_comment(&r.path);
+        let path = sanitize_comment(&redact_secret_literals(&r.path));
         let _ = writeln!(
             proto,
             "  rpc Call{idx} (OrionRequest) returns (OrionResponse); // {method} {path}"
@@ -287,8 +319,8 @@ pub fn render_doctor<W: Write>(
                 if idx > 0 {
                     write!(writer, ",")?;
                 }
-                let route = escape_json_str(&f.route);
-                let msg = escape_json_str(&f.message);
+                let route = escape_json_str(&redact_secret_literals(&f.route));
+                let msg = escape_json_str(&redact_secret_literals(&f.message));
                 write!(writer, "{{\"route\":\"{route}\",\"message\":\"{msg}\"}}")?;
             }
             writeln!(writer, "]")
@@ -296,7 +328,12 @@ pub fn render_doctor<W: Write>(
         OutputFormat::Table => {
             writeln!(writer, "ROUTE\tISSUE")?;
             for f in findings {
-                writeln!(writer, "{}\t{}", f.route, f.message)?;
+                writeln!(
+                    writer,
+                    "{}\t{}",
+                    redact_secret_literals(&f.route),
+                    redact_secret_literals(&f.message)
+                )?;
             }
             Ok(())
         }
@@ -305,7 +342,12 @@ pub fn render_doctor<W: Write>(
                 writeln!(writer, "OK: all routes declare explicit auth posture")
             } else {
                 for f in findings {
-                    writeln!(writer, "WARN {}: {}", f.route, f.message)?;
+                    writeln!(
+                        writer,
+                        "WARN {}: {}",
+                        redact_secret_literals(&f.route),
+                        redact_secret_literals(&f.message)
+                    )?;
                 }
                 Ok(())
             }

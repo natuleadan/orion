@@ -489,6 +489,7 @@ dependencies = [
 name = "orion-runtime"
 version = "0.2.0"
 dependencies = [
+ "orion-codec",
  "orion-contracts",
  "orion-crypto",
  "orion-resilience",

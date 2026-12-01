@@ -11,6 +11,8 @@ pub mod multipart;
 pub mod sse;
 #[cfg(feature = "assets")]
 pub mod asset_response;
+#[cfg(feature = "assets")]
+pub mod contracts_bridge;
 pub mod ceiling;
 pub mod extract;
 pub mod params;
@@ -26,11 +28,17 @@ pub mod versioning;
 
 #[cfg(feature = "assets")]
 pub use assets::{AssetStore, InMemoryAssetStore};
+#[cfg(feature = "assets")]
+pub use asset_response::{AssetDelivery, asset_etag};
+#[cfg(feature = "assets")]
+pub use contracts_bridge::PortAssetStore;
 pub use error::RestError;
 pub use extract::{
     fuzz_parse_rest, parse_byte_range, query_is_safe, reject_smuggling, require_host,
     sanitize_asset_key,
 };
+#[cfg(feature = "assets")]
+pub use extract::{RestParserOutcome, RestReplayOutcome, replay_rest};
 pub use pipeline::{
     CachePolicy, HttpMethod, HttpPipeline, HttpRequest, HttpResponse, PipelinePolicy,
     RedirectPolicy,

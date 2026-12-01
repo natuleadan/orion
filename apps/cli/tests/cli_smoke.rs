@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use orion_cli::{
     CommandFailure, InspectionSnapshot, ModuleNode, OutputFormat, RouteEntry, audit_routes, execute,
-    parse_args,
+    parse_args, redact_secret_literals,
 };
 
 fn sample_snapshot() -> InspectionSnapshot {
@@ -155,4 +155,86 @@ fn metrics_command_exposes_http_error_counter() {
         text.trim(),
         format!("{{\"orion_http_errors_total\":{}}}", http_errors_total())
     );
+}
+
+#[test]
+fn output_formats_are_stable_within_one_build() {
+    let snap = sample_snapshot();
+    let cases = [
+        ("routes", "json"), ("routes", "table"), ("routes", "text"), ("routes", "dot"),
+        ("openapi", "json"), ("openapi", "table"), ("openapi", "text"), ("openapi", "dot"),
+        ("version", "json"), ("version", "text"),
+        ("start", "json"), ("start", "text"),
+        ("graph", "dot"), ("graph", "text"),
+        ("doctor", "json"), ("doctor", "table"), ("doctor", "text"), ("doctor", "dot"),
+    ];
+    for (command, format) in cases {
+        let (cmd, fmt) = parse_args(&[command, "--output", format]).expect("parse");
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        let first_result = execute(&cmd, fmt, &snap, &mut first);
+        let second_result = execute(&cmd, fmt, &snap, &mut second);
+        assert_eq!(first_result.is_err(), second_result.is_err(), "{command}/{format}");
+        assert_eq!(first, second, "{command}/{format} must be stable intra-build");
+        assert!(!first.is_empty(), "{command}/{format} must emit output");
+    }
+}
+
+#[test]
+fn dot_output_is_distinct_from_json_and_uses_digraph() {
+    let snap = sample_snapshot();
+    for command in ["routes", "openapi"] {
+        let (cmd, fmt) = parse_args(&[command, "--output", "dot"]).expect("parse dot");
+        let mut dot = Vec::new();
+        execute(&cmd, fmt, &snap, &mut dot).expect("exec dot");
+        let (cmd, fmt) = parse_args(&[command, "--output", "json"]).expect("parse json");
+        let mut json = Vec::new();
+        execute(&cmd, fmt, &snap, &mut json).expect("exec json");
+        assert_ne!(dot, json, "{command} dot must not alias json");
+        let dot_text = String::from_utf8(dot).expect("utf8");
+        assert!(dot_text.contains("digraph"), "{command} dot header");
+        assert!(!dot_text.contains("secret123"));
+    }
+}
+
+#[test]
+fn routes_table_header_and_invalid_format_are_checked() {
+    let snap = sample_snapshot();
+    let (cmd, fmt) = parse_args(&["routes", "--output", "table"]).expect("parse table");
+    let mut out = Vec::new();
+    execute(&cmd, fmt, &snap, &mut out).expect("exec table");
+    assert!(out.starts_with(b"METHOD\tPATH\tAUTH\n"), "table header must be stable");
+    assert!(matches!(
+        parse_args(&["routes", "--output", "yaml"]),
+        Err(CommandFailure::InvalidFlag(_))
+    ));
+    assert!(OutputFormat::parse("yaml").is_err());
+}
+
+#[test]
+fn doctor_output_and_debug_never_leak_secret_literals() {
+    let bad = InspectionSnapshot {
+        routes: vec![RouteEntry {
+            method: "GET".to_owned(),
+            path: "/debug?token=secret123".to_owned(),
+            auth_posture: None,
+        }],
+        modules: vec![],
+    };
+    let findings = audit_routes(&bad.routes);
+    assert_eq!(findings.len(), 2);
+    assert!(!format!("{findings:?}").contains("secret123"));
+    assert!(format!("{findings:?}").contains("[REDACTED]"));
+    assert_eq!(
+        redact_secret_literals("/debug?token=secret123"),
+        "/debug?token=[REDACTED]"
+    );
+    for format in ["json", "table", "text", "dot"] {
+        let (cmd, fmt) = parse_args(&["doctor", "--output", format]).expect("parse doctor");
+        let mut out = Vec::new();
+        let _ = execute(&cmd, fmt, &bad, &mut out);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(!text.contains("secret123"), "{format} leaked the secret literal");
+        assert!(text.contains("[REDACTED]"), "{format} must mark redaction");
+    }
 }

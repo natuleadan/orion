@@ -36,6 +36,7 @@ fn jwt_rejects_alg_none_jku_payload_tampering_purpose_confusion_and_recent_auth(
         iat: 1_000,
         exp: 2_000,
         auth_time: 1_000,
+        ..Default::default()
     };
     let token = issuer.issue(&claims).expect("issue");
     let verified = issuer.verify(&token, "access", 1_500).expect("verify");
@@ -180,20 +181,30 @@ fn replay_frozen_jwt_corpus_with_assertions() {
     let mut count = 0_usize;
     let verifier = TokenIssuer::new("k1", b"test-secret-0123456789abcdef");
     let mut rejected = 0_usize;
+    let mut accepted_count = 0_usize;
     for entry in fs::read_dir(&dir).expect("corpus/jwt").flatten() {
         if entry.path().is_file() {
             let bytes = fs::read(entry.path()).expect("seed");
-            fuzz_parse_jwt(&bytes);
-            if let Ok(tok) = core::str::from_utf8(&bytes)
-                && verifier.verify(tok.trim(), "access", 1_000).is_err()
-            {
-                rejected += 1;
+            let outcome = fuzz_parse_jwt(&bytes).expect("utf-8 seed");
+            match outcome {
+                orion_auth::JwtReplay::Verified => accepted_count += 1,
+                orion_auth::JwtReplay::Rejected => rejected += 1,
+                _ => {}
+            }
+            if let Ok(tok) = core::str::from_utf8(&bytes) {
+                let direct = verifier.verify(tok.trim(), "access", 1_000).is_ok();
+                assert_eq!(
+                    direct,
+                    matches!(outcome, orion_auth::JwtReplay::Verified),
+                    "replay must agree with the verifier"
+                );
             }
             count += 1;
         }
     }
-    assert!(count >= 4, "corpus/jwt must have at least 4 seeds");
-    assert!(rejected >= 3, "hostile jwt seeds must be rejected");
+    assert!(count >= 5, "corpus/jwt must have at least 5 seeds");
+    assert!(rejected >= 4, "hostile jwt seeds must be rejected");
+    assert!(accepted_count >= 1, "the frozen corpus must include a valid token");
 }
 
 #[test]

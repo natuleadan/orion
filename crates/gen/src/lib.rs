@@ -5,10 +5,10 @@ mod render;
 use std::error::Error;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-pub use render::render_domain;
+pub use render::{render_domain, render_domain_with_limit};
 
 /// Recommended minimum lines per module file.
 pub const TARGET_MIN_LINES: usize = 120;
@@ -76,6 +76,8 @@ pub enum GenError {
         file: &'static str,
         /// Observed line count.
         lines: usize,
+    /// Ceiling that was exceeded.
+        max: usize,
     },
     /// Target file already exists and overwrite is disabled.
     AlreadyExists(PathBuf),
@@ -92,8 +94,8 @@ impl fmt::Display for GenError {
             Self::InvalidRoutePrefix(prefix) => {
                 write!(f, "invalid route prefix '{prefix}': expected /[a-zA-Z0-9/_-]*")
             }
-            Self::LineLimitExceeded { file, lines } => {
-                write!(f, "generated file '{file}' has {lines} lines (max {MAX_GENERATED_LINES})")
+            Self::LineLimitExceeded { file, lines, max } => {
+                write!(f, "generated file '{file}' has {lines} lines (max {max})")
             }
             Self::AlreadyExists(path) => {
                 write!(f, "refusing to overwrite existing file: {}", path.display())
@@ -167,19 +169,35 @@ pub fn generate_to_dir(spec: &DomainSpec, output_dir: &Path) -> Result<Vec<PathB
     let files = render_domain(spec)?;
     let domain_dir = output_dir.join(&spec.name);
 
-    for file in &files {
-        let target = domain_dir.join(file.file_name);
-        if target.exists() {
-            return Err(GenError::AlreadyExists(target));
-        }
-    }
-
     fs::create_dir_all(&domain_dir)?;
     let mut written = Vec::with_capacity(files.len());
     for file in files {
         let target = domain_dir.join(file.file_name);
-        fs::write(&target, file.content)?;
+        let mut handle = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(GenError::AlreadyExists(target));
+            }
+            Err(error) => {
+                cleanup_written(&written);
+                return Err(GenError::Io(error));
+            }
+        };
         written.push(target);
+        if let Err(error) = handle.write_all(file.content.as_bytes()) {
+            cleanup_written(&written);
+            return Err(GenError::Io(error));
+        }
     }
     Ok(written)
+}
+
+fn cleanup_written(paths: &[PathBuf]) {
+    for path in paths {
+        let _ = fs::remove_file(path);
+    }
 }

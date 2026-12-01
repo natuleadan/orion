@@ -40,6 +40,8 @@ pub enum CryptoError {
     ChainTampered,
     /// Associated data segment exceeds maximum encodable `u32` length.
     AadOverflow,
+    /// Presented SPKI pin does not match the derived certificate fingerprint.
+    PinMismatch,
 }
 
 impl fmt::Display for CryptoError {
@@ -61,6 +63,7 @@ impl fmt::Display for CryptoError {
             Self::InvalidBase64 => f.write_str("invalid canonical base64 encoding"),
             Self::ChainTampered => f.write_str("digest chain verification failed"),
             Self::AadOverflow => f.write_str("associated data segment exceeds u32::MAX"),
+            Self::PinMismatch => f.write_str("spki pin does not match certificate fingerprint"),
         }
     }
 }

@@ -7,6 +7,17 @@ use orion_crypto::{hmac_sha256, verify_hmac_sha256};
 
 use crate::error::RestError;
 
+/// Largest accepted presign lifetime in milliseconds (24 hours).
+///
+/// # Examples
+///
+/// ```
+/// use orion_transport_rest::presign::MAX_PRESIGN_TTL_MS;
+///
+/// assert_eq!(MAX_PRESIGN_TTL_MS, 86_400_000);
+/// ```
+pub const MAX_PRESIGN_TTL_MS: u64 = 86_400_000;
+
 /// Signed URL parameters returned to callers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresignedUrl {
@@ -31,7 +42,7 @@ pub fn presign_asset_url(
     let Some(clean) = crate::extract::sanitize_asset_key(key) else {
         return Err(RestError::BadRequest("invalid asset key"));
     };
-    let expires_at_ms = now_ms.saturating_add(ttl_ms);
+    let expires_at_ms = now_ms.saturating_add(ttl_ms.min(MAX_PRESIGN_TTL_MS));
     let message = canonical_message(&clean, expires_at_ms);
     let tag = hmac_sha256(secret, message.as_bytes());
     Ok(PresignedUrl {
