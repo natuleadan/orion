@@ -24,6 +24,8 @@ pub enum RuntimeError {
     ShutdownTriggered,
  /// Requested pipeline stage does not exist in the chain.
     InvalidStage,
+ /// Short-circuit status outside the valid HTTP response range.
+    InvalidPipelineStatus,
 }
 
 impl fmt::Display for RuntimeError {
@@ -37,6 +39,7 @@ impl fmt::Display for RuntimeError {
             Self::QueueFull => f.write_str("bounded runtime queue is full"),
             Self::ShutdownTriggered => f.write_str("runtime shutdown already triggered"),
             Self::InvalidStage => f.write_str("pipeline stage not found"),
+            Self::InvalidPipelineStatus => f.write_str("invalid pipeline status"),
         }
     }
 }
@@ -69,6 +72,9 @@ impl From<RuntimeError> for DomainError {
             }
             RuntimeError::InvalidStage => {
                 (ErrorKind::InvalidInput, "RT_INVALID_STAGE", "pipeline stage not found")
+            }
+            RuntimeError::InvalidPipelineStatus => {
+                (ErrorKind::InvalidInput, "PIPELINE_INVALID_STATUS", "invalid pipeline status")
             }
         };
         Self::new(kind, code, msg)

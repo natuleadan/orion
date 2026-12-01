@@ -412,6 +412,23 @@ mod tests {
     }
 
     #[test]
+    fn wss_profile_is_bounded_and_origin_aware() {
+        let profile = TransportProfile::for_family(TransportFamily::Wss);
+        assert_eq!(profile.max_payload_bytes(), 64 * 1024);
+        assert!(profile.in_flight() <= 128);
+        assert!(profile.rate_limit() > 0);
+        assert!(TransportFamily::Wss.requires_origin_check());
+        let _configured = profile.configure(Pipeline::new());
+        let admission = profile.admission();
+        let _socket = admission.accept().expect("wss socket admission");
+        let with_origins = profile.with_origins(vec![String::from("https://app.example.test")]);
+        assert_eq!(
+            with_origins.allowed_origins,
+            vec![String::from("https://app.example.test")]
+        );
+    }
+
+    #[test]
     fn admission_limits_are_orthogonal_per_profile() {
         let profile = TransportProfile::for_family(TransportFamily::Embedded);
         let admission = profile.admission();

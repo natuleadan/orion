@@ -22,7 +22,10 @@ fn run_hook(
     ctx: &CallContext,
 ) -> Result<Option<u16>, DomainError> {
     if let ChainDecision::ShortCircuit(status) = hook.execute(ctx)? {
-        return Ok(Some(status));
+        let decision = ChainDecision::try_short_circuit(status).map_err(DomainError::from)?;
+        if let ChainDecision::ShortCircuit(valid) = decision {
+            return Ok(Some(valid));
+        }
     }
     Ok(None)
 }
@@ -143,5 +146,44 @@ mod tests {
         fn execute(&self, _ctx: &CallContext) -> Result<ChainDecision, DomainError> {
             Ok(ChainDecision::ShortCircuit(202))
         }
+    }
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+    use orion_contracts::{CancellationToken, CorrelationId, ProjectionRole, ReadConsistency, TenantScope, Uuid};
+
+    #[derive(Debug)]
+    struct OrphanHook;
+
+    impl StageHook for OrphanHook {
+        fn name(&self) -> &'static str {
+            "orphan"
+        }
+        fn execute(&self, _ctx: &CallContext) -> Result<ChainDecision, DomainError> {
+            Ok(ChainDecision::Continue)
+        }
+    }
+
+    #[test]
+    fn hook_on_removed_stage_is_not_run_at_that_stage() {
+        let mut chain = StageChain::new();
+        chain.insert_before("guard", "orphan").expect("insert");
+        chain.without("guard").expect("remove guard");
+        let hooks: Vec<Box<dyn StageHook>> = vec![Box::new(OrphanHook)];
+        let ctx = CallContext::new(
+            TenantScope::Global,
+            CorrelationId::new(Uuid::from_bytes([1; 16])),
+            CancellationToken::new(),
+            ReadConsistency::Primary,
+            ProjectionRole::Public,
+        );
+        let mut executed = BTreeSet::new();
+        assert_eq!(
+            run_hooks_before(&chain, &hooks, "guard", &ctx, &mut executed),
+            Ok(None)
+        );
+        assert!(executed.is_empty());
     }
 }

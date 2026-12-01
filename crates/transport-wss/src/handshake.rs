@@ -94,6 +94,18 @@ pub struct H2ConnectResponse {
     pub subprotocol: Option<String>,
 }
 
+impl H2ConnectResponse {
+    /// Renders the surrogate HTTP wire form of the RFC 8441 `200 OK` response.
+    pub fn to_http_bytes(&self) -> Vec<u8> {
+        let mut out = format!("HTTP/1.1 {} OK\r\n", self.status);
+        if let Some(ref proto) = self.subprotocol {
+            let _ = write!(out, "Sec-WebSocket-Protocol: {proto}\r\n");
+        }
+        out.push_str("connection: Upgrade\r\n\r\n");
+        out.into_bytes()
+    }
+}
+
 /// Parses and validates an RFC 6455 HTTP/1.1 WebSocket upgrade request.
 ///
 /// # Errors

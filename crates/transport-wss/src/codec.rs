@@ -208,6 +208,9 @@ impl WssFrameCodec {
                     return Err(WssError::Incomplete);
                 }
                 let l = usize::from(u16::from_be_bytes([buf[pos], buf[pos + 1]]));
+                if l < 126 {
+                    return Err(WssError::ProtocolError);
+                }
                 pos += 2;
                 l
             }
@@ -225,7 +228,7 @@ impl WssFrameCodec {
                     buf[pos + 6],
                     buf[pos + 7],
                 ]);
-                if (raw_u64 >> 63) != 0 {
+                if (raw_u64 >> 63) != 0 || u16::try_from(raw_u64).is_ok() {
                     return Err(WssError::ProtocolError);
                 }
                 pos += 8;

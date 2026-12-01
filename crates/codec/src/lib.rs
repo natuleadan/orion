@@ -7,6 +7,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod content_codec;
 pub mod error;
 #[cfg(feature = "json")]
 pub mod json;
@@ -21,6 +22,7 @@ pub mod toml;
 #[cfg(feature = "compression")]
 pub mod compression;
 
+pub use content_codec::{CodecEntry, CodecValue, select as select_content_codec};
 pub use error::CodecError;
 #[cfg(feature = "json")]
 pub use json::{

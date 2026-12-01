@@ -9,10 +9,14 @@ pub mod error;
 pub mod multipart;
 #[cfg(feature = "sse")]
 pub mod sse;
+#[cfg(feature = "assets")]
+pub mod asset_response;
 pub mod ceiling;
 pub mod extract;
 pub mod params;
 pub mod pipeline;
+pub mod redirect;
+pub mod range;
 pub mod response;
 pub mod router;
 pub mod server;
@@ -31,14 +35,17 @@ pub use pipeline::{
     CachePolicy, HttpMethod, HttpPipeline, HttpRequest, HttpResponse, PipelinePolicy,
     RedirectPolicy,
 };
+pub use redirect::https_redirect_response;
 pub use response::{ChunkSink, ResponseBudget};
 pub use ceiling::{MaxResponseBytes, ResponseCeiling};
+pub use range::{range_response, unsatisfiable_range_response};
 pub use params::{
     ValueTransformer, ValueTransformKind, parse_bool, parse_int, parse_uuid, trim, with_default,
 };
 pub use router::{
     DuplicateParamPolicy, RouteMatch, Router, apply_rate_limit, build_pagination_link, check_header_block_limits,
-    check_max_response_bytes, etag_matches, https_redirect_location, negotiate_accept,
+    check_max_response_bytes, etag_matches, if_match_precondition, if_range_applies,
+    https_redirect_location, negotiate_accept,
     parse_constrained_param, parse_form_urlencoded, parse_query_strict, parse_uuid_param, require_content_type,
     sanitize_csv_cell,
 };
@@ -49,7 +56,10 @@ pub use presign::{
 #[cfg(feature = "multipart")]
 pub use multipart::{MultipartLimits, MultipartPart, fuzz_parse_multipart, parse_multipart};
 #[cfg(feature = "sse")]
-pub use sse::{SSE_PING, PostSseBody, SseEvent, fuzz_parse_post_sse, parse_post_sse};
+pub use sse::{
+    SSE_PING, PostSseBody, PostSseStream, SseEvent, EventFanout, fuzz_parse_post_sse, is_ping_due,
+    parse_post_sse, parse_post_sse_authorized, sse_response,
+};
 pub use versioning::{
     ApiVersion, MediaType, deprecation_headers, negotiate_version, parse_media_type,
 };

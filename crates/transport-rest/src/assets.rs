@@ -20,6 +20,25 @@ pub trait AssetStore: Send + Sync {
  ///
  /// Returns [`RestError::BadRequest`] on traversal or [`RestError::NotFound`] if absent.
     fn get(&self, key: &str) -> Result<&[u8], RestError>;
+
+ /// Retrieves asset bytes at `now_ms`, returning [`RestError::NotFound`] if expired.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::BadRequest`] on invalid keys or [`RestError::NotFound`] if absent/expired.
+    fn get_at(&self, key: &str, now_ms: u64) -> Result<&[u8], RestError>;
+
+ /// Returns a validated byte range with its slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::BadRequest`] on malformed ranges or [`RestError::NotFound`] for absent assets.
+    fn get_range(
+        &self,
+        key: &str,
+        range: &str,
+        now_ms: u64,
+    ) -> Result<(u64, u64, &[u8]), RestError>;
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +110,7 @@ impl InMemoryAssetStore {
  /// # Errors
  ///
  /// Returns [`RestError::BadRequest`] on invalid key or [`RestError::NotFound`] if absent/expired.
+    #[expect(clippy::same_name_method, reason = "inherent API preserved; trait mirrors it")]
     pub fn get_at(&self, key: &str, now_ms: u64) -> Result<&[u8], RestError> {
         let clean = validate_platform_asset_key(key)?;
         let entry = self.files.get(&clean).ok_or(RestError::NotFound)?;
@@ -143,6 +163,7 @@ impl InMemoryAssetStore {
  /// # Errors
  ///
  /// Returns [`RestError::BadRequest`] on malformed/multi-range or [`RestError::NotFound`].
+    #[expect(clippy::same_name_method, reason = "inherent API preserved; trait mirrors it")]
     pub fn get_range(&self, key: &str, range_header: &str, now_ms: u64) -> Result<(u64, u64, &[u8]), RestError> {
         let bytes = self.get_at(key, now_ms)?;
         let total = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -192,7 +213,20 @@ impl AssetStore for InMemoryAssetStore {
     }
 
     fn get(&self, key: &str) -> Result<&[u8], RestError> {
-        self.get_at(key, 0)
+        InMemoryAssetStore::get_at(self, key, 0)
+    }
+
+    fn get_at(&self, key: &str, now_ms: u64) -> Result<&[u8], RestError> {
+        InMemoryAssetStore::get_at(self, key, now_ms)
+    }
+
+    fn get_range(
+        &self,
+        key: &str,
+        range: &str,
+        now_ms: u64,
+    ) -> Result<(u64, u64, &[u8]), RestError> {
+        InMemoryAssetStore::get_range(self, key, range, now_ms)
     }
 }
 

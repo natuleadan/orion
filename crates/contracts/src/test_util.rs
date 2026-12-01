@@ -5,7 +5,7 @@ use core::cell::Cell;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::context::{Clock, EntropySource, MonotonicClockPort};
+use crate::context::{Clock, EntropySource, MonotonicClockPort, PortableAtomicU64};
 use crate::types::{Decimal, Timestamp, Uuid};
 
 /// `SplitMix64` state-seeding generator.
@@ -263,5 +263,32 @@ impl Clock for SyntheticClock {
 impl MonotonicClockPort for SyntheticClock {
     fn now_ms(&self) -> u64 {
         self.millis.get()
+    }
+}
+
+/// Thread-safe deterministic monotonic clock for `Send + Sync` ports.
+#[derive(Debug)]
+pub struct AtomicClock {
+    millis: PortableAtomicU64,
+}
+
+impl AtomicClock {
+    /// Creates a clock initialized to `initial_millis`.
+    pub const fn new(initial_millis: u64) -> Self {
+        Self {
+            millis: PortableAtomicU64::new(initial_millis),
+        }
+    }
+
+    /// Advances the clock by `delta_ms` without moving it backwards.
+    pub fn advance_ms(&self, delta_ms: u64) {
+        let current = self.millis.load();
+        self.millis.store(current.saturating_add(delta_ms));
+    }
+}
+
+impl MonotonicClockPort for AtomicClock {
+    fn now_ms(&self) -> u64 {
+        self.millis.load()
     }
 }

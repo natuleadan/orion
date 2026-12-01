@@ -31,7 +31,7 @@ fn released_slots_can_be_reused() {
 }
 
 #[test]
-fn provider_health_starts_healthy() {
+fn provider_vitals_starts_healthy() {
     let rt = tokio::runtime::Builder::new_current_thread().build().expect("rt");
     let health = ProviderVitals::new();
     let snapshot = rt.block_on(health.health()).expect("health");
@@ -40,7 +40,7 @@ fn provider_health_starts_healthy() {
 }
 
 #[test]
-fn provider_health_degrades_with_errors() {
+fn provider_vitals_degrades_with_errors() {
     let rt = tokio::runtime::Builder::new_current_thread().build().expect("rt");
     let health = ProviderVitals::new();
     for _ in 0..10 {
@@ -51,11 +51,11 @@ fn provider_health_degrades_with_errors() {
     assert_eq!(snapshot.state, PoolHealthState::Degraded);
     assert_eq!(snapshot.utilization_pct, 10);
     assert_eq!(health.recorded_failures(), 1);
-    assert_eq!(health.last_error().as_deref(), Some("db timeout"));
+    assert_eq!(health.latest_failure_reason().as_deref(), Some("db timeout"));
 }
 
 #[test]
-fn provider_health_saturates_at_high_error_ratio() {
+fn provider_vitals_saturates_at_high_error_ratio() {
     let rt = tokio::runtime::Builder::new_current_thread().build().expect("rt");
     let health = ProviderVitals::new();
     health.record_construct();
@@ -64,4 +64,16 @@ fn provider_health_saturates_at_high_error_ratio() {
     }
     let snapshot = rt.block_on(health.health()).expect("health");
     assert_eq!(snapshot.state, PoolHealthState::Saturated);
+}
+
+#[test]
+fn provider_vitals_exposes_raw_builds() {
+    let health = orion_facade::admission::ProviderVitals::new();
+    assert_eq!(health.successful_builds(), 0);
+    health.record_construct();
+    health.record_construct();
+    assert_eq!(health.successful_builds(), 2);
+    health.record_error("redacted");
+    assert_eq!(health.successful_builds(), 2);
+    assert_eq!(health.recorded_failures(), 1);
 }

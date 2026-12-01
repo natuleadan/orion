@@ -1,6 +1,9 @@
 //! Server-Sent Events emitter and `POST-SSE` request extractor.
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
+
+use orion_contracts::{CancellationToken, DomainError};
 
 use crate::error::RestError;
 
@@ -55,12 +58,12 @@ impl SseEvent {
         let mut out = String::new();
         if let Some(id) = &self.id {
             out.push_str("id: ");
-            out.push_str(id);
+            out.push_str(&sanitize_field(id));
             out.push('\n');
         }
         if let Some(event) = &self.event {
             out.push_str("event: ");
-            out.push_str(event);
+            out.push_str(&sanitize_field(event));
             out.push('\n');
         }
         if let Some(retry) = self.retry_ms {
@@ -76,8 +79,114 @@ impl SseEvent {
     }
 }
 
+/// Builds an uncompressed `text/event-stream` response.
+#[must_use]
+pub fn sse_response(body: Vec<u8>) -> crate::pipeline::HttpResponse {
+    use crate::pipeline::HttpResponse;
+
+    let mut response = HttpResponse::new(200);
+    response.push_header("content-type", "text/event-stream");
+    response.push_header("cache-control", "no-store");
+    response.body = body;
+    response
+}
+
 /// Comment frame used as a keep-alive while a stream is idle.
 pub const SSE_PING: &str = ": ping\n\n";
+
+/// Reports whether an idle SSE stream should emit its keep-alive frame.
+#[must_use]
+pub const fn is_ping_due(elapsed_ms: u64) -> bool {
+    elapsed_ms >= 23_000
+}
+
+fn sanitize_field(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| !matches!(character, '\r' | '\n' | '\0'))
+        .collect()
+}
+
+/// Cancellable SSE frame sequence with idle keep-alive.
+#[derive(Debug)]
+pub struct EventFanout {
+    frames: VecDeque<String>,
+    cancellation: CancellationToken,
+    last_emit_ms: u64,
+}
+
+impl EventFanout {
+    /// Creates a stream from canonical events.
+    #[must_use]
+    pub fn new(events: Vec<SseEvent>, cancellation: CancellationToken) -> Self {
+        Self {
+            frames: events.into_iter().map(|event| event.encode()).collect(),
+            cancellation,
+            last_emit_ms: 0,
+        }
+    }
+
+    /// Returns the next frame, honoring cancellation and the 23s keep-alive.
+    #[must_use]
+    pub fn next_frame(&mut self, now_ms: u64) -> Option<String> {
+        if self.cancellation.is_cancelled() {
+            return None;
+        }
+        if is_ping_due(now_ms.saturating_sub(self.last_emit_ms)) {
+            self.last_emit_ms = now_ms;
+            return Some(String::from(SSE_PING));
+        }
+        let frame = self.frames.pop_front()?;
+        self.last_emit_ms = now_ms;
+        Some(frame)
+    }
+}
+
+/// Cancellable framed `POST-SSE` response.
+#[derive(Debug)]
+pub struct PostSseStream {
+    frames: VecDeque<String>,
+    cancellation: CancellationToken,
+}
+
+impl PostSseStream {
+    /// Creates a response stream from an authorized `POST-SSE` body.
+    #[must_use]
+    pub fn new(body: PostSseBody, cancellation: CancellationToken) -> Self {
+        let mut frames = VecDeque::new();
+        frames.push_back(
+            SseEvent::data(body.json)
+                .with_id(body.last_event_id.unwrap_or_else(|| String::from("0")))
+                .encode(),
+        );
+        Self { frames, cancellation }
+    }
+
+    /// Returns the next frame unless cancelled.
+    #[must_use]
+    pub fn next_frame(&mut self) -> Option<String> {
+        if self.cancellation.is_cancelled() {
+            return None;
+        }
+        self.frames.pop_front()
+    }
+}
+
+/// Authorizes a `POST-SSE` body before exposing its JSON document.
+///
+/// # Errors
+///
+/// Returns [`RestError::Domain`] when `authorize` rejects the request.
+pub fn parse_post_sse_authorized(
+    body: &[u8],
+    content_type: &str,
+    last_event_id: Option<&str>,
+    max_bytes: usize,
+    authorize: impl FnOnce() -> Result<(), DomainError>,
+) -> Result<PostSseBody, RestError> {
+    authorize().map_err(RestError::Domain)?;
+    parse_post_sse(body, content_type, last_event_id, max_bytes)
+}
 
 /// Parsed `POST-SSE` body carrying a JSON document and a resume cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -165,8 +165,83 @@ fn property_1000_cases_arbitrary_split_invariance() {
         if split < wire.len() {
             assert_eq!(server.decode(&wire[..split]), Err(WssError::Incomplete));
         }
-        let (decoded, consumed) = server.decode(&wire).expect("full");
-        assert_eq!(consumed, wire.len());
-        assert_eq!(decoded.payload, payload);
+
+        // Feed arbitrary TCP-sized chunks back through the real decoder and reassembler.
+        let mut buffered = Vec::new();
+        let mut reassembler = WssMessageReassembler::new(4_096);
+        let mut assembled = None;
+        let chunk_size = split.max(1);
+        for chunk in wire.chunks(chunk_size) {
+            buffered.extend_from_slice(chunk);
+            match server.decode(&buffered) {
+                Ok((frame, used)) => {
+                    buffered.drain(..used);
+                    if let Some(message) = reassembler.push(frame).expect("push fragment") {
+                        assembled = Some(message);
+                    }
+                }
+                Err(WssError::Incomplete) => {}
+                Err(err) => panic!("unexpected decode error: {err}"),
+            }
+        }
+        assert_eq!(assembled.expect("assembled message").payload, payload);
     }
+}
+
+#[test]
+fn rfc6455_hostile_lengths_rsv_and_close_codes_are_rejected() {
+    let server = WssFrameCodec::new(WssRole::Server, 65_536);
+    let client = WssFrameCodec::new(WssRole::Client, 65_536);
+
+    let rsv = [0xc1_u8, 0x80, 0, 0, 0, 0];
+    assert_eq!(server.decode(&rsv), Err(WssError::ProtocolError));
+
+    let oversized_control = [0x89_u8, 0xfe, 0x00, 0x7e, 0, 0, 0, 0];
+    assert_eq!(server.decode(&oversized_control), Err(WssError::ProtocolError));
+
+    let msb_length = [0x82_u8, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(server.decode(&msb_length), Err(WssError::ProtocolError));
+
+    let noncanonical16 = [0x82_u8, 0xfe, 0x00, 0x02, 0, 0, 0, 0, b'a', b'b'];
+    assert_eq!(server.decode(&noncanonical16), Err(WssError::ProtocolError));
+
+    let noncanonical64 = [
+        0x82_u8, 0xff, 0, 0, 0, 0, 0, 0, 0, 0x05, 0, 0, 0, 0, b'h', b'e', b'l', b'l', b'o',
+    ];
+    assert_eq!(server.decode(&noncanonical64), Err(WssError::ProtocolError));
+
+    for code in [
+        0x00_03_u16,
+        0x03_ed,
+        0x03_ee,
+        0x03_f7,
+        0x03_fd,
+        0x03_fe,
+        0x03_ff,
+        0x05_dc,
+        0x0b_b7,
+    ] {
+        let close = WssFrame {
+            fin: true,
+            opcode: WssOpcode::Close,
+            payload: code.to_be_bytes().to_vec(),
+        };
+        let wire = client.encode(&close, Some([1, 2, 3, 4]));
+        assert_eq!(server.decode(&wire), Err(WssError::ProtocolError));
+    }
+    let bad_reason = WssFrame {
+        fin: true,
+        opcode: WssOpcode::Close,
+        payload: vec![0x03, 0xe8, 0xff],
+    };
+    let wire = client.encode(&bad_reason, Some([1, 2, 3, 4]));
+    assert_eq!(server.decode(&wire), Err(WssError::InvalidPayloadData));
+
+    let valid_close = WssFrame {
+        fin: true,
+        opcode: WssOpcode::Close,
+        payload: b"\x03\xe8ok".to_vec(),
+    };
+    let wire = client.encode(&valid_close, Some([1, 2, 3, 4]));
+    assert_eq!(server.decode(&wire).expect("valid close").0.payload, valid_close.payload);
 }

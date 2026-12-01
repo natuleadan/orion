@@ -7,8 +7,8 @@ use orion_contracts::{
     SchemaDescriptor, SchemaNode, Sensitivity, UnknownFieldsPolicy,
 };
 use orion_transport_grpc::{
-    CreditFlowController, GatewayMux, GatewayOperation, GrpcStatus, WireGateway,
-    translate_json_to_tlv, translate_tlv_to_json,
+    CreditFlowController, GatewayMux, GatewayOperation, GrpcInterceptor, GrpcInterceptorChain,
+    GrpcStatus, WireGateway, translate_json_to_tlv, translate_tlv_to_json,
 };
 use orion_wire::{
     Envelope, FrameClass, WireStatus, append_crc32c, cobs_decode, cobs_encode,
@@ -101,6 +101,92 @@ fn gateway_matrix_drip_noise_mtu_cancel_clock_and_utf8_truncation() {
         gw.process_uplink_chunk(&wire_req, 10, |_p, _b| Ok(vec![0x55; 257])),
         Err(GrpcStatus::ResourceExhausted)
     );
+}
+
+#[derive(Debug)]
+struct AddHop;
+
+impl GrpcInterceptor for AddHop {
+    fn on_metadata(
+        &self,
+        _method: &str,
+        metadata: &mut std::collections::BTreeMap<String, String>,
+    ) -> Result<(), GrpcStatus> {
+        metadata.insert(String::from("x-orion-hop"), String::from("1"));
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct RequireHop;
+
+impl GrpcInterceptor for RequireHop {
+    fn on_metadata(
+        &self,
+        _method: &str,
+        metadata: &mut std::collections::BTreeMap<String, String>,
+    ) -> Result<(), GrpcStatus> {
+        if metadata.get("x-orion-hop").map(String::as_str) == Some("1") {
+            Ok(())
+        } else {
+            Err(GrpcStatus::FailedPrecondition)
+        }
+    }
+}
+
+static ADD_HOP: AddHop = AddHop;
+static REQUIRE_HOP: RequireHop = RequireHop;
+static CHAIN: GrpcInterceptorChain<'static> = GrpcInterceptorChain::new(&[&ADD_HOP, &REQUIRE_HOP]);
+
+#[test]
+fn gateway_validates_bin_metadata_and_applies_server_interceptors() {
+    let mut gw = WireGateway::new(512, ProtocolVersion::CURRENT)
+        .with_interceptor_chain(&CHAIN);
+    gw.register_op(
+        1,
+        1,
+        GatewayOperation {
+            grpc_path: String::from("/orion.v1.Echo/Ping"),
+            device_mtu: 256,
+        },
+    );
+    let env = Envelope {
+        version: Envelope::VERSION_1,
+        class: FrameClass::Request,
+        priority: Priority::Emergency,
+        extra_flags: 0,
+        status: WireStatus::Ok,
+        correlation_id: 1,
+        service_id: 1,
+        method_id: 1,
+        deadline_ms: 500,
+        proto_version: ProtocolVersion::CURRENT,
+        payload: b"ping",
+    };
+    let wire = make_wire_frame(&env);
+    let headers = vec![(String::from("x-request-id"), String::from("r1"))];
+    let mut observed = false;
+    let clock = SyntheticClock::new(10);
+    gw.process_uplink_with_clock(&wire, &clock, 0, &headers, None, |meta, _body| {
+        observed = meta
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-orion-hop" && v == "1");
+        Ok(Vec::new())
+    })
+    .expect("intercepted");
+    assert!(observed);
+
+    let hostile = vec![(String::from("trace-bin"), "x".repeat(8_193))];
+    observed = false;
+    assert_eq!(
+        gw.process_uplink_with_clock(&wire, &clock, 0, &hostile, None, |_meta, _body| {
+            observed = false;
+            Ok(Vec::new())
+        }),
+        Err(GrpcStatus::ResourceExhausted)
+    );
+    assert!(!observed);
 }
 
 #[test]
@@ -239,4 +325,106 @@ fn gateway_schema_translation_17_status_roundtrip_mux_and_credits() {
     assert_eq!(credits.consume(1), Err(GrpcStatus::ResourceExhausted));
     credits.refill(10);
     assert_eq!(credits.available(), 4);
+}
+
+static REQUIRE_ONLY: GrpcInterceptorChain<'static> = GrpcInterceptorChain::new(&[&REQUIRE_HOP]);
+
+fn ping_frame(correlation_id: u64) -> Vec<u8> {
+    let env = Envelope {
+        version: Envelope::VERSION_1,
+        class: FrameClass::Request,
+        priority: Priority::Normal,
+        extra_flags: 0,
+        status: WireStatus::Ok,
+        correlation_id,
+        service_id: 1,
+        method_id: 1,
+        deadline_ms: 0,
+        proto_version: ProtocolVersion::CURRENT,
+        payload: b"ping",
+    };
+    make_wire_frame(&env)
+}
+
+fn ping_gateway() -> WireGateway {
+    let mut gw = WireGateway::new(512, ProtocolVersion::CURRENT);
+    gw.register_op(
+        1,
+        1,
+        GatewayOperation {
+            grpc_path: String::from("/orion.v1.Echo/Ping"),
+            device_mtu: 256,
+        },
+    );
+    gw
+}
+
+#[test]
+fn gateway_enforces_mux_and_credits_in_the_uplink_path() {
+    let frame = ping_frame(1);
+
+    let mut blocked = ping_gateway().with_mux(0);
+    assert_eq!(
+        blocked.process_uplink_chunk(&frame, 0, |_p, _b| Ok(vec![])),
+        Err(GrpcStatus::ResourceExhausted)
+    );
+    assert_eq!(blocked.admissions(), 0);
+
+    let mut admitted = ping_gateway().with_mux(1);
+    assert!(admitted
+        .process_uplink_chunk(&frame, 0, |_p, _b| Ok(vec![]))
+        .is_ok());
+    assert_eq!(admitted.admissions(), 1);
+    assert_eq!(admitted.active_count(), 0);
+
+    let mut no_credit = ping_gateway().with_credit_flow(0, 4);
+    assert_eq!(
+        no_credit.process_uplink_chunk(&frame, 0, |_p, _b| Ok(vec![])),
+        Err(GrpcStatus::ResourceExhausted)
+    );
+
+    let mut counted = ping_gateway().with_credit_flow(1, 4);
+    assert!(counted
+        .process_uplink_chunk(&frame, 0, |_p, _b| Ok(vec![]))
+        .is_ok());
+    assert_eq!(counted.available_credits(), Some(1));
+
+    let mut refilled = ping_gateway().with_credit_flow(1, 1);
+    assert!(refilled
+        .process_uplink_chunk(&frame, 0, |_p, _b| Ok(vec![]))
+        .is_ok());
+    assert!(refilled
+        .process_uplink_chunk(&frame, 0, |_p, _b| Ok(vec![]))
+        .is_ok());
+    assert_eq!(refilled.available_credits(), Some(1));
+}
+
+#[test]
+fn interceptor_rejection_releases_the_admission_slot() {
+    let mut gw = ping_gateway()
+        .with_mux(1)
+        .with_interceptor_chain(&REQUIRE_ONLY);
+    let frame = ping_frame(7);
+    assert_eq!(
+        gw.process_uplink_chunk(&frame, 0, |_p, _b| Ok(vec![])),
+        Err(GrpcStatus::FailedPrecondition)
+    );
+    assert_eq!(gw.active_count(), 0);
+}
+
+#[test]
+fn gateway_fuzz_corpus_replays_all_seeds() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let corpus = root.join("tests/corpus/gateway");
+    let mut seeds: Vec<_> = std::fs::read_dir(&corpus)
+        .expect("corpus dir")
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "bin"))
+        .collect();
+    seeds.sort();
+    assert_eq!(seeds.len(), 3, "expected frozen gateway fuzz corpus");
+    for seed in seeds {
+        let bytes = std::fs::read(seed).expect("seed bytes");
+        orion_transport_grpc::fuzz_parse_gateway(&bytes);
+    }
 }

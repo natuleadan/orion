@@ -8,6 +8,7 @@ pub mod builder;
 pub mod client;
 #[cfg(feature = "toml-config")]
 pub mod config_reload;
+pub mod app_reload;
 #[cfg(feature = "rest-formats")]
 pub mod formats;
 #[cfg(feature = "data")]
@@ -24,6 +25,15 @@ pub mod data {
 #[cfg(feature = "http3")]
 pub mod h3_adapter;
 pub mod harness;
+mod harness_redirect;
+#[cfg(feature = "resilience")]
+pub(crate) mod http_drain;
+#[cfg(feature = "resilience")]
+pub(crate) mod http_targets;
+#[cfg(all(feature = "resilience", feature = "rest"))]
+pub(crate) mod http_redirect;
+#[cfg(feature = "resilience")]
+pub(crate) mod http_probe;
 #[cfg(feature = "resilience")]
 pub mod http_server;
 pub mod mcp;
@@ -34,8 +44,14 @@ pub mod mux_dispatch;
 pub mod mux_guard;
 #[cfg(feature = "udp")]
 pub mod mux_udp;
+pub mod peer_auth;
 #[cfg(feature = "uds")]
 pub mod uds;
+pub(crate) mod http_util;
+#[cfg(feature = "resilience")]
+pub mod request_hooks;
+#[cfg(all(feature = "uds", unix))]
+pub mod uds_server;
 #[cfg(all(feature = "rest", feature = "tls"))]
 pub mod tls_wiring;
 #[cfg(feature = "resilience")]
@@ -46,6 +62,8 @@ pub mod pipeline;
 pub mod pipeline_edge;
 #[cfg(all(test, feature = "resilience"))]
 mod pipeline_edge_tests;
+#[cfg(all(test, feature = "resilience"))]
+mod http_server_tests;
 #[cfg(feature = "resilience")]
 pub mod pipeline_hooks;
 #[cfg(feature = "resilience")]
@@ -57,6 +75,14 @@ pub mod test_client;
 pub mod udp;
 #[cfg(any(feature = "wss", feature = "grpc"))]
 pub mod wire_session;
+#[cfg(feature = "wss")]
+pub mod wss_gateway;
+#[cfg(all(test, feature = "wss"))]
+mod wss_upgrade_tests;
+#[cfg(feature = "resilience")]
+mod http_metrics;
+pub mod route_policies;
+pub use route_policies::HttpsPolicy;
 
 pub use admission::{
     ConnectionAdmission, ConnectionGuard, ProviderVitals, RequestGuard,
@@ -65,6 +91,9 @@ pub use bidi_session::{BidiCarrier, BidiSession};
 #[cfg(feature = "resilience")]
 pub use builder::{App, AppBuilder, BindAddress, StartMode};
 pub use audit_bridge::AuditBridge;
+pub use peer_auth::UdsPeerPolicy;
+#[cfg(feature = "wss")]
+pub use wss_gateway::{WssGateway, WssUpgrade};
 #[cfg(all(unix, feature = "uds"))]
 pub use client::extract_unix_peer_credentials;
 #[cfg(feature = "outbound-sse")]
@@ -84,7 +113,10 @@ pub use harness::{
     TokenForger,
 };
 #[cfg(feature = "resilience")]
-pub use http_server::{read_request, serve_admin, write_response};
+pub use http_server::{HttpRequest, read_request, serve_admin, write_response};
+#[cfg(feature = "resilience")]
+pub use request_hooks::dispatch_with_hooks;
+pub use route_policies::RoutePolicies;
 pub use mcp::{
     JsonRpcErrorCode, McpOriginGuard, ToolAccess, ToolCallKind, ToolPolicy,
     is_jsonrpc_notification,
@@ -94,7 +126,8 @@ pub use mcp_adapter::{EchoToolHandler, McpAdapter, McpResult, ToolHandler, fuzz_
 pub use mux::{
     adapter_boot_order, adapter_shutdown_order, fuzz_parse_mux, sniff_preface,
     DatagramProtocolAdapter, DetectedProtocol, HttpAdapterResponse,
-    HttpProtocolAdapter, IncrementalSniffer, MatchPriority, PrefixedIo, ProbeState, ProtocolMux,
+    HttpProtocolAdapter, IncrementalSniffer, MatchPriority, PrefixedIo, ProbeScope, ProbeState,
+    ProtocolMux,
     SniffDecision, StreamProtocolAdapter, StreamResponse,
 };
 pub use mux::invoke_operation_pipeline;
@@ -107,6 +140,8 @@ pub use transport_profile::{TransportFamily, TransportProfile, has_parity_stages
 pub use uds::{UnixBindingSupport, binding_support};
 #[cfg(all(feature = "rest", feature = "tls"))]
 pub use tls_wiring::{PemReloadSource, TlsReloadBridge, run_tls_reload_loop};
+#[cfg(all(feature = "rest", feature = "tls"))]
+pub use orion_transport_rest::ServerTlsConfig;
 #[cfg(all(feature = "resilience", feature = "auth"))]
 pub use pipeline_auth::{RoleRouteGuard, RouterAuthHook};
 #[cfg(feature = "resilience")]

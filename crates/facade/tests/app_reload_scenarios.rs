@@ -1,0 +1,160 @@
+//! `App::run` starts the SIGHUP-driven operational config reload loop.
+
+use std::collections::BTreeMap;
+use std::net::{SocketAddr, TcpListener};
+use std::sync::Arc;
+
+use orion_contracts::{
+    BoxFuture, CallContext, DomainError, OperationCall, OperationInvoker, OperationOutput,
+};
+use orion_facade::{
+    AppBuilder, BindAddress, FlagGateGuard, FileConfigSource, StartMode,
+    parse_operational_config,
+};
+
+#[derive(Debug)]
+struct EchoInvoker;
+
+impl OperationInvoker for EchoInvoker {
+    fn invoke<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        call: OperationCall,
+    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+        Box::pin(async move {
+            Ok(OperationOutput {
+                status: 200,
+                payload: call.payload,
+                metadata: BTreeMap::new(),
+            })
+        })
+    }
+}
+
+#[cfg(all(unix, feature = "resilience", feature = "toml-config"))]
+#[test]
+fn sighup_reloads_operational_config_from_app_run() {
+    const DISABLED: &str = "max_connections = 32\nmax_concurrent_requests = 8\nrate_limit_per_minute = 120\ndisabled_features = [\"beta\"]\ncors_origins = []\n";
+    const ENABLED: &str = "max_connections = 32\nmax_concurrent_requests = 8\nrate_limit_per_minute = 120\ndisabled_features = []\ncors_origins = []\n";
+
+    let path = std::env::temp_dir().join(format!("orion-reload-{}.toml", std::process::id()));
+    std::fs::write(&path, DISABLED).expect("write initial config");
+    let gate = Arc::new(FlagGateGuard::new(
+        parse_operational_config(DISABLED).expect("parse initial"),
+    ));
+    let addr: SocketAddr = TcpListener::bind("127.0.0.1:0")
+        .expect("ephemeral")
+        .local_addr()
+        .expect("addr");
+    let cancellation = orion_contracts::CancellationToken::new();
+    let app = AppBuilder::new()
+        .with_mode(StartMode::Serve)
+        .with_bind(BindAddress::Tcp(addr))
+        .with_invoker(Arc::new(EchoInvoker))
+        .with_config_reload(FileConfigSource::new(&path), Arc::clone(&gate))
+        .with_cancellation(cancellation.clone())
+        .build()
+        .expect("build");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let server = tokio::spawn(async move { app.run().await });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        std::fs::write(&path, ENABLED).expect("write replacement");
+        let sent = std::process::Command::new("kill")
+            .arg("-HUP")
+            .arg(std::process::id().to_string())
+            .status()
+            .expect("send SIGHUP")
+            .success();
+        assert!(sent, "kill -HUP failed");
+        let mut applied = false;
+        for _ in 0..100 {
+            if gate.is_enabled("beta") {
+                applied = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        cancellation.cancel();
+        let _ = server.await;
+        assert!(applied, "SIGHUP must reload operational config");
+    });
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(all(unix, feature = "resilience", feature = "toml-config", feature = "rest", feature = "tls"))]
+#[test]
+fn sighup_rotates_pem_material_through_tls_bridge() {
+    use std::sync::Arc;
+    use orion_facade::{PemReloadSource, ServerTlsConfig, TlsReloadBridge};
+
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../transport-rest/tests/corpus/tls");
+    let eph_dir = std::env::temp_dir().join(format!("orion-tls-ephemeral-{}", std::process::id()));
+    std::fs::create_dir_all(&eph_dir).expect("ephemeral tls dir");
+    let eph_config = eph_dir.join("openssl.cnf");
+    std::fs::write(
+        &eph_config,
+        "[req]\ndistinguished_name = dn\nx509_extensions = v3_ext\nprompt = no\n[dn]\nCN = localhost\n[v3_ext]\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always\nbasicConstraints = CA:true\nkeyUsage = digitalSignature, keyEncipherment\nsubjectAltName = DNS:localhost, IP:127.0.0.1\n",
+    )
+    .expect("openssl config");
+    let eph_key = eph_dir.join("key.pem");
+    let eph_cert = eph_dir.join("cert.pem");
+    let eph_output = std::process::Command::new("openssl")
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048",
+            "-keyout", eph_key.to_str().expect("key path utf8"),
+            "-out", eph_cert.to_str().expect("cert path utf8"),
+            "-days", "1", "-nodes", "-config", eph_config.to_str().expect("config path utf8"),
+        ])
+        .output()
+        .expect("openssl must be available for ephemeral test identity");
+    assert!(
+        eph_output.status.success(),
+        "openssl identity generation failed: {}",
+        String::from_utf8_lossy(&eph_output.stderr)
+    );
+    let mut initial = ServerTlsConfig {
+        cert_chain_pem: std::fs::read(&eph_cert).expect("cert"),
+        private_key_pem: std::fs::read(&eph_key).expect("key"),
+        client_ca_pem: Some(std::fs::read(dir.join("client-ca.pem")).expect("ca")),
+    };
+    let bridge = Arc::new(TlsReloadBridge::new(&initial).expect("bridge"));
+    let source = PemReloadSource::new(eph_cert, eph_key);
+    let config_path = std::env::temp_dir().join(format!("orion-tls-reload-{}.toml", std::process::id()));
+    std::fs::write(&config_path, "max_connections = 32\nmax_concurrent_requests = 8\nrate_limit_per_minute = 120\ndisabled_features = []\ncors_origins = []\n").expect("config");
+    let gate = Arc::new(FlagGateGuard::new(parse_operational_config(&std::fs::read_to_string(&config_path).expect("read")).expect("parse")));
+    let addr: SocketAddr = TcpListener::bind("127.0.0.1:0").expect("ephemeral").local_addr().expect("addr");
+    let cancellation = orion_contracts::CancellationToken::new();
+    let app = AppBuilder::new()
+        .with_mode(StartMode::Serve)
+        .with_bind(BindAddress::Tcp(addr))
+        .with_invoker(Arc::new(EchoInvoker))
+        .with_config_reload(FileConfigSource::new(&config_path), Arc::clone(&gate))
+        .with_tls_reload(source, Arc::clone(&bridge))
+        .with_cancellation(cancellation.clone())
+        .build()
+        .expect("build");
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    runtime.block_on(async {
+        let server = tokio::spawn(async move { app.run().await });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let sent = std::process::Command::new("kill").arg("-HUP").arg(std::process::id().to_string())
+            .status().expect("kill").success();
+        assert!(sent);
+        let mut rotated = false;
+        for _ in 0..100 {
+            if bridge.reload_count() > 0 { rotated = true; break; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        cancellation.cancel();
+        let _ = server.await;
+        assert!(rotated, "SIGHUP must rotate PEM material");
+    });
+    initial.client_ca_pem = None;
+    let _ = std::fs::remove_file(&config_path);
+}

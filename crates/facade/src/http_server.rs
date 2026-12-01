@@ -3,27 +3,31 @@
 //! Accepts sockets, parses a single request per connection with strict header
 //! and body limits, runs it through the operation pipeline and writes a
 //! canonical response. Administrative probes are served without dispatch.
-
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
-
+use std::time::{SystemTime, UNIX_EPOCH};
 use orion_contracts::{
     CancellationToken, CallContext, CorrelationId, DomainError, ErrorKind, OperationCall,
     OperationInvoker, ProjectionRole, ReadConsistency, TenantScope, Uuid,
 };
+use orion_runtime::HookRegistry;
 use orion_security::HeaderSanitize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-
-use crate::mux::{ProbeState, ProtocolMux};
+use tokio::net::TcpListener;
+use crate::http_drain;
+use crate::http_util::{bad_request, fnv_digest};
+use crate::http_metrics::metrics_body;
+use crate::http_probe::probe_state;
+use crate::request_hooks::dispatch_with_hooks;
+use crate::http_targets::ConnectionTargets;
+use crate::mux::{DetectedProtocol, ProtocolMux, sniff_preface};
+use crate::route_policies::RoutePolicies;
 use crate::pipeline::{Pipeline, PipelineRequest};
-
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
-
-/// Parsed HTTP/1.1 request head and bounded body.
+/// Parsed HTTP request head and bounded body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpRequest {
     /// HTTP method in upper case.
@@ -35,14 +39,13 @@ pub struct HttpRequest {
     /// Raw request body.
     pub body: Vec<u8>,
 }
-
-/// Parses one HTTP/1.1 request from a stream with hard resource bounds.
+/// Parses one HTTP/1.1 request with hard resource bounds.
 ///
 /// # Errors
-///
-/// Returns [`DomainError`] on malformed heads, unsupported versions or bodies
-/// exceeding the bounded body limit.
-pub async fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, DomainError> {
+/// Returns [`DomainError`] on malformed heads or oversized bodies.
+pub async fn read_request<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<HttpRequest, DomainError> {
     let mut buffer = Vec::with_capacity(1024);
     let head_end = loop {
         let mut chunk = [0_u8; 1024];
@@ -101,12 +104,10 @@ pub async fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, DomainE
         body,
     })
 }
-
-/// Serves administrative probes on a dedicated listener.
+/// Serves admin probes on a dedicated listener.
 ///
 /// # Errors
-///
-/// Returns [`DomainError`] when the admin listener cannot bind or accept.
+/// Returns [`DomainError`] on bind or accept failure.
 pub async fn serve_admin(
     addr: SocketAddr,
     cancellation: CancellationToken,
@@ -123,7 +124,11 @@ pub async fn serve_admin(
                     Ok(request) => {
                         let response = match metrics.as_ref() {
                             Some(health) if request.path == "/_metrics" => metrics_body(health).await,
-                            _ => ProtocolMux::handle_admin_probe(&request.path, ProbeState::Ready)
+                            _ => ProtocolMux::handle_admin_probe_private(
+                                &request.path,
+                                probe_state(&cancellation),
+                                crate::mux::ProbeScope::Admin,
+                            )
                                 .map_or((404, b"{\"error\":\"not found\"}".to_vec()), |(status, text)| {
                                     (status, text.as_bytes().to_vec())
                                 }),
@@ -140,14 +145,12 @@ pub async fn serve_admin(
         }
     }
 }
-
-/// Writes a canonical HTTP/1.1 response and closes the connection.
+/// Writes a canonical HTTP/1.1 response.
 ///
 /// # Errors
-///
 /// Returns [`DomainError`] when the socket cannot be written.
-pub async fn write_response(
-    stream: &mut TcpStream,
+pub async fn write_response<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
     status: u16,
     body: &[u8],
     extra: &BTreeMap<String, String>,
@@ -189,20 +192,25 @@ pub async fn write_response(
     stream.shutdown().await.map_err(|_err| internal("shutdown failed"))?;
     Ok(())
 }
-
-/// Serves the accept loop until cancellation is requested.
+/// Serves the TCP accept loop until cancellation.
 ///
 /// # Errors
-///
-/// Returns [`DomainError`] when binding or accepting fails.
+/// Returns [`DomainError`] on bind or accept failure.
+#[expect(clippy::too_many_arguments, reason = "listener wiring mirrors the builder")]
 pub async fn serve_http(
     addr: SocketAddr,
     mux: Arc<ProtocolMux>,
     invoker: Arc<dyn OperationInvoker>,
     factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
     admission: Option<crate::admission::ConnectionAdmission>,
+    policies: RoutePolicies,
     cancellation: CancellationToken,
+    hooks: Option<Arc<HookRegistry>>,
 ) -> Result<(), DomainError> {
+    #[cfg(feature = "wss")]
+    if let Some(gateway) = policies.wss.clone() {
+        gateway.spawn_keepalive(cancellation.clone());
+    }
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|_err| internal("bind failed"))?;
@@ -210,28 +218,45 @@ pub async fn serve_http(
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, peer) = accepted.map_err(|_err| internal("accept failed"))?;
-                tokio::spawn(handle_connection(
-                    stream,
-                    peer,
-                    Arc::clone(&mux),
-                    Arc::clone(&invoker),
-                    Arc::clone(&factory),
-                    admission.clone(),
-                ));
+                let targets = ConnectionTargets {
+                    mux: Arc::clone(&mux),
+                    invoker: Arc::clone(&invoker),
+                    factory: Arc::clone(&factory),
+                    admission: admission.clone(),
+                    policies: policies.clone(),
+                    cancellation: cancellation.clone(),
+                    hooks: hooks.clone(),
+                };
+                tokio::spawn(handle_connection(stream, peer, targets));
             }
-            () = wait_cancelled(&cancellation) => return Ok(()),
+            () = wait_cancelled(&cancellation) => {
+                http_drain::drain(
+                    &mux,
+                    #[cfg(feature = "wss")]
+                    policies.wss.as_deref(),
+                    2_000,
+                ).await;
+                return Ok(());
+            }
         }
     }
 }
-
-async fn handle_connection(
-    mut stream: TcpStream,
+pub(crate) async fn handle_connection<S>(
+    mut stream: S,
     peer: SocketAddr,
-    mux: Arc<ProtocolMux>,
-    invoker: Arc<dyn OperationInvoker>,
-    factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
-    admission: Option<crate::admission::ConnectionAdmission>,
-) {
+    targets: ConnectionTargets,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let ConnectionTargets {
+        mux,
+        invoker,
+        factory,
+        admission,
+        policies,
+        cancellation,
+        hooks,
+    } = targets;
     let socket_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
         Some(Ok(guard)) => Some(guard),
         Some(Err(err)) => {
@@ -269,16 +294,23 @@ async fn handle_connection(
         }
         None => None,
     };
-    let response = dispatch(
+    let response = dispatch_with_hooks(
         mux.as_ref(),
         invoker.as_ref(),
         factory.as_ref(),
         &request,
         peer,
+        &policies,
+        &cancellation,
+        hooks.as_deref(),
     )
     .await;
     match response {
         Ok((status, body, extra)) => {
+            if extra.contains_key("upgrade") && body.starts_with(b"HTTP/1.1 ") {
+                let _ = stream.write_all(&body).await;
+                return;
+            }
             let _ = write_response(&mut stream, status, &body, &extra).await;
         }
         Err(err) => {
@@ -289,63 +321,67 @@ async fn handle_connection(
     drop(request_guard);
     drop(socket_guard);
 }
-
-async fn metrics_body(health: &crate::admission::ProviderVitals) -> (u16, Vec<u8>) {
-    use orion_contracts::{HealthProbe, PoolHealthState};
-
-    match health.health().await {
-        Ok(snapshot) => {
-            let state = match snapshot.state {
-                PoolHealthState::Healthy => "healthy",
-                PoolHealthState::Degraded => "degraded",
-                PoolHealthState::Saturated => "saturated",
-                _ => "unknown",
-            };
-            (
-                200,
-                format!(
-                    "{{\"state\":\"{state}\",\"utilization_pct\":{},\"errors\":{}}}",
-                    snapshot.utilization_pct,
-                    health.recorded_failures()
-                )
-                .into_bytes(),
-            )
-        }
-        Err(_) => (503, b"{\"error\":\"health unavailable\"}".to_vec()),
-    }
-}
-
-async fn wait_cancelled(token: &CancellationToken) {
+pub(crate) async fn wait_cancelled(token: &CancellationToken) {
     while !token.is_cancelled() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 }
-
-async fn dispatch(
+pub(crate) async fn dispatch(
     mux: &ProtocolMux,
     invoker: &dyn OperationInvoker,
     factory: &(dyn Fn() -> Pipeline + Send + Sync),
     request: &HttpRequest,
     peer: SocketAddr,
+    policies: &RoutePolicies,
+    cancellation: &CancellationToken,
 ) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
-    if let Some((status, text)) = ProtocolMux::handle_admin_probe(&request.path, ProbeState::Ready) {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+    #[cfg(feature = "wss")]
+    if let Some(gateway) = policies.wss.as_deref()
+        && let Some(upgrade) = gateway.dispatch_upgrade(request, now_ms)
+    {
+        let upgrade = upgrade?;
+        return Ok((upgrade.status, upgrade.body, upgrade.headers));
+    }
+    #[cfg(feature = "rest")]
+    if let Some(reply) = crate::http_redirect::apply(request, policies) {
+        return reply;
+    }
+    if let Some((status, text)) = ProtocolMux::handle_admin_probe(&request.path, probe_state(cancellation)) {
         return Ok((status, text.as_bytes().to_vec(), BTreeMap::new()));
     }
+    if let Some(error) = mux.observe_h2_frame(&request.body, now_ms) {
+        return Err(error);
+    }
+    if sniff_preface(&request.body) == DetectedProtocol::Http2Cleartext
+        && request.body.len() >= 9
+        && request.body[3] == 0x03
+        && let Some(result) = mux.dispatch_stream_h2(&request.body, now_ms, 0)
+    {
+        return result.map(|_| (200, Vec::new(), BTreeMap::new()));
+    }
     #[cfg(feature = "rest-formats")]
-    if let Some(response) = crate::formats::dispatch_formats(request) {
+    #[cfg(feature = "auth")]
+    let dispatched = crate::formats::dispatch_formats_with_auth(request, policies.auth.as_deref());
+    #[cfg(all(feature = "rest-formats", not(feature = "auth")))]
+    let dispatched = crate::formats::dispatch_formats(request);
+    #[cfg(feature = "rest-formats")]
+    if let Some(response) = dispatched {
         let response = response?;
         return Ok((response.status, response.body, response.headers));
     }
-    if let Some(response) = mux.dispatch_http(
+    if let Some(response) = mux.dispatch_http_with(
         &request.method,
         &request.path,
         &request.body,
         &request.headers,
+        invoker,
     ) {
         let response = response?;
         return Ok((response.status, response.body, response.headers));
     }
-
     let digest = fnv_digest(&request.method, &request.path, &request.body);
     let mut id_bytes = [0_u8; 16];
     id_bytes[..8].copy_from_slice(&digest.to_le_bytes());
@@ -372,34 +408,20 @@ async fn dispatch(
     let output = factory().invoke(view).await?;
     Ok((output.status, output.payload, output.metadata))
 }
-
-fn error_body(err: &DomainError) -> Vec<u8> {
+pub(crate) fn error_body(err: &DomainError) -> Vec<u8> {
+    let code = HeaderSanitize::sanitize_component(err.code());
+    let message = HeaderSanitize::sanitize_component(err.message());
     format!(
         "{{\"error\":{{\"code\":\"{}\",\"message\":\"{}\"}},\"status\":{}}}",
-        err.code(),
-        err.message(),
+        code,
+        message,
         err.kind().http_status()
     )
     .into_bytes()
 }
-
-fn fnv_digest(method: &str, path: &str, body: &[u8]) -> u64 {
-    let mut acc = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in method.bytes().chain(path.bytes()).chain(body.iter().copied()) {
-        acc ^= u64::from(byte);
-        acc = acc.wrapping_mul(0x100_0000_01b3);
-    }
-    acc
-}
-
-fn bad_request(message: &'static str) -> DomainError {
-    DomainError::new(ErrorKind::InvalidInput, "HTTP_BAD_REQUEST", message)
-}
-
-fn internal(message: &'static str) -> DomainError {
+pub(crate) fn internal(message: &'static str) -> DomainError {
     DomainError::new(ErrorKind::Unavailable, "HTTP_SERVER", message)
 }
-
 fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -424,15 +446,12 @@ fn reason_phrase(status: u16) -> &'static str {
         _ => "Unknown",
     }
 }
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::io::Read;
     use std::net::{TcpListener, TcpStream};
-
     use super::write_response;
-
     #[test]
     fn write_response_sanitizes_names_values_and_content_type() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
@@ -472,4 +491,5 @@ mod tests {
         assert!(head.contains("content-type: application/jsonX: y\r\ncontent-length: 4"));
         assert_eq!(head.matches("\r\n").count(), 6);
     }
+
 }

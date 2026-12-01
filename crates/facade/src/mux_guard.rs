@@ -20,6 +20,12 @@ pub struct RapidResetGuard {
     resets: u32,
 }
 
+impl Default for RapidResetGuard {
+    fn default() -> Self {
+        Self::new(3, 1_000)
+    }
+}
+
 impl RapidResetGuard {
     /// Creates a [`RapidResetGuard`].
     pub const fn new(max_resets_per_window: u32, window_ms: u64) -> Self {

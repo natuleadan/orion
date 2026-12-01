@@ -4,6 +4,9 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use orion_contracts::{CancellationToken, MonotonicClockPort, Priority, ProtocolVersion};
+
+use crate::frame::validate_grpc_metadata;
+use crate::{DEFAULT_INTERCEPTOR_CHAIN, GrpcInterceptorChain};
 use orion_wire::{
     Envelope, FeedOutcome, FrameClass, FramingMode, Reassembler, WireStatus, append_crc32c,
     cobs_decode, cobs_encode, verify_crc32c,
@@ -15,6 +18,8 @@ use crate::GrpcStatus;
 pub const MAX_GATEWAY_HEADERS: usize = 16;
 /// Maximum combined byte size of forwarded gateway headers.
 pub const MAX_GATEWAY_HEADER_BYTES: usize = 1_024;
+/// Default in-flight correlation capacity of a [`WireGateway`].
+pub const DEFAULT_GATEWAY_MAX_IN_FLIGHT: usize = 16;
 
 /// Gateway operation descriptor registered in [`WireGateway`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +49,7 @@ pub struct GatewayMux {
     max_in_flight: usize,
     in_flight: BTreeMap<u64, Priority>,
     pending_order: VecDeque<u64>,
+    admissions: u64,
 }
 
 impl GatewayMux {
@@ -53,6 +59,7 @@ impl GatewayMux {
             max_in_flight,
             in_flight: BTreeMap::new(),
             pending_order: VecDeque::new(),
+            admissions: 0,
         }
     }
 
@@ -81,6 +88,7 @@ impl GatewayMux {
         }
         self.in_flight.insert(correlation_id, priority);
         self.pending_order.push_back(correlation_id);
+        self.admissions = self.admissions.saturating_add(1);
         Ok(())
     }
 
@@ -93,6 +101,11 @@ impl GatewayMux {
  /// Returns the number of active in-flight multiplexed streams.
     pub fn active_count(&self) -> usize {
         self.in_flight.len()
+    }
+
+ /// Returns successfully admitted IDs; retransmissions reuse an existing slot.
+    pub const fn admissions(&self) -> u64 {
+        self.admissions
     }
 }
 
@@ -154,6 +167,9 @@ pub struct WireGateway {
     min_proto: ProtocolVersion,
     reassembler: Reassembler,
     rx_buf: Vec<u8>,
+    interceptor_chain: &'static GrpcInterceptorChain<'static>,
+    mux: GatewayMux,
+    credits: Option<CreditFlowController>,
 }
 
 impl WireGateway {
@@ -165,7 +181,49 @@ impl WireGateway {
             min_proto,
             reassembler: Reassembler::new(FramingMode::SentinelDelimited),
             rx_buf: vec![0_u8; rx_cap],
+            interceptor_chain: &DEFAULT_INTERCEPTOR_CHAIN,
+            mux: GatewayMux::new(DEFAULT_GATEWAY_MAX_IN_FLIGHT),
+            credits: None,
         }
+    }
+
+    /// Replaces the interceptor chain applied before each gRPC handler call.
+    #[must_use]
+    pub const fn with_interceptor_chain(
+        mut self,
+        chain: &'static GrpcInterceptorChain<'static>,
+    ) -> Self {
+        self.interceptor_chain = chain;
+        self
+    }
+
+    /// Replaces the in-flight multiplexer used by the uplink path.
+    #[must_use]
+    pub fn with_mux(mut self, max_in_flight: usize) -> Self {
+        self.mux = GatewayMux::new(max_in_flight);
+        self
+    }
+
+    /// Enables credit-based flow control: one credit per ready uplink frame.
+    #[must_use]
+    pub const fn with_credit_flow(mut self, initial: u32, max: u32) -> Self {
+        self.credits = Some(CreditFlowController::new(initial, max));
+        self
+    }
+
+    /// Returns the number of active in-flight correlation IDs.
+    pub fn active_count(&self) -> usize {
+        self.mux.active_count()
+    }
+
+    /// Returns successfully admitted IDs; retransmissions reuse an existing slot.
+    pub const fn admissions(&self) -> u64 {
+        self.mux.admissions()
+    }
+
+    /// Returns remaining credits when credit flow control is enabled.
+    pub fn available_credits(&self) -> Option<u32> {
+        self.credits.map(|flow| flow.available())
     }
 
  /// Registers `(service_id, method_id)` -> [`GatewayOperation`].
@@ -274,12 +332,11 @@ impl WireGateway {
         })
     }
 
- /// Processes an uplink COBS+CRC chunk using [`MonotonicClockPort`], header filtering,
- /// `grpc-timeout` propagation, `Priority::Emergency` forwarding, and `Cancel` signalling.
- ///
- /// # Errors
- ///
- /// Returns [`GrpcStatus`] on framing, lookup, deadline, cancellation, or MTU violations.
+    /// Processes an uplink frame with clock, headers, mux and credit flow control.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrpcStatus`] on framing, lookup, deadline, cancellation, admission, credit or MTU violations.
     pub fn process_uplink_with_clock<F>(
         &mut self,
         chunk: &[u8],
@@ -292,6 +349,12 @@ impl WireGateway {
     where
         F: FnOnce(&GatewayCallMeta, &[u8]) -> Result<Vec<u8>, GrpcStatus>,
     {
+        let pairs: Vec<(&str, &[u8])> = inbound_headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_bytes()))
+            .collect();
+        validate_grpc_metadata(&pairs)?;
+
         let outcome = self
             .reassembler
             .feed(chunk, &mut self.rx_buf)
@@ -310,79 +373,119 @@ impl WireGateway {
         let env = Envelope::decode(data, self.min_proto)
             .map_err(|_e| GrpcStatus::InvalidArgument)?;
 
-        if env.class == FrameClass::Cancel {
-            if let Some(tok) = cancel_token {
-                tok.cancel();
-            }
-            return Err(GrpcStatus::Cancelled);
-        }
-        if env.is_stale_with_clock(clock, sent_ms) {
-            return Err(GrpcStatus::DeadlineExceeded);
-        }
-
-        let op = self
-            .routes
-            .get(&(env.service_id, env.method_id))
-            .ok_or(GrpcStatus::InvalidArgument)?;
-
-        if env.payload.len() > crate::DEFAULT_MAX_GRPC_MESSAGE_BYTES {
-            return Err(GrpcStatus::ResourceExhausted);
-        }
-
-        let grpc_timeout = if env.deadline_ms > 0 {
-            let elapsed = clock.now_ms().saturating_sub(sent_ms);
-            let rem = env.deadline_ms.saturating_sub(elapsed);
-            Some(format!("{rem}m"))
-        } else {
-            None
-        };
-        let meta = GatewayCallMeta {
-            grpc_path: op.grpc_path.clone(),
-            priority: env.priority,
-            grpc_timeout,
-            headers: self.filter_metadata(inbound_headers),
-        };
-
-        let (resp_status, resp_body) = match handler(&meta, env.payload) {
-            Ok(body) => {
-                if body.len() > op.device_mtu {
-                    return Err(GrpcStatus::ResourceExhausted);
-                }
-                (WireStatus::Ok, body)
-            }
-            Err(status) => {
-                let msg = status.to_string();
-                let diag = Self::truncate_utf8_safe(&msg, op.device_mtu);
-                (Self::map_grpc_to_wire(status), diag.as_bytes().to_vec())
-            }
-        };
-
-        let resp_env = Envelope {
-            version: Envelope::VERSION_1,
-            class: FrameClass::Response,
-            priority: env.priority,
-            extra_flags: env.extra_flags,
-            status: resp_status,
-            correlation_id: env.correlation_id,
-            service_id: env.service_id,
-            method_id: env.method_id,
-            deadline_ms: 0,
-            proto_version: ProtocolVersion::CURRENT,
-            payload: &resp_body,
-        };
-        let mut raw_resp = vec![0_u8; Envelope::HEADER_LEN + 4 + resp_body.len()];
-        let n = resp_env
-            .encode(&mut raw_resp)
-            .map_err(|_e| GrpcStatus::Internal)?;
-        let raw_len = append_crc32c(&mut raw_resp, n).map_err(|_e| GrpcStatus::Internal)?;
-        let cobs_cap = raw_len + raw_len / 254 + 2;
-        let mut cobs_out = vec![0_u8; cobs_cap];
-        let cobs_len = cobs_encode(&raw_resp[..raw_len], &mut cobs_out)
-            .map_err(|_e| GrpcStatus::Internal)?;
-        cobs_out[cobs_len] = 0x00;
-        cobs_out.truncate(cobs_len + 1);
-        Ok(Some(cobs_out))
+        self.mux.admit(env.correlation_id, env.priority)?;
+        self.dispatch_frame(&env, clock, sent_ms, inbound_headers, cancel_token, handler)
     }
+
+    /// Dispatches a frame, releasing mux and credit on every return path.
+    fn dispatch_frame<F>(
+        &mut self,
+        env: &Envelope<'_>,
+        clock: &dyn MonotonicClockPort,
+        sent_ms: u64,
+        inbound_headers: &[(String, String)],
+        cancel_token: Option<&CancellationToken>,
+        handler: F,
+    ) -> Result<Option<Vec<u8>>, GrpcStatus>
+    where
+        F: FnOnce(&GatewayCallMeta, &[u8]) -> Result<Vec<u8>, GrpcStatus>,
+    {
+        let correlation_id = env.correlation_id;
+        let mut credit_taken = false;
+        let outcome = (|| -> Result<Option<Vec<u8>>, GrpcStatus> {
+            if env.class == FrameClass::Cancel {
+                if let Some(tok) = cancel_token {
+                    tok.cancel();
+                }
+                return Err(GrpcStatus::Cancelled);
+            }
+            if env.is_stale_with_clock(clock, sent_ms) {
+                return Err(GrpcStatus::DeadlineExceeded);
+            }
+
+            let op = self
+                .routes
+                .get(&(env.service_id, env.method_id))
+                .ok_or(GrpcStatus::InvalidArgument)?;
+
+            if env.payload.len() > crate::DEFAULT_MAX_GRPC_MESSAGE_BYTES {
+                return Err(GrpcStatus::ResourceExhausted);
+            }
+
+            let grpc_timeout = if env.deadline_ms > 0 {
+                let elapsed = clock.now_ms().saturating_sub(sent_ms);
+                let rem = env.deadline_ms.saturating_sub(elapsed);
+                if rem > 0 {
+                    Some(format!("{rem}m"))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut meta = GatewayCallMeta {
+                grpc_path: op.grpc_path.clone(),
+                priority: env.priority,
+                grpc_timeout,
+                headers: self.filter_metadata(inbound_headers),
+            };
+            let mut headers: BTreeMap<String, String> = meta.headers.iter().cloned().collect();
+            self.interceptor_chain.apply(&meta.grpc_path, &mut headers)?;
+            meta.headers = headers.into_iter().collect();
+
+            if let Some(credits) = &mut self.credits {
+                credits.consume(1)?;
+                credit_taken = true;
+            }
+
+            let (resp_status, resp_body) = match handler(&meta, env.payload) {
+                Ok(body) => {
+                    if body.len() > op.device_mtu {
+                        return Err(GrpcStatus::ResourceExhausted);
+                    }
+                    (WireStatus::Ok, body)
+                }
+                Err(status) => {
+                    let msg = status.to_string();
+                    let diag = Self::truncate_utf8_safe(&msg, op.device_mtu);
+                    (Self::map_grpc_to_wire(status), diag.as_bytes().to_vec())
+                }
+            };
+
+            let resp_env = Envelope {
+                version: Envelope::VERSION_1,
+                class: FrameClass::Response,
+                priority: env.priority,
+                extra_flags: env.extra_flags,
+                status: resp_status,
+                correlation_id: env.correlation_id,
+                service_id: env.service_id,
+                method_id: env.method_id,
+                deadline_ms: 0,
+                proto_version: ProtocolVersion::CURRENT,
+                payload: &resp_body,
+            };
+            let mut raw_resp = vec![0_u8; Envelope::HEADER_LEN + 4 + resp_body.len()];
+            let n = resp_env
+                .encode(&mut raw_resp)
+                .map_err(|_e| GrpcStatus::Internal)?;
+            let raw_len = append_crc32c(&mut raw_resp, n).map_err(|_e| GrpcStatus::Internal)?;
+            let cobs_cap = raw_len + raw_len / 254 + 2;
+            let mut cobs_out = vec![0_u8; cobs_cap];
+            let cobs_len = cobs_encode(&raw_resp[..raw_len], &mut cobs_out)
+                .map_err(|_e| GrpcStatus::Internal)?;
+            cobs_out[cobs_len] = 0x00;
+            cobs_out.truncate(cobs_len + 1);
+            Ok(Some(cobs_out))
+        })();
+
+        self.mux.complete(correlation_id);
+        if credit_taken && let Some(credits) = &mut self.credits {
+            credits.refill(1);
+        }
+        outcome
+    }
+
 }
 
 struct FixedElapsedClock {

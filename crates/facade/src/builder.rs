@@ -12,6 +12,11 @@ use orion_contracts::{
     BoxFuture, CancellationToken, CallContext, CorrelationId, DomainError, ErrorKind, OperationCall,
     OperationInvoker, OperationOutput, ProjectionRole, ReadConsistency, TenantScope, Uuid,
 };
+use crate::route_policies::HttpsPolicy;
+#[cfg(all(feature = "resilience", feature = "toml-config"))]
+use crate::config_reload::OperationalConfig;
+#[cfg(all(feature = "resilience", feature = "toml-config"))]
+use orion_resilience::RateLimiter;
 
 use crate::http_server::serve_http;
 use crate::mux::ProtocolMux;
@@ -74,11 +79,22 @@ pub struct AppBuilder {
     bind: Option<BindAddress>,
     admin_bind: Option<SocketAddr>,
     admission: Option<crate::admission::ConnectionAdmission>,
+    #[cfg(feature = "auth")]
+    auth: Option<Arc<orion_auth::AuthRouter>>,
+    #[cfg(feature = "wss")]
+    wss: Option<Arc<crate::wss_gateway::WssGateway>>,
+    #[cfg(all(feature = "resilience", feature = "toml-config"))]
+    operational: Option<OperationalConfig>,
+    https_policy: HttpsPolicy,
     metrics: Option<Arc<crate::admission::ProviderVitals>>,
     mux: ProtocolMux,
     invoker: Option<Arc<dyn OperationInvoker>>,
     factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
     cancellation: CancellationToken,
+    hooks: Option<Arc<orion_runtime::HookRegistry>>,
+    uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
+    #[cfg(all(feature = "resilience", feature = "toml-config"))]
+    pub(crate) reload: Option<crate::app_reload::ReloadConfig>,
 }
 
 impl Default for AppBuilder {
@@ -88,11 +104,22 @@ impl Default for AppBuilder {
             bind: None,
             admin_bind: None,
             admission: None,
+            #[cfg(feature = "auth")]
+            auth: None,
+            #[cfg(feature = "wss")]
+            wss: None,
+            #[cfg(all(feature = "resilience", feature = "toml-config"))]
+            operational: None,
+            https_policy: HttpsPolicy::Optional,
             metrics: None,
             mux: ProtocolMux::new(),
             invoker: None,
             factory: Arc::new(Pipeline::new),
             cancellation: CancellationToken::new(),
+            hooks: None,
+            uds_peer_policy: None,
+            #[cfg(all(feature = "resilience", feature = "toml-config"))]
+            reload: None,
         }
     }
 }
@@ -129,6 +156,37 @@ impl AppBuilder {
     #[must_use]
     pub fn with_admission(mut self, admission: crate::admission::ConnectionAdmission) -> Self {
         self.admission = Some(admission);
+        self
+    }
+
+    /// Registers the auth router enforced before format dispatch.
+    #[cfg(feature = "auth")]
+    #[must_use]
+    pub fn with_auth_router(mut self, auth: Arc<orion_auth::AuthRouter>) -> Self {
+        self.auth = Some(auth);
+        self
+    }
+
+    /// Registers the WSS upgrade gateway enforced before format dispatch.
+    #[cfg(feature = "wss")]
+    #[must_use]
+    pub fn with_wss_gateway(mut self, gateway: Arc<crate::wss_gateway::WssGateway>) -> Self {
+        self.wss = Some(gateway);
+        self
+    }
+
+    /// Redirects plain HTTP to HTTPS with `308`.
+    #[must_use]
+    pub const fn with_https_redirect(mut self) -> Self {
+        self.https_policy = HttpsPolicy::Required;
+        self
+    }
+
+    /// Applies operational limits from a validated TOML-backed configuration.
+    #[cfg(all(feature = "resilience", feature = "toml-config"))]
+    #[must_use]
+    pub fn with_operational_config(mut self, config: OperationalConfig) -> Self {
+        self.operational = Some(config);
         self
     }
 
@@ -170,12 +228,24 @@ impl AppBuilder {
         self
     }
 
+    /// Sets the Unix socket peer allowlist used by `BindAddress::Unix`.
+    #[must_use]
+    pub fn with_uds_peer_policy(mut self, policy: crate::peer_auth::UdsPeerPolicy) -> Self {
+        self.uds_peer_policy = Some(policy);
+        self
+    }
+
+    /// Registers the lifecycle hook registry emitted on startup and shutdown.
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: Arc<orion_runtime::HookRegistry>) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
+
     /// Validates the composition and produces a runnable [`App`].
     ///
     /// # Errors
-    ///
-    /// Returns [`DomainError`] when a serving mode has no listener or no
-    /// operation invoker was registered.
+    /// Returns [`DomainError`] when the listener or invoker is missing.
     pub fn build(self) -> Result<App, DomainError> {
         if self.mode.serves() && self.bind.is_none() {
             return Err(missing("listener address"));
@@ -183,24 +253,67 @@ impl AppBuilder {
         if self.mode != StartMode::Embedded && self.invoker.is_none() {
             return Err(missing("operation invoker"));
         }
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        let operational = self.operational;
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        let admission = self.admission.or_else(|| {
+            operational.as_ref().map(|config| {
+                crate::admission::ConnectionAdmission::new(
+                    config.max_connections(),
+                    config.max_concurrent_requests(),
+                )
+            })
+        });
+        #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
+        let admission = self.admission;
+        let base_factory = self.factory;
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        let factory: Arc<dyn Fn() -> Pipeline + Send + Sync> = match operational {
+            Some(config) => {
+                let origins = config.cors_origins().to_vec();
+                let rate = config.rate_limit_per_minute();
+                Arc::new(move || {
+                    base_factory()
+                        .with_pre_rate_limit(RateLimiter::new(rate, 60_000))
+                        .with_allowed_origins(origins.clone())
+                })
+            }
+            None => base_factory,
+        };
+        #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
+        let factory = base_factory;
         Ok(App {
             mode: self.mode,
             bind: self.bind,
             admin_bind: self.admin_bind,
-            admission: self.admission,
+            admission,
+            #[cfg(feature = "auth")]
+            auth: self.auth,
+            #[cfg(feature = "wss")]
+            wss: self.wss,
             metrics: self.metrics,
             mux: Arc::new(self.mux),
             invoker: self.invoker,
-            factory: self.factory,
+            factory,
+            https_policy: self.https_policy,
             cancellation: self.cancellation,
+            hooks: self.hooks,
+            uds_peer_policy: self.uds_peer_policy,
+            #[cfg(all(feature = "resilience", feature = "toml-config"))]
+            reload: self.reload,
         })
     }
 }
 
 impl std::fmt::Debug for App {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("App")
-            .field("mode", &self.mode)
+        let mut debug = f.debug_struct("App");
+        debug.field("mode", &self.mode);
+        #[cfg(feature = "auth")]
+        debug.field("auth", &self.auth.is_some());
+        #[cfg(feature = "wss")]
+        debug.field("wss", &self.wss.is_some());
+        debug
             .field("bind", &self.bind)
             .field("invoker", &self.invoker.is_some())
             .finish_non_exhaustive()
@@ -213,11 +326,20 @@ pub struct App {
     bind: Option<BindAddress>,
     admin_bind: Option<SocketAddr>,
     admission: Option<crate::admission::ConnectionAdmission>,
+    #[cfg(feature = "auth")]
+    auth: Option<Arc<orion_auth::AuthRouter>>,
+    #[cfg(feature = "wss")]
+    wss: Option<Arc<crate::wss_gateway::WssGateway>>,
+    https_policy: HttpsPolicy,
     metrics: Option<Arc<crate::admission::ProviderVitals>>,
     mux: Arc<ProtocolMux>,
     invoker: Option<Arc<dyn OperationInvoker>>,
     factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
     cancellation: CancellationToken,
+    hooks: Option<Arc<orion_runtime::HookRegistry>>,
+    uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
+    #[cfg(all(feature = "resilience", feature = "toml-config"))]
+    pub(crate) reload: Option<crate::app_reload::ReloadConfig>,
 }
 
 impl App {
@@ -239,11 +361,17 @@ impl App {
     /// Runs the selected start mode until cancellation.
     ///
     /// # Errors
-    ///
-    /// Returns [`DomainError`] when the listener cannot bind or the worker
-    /// cannot dispatch an operation.
+    /// Returns [`DomainError`] when the listener or worker fails.
     pub async fn run(&self) -> Result<(), DomainError> {
-        match self.mode {
+        if let Some(hooks) = &self.hooks {
+            hooks.startup();
+        }
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        let reload_task = crate::app_reload::spawn(self.reload.as_ref(), &self.cancellation)
+            .unwrap_or_default();
+        #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
+        let reload_task: crate::app_reload::ReloadTask = Vec::new();
+        let result = match self.mode {
             StartMode::Embedded => Ok(()),
             StartMode::WorkOnly => self.run_work().await,
             StartMode::Serve => self.run_serve().await,
@@ -253,7 +381,15 @@ impl App {
                     result = self.run_work() => result,
                 }
             }
+        };
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        crate::app_reload::abort(reload_task);
+        #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
+        let _ = reload_task;
+        if let Some(hooks) = &self.hooks {
+            hooks.shutdown();
         }
+        result
     }
 
     async fn run_serve(&self) -> Result<(), DomainError> {
@@ -268,7 +404,15 @@ impl App {
                     Arc::clone(self.invoker.as_ref().ok_or_else(|| missing("operation invoker"))?),
                     Arc::clone(&self.factory),
                     self.admission.clone(),
+                    crate::route_policies::RoutePolicies {
+                        #[cfg(feature = "auth")]
+                        auth: self.auth.clone(),
+                        #[cfg(feature = "wss")]
+                        wss: self.wss.clone(),
+                        https_policy: self.https_policy,
+                    },
                     self.cancellation.clone(),
+                    self.hooks.clone(),
                 );
                 match self.admin_bind {
                     Some(admin) => {
@@ -285,8 +429,29 @@ impl App {
                 }
             }
             BindAddress::Udp(_) => Err(unsupported("udp listener")),
-            #[cfg(unix)]
-            BindAddress::Unix(_) => Err(unsupported("unix listener")),
+            #[cfg(all(feature = "uds", unix))]
+            BindAddress::Unix(path) => {
+                crate::uds_server::serve_http_unix(
+                    path.clone(),
+                    Arc::clone(&self.mux),
+                    Arc::clone(self.invoker.as_ref().ok_or_else(|| missing("operation invoker"))?),
+                    Arc::clone(&self.factory),
+                    self.admission.clone(),
+                    crate::route_policies::RoutePolicies {
+                        #[cfg(feature = "auth")]
+                        auth: self.auth.clone(),
+                        #[cfg(feature = "wss")]
+                        wss: self.wss.clone(),
+                        https_policy: self.https_policy,
+                    },
+                    self.cancellation.clone(),
+                    self.uds_peer_policy.clone(),
+                    self.hooks.clone(),
+                )
+                .await
+            }
+            #[cfg(all(unix, not(feature = "uds")))]
+            BindAddress::Unix(_) => Err(unsupported("uds feature disabled")),
         }
     }
 

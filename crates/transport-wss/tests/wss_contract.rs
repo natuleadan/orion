@@ -72,7 +72,13 @@ fn replay_frozen_wss_frames_corpus_with_assertions() {
     assert_eq!(used, masked.len());
     assert_eq!(frame.payload, b"hello");
     let unmasked = fs::read(dir.join("seed_01_unmasked.bin")).expect("unmasked");
-    assert!(server.decode(&unmasked).is_err());
+    assert_eq!(server.decode(&unmasked), Err(WssError::ProtocolError));
+    let short = fs::read(dir.join("seed_02_short.bin")).expect("short");
+    assert_eq!(server.decode(&short), Err(WssError::Incomplete));
+    let rsv = fs::read(dir.join("seed_03_rsv.bin")).expect("rsv");
+    assert_eq!(server.decode(&rsv), Err(WssError::ProtocolError));
+    let fragmented = fs::read(dir.join("seed_05_frag_ping.bin")).expect("frag ping");
+    assert_eq!(server.decode(&fragmented), Err(WssError::ProtocolError));
 }
 
 #[test]

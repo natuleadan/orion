@@ -1,7 +1,9 @@
 //! MCP security guards: `Origin`, `AllowedHosts`, `Mcp-Session-Id`, `ToolPolicy`, and JSON-RPC 2.0.
 
-use orion_contracts::{DomainError, ErrorKind, UnknownFieldsPolicy};
+use orion_contracts::{DomainError, ErrorKind, PeerCredentials, UnknownFieldsPolicy};
 use orion_security::AllowedHosts;
+
+use crate::peer_auth::UdsPeerPolicy;
 
 /// MCP per-tool access mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +106,7 @@ pub struct McpOriginGuard {
     allowed_origins: Vec<String>,
     allowed_hosts: Option<AllowedHosts>,
     max_batch_size: usize,
+    peer_policy: Option<UdsPeerPolicy>,
 }
 
 impl McpOriginGuard {
@@ -113,6 +116,7 @@ impl McpOriginGuard {
             allowed_origins: allowed_origins.into_iter().map(Into::into).collect(),
             allowed_hosts: None,
             max_batch_size: 16,
+            peer_policy: None,
         }
     }
 
@@ -128,6 +132,30 @@ impl McpOriginGuard {
     pub const fn with_max_batch_size(mut self, max_batch_size: usize) -> Self {
         self.max_batch_size = max_batch_size;
         self
+    }
+
+ /// Configures Unix socket peer authorization for this guard.
+    #[must_use]
+    pub fn with_peer_policy(mut self, policy: UdsPeerPolicy) -> Self {
+        self.peer_policy = Some(policy);
+        self
+    }
+
+ /// Authorizes a Unix socket peer against the configured policy.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] (`Unauthorized`) when no policy is configured or
+ /// the peer is not allowlisted.
+    pub fn validate_peer(&self, peer: &PeerCredentials) -> Result<(), DomainError> {
+        match &self.peer_policy {
+            Some(policy) => policy.authorize(peer),
+            None => Err(DomainError::new(
+                ErrorKind::Unauthorized,
+                "UDS_PEER_POLICY_MISSING",
+                "unix peer policy is not configured",
+            )),
+        }
     }
 
  /// Validates an MCP request `Origin` header against the allowlist (`403` if missing/untrusted).

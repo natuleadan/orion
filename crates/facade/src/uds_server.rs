@@ -1,0 +1,93 @@
+//! Unix domain socket HTTP listener reusing the TCP connection pipeline.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::sync::Arc;
+
+use orion_contracts::{CancellationToken, DomainError, OperationInvoker};
+
+use crate::http_drain;
+use crate::client::extract_unix_peer_credentials;
+use crate::http_server::{error_body, handle_connection, internal, wait_cancelled, write_response};
+use crate::http_targets::ConnectionTargets;
+use crate::mux::ProtocolMux;
+use crate::peer_auth::UdsPeerPolicy;
+use orion_runtime::HookRegistry;
+use crate::pipeline::Pipeline;
+use crate::route_policies::RoutePolicies;
+
+/// Serves HTTP/1.1 over a Unix domain socket with the same dispatch path as TCP.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] when binding or accepting fails.
+///
+/// # Panics
+///
+/// Panics only if the synthetic peer address cannot be parsed (constant input).
+#[cfg(all(feature = "uds", unix))]
+#[expect(clippy::too_many_arguments, reason = "mirrors the TCP listener wiring")]
+pub async fn serve_http_unix(
+    path: std::path::PathBuf,
+    mux: Arc<ProtocolMux>,
+    invoker: Arc<dyn OperationInvoker>,
+    factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
+    admission: Option<crate::admission::ConnectionAdmission>,
+    policies: RoutePolicies,
+    cancellation: CancellationToken,
+    peer_policy: Option<UdsPeerPolicy>,
+    hooks: Option<Arc<HookRegistry>>,
+) -> Result<(), DomainError> {
+    #[cfg(feature = "wss")]
+    if let Some(gateway) = policies.wss.clone() {
+        gateway.spawn_keepalive(cancellation.clone());
+    }
+    let listener = tokio::net::UnixListener::bind(&path)
+        .map_err(|_err| internal("unix bind failed"))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|_err| internal("unix socket permissions failed"))?;
+    let policy = if let Some(policy) = peer_policy {
+        policy
+    } else {
+        let meta = std::fs::metadata(&path)
+            .map_err(|_err| internal("unix socket metadata failed"))?;
+        UdsPeerPolicy::new([meta.uid()], [meta.gid()])
+    };
+    let peer: SocketAddr = "127.0.0.1:0".parse().expect("synthetic peer");
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (mut stream, _) = accepted.map_err(|_err| internal("unix accept failed"))?;
+                let authorized = extract_unix_peer_credentials(&stream)
+                    .and_then(|creds| policy.authorize(&creds));
+                if let Err(err) = authorized {
+                    let body = error_body(&err);
+                    let _ = write_response(&mut stream, err.kind().http_status(), &body, &BTreeMap::new()).await;
+                    continue;
+                }
+                let targets = ConnectionTargets {
+                    mux: Arc::clone(&mux),
+                    invoker: Arc::clone(&invoker),
+                    factory: Arc::clone(&factory),
+                    admission: admission.clone(),
+                    policies: policies.clone(),
+                    cancellation: cancellation.clone(),
+                    hooks: hooks.clone(),
+                };
+                tokio::spawn(handle_connection(stream, peer, targets));
+            }
+            () = wait_cancelled(&cancellation) => {
+                http_drain::drain(&mux,
+                    #[cfg(feature = "wss")]
+                    policies.wss.as_deref(),
+                    2_000,
+                ).await;
+                let _ = std::fs::remove_file(&path);
+                return Ok(());
+            }
+        }
+    }
+}
+
+

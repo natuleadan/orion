@@ -13,6 +13,7 @@ use crate::codec::{WssError, WssFrame, WssFrameCodec, WssOpcode, WssRole};
 struct ClientSession {
     subject_id: String,
     issued_at_unix: u64,
+    last_pong_ms: u64,
 }
 
 /// In-memory pub/sub room hub with bounded per-client inboxes, slow-consumer eviction, and live revocation.
@@ -61,8 +62,55 @@ impl RoomHub {
             ClientSession {
                 subject_id: String::from(subject_id),
                 issued_at_unix,
+                last_pong_ms: issued_at_unix,
             },
         );
+    }
+
+    /// Records a `Pong` received from `client_id` at `now_ms`.
+    pub fn observe_pong(&mut self, client_id: &str, now_ms: u64) {
+        if let Some(session) = self.sessions.get_mut(client_id) {
+            session.last_pong_ms = now_ms;
+        }
+    }
+
+    /// Emits due `Ping` frames and closes sessions without a timely `Pong`.
+    pub fn keepalive_tick(
+        &mut self,
+        now_ms: u64,
+        ping_interval_ms: u64,
+        stale_timeout_ms: u64,
+    ) -> Vec<(String, Vec<u8>)> {
+        let due: Vec<(String, u64)> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| now_ms.saturating_sub(session.last_pong_ms) >= ping_interval_ms)
+            .map(|(client_id, session)| (client_id.clone(), session.last_pong_ms))
+            .collect();
+        let codec = WssFrameCodec::new(WssRole::Server, 125);
+        let mut frames = Vec::with_capacity(due.len());
+        for (client_id, last_pong) in due {
+            if now_ms.saturating_sub(last_pong) >= stale_timeout_ms {
+                self.remove_client(&client_id);
+                frames.push((
+                    client_id,
+                    codec.encode(&close_frame(1001, b"keepalive timeout"), None),
+                ));
+            } else {
+                frames.push((
+                    client_id,
+                    codec.encode(
+                        &WssFrame {
+                            fin: true,
+                            opcode: WssOpcode::Ping,
+                            payload: Vec::new(),
+                        },
+                        None,
+                    ),
+                ));
+            }
+        }
+        frames
     }
 
  /// Leaves `room`.

@@ -26,6 +26,10 @@ pub enum RestError {
     RateLimited,
  /// Requested API version was retired (`410`).
     Gone,
+ /// `If-Match` precondition failed (`412`).
+    PreconditionFailed,
+ /// Requested byte range cannot be satisfied (`416`).
+    RangeNotSatisfiable,
  /// TLS configuration or handshake error.
     TlsConfigError,
  /// Underlying domain error.
@@ -45,6 +49,8 @@ impl RestError {
             Self::PayloadLimitExceeded => 413,
             Self::RateLimited => 429,
             Self::Gone => 410,
+            Self::PreconditionFailed => 412,
+            Self::RangeNotSatisfiable => 416,
             Self::TlsConfigError => 500,
             Self::Domain(d) => d.kind().http_status(),
         }
@@ -63,6 +69,10 @@ impl RestError {
             Self::PayloadLimitExceeded => ("Payload Too Large", "payload or response exceeds cap"),
             Self::RateLimited => ("Too Many Requests", "rate limit exceeded"),
             Self::Gone => ("Gone", "requested api version is retired"),
+            Self::PreconditionFailed => ("Precondition Failed", "precondition failed"),
+            Self::RangeNotSatisfiable => {
+                ("Range Not Satisfiable", "requested range not satisfiable")
+            }
             Self::TlsConfigError => ("Internal Server Error", "internal server error"),
             Self::Domain(d) => {
                 if d.kind() == ErrorKind::Internal {

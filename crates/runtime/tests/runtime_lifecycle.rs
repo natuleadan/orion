@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use orion_contracts::test_util::Xoshiro256StarStar;
 use orion_contracts::{
     BoxFuture, CorrelationId, DistributedLockPort, DomainError, Priority, SecurityAuditEvent,
-    SecurityAuditKind, Timestamp,
+    SecurityAuditKind, StreamFrame, StreamFrameKind, Timestamp,
 };
 use orion_runtime::{
     ALL_HOOKS, CronExpr, TopicBus, HookRegistry, InMemoryCacheStore, JobLane, JobQueue,
@@ -411,6 +411,24 @@ fn lazy_modules_are_activated_on_demand() {
     assert_eq!(graph.activate_lazy("reporting"), Ok(()));
     assert_eq!(graph.activate_lazy("missing"), Err(RuntimeError::ProviderNotFound));
     assert_eq!(graph.boot_order().expect("expanded dag"), vec!["db", "reporting"]);
+}
+
+#[test]
+fn stream_frames_reconcile_maximum_sequence_without_dedup() {
+    let frame = StreamFrame {
+        stream_id: 7,
+        seq: u64::MAX,
+        timestamp_ms: 1_700_000_000_000,
+        kind: StreamFrameKind::Data,
+        priority: Priority::Bulk,
+        payload: 42_u64,
+    };
+    assert_eq!(frame.timestamp_ms, 1_700_000_000_000);
+    assert_eq!(frame.payload, 42);
+    let mut reconciler = SeqReconciler::new();
+    assert!(reconciler.accept(frame.seq));
+    assert!(!reconciler.accept(frame.seq));
+    assert!(!reconciler.accept(frame.seq - 1));
 }
 
 #[test]

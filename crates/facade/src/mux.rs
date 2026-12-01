@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Read};
+use std::sync::{Arc, Mutex};
 
 use orion_contracts::{
     BoxFuture, CallContext, DomainError, ErrorKind, OperationCall, OperationInvoker, OperationOutput,
@@ -235,6 +236,7 @@ pub struct ProtocolMux {
     pub(crate) http: Vec<Box<dyn HttpProtocolAdapter>>,
     pub(crate) stream: Vec<Box<dyn StreamProtocolAdapter>>,
     pub(crate) datagram: Vec<Box<dyn DatagramProtocolAdapter>>,
+    pub(crate) rapid_reset: Arc<Mutex<RapidResetGuard>>,
 }
 
 impl std::fmt::Debug for ProtocolMux {
@@ -243,6 +245,7 @@ impl std::fmt::Debug for ProtocolMux {
             .field("http", &self.http.len())
             .field("stream", &self.stream.len())
             .field("datagram", &self.datagram.len())
+            .field("rapid_reset", &self.rapid_reset)
             .finish()
     }
 }
@@ -343,6 +346,22 @@ impl ProtocolMux {
 
  /// Evaluates administrative probes (`/_startup`, `/_live`, `/_ready`, `/_health`).
     pub fn handle_admin_probe(path: &str, ready: ProbeState) -> Option<(u16, &'static str)> {
+        Self::handle_admin_probe_private(path, ready, ProbeScope::Public)
+    }
+
+    /// Evaluates probes, including private endpoints only on the admin listener.
+    pub fn handle_admin_probe_private(
+        path: &str,
+        ready: ProbeState,
+        scope: ProbeScope,
+    ) -> Option<(u16, &'static str)> {
+        if scope == ProbeScope::Admin {
+            match path {
+                "/_version" => return Some((200, env!("CARGO_PKG_VERSION"))),
+                "/grpc.health.v1.Health" => return Some((200, "SERVING")),
+                _ => {}
+            }
+        }
         match path {
             "/_startup" | "/_live" => Some((200, "ok")),
             "/_ready" | "/_health" => Some(match ready {
@@ -364,6 +383,15 @@ impl ProtocolMux {
     }
 }
 
+/// Which listener evaluates an administrative probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(clippy::exhaustive_enums, reason = "public vs admin listener")]
+pub enum ProbeScope {
+    /// Public listener: only safe health probes.
+    Public,
+    /// Private admin listener: includes version and gRPC health.
+    Admin,
+}
 /// Readiness state for admin probe endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "binary probe readiness state")]

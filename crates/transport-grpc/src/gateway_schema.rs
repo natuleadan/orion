@@ -1,5 +1,9 @@
 //! Schema-guided TLV <-> JSON payload translation for the gRPC wire gateway.
 
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
 use orion_codec::{JsonValue, parse_json, to_json_string};
 use orion_contracts::{PrimitiveKind, SchemaDescriptor, SchemaNode, UnknownFieldsPolicy};
 use orion_wire::{
@@ -14,12 +18,12 @@ use crate::GrpcStatus;
 /// # Errors
 ///
 /// Returns [`GrpcStatus::InvalidArgument`] on malformed TLV, unknown fields when
-/// `UnknownFieldsPolicy::Reject` is configured, or non-UTF-8 strings.
+/// [`UnknownFieldsPolicy::Reject`] is configured, or non-UTF-8 strings.
 pub fn translate_tlv_to_json(
     mut tlv: &[u8],
     schema: &SchemaDescriptor,
 ) -> Result<Vec<u8>, GrpcStatus> {
-    let mut fields_out = Vec::new();
+    let mut fields_out: BTreeMap<String, JsonValue> = BTreeMap::new();
     while !tlv.is_empty() {
         let (tag, tag_len) = decode_varint_u32(tlv).map_err(|_e| GrpcStatus::InvalidArgument)?;
         tlv = &tlv[tag_len..];
@@ -37,15 +41,10 @@ pub fn translate_tlv_to_json(
             TlvWireType::Varint => {
                 let (v, used) = decode_varint_u64(tlv).map_err(|_e| GrpcStatus::InvalidArgument)?;
                 tlv = &tlv[used..];
-                if desc.is_some_and(|d| matches!(d.schema, SchemaNode::Primitive(PrimitiveKind::Bool)))
-                {
-                    if v == 0 {
-                        String::from("false")
-                    } else {
-                        String::from("true")
-                    }
+                if is_bool_schema(desc.map(|d| *d.schema)) {
+                    JsonValue::Bool(v != 0)
                 } else {
-                    v.to_string()
+                    JsonValue::Integer(i64::try_from(v).unwrap_or(i64::MAX))
                 }
             }
             TlvWireType::Fixed64 => {
@@ -55,7 +54,11 @@ pub fn translate_tlv_to_json(
                 let mut arr = [0_u8; 8];
                 arr.copy_from_slice(&tlv[..8]);
                 tlv = &tlv[8..];
-                u64::from_le_bytes(arr).to_string()
+                if is_float_schema(desc.map(|d| *d.schema)) {
+                    finite_float(f64::from_bits(u64::from_le_bytes(arr)))?
+                } else {
+                    JsonValue::Integer(i64::try_from(u64::from_le_bytes(arr)).unwrap_or(i64::MAX))
+                }
             }
             TlvWireType::Fixed32 => {
                 if tlv.len() < 4 {
@@ -64,7 +67,7 @@ pub fn translate_tlv_to_json(
                 let mut arr = [0_u8; 4];
                 arr.copy_from_slice(&tlv[..4]);
                 tlv = &tlv[4..];
-                u32::from_le_bytes(arr).to_string()
+                JsonValue::Integer(i64::from(u32::from_le_bytes(arr)))
             }
             TlvWireType::LengthDelimited => {
                 let (len_u32, lused) =
@@ -74,21 +77,36 @@ pub fn translate_tlv_to_json(
                 if tlv.len() < flen {
                     return Err(GrpcStatus::InvalidArgument);
                 }
-                let s = validate_tlv_utf8_string(&tlv[..flen])
-                    .map_err(|_e| GrpcStatus::InvalidArgument)?;
+                let payload = &tlv[..flen];
                 tlv = &tlv[flen..];
-                to_json_string(&JsonValue::String(String::from(s)))
-                    .map_err(|_e| GrpcStatus::Internal)?
+                match desc.map(|d| *d.schema) {
+                    Some(SchemaNode::Primitive(PrimitiveKind::Bytes | PrimitiveKind::Uuid)) => {
+                        JsonValue::String(hex_encode(payload))
+                    }
+                    Some(SchemaNode::Option(inner)) if flen == 0 => {
+                        let _ = inner;
+                        JsonValue::Null
+                    }
+                    Some(SchemaNode::Sequence(_)) => {
+                        let text = validate_tlv_utf8_string(payload)
+                            .map_err(|_e| GrpcStatus::InvalidArgument)?;
+                        JsonValue::String(String::from(text))
+                    }
+                    _ => {
+                        let text = validate_tlv_utf8_string(payload)
+                            .map_err(|_e| GrpcStatus::InvalidArgument)?;
+                        JsonValue::String(String::from(text))
+                    }
+                }
             }
         };
 
         if let Some(d) = desc {
-            let key = to_json_string(&JsonValue::String(String::from(d.name)))
-                .map_err(|_e| GrpcStatus::Internal)?;
-            fields_out.push(format!("{key}:{val_json}"));
+            insert_field(&mut fields_out, d.name, val_json);
         }
     }
-    Ok(format!("{{{}}}", fields_out.join(",")).into_bytes())
+    let json = to_json_string(&JsonValue::Object(fields_out)).map_err(|_e| GrpcStatus::Internal)?;
+    Ok(json.into_bytes())
 }
 
 /// Translates a JSON object into a compact wire TLV payload guided by [`SchemaDescriptor`].
@@ -133,10 +151,7 @@ pub fn translate_json_to_tlv(
             }
             (
                 SchemaNode::Primitive(
-                    PrimitiveKind::I32
-                    | PrimitiveKind::I64
-                    | PrimitiveKind::U32
-                    | PrimitiveKind::U64,
+                    PrimitiveKind::I32 | PrimitiveKind::I64 | PrimitiveKind::U32 | PrimitiveKind::U64,
                 ),
                 JsonValue::Integer(n),
             ) => {
@@ -145,8 +160,89 @@ pub fn translate_json_to_tlv(
                 let u = u64::try_from(n).map_err(|_e| GrpcStatus::InvalidArgument)?;
                 push_varint(u, &mut scratch, &mut out)?;
             }
+            (SchemaNode::Primitive(PrimitiveKind::F64), JsonValue::Float(f)) => {
+                if !f.is_finite() {
+                    return Err(GrpcStatus::InvalidArgument);
+                }
+                push_varint((field_num << 3) | 1, &mut scratch, &mut out)?;
+                out.extend_from_slice(&f.to_bits().to_le_bytes());
+            }
+            (SchemaNode::Primitive(PrimitiveKind::Bytes), JsonValue::String(s)) => {
+                let bytes = hex_decode(&s)?;
+                encode_tag_and_bytes(field_num, &bytes, &mut scratch, &mut out)?;
+            }
+            (SchemaNode::Sequence(_), JsonValue::Array(items)) => {
+                for item in items {
+                    let JsonValue::String(s) = item else {
+                        return Err(GrpcStatus::InvalidArgument);
+                    };
+                    encode_tag_and_bytes(field_num, s.as_bytes(), &mut scratch, &mut out)?;
+                }
+            }
+            (SchemaNode::Option(_), JsonValue::Null) => {}
             _ => return Err(GrpcStatus::InvalidArgument),
         }
+    }
+    Ok(out)
+}
+
+fn is_bool_schema(schema: Option<SchemaNode>) -> bool {
+    matches!(schema, Some(SchemaNode::Primitive(PrimitiveKind::Bool)))
+}
+
+fn is_float_schema(schema: Option<SchemaNode>) -> bool {
+    matches!(schema, Some(SchemaNode::Primitive(PrimitiveKind::F64)))
+        || matches!(schema, Some(SchemaNode::Option(inner)) if matches!(*inner, SchemaNode::Primitive(PrimitiveKind::F64)))
+}
+
+fn finite_float(value: f64) -> Result<JsonValue, GrpcStatus> {
+    if value.is_finite() {
+        Ok(JsonValue::Float(value))
+    } else {
+        Err(GrpcStatus::InvalidArgument)
+    }
+}
+
+fn insert_field(
+    fields: &mut BTreeMap<String, JsonValue>,
+    name: &str,
+    value: JsonValue,
+) {
+    if let Some(JsonValue::Array(items)) = fields.get_mut(name) {
+        items.push(value);
+    } else if let Some(existing) = fields.get_mut(name) {
+        let previous = core::mem::replace(existing, JsonValue::Null);
+        *existing = JsonValue::Array(vec![previous, value]);
+    } else {
+        fields.insert(String::from(name), value);
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+fn hex_decode(text: &str) -> Result<Vec<u8>, GrpcStatus> {
+    if text.len() % 2 != 0 {
+        return Err(GrpcStatus::InvalidArgument);
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let chars: Vec<char> = text.chars().collect();
+    for pair in chars.chunks_exact(2) {
+        let hi = pair[0]
+            .to_digit(16)
+            .ok_or(GrpcStatus::InvalidArgument)?;
+        let lo = pair[1]
+            .to_digit(16)
+            .ok_or(GrpcStatus::InvalidArgument)?;
+        let byte = u8::try_from((hi << 4) | lo).map_err(|_e| GrpcStatus::InvalidArgument)?;
+        out.push(byte);
     }
     Ok(out)
 }

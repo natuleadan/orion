@@ -1,8 +1,6 @@
 //! Architecture boundary tests verifying crate isolation, DAG layers, and lint locks.
-
 use std::fs;
 use std::path::{Path, PathBuf};
-
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -10,7 +8,6 @@ fn workspace_root() -> PathBuf {
         .expect("workspace root")
         .to_path_buf()
 }
-
 fn crate_tier(name: &str) -> Option<u8> {
     match name {
         "orion-contracts" | "orion-crypto" => Some(0),
@@ -26,7 +23,6 @@ fn crate_tier(name: &str) -> Option<u8> {
         _ => None,
     }
 }
-
 fn parse_dependencies(manifest: &str) -> Vec<(String, bool, String)> {
     let mut deps = Vec::new();
     let mut in_deps = false;
@@ -51,7 +47,6 @@ fn parse_dependencies(manifest: &str) -> Vec<(String, bool, String)> {
     }
     deps
 }
-
 fn parse_package_name(manifest: &str) -> Option<String> {
     let mut in_pkg = false;
     for raw_line in manifest.lines() {
@@ -69,7 +64,6 @@ fn parse_package_name(manifest: &str) -> Option<String> {
     }
     None
 }
-
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -83,7 +77,6 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
         }
     }
 }
-
 #[test]
 fn hexagonal_dag_and_layer_rules_hold() {
     let root = workspace_root();
@@ -93,7 +86,6 @@ fn hexagonal_dag_and_layer_rules_hold() {
         root_manifest.contains("exclude = [\"crates/lint-fixture\", \"fuzz\"]"),
         "workspace Cargo.toml must exclude lint-fixture and fuzz"
     );
-
     let crates_dir = root.join("crates");
     let entries = fs::read_dir(&crates_dir).expect("read crates directory");
     for entry in entries.flatten() {
@@ -114,7 +106,6 @@ fn hexagonal_dag_and_layer_rules_hold() {
         let Some(pkg_tier) = crate_tier(&pkg_name) else {
             panic!("unclassified crate in workspace: {pkg_name}");
         };
-
         for (dep, _optional, _spec) in parse_dependencies(&manifest) {
             assert!(
                 dep != "xtask" && dep != "orion-xtask" && dep != "orion-lint-fixture",
@@ -130,7 +121,6 @@ fn hexagonal_dag_and_layer_rules_hold() {
                 );
             }
         }
-
         let mut rs_files = Vec::new();
         collect_rs_files(&crate_path.join("src"), &mut rs_files);
         for rs_file in rs_files {
@@ -143,7 +133,6 @@ fn hexagonal_dag_and_layer_rules_hold() {
         }
     }
 }
-
 #[test]
 fn whitelist_dependencies_and_anti_olla_rest_profile() {
     let allowed_external = [
@@ -160,7 +149,6 @@ fn whitelist_dependencies_and_anti_olla_rest_profile() {
         "h3",
         "h3-quinn",
     ];
-
     let crates_dir = workspace_root().join("crates");
     for entry in fs::read_dir(&crates_dir).expect("read crates dir").flatten() {
         let crate_path = entry.path();
@@ -186,7 +174,6 @@ fn whitelist_dependencies_and_anti_olla_rest_profile() {
             }
         }
     }
-
     let rest_manifest = crates_dir.join("transport-rest/Cargo.toml");
     if rest_manifest.exists() {
         let content = fs::read_to_string(rest_manifest).expect("read transport-rest Cargo.toml");
@@ -206,7 +193,6 @@ fn whitelist_dependencies_and_anti_olla_rest_profile() {
             );
         }
     }
-
     let facade_manifest = crates_dir.join("facade/Cargo.toml");
     if facade_manifest.exists() {
         let content = fs::read_to_string(facade_manifest).expect("read facade Cargo.toml");
@@ -216,17 +202,14 @@ fn whitelist_dependencies_and_anti_olla_rest_profile() {
         );
     }
 }
-
 #[test]
 fn workspace_locks_immutable_lint_policy() {
     let root_manifest = workspace_root().join("Cargo.toml");
     let content = fs::read_to_string(root_manifest).expect("read workspace Cargo.toml");
-
     assert!(
         !content.contains("unsafe_code = \"warn\"") && !content.contains("unsafe_code = \"allow\""),
         "unsafe_code must never be weakened to warn or allow"
     );
-
     let required_entries = [
         "rust-version = \"1.85\"",
         "unsafe_code = \"forbid\"",
@@ -305,7 +288,6 @@ fn workspace_locks_immutable_lint_policy() {
         "redundant_feature_names = \"warn\"",
         "wildcard_dependencies = \"warn\"",
     ];
-
     for entry in required_entries {
         assert!(
             content.contains(entry),
@@ -313,13 +295,11 @@ fn workspace_locks_immutable_lint_policy() {
         );
     }
 }
-
 #[test]
 fn workspace_locks_clippy_toml() {
     let clippy_toml = workspace_root().join("clippy.toml");
     assert!(clippy_toml.exists(), "workspace clippy.toml must exist");
     let content = fs::read_to_string(clippy_toml).expect("read workspace clippy.toml");
-
     let required_entries = [
         "max-fn-params-bools = 0",
         "disallowed-methods",
@@ -329,7 +309,6 @@ fn workspace_locks_clippy_toml() {
         "allow-expect-in-tests = true",
         "allow-print-in-tests = true",
     ];
-
     for entry in required_entries {
         assert!(
             content.contains(entry),
@@ -337,7 +316,6 @@ fn workspace_locks_clippy_toml() {
         );
     }
 }
-
 #[test]
 fn xtask_locks_doc_and_doctest_gates() {
     let main_rs = workspace_root().join("crates/xtask/src/main.rs");
@@ -359,7 +337,6 @@ fn xtask_locks_doc_and_doctest_gates() {
         "formatters must never run in xtask validate"
     );
 }
-
 #[test]
 fn lints_dir_mirrors_wired_policy() {
     let root = workspace_root();
@@ -370,7 +347,6 @@ fn lints_dir_mirrors_wired_policy() {
         canonical_clippy, wired_clippy,
         "lints/clippy.toml must mirror root clippy.toml byte for byte"
     );
-
     let wired_manifest = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
     let canonical = fs::read_to_string(root.join("lints/lints.toml")).expect("read lints.toml");
     let mut checked = 0_usize;
@@ -406,15 +382,14 @@ fn lints_dir_mirrors_wired_policy() {
         );
     }
 }
-
 #[test]
 fn fuzz_targets_and_corpora_are_in_sync() {
     let root = workspace_root();
     let fuzz_lib = fs::read_to_string(root.join("fuzz/src/lib.rs")).expect("fuzz/src/lib.rs");
     let fuzz_toml = fs::read_to_string(root.join("fuzz/Cargo.toml")).expect("fuzz/Cargo.toml");
     assert!(
-        fuzz_lib.contains("EXPECTED_TARGET_COUNT: usize = 19"),
-        "fuzz/src/lib.rs must declare 19 active targets"
+        fuzz_lib.contains("EXPECTED_TARGET_COUNT: usize = 20"),
+        "fuzz/src/lib.rs must declare 20 active targets"
     );
     let expected = [
         ("fuzz_json_parser", "crates/codec/tests/corpus/json"),
@@ -428,6 +403,7 @@ fn fuzz_targets_and_corpora_are_in_sync() {
         ("fuzz_rest_extractors", "crates/transport-rest/tests/corpus/extractors"),
         ("fuzz_wss_frames", "crates/transport-wss/tests/corpus/frames"),
         ("fuzz_grpc_frames", "crates/transport-grpc/tests/corpus/frames"),
+        ("fuzz_grpc_gateway", "crates/transport-grpc/tests/corpus/gateway"),
         ("fuzz_mux_preface", "crates/facade/tests/corpus/mux"),
         ("fuzz_cron_expr", "crates/runtime/tests/corpus/cron"),
         ("fuzz_h3_frames", "crates/transport-h3/tests/corpus/h3"),
@@ -437,11 +413,11 @@ fn fuzz_targets_and_corpora_are_in_sync() {
         ("fuzz_presign_url", "crates/transport-rest/tests/corpus/presign"),
         ("fuzz_webhook_verify", "crates/security/tests/corpus/webhook"),
     ];
-    assert_eq!(expected.len(), 19, "tripwire must enumerate 19 pairs");
+    assert_eq!(expected.len(), 20, "tripwire must enumerate 20 pairs");
     assert_eq!(
         fuzz_lib.matches("\"fuzz_").count(),
-        19,
-        "ACTIVE_TARGETS must declare 19 unique names"
+        20,
+        "ACTIVE_TARGETS must declare 20 unique names"
     );
     let bin_names: Vec<&str> = fuzz_toml
         .lines()
@@ -452,11 +428,11 @@ fn fuzz_targets_and_corpora_are_in_sync() {
         })
         .filter(|name| name.starts_with("fuzz_"))
         .collect();
-    assert_eq!(bin_names.len(), 19, "fuzz/Cargo.toml must declare 19 bins");
+    assert_eq!(bin_names.len(), 20, "fuzz/Cargo.toml must declare 20 bins");
     let mut unique_bins = bin_names.clone();
     unique_bins.sort_unstable();
     unique_bins.dedup();
-    assert_eq!(unique_bins.len(), 19, "fuzz bin names must be unique");
+    assert_eq!(unique_bins.len(), 20, "fuzz bin names must be unique");
     for (bin, corpus_rel) in expected {
         assert!(fuzz_lib.contains(bin), "fuzz/src/lib.rs missing {bin}");
         assert!(fuzz_toml.contains(bin), "fuzz/Cargo.toml missing {bin}");
@@ -470,7 +446,6 @@ fn fuzz_targets_and_corpora_are_in_sync() {
         );
     }
 }
-
 #[test]
 fn h3_default_features_isolate_ring_and_quinn() {
     let h3_toml = fs::read_to_string(workspace_root().join("crates/transport-h3/Cargo.toml"))
@@ -484,4 +459,17 @@ fn h3_default_features_isolate_ring_and_quinn() {
             );
         }
     }
+}
+#[test]
+fn grpc_outbound_transport_declares_send_sync_clock() {
+    let src = fs::read_to_string(workspace_root().join("crates/transport-grpc/src/stream.rs"))
+        .expect("stream.rs");
+    assert!(
+        src.contains("(dyn MonotonicClockPort + Send + Sync)"),
+        "injected clock must be Send + Sync"
+    );
+    assert!(
+        src.contains("impl OutboundGrpcPort for LocalGrpcTransport"),
+        "outbound transport must keep its port implementation"
+    );
 }

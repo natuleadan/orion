@@ -28,6 +28,19 @@ impl ChainDecision {
     pub const fn continues(self) -> bool {
         matches!(self, Self::Continue)
     }
+
+    /// Creates a short-circuit decision with a valid HTTP response status.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::InvalidPipelineStatus`] outside `100..=599`.
+    pub fn try_short_circuit(status: u16) -> Result<Self, RuntimeError> {
+        if (100..=599).contains(&status) {
+            Ok(Self::ShortCircuit(status))
+        } else {
+            Err(RuntimeError::InvalidPipelineStatus)
+        }
+    }
 }
 
 /// Ordered list of pipeline stage names with path-based bypasses.
@@ -139,7 +152,12 @@ impl StageChain {
     /// Adds path prefixes that bypass guarded stages.
     #[must_use]
     pub fn with_skip_paths(mut self, paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.skip_paths.extend(paths.into_iter().map(Into::into));
+        self.skip_paths.extend(
+            paths
+                .into_iter()
+                .map(Into::into)
+                .filter(|prefix: &String| prefix.starts_with('/')),
+        );
         self
     }
 
@@ -175,6 +193,13 @@ impl StageChain {
             if let Some(at) = self.steps.iter().position(|s| s == canonical) {
                 last = at;
             }
+        }
+        if self
+            .skip_paths
+            .iter()
+            .any(|prefix| !prefix.starts_with('/'))
+        {
+            return Err(RuntimeError::InvalidStage);
         }
         Ok(())
     }

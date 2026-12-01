@@ -3,7 +3,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod session;
+
+use core::fmt;
+
+pub use session::EmbeddedSession;
+
 use orion_contracts::{MonotonicClockPort, Priority, ProtocolVersion};
+#[cfg(feature = "alloc")]
+use orion_wire::BoundedRingQueue;
 use orion_wire::{
     Envelope, FeedOutcome, FrameClass, FramingMode, Reassembler, ReplayWindow64, WireError,
     WireStatus, append_crc16, append_crc32c, cobs_decode, cobs_encode, verify_crc16, verify_crc32c,
@@ -20,6 +28,24 @@ pub enum ChecksumMode {
     Crc16,
 }
 
+/// Invalid watchdog configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WatchdogError {
+    /// A zero timeout would leave the watchdog permanently expired.
+    ZeroTimeout,
+}
+
+impl fmt::Display for WatchdogError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroTimeout => f.write_str("watchdog timeout must be positive"),
+        }
+    }
+}
+
+impl core::error::Error for WatchdogError {}
+
 /// Hardware-independent monotonic watchdog timer (`ms` ticks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WatchdogTimer {
@@ -28,22 +54,51 @@ pub struct WatchdogTimer {
 }
 
 impl WatchdogTimer {
- /// Creates a [`WatchdogTimer`] with `timeout_ms`.
+    /// Creates a [`WatchdogTimer`], rejecting a zero timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WatchdogError::ZeroTimeout`] when `timeout_ms` is zero.
+    pub const fn try_new(timeout_ms: u64, now_ms: u64) -> Result<Self, WatchdogError> {
+        if timeout_ms == 0 {
+            return Err(WatchdogError::ZeroTimeout);
+        }
+        Ok(Self {
+            timeout_ms,
+            last_kick_ms: now_ms,
+        })
+    }
+
+    /// Creates a [`WatchdogTimer`], clamping a zero timeout to one millisecond.
     pub const fn new(timeout_ms: u64, now_ms: u64) -> Self {
         Self {
-            timeout_ms,
+            timeout_ms: if timeout_ms == 0 { 1 } else { timeout_ms },
             last_kick_ms: now_ms,
         }
     }
 
- /// Kicks (resets) the watchdog at `now_ms`.
+    /// Kicks (resets) the watchdog at `now_ms` without moving time backwards.
     pub const fn kick(&mut self, now_ms: u64) {
-        self.last_kick_ms = now_ms;
+        self.last_kick_ms = if now_ms > self.last_kick_ms {
+            now_ms
+        } else {
+            self.last_kick_ms
+        };
     }
 
- /// Returns `true` if the watchdog has expired at `now_ms`.
+    /// Alias of [`Self::kick`] matching the portable contract vocabulary.
+    pub const fn feed(&mut self, now_ms: u64) {
+        self.kick(now_ms);
+    }
+
+    /// Returns `true` if the watchdog has expired at `now_ms`.
     pub const fn is_expired(&self, now_ms: u64) -> bool {
         now_ms.saturating_sub(self.last_kick_ms) >= self.timeout_ms
+    }
+
+    /// Alias of [`Self::is_expired`] matching the portable contract vocabulary.
+    pub const fn poll(&self, now_ms: u64) -> bool {
+        self.is_expired(now_ms)
     }
 }
 
@@ -57,6 +112,8 @@ pub struct EmbeddedNode<const CAP: usize> {
     min_proto: ProtocolVersion,
     watchdog: WatchdogTimer,
     checksum: ChecksumMode,
+    #[cfg(feature = "alloc")]
+    stale_queue: Option<BoundedRingQueue<u64>>,
 }
 
 impl<const CAP: usize> EmbeddedNode<CAP> {
@@ -70,10 +127,38 @@ impl<const CAP: usize> EmbeddedNode<CAP> {
             scratch_buf: [0_u8; CAP],
             reassembler: Reassembler::new(FramingMode::SentinelDelimited),
             replay: ReplayWindow64::new(),
-            min_proto,
+            min_proto: if ProtocolVersion::CURRENT.meets_minimum(min_proto) {
+                min_proto
+            } else {
+                ProtocolVersion::CURRENT
+            },
             watchdog: WatchdogTimer::new(watchdog_timeout_ms, now_ms),
             checksum: ChecksumMode::Crc32c,
+            #[cfg(feature = "alloc")]
+            stale_queue: None,
         }
+    }
+
+    /// Creates an [`EmbeddedNode`] rejecting a zero watchdog timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WatchdogError::ZeroTimeout`] when `watchdog_timeout_ms` is zero.
+    pub const fn try_new(
+        min_proto: ProtocolVersion,
+        watchdog_timeout_ms: u64,
+        now_ms: u64,
+    ) -> Result<Self, WatchdogError> {
+        const {
+            assert!(CAP >= 256 && CAP <= 4096, "EmbeddedNode CAP must be 256..=4096");
+        }
+        let watchdog = match WatchdogTimer::try_new(watchdog_timeout_ms, now_ms) {
+            Ok(watchdog) => watchdog,
+            Err(err) => return Err(err),
+        };
+        let mut node = Self::new(min_proto, watchdog_timeout_ms, now_ms);
+        node.watchdog = watchdog;
+        Ok(node)
     }
 
  /// Creates a compact 256 B sensor [`EmbeddedNode`] using 2-byte CRC-16/CCITT framing.
@@ -85,6 +170,15 @@ impl<const CAP: usize> EmbeddedNode<CAP> {
         let mut node = Self::new(min_proto, watchdog_timeout_ms, now_ms);
         node.checksum = ChecksumMode::Crc16;
         node
+    }
+
+    /// Returns the number of buffered frames in the stale-drop queue.
+    #[cfg(feature = "alloc")]
+    #[must_use]
+    pub fn stale_queue_len(&self) -> usize {
+        self.stale_queue
+            .as_ref()
+            .map_or(0, orion_wire::BoundedRingQueue::len)
     }
 
  /// Encodes and COBS+CRC-frames an outbound [`Envelope`] into `tx_out` with trailing `0x00`.
@@ -133,10 +227,41 @@ impl<const CAP: usize> EmbeddedNode<CAP> {
                     ChecksumMode::Crc32c => verify_crc32c(&self.scratch_buf[..raw_len])?.len(),
                     ChecksumMode::Crc16 => verify_crc16(&self.scratch_buf[..raw_len])?.len(),
                 };
-                let env = Envelope::decode(&self.scratch_buf[..data_len], self.min_proto)?;
-                self.replay.check_and_record(env.correlation_id)?;
+                let env = Envelope::decode_with_replay(
+                    &self.scratch_buf[..data_len],
+                    self.min_proto,
+                    &mut self.replay,
+                )?;
                 self.watchdog.kick(now_ms);
                 Ok(Some((env, consumed)))
+            }
+        }
+    }
+
+    fn decode_metadata(
+        &mut self,
+        rx_chunk: &[u8],
+    ) -> Result<Option<(usize, usize, u64, u64)>, WireError> {
+        let outcome = self.reassembler.feed(rx_chunk, &mut self.rx_buf)?;
+        match outcome {
+            FeedOutcome::NeedMore { .. } => Ok(None),
+            FeedOutcome::FrameReady {
+                frame_len,
+                consumed,
+            } => {
+                let raw_len = cobs_decode(&self.rx_buf[..frame_len], &mut self.scratch_buf)
+                    .inspect_err(|_e| self.reassembler.release())?;
+                self.reassembler.release();
+                let data_len = match self.checksum {
+                    ChecksumMode::Crc32c => verify_crc32c(&self.scratch_buf[..raw_len])?.len(),
+                    ChecksumMode::Crc16 => verify_crc16(&self.scratch_buf[..raw_len])?.len(),
+                };
+                let env = Envelope::decode_with_replay(
+                    &self.scratch_buf[..data_len],
+                    self.min_proto,
+                    &mut self.replay,
+                )?;
+                Ok(Some((data_len, consumed, env.correlation_id, env.deadline_ms)))
             }
         }
     }
@@ -153,12 +278,32 @@ impl<const CAP: usize> EmbeddedNode<CAP> {
         sent_ms: u64,
     ) -> Result<Option<(Envelope<'_>, usize)>, WireError> {
         let now_ms = clock.now_ms();
-        let Some((env, consumed)) = self.rx_feed(rx_chunk, now_ms)? else {
+        let Some((data_len, consumed, _correlation_id, deadline_ms)) =
+            self.decode_metadata(rx_chunk)?
+        else {
             return Ok(None);
         };
-        if env.is_stale_with_clock(clock, sent_ms) {
+        #[cfg(feature = "alloc")]
+        if deadline_ms != 0 {
+            let queue = self
+                .stale_queue
+                .get_or_insert_with(|| BoundedRingQueue::new(8));
+            let len = u64::try_from(data_len).unwrap_or(u64::MAX);
+            queue
+                .push_with_deadline(Priority::Normal, len, sent_ms, deadline_ms)
+                .map_err(|_e| WireError::FrameTooLarge)?;
+            if queue.drain_stale(clock) > 0 {
+                return Err(WireError::ReplayDetected);
+            }
+            queue.pop();
+        }
+        // Without `alloc`, mirror Envelope::is_stale (envelope.rs:262-267) directly.
+        #[cfg(not(feature = "alloc"))]
+        if deadline_ms != 0 && now_ms.saturating_sub(sent_ms) >= deadline_ms {
             return Err(WireError::ReplayDetected);
         }
+        self.watchdog.kick(now_ms);
+        let env = Envelope::decode(&self.scratch_buf[..data_len], self.min_proto)?;
         Ok(Some((env, consumed)))
     }
 
@@ -174,12 +319,16 @@ impl<const CAP: usize> EmbeddedNode<CAP> {
         correlation_id: u64,
         tx_out: &mut [u8],
     ) -> Result<Option<usize>, WireError> {
+        if correlation_id == 0 {
+            return Ok(None);
+        }
         let now_ms = clock.now_ms();
         if !self.watchdog.is_expired(now_ms) {
             return Ok(None);
         }
         let cancel = Self::cancel_envelope(correlation_id);
         let written = self.tx_frame(&cancel, tx_out)?;
+        let _ = self.replay.check_and_record(correlation_id);
         self.watchdog.kick(now_ms);
         Ok(Some(written))
     }

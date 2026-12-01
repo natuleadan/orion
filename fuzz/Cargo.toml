@@ -67,6 +67,10 @@ name = "fuzz_grpc_frames"
 path = "fuzz_targets/fuzz_grpc_frames.rs"
 
 [[bin]]
+name = "fuzz_grpc_gateway"
+path = "fuzz_targets/fuzz_grpc_gateway.rs"
+
+[[bin]]
 name = "fuzz_mux_preface"
 path = "fuzz_targets/fuzz_mux_preface.rs"
 

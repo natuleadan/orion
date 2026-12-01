@@ -1,6 +1,6 @@
 //! Real stream/datagram dispatch and route metadata for [`ProtocolMux`].
 
-use orion_contracts::DomainError;
+use orion_contracts::{DomainError, ErrorKind};
 
 use crate::mux::{
     MatchPriority, ProtocolMux, SniffDecision, StreamResponse,
@@ -9,6 +9,43 @@ use crate::mux::{
 impl ProtocolMux {
     /// Dispatches a stream preface to the first adapter that owns it.
     pub fn dispatch_stream(&self, prefix: &[u8]) -> Option<Result<StreamResponse, DomainError>> {
+        self.dispatch_stream_h2(prefix, 0, 0)
+    }
+
+    /// Records an HTTP/2 `RST_STREAM` frame observed on the wire.
+    pub fn observe_h2_frame(&self, frame: &[u8], now_ms: u64) -> Option<DomainError> {
+        if frame.len() < 9 || frame[3] != 0x03 {
+            return None;
+        }
+        let stream_id = u32::from_be_bytes([frame[5], frame[6], frame[7], frame[8]]);
+        let Ok(mut guard) = self.rapid_reset.lock() else {
+            return None;
+        };
+        guard.record_reset_or_goaway(now_ms, stream_id).err().map(|_goaway| {
+            DomainError::new(
+                ErrorKind::RateLimited,
+                "H2_RAPID_RESET",
+                "excessive HTTP/2 stream resets rejected",
+            )
+        })
+    }
+
+    /// Dispatches a stream preface while recording an HTTP/2 reset signal.
+    pub fn dispatch_stream_h2(
+        &self,
+        prefix: &[u8],
+        now_ms: u64,
+        last_stream_id: u32,
+    ) -> Option<Result<StreamResponse, DomainError>> {
+        if let Ok(mut guard) = self.rapid_reset.lock()
+            && guard.record_reset_or_goaway(now_ms, last_stream_id).is_err()
+        {
+            return Some(Err(DomainError::new(
+                ErrorKind::RateLimited,
+                "H2_RAPID_RESET",
+                "excessive HTTP/2 stream resets rejected",
+            )));
+        }
         self.stream
             .iter()
             .find(|adapter| adapter.sniff(prefix) == SniffDecision::Matched)

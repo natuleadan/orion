@@ -37,8 +37,8 @@ pub use hooks::{ALL_HOOKS, HookRegistry, ExtensionDescriptor, STARTUP_HOOKS, SHU
 #[cfg(feature = "work")]
 pub use jobs::{JobLane, JobQueue, JobRecord, JobStatus, JobStatusEvent};
 pub use lifecycle::{
-    LifecycleHook, ModuleCondition, ModuleGraph, OrionPlugin, PipelineStage, ExtensionFault, Scope,
-    ProviderCatalog,
+    LifecycleHook, ModuleCondition, ModuleGraph, OrionPlugin, PipelineStage, ExtensionFault,
+    RequestId, ProviderCatalog, MAX_REQUEST_CACHE, Scope,
 };
 pub use pipeline_chain::{
     CANONICAL_STAGES, ChainDecision, StageChain,

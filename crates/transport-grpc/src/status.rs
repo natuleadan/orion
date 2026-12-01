@@ -2,7 +2,13 @@
 
 use core::fmt;
 
+use std::string::String;
+use std::vec::Vec;
+
 use orion_contracts::{DomainError, ErrorKind};
+
+use crate::frame::MAX_BIN_METADATA_BYTES;
+use crate::status_details::{StatusDetails, decode_status_details, encode_status_details};
 
 /// All 17 canonical HTTP/2 gRPC status codes (`0..=16`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,19 +164,20 @@ impl From<GrpcStatus> for DomainError {
     }
 }
 
-/// Encodes `grpc-status-details-bin` payload (`1B status + message UTF-8`) bounded to 8 KiB.
+/// Encodes a bounded `grpc-status-details-bin` payload with code and message fields.
 ///
 /// # Errors
 ///
 /// Returns [`GrpcStatus::ResourceExhausted`] if the encoded detail exceeds 8 KiB.
 pub fn encode_status_details_bin(status: GrpcStatus, message: &str) -> Result<Vec<u8>, GrpcStatus> {
-    let mut out = Vec::with_capacity(1 + message.len());
-    out.push(status.as_u8());
-    out.extend_from_slice(message.as_bytes());
-    if out.len() > 8_192 {
-        return Err(GrpcStatus::ResourceExhausted);
-    }
-    Ok(out)
+    encode_status_details(
+        &StatusDetails {
+            code: i32::from(status.as_u8()),
+            message: String::from(message),
+            details: Vec::new(),
+        },
+        MAX_BIN_METADATA_BYTES,
+    )
 }
 
 /// Decodes `grpc-status-details-bin` into `(GrpcStatus, message)`.
@@ -179,10 +186,8 @@ pub fn encode_status_details_bin(status: GrpcStatus, message: &str) -> Result<Ve
 ///
 /// Returns [`GrpcStatus::InvalidArgument`] on malformed or non-UTF-8 details.
 pub fn decode_status_details_bin(bytes: &[u8]) -> Result<(GrpcStatus, String), GrpcStatus> {
-    let (&code, msg_bytes) = bytes.split_first().ok_or(GrpcStatus::InvalidArgument)?;
+    let details = decode_status_details(bytes, MAX_BIN_METADATA_BYTES)?;
+    let code = u8::try_from(details.code).map_err(|_e| GrpcStatus::InvalidArgument)?;
     let status = GrpcStatus::from_u8(code).ok_or(GrpcStatus::InvalidArgument)?;
-    let msg = core::str::from_utf8(msg_bytes)
-        .map_err(|_e| GrpcStatus::InvalidArgument)?
-        .to_owned();
-    Ok((status, msg))
+    Ok((status, details.message))
 }

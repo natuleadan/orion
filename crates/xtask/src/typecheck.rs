@@ -11,9 +11,13 @@ const EMBEDDED_TARGETS: &[&str] = &[
     "riscv32imc-unknown-none-elf",
     "thumbv7em-none-eabihf",
 ];
+const WSS_WASM_FEATURES: &[&str] = &["--no-default-features", "--features", "alloc"];
 
 pub(crate) fn run(root: &Path) -> bool {
     if !run_host_typecheck(root) {
+        return false;
+    }
+    if !check_facade_wss_minimal(root) {
         return false;
     }
 
@@ -99,7 +103,7 @@ fn check_feature_matrix(root: &Path) -> bool {
         (
             "orion-transport-wss",
             "wasm32-unknown-unknown",
-            &["--no-default-features"],
+            WSS_WASM_FEATURES,
         ),
     ];
 
@@ -153,6 +157,35 @@ fn run_host_typecheck(root: &Path) -> bool {
     }
 }
 
+fn check_facade_wss_minimal(root: &Path) -> bool {
+    let out = Command::new("cargo")
+        .args([
+            "check",
+            "-p",
+            "orion-facade",
+            "--no-default-features",
+            "--features",
+            "wss",
+        ])
+        .current_dir(root)
+        .output();
+    match out {
+        Ok(res) if res.status.success() => true,
+        Ok(res) => {
+            println!("FAIL typecheck (orion-facade --features wss)");
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            if !stderr.trim().is_empty() {
+                println!("{}", stderr.trim());
+            }
+            false
+        }
+        Err(err) => {
+            println!("FAIL typecheck (orion-facade --features wss): {err}");
+            false
+        }
+    }
+}
+
 fn check_no_std_target(root: &Path, member: &WorkspaceMember, target: &str) -> bool {
     let mut args = vec!["check", "-p", &member.name, "--lib", "--target", target];
     if member.profile == CrateProfile::NoStdWithDefaultStd {
@@ -178,5 +211,19 @@ fn check_no_std_target(root: &Path, member: &WorkspaceMember, target: &str) -> b
             println!("FAIL typecheck ({} on {target}): {err}", member.name);
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WSS_WASM_FEATURES;
+
+    #[test]
+    fn wss_wasm_gate_names_alloc_feature() {
+        assert!(
+            WSS_WASM_FEATURES.contains(&"alloc"),
+            "wasm gate must compile WssFrameCodec with alloc"
+        );
+        assert!(WSS_WASM_FEATURES.contains(&"--no-default-features"));
     }
 }

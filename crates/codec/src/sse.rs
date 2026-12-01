@@ -85,8 +85,10 @@ impl SseFrameDecoder {
                 None => (line, ""),
             };
             match field {
-                "event" => self.current_event = Some(String::from(value)),
-                "data" => self.current_data.push(String::from(value)),
+                "event" if !value.contains('\0') => {
+                    self.current_event = Some(String::from(value));
+                }
+                "data" if !value.contains('\0') => self.current_data.push(String::from(value)),
                 "id" => {
                     if !value.contains('\0') {
                         self.current_id = Some(String::from(value));

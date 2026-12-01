@@ -106,6 +106,18 @@ fn sse_ndjson_and_gzip_ratio_bomb_guard() {
         .expect("sse");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].id.as_deref(), Some("7"));
+    assert_eq!(events[0].event.as_deref(), Some("patch"));
+
+    let mut hostile = SseFrameDecoder::new(4_096);
+    let rejected = hostile
+        .push(b"id: 7\nevent: pa\0tch\ndata: x\n\n")
+        .expect("sse");
+    assert_eq!(rejected[0].event, None);
+    let mut data_hostile = SseFrameDecoder::new(4_096);
+    let data_events = data_hostile
+        .push(b"id: 8\nevent: ok\ndata: da\0ta\n\n")
+        .expect("sse");
+    assert_eq!(data_events[0].data, "");
 
     let mut ndjson = NdjsonDecoder::new(JsonLimits::default());
     let rows = ndjson.push(b"{\"a\":1}\r\n{\"b\":2}\n").expect("ndjson");

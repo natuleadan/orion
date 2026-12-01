@@ -204,8 +204,31 @@ fn project_node(node: &SchemaNode) -> BTreeMap<String, JsonValue> {
         SchemaNode::Object(desc) => {
             map.insert(String::from("$ref"), JsonValue::String(alloc::format!("#/components/schemas/{}", desc.name)));
         }
-        SchemaNode::Enum(_) => {
-            map.insert(String::from("type"), JsonValue::String(String::from("string")));
+        SchemaNode::Enum(variants) => {
+            let alternatives: Vec<JsonValue> = variants
+                .iter()
+                .map(|variant| {
+                    let mut branch = BTreeMap::new();
+                    branch.insert(
+                        String::from("const"),
+                        JsonValue::String(String::from(variant.name)),
+                    );
+                    if let Some(payload) = variant.payload {
+                        branch.insert(
+                            String::from("payload"),
+                            JsonValue::Object(project_node(payload)),
+                        );
+                    }
+                    JsonValue::Object(branch)
+                })
+                .collect();
+            let mut discriminator = BTreeMap::new();
+            discriminator.insert(
+                String::from("propertyName"),
+                JsonValue::String(String::from("kind")),
+            );
+            map.insert(String::from("oneOf"), JsonValue::Array(alternatives));
+            map.insert(String::from("discriminator"), JsonValue::Object(discriminator));
         }
         _ => {
             map.insert(String::from("type"), JsonValue::String(String::from("object")));
@@ -226,9 +249,9 @@ pub const fn project_param_kind(kind: ParamKind) -> &'static str {
 
 #[cfg(test)]
 mod param_kind_tests {
-    use orion_contracts::ParamKind;
+    use orion_contracts::{ParamKind, SchemaNode, VariantDescriptor};
 
-    use super::project_param_kind;
+    use super::{JsonValue, project_node, project_param_kind};
 
     #[test]
     fn all_param_kinds_project_to_schema_types() {
@@ -237,5 +260,29 @@ mod param_kind_tests {
         assert_eq!(project_param_kind(ParamKind::ParseUuid), "string");
         assert_eq!(project_param_kind(ParamKind::DefaultValue), "integer");
         assert_eq!(project_param_kind(ParamKind::Trim), "string");
+    }
+
+    #[test]
+    fn enum_schema_projects_one_of_and_discriminator() {
+        static VARIANTS: [VariantDescriptor; 2] = [
+            VariantDescriptor {
+                name: "Data",
+                payload: None,
+            },
+            VariantDescriptor {
+                name: "Control",
+                payload: None,
+            },
+        ];
+        static NODE: SchemaNode = SchemaNode::Enum(&VARIANTS);
+        let map = project_node(&NODE);
+        assert!(matches!(map.get("oneOf"), Some(JsonValue::Array(v)) if v.len() == 2));
+        let Some(JsonValue::Object(discriminator)) = map.get("discriminator") else {
+            panic!("discriminator must be an object")
+        };
+        assert!(matches!(
+            discriminator.get("propertyName"),
+            Some(JsonValue::String(name)) if name == "kind"
+        ));
     }
 }

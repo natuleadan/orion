@@ -1,5 +1,6 @@
 //! HTTP/2 gRPC transport adapter with 17 status codes, streaming, interceptors, reflection, and `GrpcClient`.
 
+pub mod clock;
 pub mod frame;
 #[cfg(feature = "wire-gateway")]
 pub mod gateway;
@@ -7,10 +8,12 @@ pub mod gateway;
 pub mod gateway_schema;
 pub mod proto;
 pub mod status;
+pub mod status_details;
 pub mod stream;
 #[cfg(feature = "tls")]
 pub mod tls;
 
+pub use clock::SystemMonotonicClock;
 #[cfg(feature = "compression")]
 pub use frame::{decode_grpc_gzip_frame, encode_grpc_gzip_frame};
 pub use frame::{
@@ -27,13 +30,16 @@ pub use gateway::{
 pub use gateway_schema::{translate_json_to_tlv, translate_tlv_to_json};
 pub use proto::render_proto_package;
 pub use status::{GrpcStatus, decode_status_details_bin, encode_status_details_bin};
+pub use status_details::{StatusDetails, decode_status_details, encode_status_details};
 #[cfg(feature = "reflection")]
-pub use stream::GrpcReflectionRegistry;
+pub use stream::{
+    GrpcHealthService, GrpcHealthStatus, GrpcReflectionRegistry, ServiceDescriptor, ServicingStatus,
+};
 #[cfg(feature = "outbound-grpc")]
 pub use stream::LocalGrpcTransport;
 pub use stream::{
-    GrpcClient, GrpcInterceptor, GrpcStream, GrpcStreamMode, TraceparentInterceptor,
-    parse_grpc_timeout_ms,
+    DEFAULT_INTERCEPTOR_CHAIN, GrpcClient, GrpcInterceptor, GrpcInterceptorChain, GrpcStream,
+    GrpcStreamMode, TraceparentInterceptor, parse_grpc_timeout_ms,
 };
 #[cfg(feature = "tls")]
 pub use tls::{GrpcPeerIdentity, GrpcTlsConfig};
@@ -41,4 +47,31 @@ pub use tls::{GrpcPeerIdentity, GrpcTlsConfig};
 /// Fuzz-target entry helper for `fuzz_grpc_frames`.
 pub fn fuzz_parse_grpc(data: &[u8]) {
     let _ = decode_grpc_frame(data, DEFAULT_MAX_GRPC_MESSAGE_BYTES);
+}
+
+/// Fuzz-target entry helper for `fuzz_grpc_gateway` (TLV <-> JSON translation).
+#[cfg(feature = "wire-gateway")]
+pub fn fuzz_parse_gateway(data: &[u8]) {
+    use orion_contracts::{
+        FieldDescriptor, Presence, PrimitiveKind, ProjectionRole, SchemaDescriptor, SchemaNode,
+        Sensitivity, UnknownFieldsPolicy,
+    };
+    static NODE: SchemaNode = SchemaNode::Primitive(PrimitiveKind::Str);
+    static FIELDS: [FieldDescriptor; 1] = [FieldDescriptor {
+        name: "msg",
+        alias: None,
+        schema: &NODE,
+        presence: Presence::Required,
+        sensitivity: Sensitivity::Normal,
+        constraints: &[],
+        default_value: None,
+        min_role: ProjectionRole::Public,
+    }];
+    static SCHEMA: SchemaDescriptor = SchemaDescriptor {
+        name: "FuzzDto",
+        unknown_fields: UnknownFieldsPolicy::Reject,
+        fields: &FIELDS,
+    };
+    let _ = translate_tlv_to_json(data, &SCHEMA);
+    let _ = translate_json_to_tlv(data, &SCHEMA);
 }

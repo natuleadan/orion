@@ -10,6 +10,44 @@ use orion_facade::{
 };
 
 #[test]
+fn h2_rst_stream_frames_trip_rapid_reset_guard() {
+    use orion_facade::ProtocolMux;
+
+    let mux = ProtocolMux::new();
+    let frame = [0_u8, 0, 4, 0x03, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    assert!(mux.observe_h2_frame(&frame, 0).is_none());
+    assert!(mux.observe_h2_frame(&frame, 1).is_none());
+    assert!(mux.observe_h2_frame(&frame, 2).is_none());
+    let error = mux.observe_h2_frame(&frame, 3).expect("guard trips");
+    assert_eq!(error.code(), "H2_RAPID_RESET");
+    assert!(mux.observe_h2_frame(&[0_u8; 4], 3).is_none());
+}
+
+#[test]
+fn uds_peer_policy_authorizes_by_uid_or_gid() {
+    use orion_contracts::PeerCredentials;
+    use orion_facade::{McpOriginGuard, UdsPeerPolicy};
+
+    let guard = McpOriginGuard::new(["https://app.example.com"])
+        .with_peer_policy(UdsPeerPolicy::new([1000], [2000]));
+    let allowed = PeerCredentials {
+        uid: 1000,
+        gid: 3000,
+        pid: Some(10),
+    };
+    let denied = PeerCredentials {
+        uid: 4000,
+        gid: 3000,
+        pid: Some(11),
+    };
+    assert!(guard.validate_peer(&allowed).is_ok());
+    assert_eq!(
+        guard.validate_peer(&denied).unwrap_err().code(),
+        "UDS_PEER_DENIED"
+    );
+}
+
+#[test]
 fn mux_preface_sniffing_rapid_reset_and_mcp_origin_guard() {
     assert_eq!(sniff_preface(b"\x16\x03\x01\x00\x05"), DetectedProtocol::Tls);
     assert_eq!(

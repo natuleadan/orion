@@ -3,7 +3,8 @@
 use orion_contracts::test_util::Xoshiro256StarStar;
 use orion_contracts::{
     Constraint, DecodedStr, Decimal, DomainError, EntropySource, ErrorKind, DomainErrorExt, MaxBytes,
-    Patch, Priority, ProtocolVersion, StreamFrameHeader, StreamFrameKind, Timestamp, Uuid,
+    Patch, Priority, ProtocolVersion, StreamFrameHeader, StreamFrameKind, SyncRunner, Timestamp,
+    Uuid,
 };
 
 #[test]
@@ -304,3 +305,22 @@ fn operation_invoker_stub_roundtrip_and_peer_credentials() {
     assert_eq!(creds, PeerCredentials { uid: 1000, gid: 1000, pid: Some(42) });
 }
 
+
+#[test]
+fn sync_runner_gat_output_borrows_from_the_request() {
+    struct BorrowingRunner;
+
+    impl SyncRunner<Vec<u8>> for BorrowingRunner {
+        type Output<'a> = &'a [u8] where Self: 'a, Vec<u8>: 'a;
+
+        fn run<'a>(&'a self, req: &'a Vec<u8>) -> Result<Self::Output<'a>, DomainError> {
+            Ok(&req[..2])
+        }
+    }
+
+    let runner = BorrowingRunner;
+    let request = vec![1_u8, 2, 3, 4];
+    let output = runner.run(&request).expect("borrowed output");
+    assert!(core::ptr::eq(output.as_ptr(), request.as_ptr()));
+    assert_eq!(output, &[1, 2]);
+}

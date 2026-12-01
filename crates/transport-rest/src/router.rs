@@ -316,6 +316,40 @@ pub fn etag_matches(if_none_match: Option<&str>, current_etag: &str) -> bool {
         .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == norm_cur)
 }
 
+/// Evaluates a strong `If-Match` precondition against the current entity tag.
+///
+/// # Errors
+///
+/// Returns [`RestError::PreconditionFailed`] when the strong tag does not match.
+pub fn if_match_precondition(if_match: Option<&str>, current_etag: &str) -> Result<(), RestError> {
+    let Some(header) = if_match else {
+        return Ok(());
+    };
+    let current = current_etag.trim();
+    if current.starts_with("W/") {
+        return Err(RestError::PreconditionFailed);
+    }
+    if header
+        .split(',')
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag == current)
+    {
+        Ok(())
+    } else {
+        Err(RestError::PreconditionFailed)
+    }
+}
+
+/// Reports whether `If-Range` allows serving a partial response.
+#[must_use]
+pub fn if_range_applies(if_range: Option<&str>, current_etag: &str) -> bool {
+    let Some(header) = if_range else {
+        return true;
+    };
+    let current = current_etag.trim();
+    !current.starts_with("W/") && header == current
+}
+
 /// Neutralizes CSV formula-injection prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`) per OWASP.
 pub fn sanitize_csv_cell(cell: &str) -> String {
     if cell.starts_with(['=', '+', '-', '@', '\t', '\r']) {

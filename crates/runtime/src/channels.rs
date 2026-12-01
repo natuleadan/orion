@@ -1,6 +1,6 @@
 //! Bounded `LatestValueChannel`, `TwoLaneQueue`, `SeqReconciler`, and `CronExpr`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use orion_contracts::Priority;
 
@@ -10,17 +10,36 @@ use crate::error::RuntimeError;
 #[derive(Debug, Clone, Default)]
 pub struct LatestValueChannel<T> {
     latest: Option<T>,
+    version: u64,
 }
 
 impl<T> LatestValueChannel<T> {
  /// Creates an empty [`LatestValueChannel`].
     pub const fn new() -> Self {
-        Self { latest: None }
+        Self {
+            latest: None,
+            version: 0,
+        }
     }
 
  /// Publishes `value`, overwriting any unread previous state.
     pub fn publish(&mut self, value: T) {
         self.latest = Some(value);
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Returns the monotonic publication version (wrapping at `u64::MAX`).
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Borrows the latest value only when its version changed since `seen`.
+    pub fn borrow_if_changed(&self, seen: u64) -> Option<&T> {
+        if self.version == seen {
+            None
+        } else {
+            self.latest.as_ref()
+        }
     }
 
  /// Takes the latest value if present.
@@ -117,27 +136,71 @@ impl<T> TwoLaneQueue<T> {
     }
 }
 
-/// Monotonic sequence reconciler dropping out-of-order stale frames.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Maximum reordering window retained by [`SeqReconciler`].
+pub const MAX_WINDOW: u64 = 64;
+
+/// Monotonic sequence reconciler with bounded out-of-order reordering.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SeqReconciler {
     highest_seq: Option<u64>,
+    window: u64,
+    pending: BTreeSet<u64>,
 }
 
 impl SeqReconciler {
  /// Creates a fresh [`SeqReconciler`].
     pub const fn new() -> Self {
-        Self { highest_seq: None }
+        Self {
+            highest_seq: None,
+            window: 0,
+            pending: BTreeSet::new(),
+        }
+    }
+
+    /// Creates a reconciler with a bounded reordering window (capped at [`MAX_WINDOW`]).
+    #[must_use]
+    pub fn with_window(window: u64) -> Self {
+        Self {
+            window: window.min(MAX_WINDOW),
+            ..Self::new()
+        }
+    }
+
+    /// Enables a bounded reordering window on an existing reconciler, preserving its state.
+    #[must_use]
+    pub fn with_reorder_window(mut self, window: u64) -> Self {
+        self.window = window.min(MAX_WINDOW);
+        self
     }
 
  /// Returns `true` if `seq` is strictly newer than all previously accepted sequences.
     pub fn accept(&mut self, seq: u64) -> bool {
-        match self.highest_seq {
-            Some(prev) if seq <= prev => false,
-            _ => {
-                self.highest_seq = Some(seq);
-                true
-            }
+        if let Some(prev) = self.highest_seq
+            && seq <= prev
+        {
+            return false;
         }
+        if self.window == 0 {
+            self.highest_seq = Some(seq);
+            return true;
+        }
+        let base = self.highest_seq.unwrap_or(0);
+        if seq.saturating_sub(base) > self.window || !self.pending.insert(seq) {
+            return false;
+        }
+        let mut cursor = self.highest_seq.map_or(0, |value| value.saturating_add(1));
+        let mut highest = self.highest_seq.unwrap_or(0);
+        while self.pending.remove(&cursor) {
+            highest = cursor;
+            cursor = cursor.saturating_add(1);
+        }
+        self.highest_seq = Some(highest);
+        true
+    }
+
+    /// Returns the number of buffered out-of-order sequences.
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
     }
 }
 
@@ -220,5 +283,45 @@ fn validate_cron_field(field: &str, min: u32, max: u32) -> Result<Option<u32>, R
 pub fn fuzz_parse_cron(data: &[u8]) {
     if let Ok(s) = core::str::from_utf8(data) {
         let _ = CronExpr::parse(s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borrow_if_changed_observes_publication_versions() {
+        let mut channel = LatestValueChannel::new();
+        assert_eq!(channel.version(), 0);
+        assert_eq!(channel.borrow_if_changed(0), None);
+        channel.publish(7_u32);
+        assert_eq!(channel.version(), 1);
+        assert_eq!(channel.borrow_if_changed(0), Some(&7));
+        assert_eq!(channel.borrow_if_changed(1), None);
+        channel.publish(9);
+        assert_eq!(channel.borrow_if_changed(1), Some(&9));
+        assert_eq!(channel.take(), Some(9));
+    }
+
+    #[test]
+    fn seq_reconciler_reorders_within_a_bounded_window() {
+        let mut legacy = SeqReconciler::new();
+        assert!(legacy.accept(u64::MAX - 1));
+        assert!(legacy.accept(u64::MAX));
+
+        let mut ordered = SeqReconciler::with_window(4);
+        assert!(ordered.accept(2));
+        assert!(ordered.accept(1));
+        assert_eq!(ordered.pending_len(), 0);
+        assert!(ordered.accept(3));
+        assert!(!ordered.accept(2));
+        assert!(!ordered.accept(100));
+
+        let mut capped = SeqReconciler::new();
+        assert!(capped.accept(u64::MAX - 1));
+        let mut capped = capped.with_reorder_window(64);
+        assert!(capped.accept(u64::MAX));
+        assert!(capped.pending.len() <= usize::try_from(MAX_WINDOW).unwrap_or(usize::MAX));
     }
 }

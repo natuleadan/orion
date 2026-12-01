@@ -6,6 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::RuntimeError;
+#[cfg(feature = "parallel")]
+use crate::parallel::ParallelExecutor;
+use orion_contracts::BoxFuture;
 
 /// Canonical 7-stage request processing pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -118,6 +121,27 @@ pub trait OrionPlugin: Send + Sync {
 
 type Factory = Box<dyn Fn() -> Arc<dyn Any + Send + Sync> + Send + Sync>;
 
+/// Cached per-request provider cap (anti-OOM).
+pub const MAX_REQUEST_CACHE: usize = 64;
+
+/// Opaque request identity used for per-request provider caching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RequestId(u64);
+
+impl From<u64> for RequestId {
+    fn from(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+impl RequestId {
+    /// Returns the raw request identifier.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
 struct ProviderEntry {
     scope: Scope,
     deps: Vec<TypeId>,
@@ -125,17 +149,30 @@ struct ProviderEntry {
     cached: Option<Arc<dyn Any + Send + Sync>>,
 }
 
+type AsyncFactory =
+    Arc<dyn Fn() -> BoxFuture<'static, Result<Arc<dyn Any + Send + Sync>, RuntimeError>> + Send + Sync>;
+
+struct AsyncProviderEntry {
+    scope: Scope,
+    factory: AsyncFactory,
+    cached: Option<Arc<dyn Any + Send + Sync>>,
+}
+
 /// Lightweight DI container enforcing scope safety (`Singleton !-> RequestScope`) and `Transient`.
 #[derive(Default)]
 pub struct ProviderCatalog {
     entries: BTreeMap<TypeId, ProviderEntry>,
+    async_entries: BTreeMap<TypeId, AsyncProviderEntry>,
+    request_cache: BTreeMap<(TypeId, u64), (u64, Arc<dyn Any + Send + Sync>)>,
+    tick: u64,
 }
 
 impl core::fmt::Debug for ProviderCatalog {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ProviderCatalog")
             .field("providers", &self.entries.len())
-            .finish()
+            .field("request_cache", &self.request_cache.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -160,6 +197,101 @@ impl ProviderCatalog {
                 cached: None,
             },
         );
+    }
+
+    /// Registers an async provider without changing the synchronous [`Self::register`] API.
+    pub fn register_async<T, F>(&mut self, scope: Scope, factory: F)
+    where
+        T: Any + Send + Sync + 'static,
+        F: Fn() -> BoxFuture<'static, Result<T, RuntimeError>> + Send + Sync + 'static,
+    {
+        let erased: AsyncFactory = Arc::new(move || {
+            let future = factory();
+            Box::pin(async move {
+                future.await.map(|value| {
+                    let erased: Arc<dyn Any + Send + Sync> = Arc::new(value);
+                    erased
+                })
+            })
+        });
+        self.async_entries.insert(
+            TypeId::of::<T>(),
+            AsyncProviderEntry {
+                scope,
+                factory: erased,
+                cached: None,
+            },
+        );
+    }
+
+    /// Resolves an async provider, caching only successful singletons (clean retry on error).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the provider factory fails.
+    pub async fn try_resolve_async<T: Any + Send + Sync + 'static>(
+        &mut self,
+    ) -> Result<Option<Arc<T>>, RuntimeError> {
+        let id = TypeId::of::<T>();
+        let (factory, scope) = {
+            let entry = self
+                .async_entries
+                .get(&id)
+                .ok_or(RuntimeError::ProviderNotFound)?;
+            if let Some(cached) = &entry.cached {
+                return Ok(Arc::downcast::<T>(Arc::clone(cached)).ok());
+            }
+            (Arc::clone(&entry.factory), entry.scope)
+        };
+        let built = factory().await?;
+        if scope == Scope::Singleton
+            && let Some(entry) = self.async_entries.get_mut(&id)
+        {
+            entry.cached = Some(Arc::clone(&built));
+        }
+        Ok(Arc::downcast::<T>(built).ok())
+    }
+
+ /// Resolves a `RequestScope` provider, caching one instance per [`RequestId`].
+ /// Returns `None` when the provider is absent or has another scope.
+    pub fn resolve_scoped<T: Any + Send + Sync + 'static>(
+        &mut self,
+        request: &RequestId,
+    ) -> Option<Arc<T>> {
+        let id = TypeId::of::<T>();
+        let entry = self.entries.get(&id)?;
+        if entry.scope != Scope::RequestScope {
+            return None;
+        }
+        let key = (id, request.get());
+        if let Some((_, cached)) = self.request_cache.get_mut(&key) {
+            return Arc::downcast::<T>(Arc::clone(cached)).ok();
+        }
+        let built = (entry.factory)();
+        self.tick = self.tick.saturating_add(1);
+        if self.request_cache.len() >= MAX_REQUEST_CACHE
+            && let Some(evict) = self
+                .request_cache
+                .iter()
+                .min_by_key(|(_, (tick, _))| *tick)
+                .map(|(key, _)| *key)
+        {
+            self.request_cache.remove(&evict);
+        }
+        self.request_cache.insert(key, (self.tick, Arc::clone(&built)));
+        Arc::downcast::<T>(built).ok()
+    }
+
+ /// Releases every cached instance associated with `request`.
+    pub fn release_request(&mut self, request: &RequestId) {
+        let id = request.get();
+        self.request_cache.retain(|(_, request_id), _| *request_id != id);
+    }
+
+ /// Returns the number of cached per-request instances.
+    #[must_use]
+    pub fn request_cache_len(&self) -> usize {
+        self.request_cache.len()
     }
 
  /// Validates that no `Singleton` depends on a `RequestScope` provider.
@@ -212,7 +344,7 @@ pub enum ModuleCondition {
     Disabled,
 }
 
-/// Module DAG supporting cycle detection, `declare_conditional`/`declare_deferred`, and reverse teardown.
+/// Module DAG with cycle detection, dynamic imports and reverse teardown.
 #[derive(Debug, Default)]
 pub struct ModuleGraph {
     nodes: BTreeMap<&'static str, Vec<&'static str>>,
@@ -279,7 +411,59 @@ impl ModuleGraph {
         self.started.clone_from(&order);
         Ok(order)
     }
-
+    /// Computes topological startup waves: each module starts after its dependencies.
+    #[cfg(feature = "parallel")]
+    #[must_use]
+    pub fn boot_waves(&self) -> Vec<Vec<&'static str>> {
+        let mut levels: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let mut remaining: Vec<&'static str> = self.nodes.keys().copied().collect();
+        while !remaining.is_empty() {
+            let (mut progressed, mut next) = (false, Vec::new());
+            for &node in &remaining {
+                let deps = self.nodes.get(node).map_or(&[][..], Vec::as_slice);
+                if deps.iter().all(|dep| levels.contains_key(dep)) {
+                    let level = deps.iter().filter_map(|dep| levels.get(dep).copied()).max()
+                        .map_or(0, |max| max.saturating_add(1));
+                    levels.insert(node, level); progressed = true;
+                } else {
+                    next.push(node);
+                }
+            }
+            if !progressed { break; }
+            remaining = next;
+        }
+        let max = levels.values().copied().max().unwrap_or(0);
+        let mut waves = vec![Vec::new(); max.saturating_add(1)];
+        for (node, level) in levels {
+            if let Some(wave) = waves.get_mut(level) { wave.push(node); }
+        }
+        waves.into_iter().filter(|wave| !wave.is_empty()).collect()
+    }
+    /// Boots modules in waves, rolling back `OnModuleDestroy` on failure.
+    /// # Errors
+    /// Returns [`RuntimeError::DiCycleDetected`] on a cycle, or the init failure.
+    #[cfg(feature = "parallel")]
+    pub fn boot_parallel<F, G>(&mut self, executor: &ParallelExecutor, on_init: F, on_destroy: G)
+        -> Result<Vec<Vec<&'static str>>, RuntimeError>
+    where F: Fn(&'static str) -> Result<(), RuntimeError> + Sync, G: Fn(&'static str) + Sync {
+        self.boot_order()?;
+        let waves = self.boot_waves();
+        let mut started: Vec<&'static str> = Vec::new();
+        for wave in &waves {
+            let results: Vec<_> = executor.run_waves(vec![wave.clone()], &on_init)
+                .into_iter().flatten().collect();
+            if let Some(Err(err)) = results.iter().find(|result| result.is_err()) {
+                let failure = err.clone();
+                for (module, result) in wave.iter().zip(results) {
+                    if result.is_ok() { on_destroy(module); } }
+                for module in started.iter().rev() { on_destroy(module); }
+                self.started.clear(); return Err(failure);
+            }
+            started.extend(wave.iter().copied());
+        }
+        self.started = started;
+        Ok(waves)
+    }
  /// Returns teardown order (strict reverse of started modules) idempotently.
     pub fn begin_shutdown(&self) -> Option<Vec<&'static str>> {
         if self.shutting_down.swap(true, Ordering::AcqRel) {

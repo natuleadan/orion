@@ -8,9 +8,10 @@ use crate::ceiling::MaxResponseBytes;
 use crate::error::RestError;
 use crate::extract::{reject_smuggling, require_host};
 use crate::response::{ChunkSink, ResponseBody, ResponseBudget};
+use crate::redirect::https_redirect_response;
 use crate::router::{
     Router, apply_rate_limit, check_header_block_limits, check_max_response_bytes, etag_matches,
-    https_redirect_location, require_content_type,
+    if_match_precondition, require_content_type,
 };
 /// Shared bucket key so a caller cannot rotate the quota by changing `Host`.
 ///
@@ -164,7 +165,7 @@ pub struct HttpRequest {
     query: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
-    now_ms: u64,
+    pub(crate) now_ms: u64,
 }
 impl HttpRequest {
  /// Creates a request from its parts, copying borrowed views into owned storage.
@@ -206,17 +207,17 @@ impl HttpRequest {
 pub struct HttpResponse {
     status: u16,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    pub(crate) body: Vec<u8>,
 }
 impl HttpResponse {
-    fn new(status: u16) -> Self {
+    pub(crate) fn new(status: u16) -> Self {
         Self {
             status,
             headers: Vec::new(),
             body: Vec::new(),
         }
     }
-    fn push_header(&mut self, name: &str, value: &str) {
+    pub(crate) fn push_header(&mut self, name: &str, value: &str) {
         self.headers.push((String::from(name), String::from(value)));
     }
  /// Returns the status code.
@@ -241,7 +242,7 @@ pub struct HttpPipeline {
     router: Router<Vec<u8>>,
     policy: PipelinePolicy,
     limiter: RateLimiter,
-    etag: String,
+    pub(crate) etag: String,
     deprecation_link: Option<String>,
 }
 impl HttpPipeline {
@@ -294,6 +295,9 @@ impl HttpPipeline {
         else {
             return Self::error_response(&RestError::NotFound);
         };
+        if let Err(error) = if_match_precondition(request.header("if-match"), &self.etag) {
+            return Self::error_response(&error);
+        }
         if etag_matches(request.header("if-none-match"), &self.etag) {
             return self.success_response(request, 304, Vec::new(), ResponseBody::Absent);
         }
@@ -334,6 +338,9 @@ impl HttpPipeline {
         if self.policy.redirect == RedirectPolicy::Https {
             return Self::redirect_response(host, request);
         }
+        if let Err(error) = if_match_precondition(request.header("if-match"), &self.etag) {
+            return Self::error_response(&error);
+        }
         if etag_matches(request.header("if-none-match"), &self.etag) {
             return self.success_response(request, 304, Vec::new(), ResponseBody::Absent);
         }
@@ -350,7 +357,7 @@ impl HttpPipeline {
         response.push_header("Transfer-Encoding", "chunked");
         response
     }
-    fn guards<'a>(&self, request: &'a HttpRequest) -> Result<&'a str, RestError> {
+    pub(crate) fn guards<'a>(&self, request: &'a HttpRequest) -> Result<&'a str, RestError> {
         let host = require_host(&request.headers)?;
         reject_smuggling(&request.headers)?;
         let pairs: Vec<(&str, &str)> = request
@@ -377,17 +384,31 @@ impl HttpPipeline {
         Ok(host)
     }
     fn redirect_response(host: &str, request: &HttpRequest) -> HttpResponse {
-        let mut response = HttpResponse::new(308);
-        let target = https_redirect_location(
+        let (status, headers, body) = https_redirect_response(
             host,
             &format!("{}{}", request.path, Self::query_suffix(&request.query)),
         );
-        response.push_header("Location", &target);
-        response.push_header("Strict-Transport-Security", "max-age=31536000");
-        response.push_header("Cache-Control", "no-store");
+        let mut response = HttpResponse::new(status);
+        for (name, value) in headers {
+            response.push_header(&name, &value);
+        }
+        response.body = body;
         response
     }
-    fn rate_limited_response(&self) -> HttpResponse {
+    #[cfg(feature = "assets")]
+    pub(crate) fn apply_request_guards(
+        &mut self,
+        request: &HttpRequest,
+    ) -> Result<(), HttpResponse> {
+        if let Err(error) = self.guards(request) {
+            return Err(Self::error_response(&error));
+        }
+        if apply_rate_limit(&mut self.limiter, RATE_KEY, request.now_ms).is_err() {
+            return Err(self.rate_limited_response());
+        }
+        Ok(())
+    }
+    pub(crate) fn rate_limited_response(&self) -> HttpResponse {
         record_http_error();
         let (limit, window) = self.policy.rate_limit_values();
         let seconds = (window / 1_000).max(1);
@@ -404,7 +425,7 @@ impl HttpPipeline {
         not(feature = "compression"),
         expect(unused_variables, unused_mut, reason = "used by compression branch")
     )]
-    fn success_response(
+    pub(crate) fn success_response(
         &self,
         request: &HttpRequest,
         status: u16,
@@ -432,6 +453,9 @@ impl HttpPipeline {
                 .header("accept-encoding")
                 .is_some_and(|value| value.contains("gzip"))
                 && body.len() >= self.policy.gzip_threshold
+                && !response
+                    .header("content-type")
+                    .is_some_and(|value| value.contains("text/event-stream"))
             {
                 body = orion_codec::gzip_compress(&body);
                 response.push_header("Content-Encoding", "gzip");
@@ -453,7 +477,7 @@ impl HttpPipeline {
         }
         response
     }
-    fn error_response(error: &RestError) -> HttpResponse {
+    pub(crate) fn error_response(error: &RestError) -> HttpResponse {
         record_http_error();
         let mut response = HttpResponse::new(error.status_code());
         response.push_header("Content-Type", "application/problem+json");

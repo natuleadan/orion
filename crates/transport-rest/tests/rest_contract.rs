@@ -1,29 +1,27 @@
 //! Contract, OWASP adversarial, and corpus replay tests for `orion-transport-rest`.
-
 use std::fs;
 use std::path::Path;
-
 use bytes::Bytes;
-use orion_contracts::{Constraint, MaxBytes};
+use orion_contracts::{CancellationToken, Constraint, MaxBytes};
 use orion_resilience::RateLimiter;
 use orion_transport_rest::{
     AssetStore, CachePolicy, ChunkSink, DuplicateParamPolicy, FullBody, HttpMethod, HttpPipeline,
     HttpRequest, InMemoryAssetStore, PipelinePolicy, RedirectPolicy, RestError, Router,
     WriteChunkTimeout,
     apply_rate_limit, build_pagination_link, check_header_block_limits, check_max_response_bytes,
-    collect_limited, etag_matches, fuzz_parse_rest, https_redirect_location, negotiate_accept,
-    parse_byte_range, parse_constrained_param, parse_query_strict, parse_uuid_param,
+    collect_limited, etag_matches, fuzz_parse_rest, https_redirect_location, is_ping_due,
+    negotiate_accept, parse_byte_range, parse_constrained_param, parse_post_sse_authorized,
+    parse_query_strict, parse_uuid_param, PostSseStream, SSE_PING, SseEvent, EventFanout,
+    sse_response,
     parse_form_urlencoded, reject_smuggling, require_host, require_content_type,
     sanitize_asset_key, sanitize_csv_cell,
 };
-
 #[test]
 fn router_precedence_and_strict_owasp_extractors() {
     let mut router = Router::new();
     router.add_route("GET", "/files/*rest", "wildcard");
     router.add_route("GET", "/files/:id", "param");
     router.add_route("GET", "/files/health", "exact");
-
     assert_eq!(router.match_route("GET", "/files/health").expect("exact").handler, &"exact");
     let p = router.match_route("GET", "/files/123").expect("param");
     assert_eq!(p.handler, &"param");
@@ -31,7 +29,6 @@ fn router_precedence_and_strict_owasp_extractors() {
     let w = router.match_route("GET", "/files/a/b/c").expect("wild");
     assert_eq!(w.handler, &"wildcard");
     assert_eq!(w.params.get("rest").map(String::as_str), Some("a/b/c"));
-
  // ValueTransformer 400 + HPP 400 + 415 strict + Accept q=0 + CSV formula neutralization
     assert!(parse_uuid_param("not-a-uuid").is_err());
     assert!(parse_constrained_param("  ", MaxBytes::new(32), &[Constraint::NonBlank]).is_err());
@@ -53,7 +50,6 @@ fn router_precedence_and_strict_owasp_extractors() {
     );
     assert_eq!(sanitize_csv_cell("=cmd|'/C calc'!A0"), "'=cmd|'/C calc'!A0");
 }
-
 #[test]
 fn etag_304_egress_caps_header_limits_traversal_and_rate_limit() {
     assert!(etag_matches(Some("W/\"abc\""), "\"abc\""));
@@ -72,12 +68,10 @@ fn etag_304_egress_caps_header_limits_traversal_and_rate_limit() {
     assert_eq!(parse_byte_range("bytes=0-99", 1_000), Some((0, 99)));
     assert_eq!(https_redirect_location("api.example.com", "/v1"), "https://api.example.com/v1");
     assert!(build_pagination_link(Some("/p?c=2"), None).is_some());
-
     let mut rl = RateLimiter::new(1, 1_000);
     apply_rate_limit(&mut rl, "k", 10).expect("first");
     assert_eq!(apply_rate_limit(&mut rl, "k", 20), Err(RestError::RateLimited));
 }
-
 #[test]
 fn full_body_collect_limited_enforces_cap() {
     tokio::runtime::Builder::new_current_thread()
@@ -89,14 +83,12 @@ fn full_body_collect_limited_enforces_cap() {
                 .await
                 .expect("within cap");
             assert_eq!(ok.as_ref(), b"hello");
-
             let err = collect_limited(FullBody::from_bytes(Bytes::from_static(b"too-large")), 4)
                 .await
                 .expect_err("over cap");
             assert_eq!(err, RestError::PayloadLimitExceeded);
         });
 }
-
 #[test]
 fn replay_frozen_rest_extractors_corpus_with_assertions() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/extractors");
@@ -113,7 +105,6 @@ fn replay_frozen_rest_extractors_corpus_with_assertions() {
     let s = core::str::from_utf8(&win_res).expect("utf8");
     assert!(orion_transport_rest::assets::validate_platform_asset_key(s.trim()).is_err());
 }
-
 #[test]
 fn write_chunk_timeout_aborts_slow_drain() {
     assert!(!WriteChunkTimeout::new(0).should_abort(u64::MAX));
@@ -123,7 +114,6 @@ fn write_chunk_timeout_aborts_slow_drain() {
     assert!(guard.should_abort(250));
     assert!(guard.should_abort(10_000));
 }
-
 #[test]
 fn http11_requires_host_and_rejects_smuggling() {
     let pair = |k: &str, v: &str| (String::from(k), String::from(v));
@@ -162,7 +152,6 @@ fn http11_requires_host_and_rejects_smuggling() {
     ])
     .is_ok());
 }
-
 fn pipeline_request(
     method: HttpMethod,
     path: &str,
@@ -176,7 +165,6 @@ fn pipeline_request(
         .collect();
     HttpRequest::new(method, path, query, &owned, b"{}", now_ms)
 }
-
 #[test]
 fn pipeline_applies_guards_redirect_and_rate_limit_headers() {
     let policy = PipelinePolicy::new()
@@ -184,7 +172,6 @@ fn pipeline_applies_guards_redirect_and_rate_limit_headers() {
         .with_posture(RedirectPolicy::Https, CachePolicy::Public);
     let mut pipeline = HttpPipeline::new(policy);
     pipeline.add_route("GET", "/health", b"ok".to_vec());
-
     let no_host = pipeline_request(HttpMethod::Get, "/health", "", &[], 0);
     assert_eq!(pipeline.handle(&no_host).status(), 400);
     let smuggled = pipeline_request(
@@ -215,7 +202,6 @@ fn pipeline_applies_guards_redirect_and_rate_limit_headers() {
         0,
     );
     assert_eq!(pipeline.handle(&mutated).status(), 415);
-
     let mut overloaded: Vec<(&str, &str)> = vec![("Host", "api.example.com")];
     for idx in 0..70 {
         overloaded.push(("X-Padding", "v"));
@@ -223,7 +209,6 @@ fn pipeline_applies_guards_redirect_and_rate_limit_headers() {
     }
     let blocked = pipeline_request(HttpMethod::Get, "/health", "", &overloaded, 0);
     assert_eq!(pipeline.handle(&blocked).status(), 431);
-
     let valid = pipeline_request(HttpMethod::Get, "/health", "v=1", &[("Host", "api.example.com")], 10);
     let redirect = pipeline.handle(&valid);
     assert_eq!(redirect.status(), 308);
@@ -238,7 +223,6 @@ fn pipeline_applies_guards_redirect_and_rate_limit_headers() {
     assert!(limited.header("ratelimit-policy").is_some());
     assert_eq!(limited.header("retry-after"), Some("2"));
 }
-
 #[test]
 fn pipeline_evaluates_304_before_gzip_and_protects_sensitive_responses() {
     let policy = PipelinePolicy::new()
@@ -247,7 +231,6 @@ fn pipeline_evaluates_304_before_gzip_and_protects_sensitive_responses() {
         .with_posture(RedirectPolicy::None, CachePolicy::NoStore);
     let mut pipeline = HttpPipeline::new(policy);
     pipeline.add_route("GET", "/data", vec![b'a'; 512]);
-
     let conditional = pipeline_request(
         HttpMethod::Get,
         "/data",
@@ -264,7 +247,6 @@ fn pipeline_evaluates_304_before_gzip_and_protects_sensitive_responses() {
     assert_eq!(not_modified.body(), b"");
     assert!(not_modified.header("content-encoding").is_none());
     assert_eq!(not_modified.header("cache-control"), Some("no-store"));
-
     let fresh = pipeline_request(
         HttpMethod::Get,
         "/data",
@@ -281,14 +263,12 @@ fn pipeline_evaluates_304_before_gzip_and_protects_sensitive_responses() {
     assert!(ok.header("vary").is_some_and(|v| v.contains("Accept-Encoding")));
     assert!(ok.header("vary").is_some_and(|v| v.contains("Authorization")));
     assert!(ok.header("server").is_none());
-
     pipeline.set_deprecation_link("https://docs.example.com/v2");
     let deprecated = pipeline.handle(&fresh);
     assert!(deprecated
         .header("link")
         .is_some_and(|v| v.contains("rel=\"deprecation\"")));
     assert_eq!(deprecated.header("deprecation"), Some("true"));
-
     let mut tiny = HttpPipeline::new(
         PipelinePolicy::new()
             .with_max_response_bytes(4)
@@ -297,7 +277,6 @@ fn pipeline_evaluates_304_before_gzip_and_protects_sensitive_responses() {
     tiny.add_route("GET", "/data", vec![b'a'; 512]);
     assert_eq!(tiny.handle(&fresh).status(), 413);
 }
-
 #[cfg(feature = "tls")]
 fn ephemeral_server_identity() -> (Vec<u8>, Vec<u8>) {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -337,7 +316,6 @@ fn ephemeral_server_identity() -> (Vec<u8>, Vec<u8>) {
 #[test]
 fn tls_acceptor_builds_valid_server_and_mtls_without_leaking_types() {
     use orion_transport_rest::{ServerTlsConfig, build_tls_acceptor};
-
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/tls");
     let (cert, key) = ephemeral_server_identity();
     let ca = fs::read(dir.join("client-ca.pem")).expect("client CA");
@@ -366,7 +344,6 @@ fn tls_acceptor_builds_valid_server_and_mtls_without_leaking_types() {
     };
     assert!(build_tls_acceptor(&bad_ca).is_err());
 }
-
 #[test]
 fn asset_store_rejects_windows_and_unix_traversal() {
     let mut store = InMemoryAssetStore::new();
@@ -376,13 +353,11 @@ fn asset_store_rejects_windows_and_unix_traversal() {
         assert!(store.put(bad, vec![1]).is_err(), "expected traversal rejection for {bad}");
     }
 }
-
 #[derive(Debug, Default)]
 struct CountingSink {
     bytes: u64,
     chunks: usize,
 }
-
 impl ChunkSink for CountingSink {
     fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), RestError> {
         self.bytes += u64::try_from(chunk.len()).unwrap_or(u64::MAX);
@@ -390,7 +365,6 @@ impl ChunkSink for CountingSink {
         Ok(())
     }
 }
-
 #[test]
 fn strict_host_validation_form_hpp_uri_and_expect_limits() {
     assert_eq!(
@@ -413,7 +387,6 @@ fn strict_host_validation_form_hpp_uri_and_expect_limits() {
         .expect("collect policy");
     assert_eq!(collected.get("a").map(Vec::as_slice), Some(&[String::from("1"), String::from("2")][..]));
     assert_eq!(collected.get("b").map(Vec::as_slice), Some(&[String::from("A+")][..]));
-
     let mut policy = HttpPipeline::new(
         PipelinePolicy::new()
             .with_request_limits(16, 8)
@@ -440,7 +413,6 @@ fn strict_host_validation_form_hpp_uri_and_expect_limits() {
     );
     assert_eq!(policy.handle(&expect).status(), 413);
 }
-
 #[test]
 fn streaming_response_budget_cuts_off_before_buffering_or_writing_every_chunk() {
     let mut pipeline = HttpPipeline::new(
@@ -459,16 +431,102 @@ fn streaming_response_budget_cuts_off_before_buffering_or_writing_every_chunk() 
     assert_eq!(sink.bytes, 2_048);
     assert_eq!(sink.chunks, 2);
     assert!(sink.chunks < 1_000, "runaway stream must be cut off");
-
     let mut accepted = CountingSink::default();
     let ok = pipeline.stream_to(&request, [vec![b'x'; 8], vec![b'y'; 8]], &mut accepted);
     assert_eq!(ok.status(), 200);
     assert_eq!(ok.header("transfer-encoding"), Some("chunked"));
     assert_eq!(accepted.bytes, 16);
-
     let mut redirecting = HttpPipeline::new(PipelinePolicy::new());
     let mut untouched = CountingSink::default();
     let redirect = redirecting.stream_to(&request, [vec![b'x'; 8]], &mut untouched);
     assert_eq!(redirect.status(), 308);
     assert_eq!(untouched.chunks, 0);
+}
+#[test]
+fn strong_if_match_precedes_not_modified() {
+    let mut pipeline = HttpPipeline::new(
+        PipelinePolicy::new().with_posture(RedirectPolicy::None, CachePolicy::Public),
+    );
+    pipeline.add_route("GET", "/asset", b"ok".to_vec());
+    pipeline.set_etag("\"v1\"");
+    let request = pipeline_request(
+        HttpMethod::Get,
+        "/asset",
+        "",
+        &[
+            ("host", "api.example.com"),
+            ("if-match", "\"other\""),
+            ("if-none-match", "\"v1\""),
+        ],
+        0,
+    );
+    let response = pipeline.handle(&request);
+    assert_eq!(response.status(), 412);
+    let matching = pipeline_request(
+        HttpMethod::Get,
+        "/asset",
+        "",
+        &[("host", "api.example.com"), ("if-match", "*")],
+        0,
+    );
+    assert_eq!(pipeline.handle(&matching).status(), 200);
+}
+#[test]
+fn asset_ranges_emit_206_and_416_without_breaking_suffix_or_multirange() {
+    let mut store = InMemoryAssetStore::new();
+    store.put("a.txt", b"0123456789".to_vec()).expect("put");
+    let mut pipeline = HttpPipeline::new(PipelinePolicy::new());
+    let mut serve = |headers: &[(&str, &str)]| {
+        let mut all = vec![("host", "api.example.com")];
+        all.extend_from_slice(headers);
+        let request = pipeline_request(HttpMethod::Get, "/a.txt", "", &all, 0);
+        pipeline.serve_asset(&request, "a.txt", &store)
+    };
+    let partial = serve(&[("range", "bytes=2-5")]);
+    assert_eq!(partial.status(), 206);
+    assert_eq!(partial.header("content-range"), Some("bytes 2-5/10"));
+    assert_eq!(partial.header("accept-ranges"), Some("bytes"));
+    let unsatisfiable = serve(&[("range", "bytes=99-100")]);
+    assert_eq!(unsatisfiable.status(), 416);
+    assert_eq!(unsatisfiable.header("content-range"), Some("bytes */10"));
+    let suffix = serve(&[("range", "bytes=-3")]);
+    assert_eq!(suffix.status(), 206);
+    assert_eq!(suffix.header("content-range"), Some("bytes 7-9/10"));
+    let multi = serve(&[("range", "bytes=0-1,3-4")]);
+    assert_eq!(multi.status(), 400);
+    let stale_if_range = serve(&[("range", "bytes=2-5"), ("if-range", "\"old\"")]);
+    assert_eq!(stale_if_range.status(), 200);
+}
+#[test]
+fn sse_stream_pings_tracks_cursor_and_cancels() {
+    assert!(is_ping_due(23_000));
+    assert!(!is_ping_due(22_999));
+    let token = CancellationToken::new();
+    let mut stream = EventFanout::new(vec![SseEvent::data("one").with_id("7")], token.clone());
+    assert_eq!(stream.next_frame(0).expect("frame"), "id: 7\ndata: one\n\n");
+    assert_eq!(stream.next_frame(23_000).expect("ping"), SSE_PING);
+    token.cancel();
+    assert_eq!(stream.next_frame(46_000), None);
+    let hostile = SseEvent::data("x").with_id("a\r\nb").encode();
+    assert!(!hostile.contains("a\r\nb"));
+    let response = sse_response(hostile.into_bytes());
+    assert_eq!(response.header("content-type"), Some("text/event-stream"));
+    assert_eq!(response.header("content-encoding"), None);
+}
+#[test]
+fn post_sse_authorization_and_content_codec_registry() {
+    let authorized = parse_post_sse_authorized(b"{}", "application/json", Some("7"), 64, || Ok(()))
+        .expect("authorized");
+    assert_eq!(authorized.last_event_id.as_deref(), Some("7"));
+    let denied = parse_post_sse_authorized(b"{}", "application/json", None, 64, || {
+        Err(orion_contracts::DomainError::new(orion_contracts::ErrorKind::Unauthorized, "AUTH", "denied"))
+    });
+    assert!(denied.is_err());
+    let mut stream = PostSseStream::new(authorized, CancellationToken::new());
+    assert!(stream.next_frame().is_some());
+    assert_eq!(stream.next_frame(), None);
+    let codec = orion_codec::select_content_codec("text/csv").expect("csv codec");
+    let expected = orion_codec::CodecValue::Csv(vec![vec![String::from("a"), String::from("b")]]);
+    assert_eq!((codec.decode)(b"a,b").ok(), Some(expected));
+    assert!(orion_codec::select_content_codec("application/xml").is_none());
 }

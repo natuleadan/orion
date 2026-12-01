@@ -3,9 +3,10 @@
 use std::collections::BTreeMap;
 
 use orion_contracts::DomainError;
+use orion_codec::{CodecValue, select_content_codec};
 use orion_transport_rest::{
-    ApiVersion, MultipartLimits, SseEvent, deprecation_headers, negotiate_version, parse_multipart,
-    parse_post_sse, verify_asset_signature,
+    ApiVersion, MultipartLimits, SseEvent, deprecation_headers, negotiate_accept, negotiate_version,
+    parse_multipart, parse_post_sse, sse_response, verify_asset_signature,
 };
 
 use crate::http_server::HttpRequest;
@@ -14,10 +15,40 @@ use crate::mux::HttpAdapterResponse;
 const SUPPORTED: [ApiVersion; 2] = [ApiVersion::new(2), ApiVersion::new(3)];
 const SIGNING_SECRET: &[u8] = b"orion-local-signing-key";
 
+/// Authenticates before dispatching formats when an `AuthRouter` is supplied.
+#[cfg(feature = "auth")]
+pub fn dispatch_formats_with_auth(
+    request: &HttpRequest,
+    auth: Option<&orion_auth::AuthRouter>,
+) -> Option<Result<HttpAdapterResponse, DomainError>> {
+    if let Some(router) = auth {
+        let bearer = request
+            .headers
+            .get("authorization")
+            .and_then(|value| value.strip_prefix("Bearer "));
+        let api_key = request.headers.get("x-api-key").map(String::as_str);
+        let internal = request.headers.get("x-internal-token").map(String::as_str);
+        if let Err(error) = router.authenticate(bearer, None, api_key, internal, 0) {
+            return Some(Err(DomainError::from(error)));
+        }
+    }
+    dispatch_formats(request)
+}
+
 /// Handles versioned, multipart, `POST-SSE` and presigned asset requests.
 pub fn dispatch_formats(request: &HttpRequest) -> Option<Result<HttpAdapterResponse, DomainError>> {
     if let Some(response) = dispatch_version(request) {
         return Some(response);
+    }
+    if let Err(error) = negotiate_accept(
+        request.headers.get("accept").map(String::as_str),
+        &["application/json", "text/event-stream"],
+    ) {
+        return Some(Ok(HttpAdapterResponse {
+            status: error.status_code(),
+            body: error.to_problem_json().into_bytes(),
+            headers: BTreeMap::new(),
+        }));
     }
 
     let content_type = request
@@ -46,7 +77,17 @@ pub fn dispatch_formats(request: &HttpRequest) -> Option<Result<HttpAdapterRespo
             .get("accept")
             .is_some_and(|value| value.contains("text/event-stream"))
     {
-        let parsed = match parse_post_sse(&request.body, content_type, None, 64 * 1024) {
+        let codec = select_content_codec("application/json");
+        let body = codec
+            .and_then(|entry| (entry.decode)(&request.body).ok())
+            .map_or_else(
+                || request.body.clone(),
+                |value| match value {
+                    CodecValue::Json(text) => text.into_bytes(),
+                    other => codec.map_or_else(Vec::new, |entry| (entry.encode)(&other)),
+                },
+            );
+        let parsed = match parse_post_sse(&body, content_type, None, 64 * 1024) {
             Ok(parsed) => parsed,
             Err(err) => {
                 return Some(Ok(HttpAdapterResponse {
@@ -57,13 +98,14 @@ pub fn dispatch_formats(request: &HttpRequest) -> Option<Result<HttpAdapterRespo
             }
         };
         let frame = SseEvent::data(parsed.json).with_id("0").encode();
+        let sse = sse_response(frame.into_bytes());
         let headers = BTreeMap::from([(
             String::from("content-type"),
             String::from("text/event-stream"),
         )]);
         return Some(Ok(HttpAdapterResponse {
-            status: 200,
-            body: frame.into_bytes(),
+            status: sse.status(),
+            body: sse.body().to_vec(),
             headers,
         }));
     }
@@ -264,6 +306,32 @@ mod tests {
         );
         let response = dispatch_formats(&req).expect("owned").expect("ok");
         assert_eq!(response.status, 404);
+    }
+
+    #[cfg(feature = "auth")]
+    #[test]
+    fn auth_router_denies_post_sse_before_parse() {
+        use orion_auth::{AuthRouter, CredentialSource};
+
+        let router = AuthRouter::new(vec![CredentialSource::ApiKey]);
+        let req = request(
+            "POST",
+            "/events",
+            &[
+                ("accept", "text/event-stream"),
+                ("content-type", "application/json"),
+            ],
+            b"{}",
+        );
+        let result = dispatch_formats_with_auth(&req, Some(&router)).expect("auth response");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn unacceptable_accept_returns_406() {
+        let req = request("GET", "/health", &[("accept", "application/xml")], b"");
+        let response = dispatch_formats(&req).expect("negotiated").expect("response");
+        assert_eq!(response.status, 406);
     }
 
     #[test]
