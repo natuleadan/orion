@@ -5,7 +5,7 @@ use std::process::Command;
 
 use crate::workspace::{self, CrateProfile, WorkspaceMember};
 
-const EXPECTED_NO_STD_CRATES: usize = 9;
+const EXPECTED_NO_STD_CRATES: usize = 10;
 const WASM_TARGET: &str = "wasm32-unknown-unknown";
 const EMBEDDED_TARGETS: &[&str] = &[
     "riscv32imc-unknown-none-elf",
@@ -85,6 +85,21 @@ pub(crate) fn run(root: &Path) -> bool {
 
 fn check_feature_matrix(root: &Path) -> bool {
     let checks: &[(&str, &str, &[&str])] = &[
+        (
+            "orion-data",
+            "riscv32imc-unknown-none-elf",
+            &["--no-default-features"],
+        ),
+        (
+            "orion-data",
+            "thumbv7em-none-eabihf",
+            &["--no-default-features", "--features", "alloc"],
+        ),
+        (
+            "orion-data",
+            "wasm32-unknown-unknown",
+            &["--no-default-features", "--features", "alloc"],
+        ),
         (
             "orion-wire",
             "riscv32imc-unknown-none-elf",

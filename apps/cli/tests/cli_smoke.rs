@@ -138,6 +138,9 @@ fn compiled_binary_reports_non_empty_workspace_snapshot_and_generates_module() {
         .expect("gen");
     assert!(gen_out.status.success());
     assert!(tmp.join("invoices/mod.rs").is_file());
+    let controller = fs::read_to_string(tmp.join("invoices/controller.rs")).expect("controller");
+    assert!(controller.contains("Invoices"));
+    assert!(controller.contains("/invoices"));
     let _ = fs::remove_dir_all(&tmp);
     assert_eq!(OutputFormat::parse("json").expect("fmt"), OutputFormat::Json);
 }

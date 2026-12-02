@@ -16,6 +16,8 @@ const OPERATIONAL_KEYS: &[&str] = &[
     "rate_limit_per_minute",
     "disabled_features",
     "cors_origins",
+    "trusted_proxies",
+    "log_level",
 ];
 
 fn defaults_table() -> BTreeMap<String, TomlValue> {
@@ -35,6 +37,11 @@ fn defaults_table() -> BTreeMap<String, TomlValue> {
     );
     table.insert(String::from("disabled_features"), TomlValue::Array(Vec::new()));
     table.insert(String::from("cors_origins"), TomlValue::Array(Vec::new()));
+    table.insert(String::from("trusted_proxies"), TomlValue::Array(Vec::new()));
+    table.insert(
+        String::from("log_level"),
+        TomlValue::String(String::from("info")),
+    );
     table
 }
 
@@ -101,6 +108,19 @@ pub fn parse_operational_config_with(
         .map(|value| strings(value, "CONFIG_CORS_ORIGINS"))
         .transpose()?
         .unwrap_or_default();
+    let trusted_proxies = effective
+        .get("trusted_proxies")
+        .map(|value| strings(value, "CONFIG_TRUSTED_PROXIES"))
+        .transpose()?
+        .unwrap_or_default();
+    let log_level = effective
+        .get("log_level")
+        .map(|value| match value {
+            TomlValue::String(level) => Ok(level.clone()),
+            _ => Err(config_failure("CONFIG_LOG_LEVEL")),
+        })
+        .transpose()?
+        .unwrap_or_else(|| defaults.log_level().to_string());
 
     OperationalConfig::try_new(
         max_connections,
@@ -108,6 +128,8 @@ pub fn parse_operational_config_with(
         rate_limit_per_minute,
         disabled_features,
         cors_origins,
+        trusted_proxies,
+        log_level,
     )
 }
 
@@ -182,6 +204,22 @@ mod tests {
         )
         .expect_err("rejected");
         assert_eq!(err.code(), "CONFIG_MAX_CONNECTIONS");
+    }
+
+        #[test]
+    fn trusted_proxies_and_log_level_roundtrip_with_validation() {
+        use std::collections::BTreeMap;
+        let env = orion_codec::toml::MapEnvSource::default();
+        let cli = BTreeMap::new();
+        let cfg = parse_operational_config_with(
+            "trusted_proxies = [\"10.0.0.0/8\"]\nlog_level = \"debug\"",
+            &env,
+            &cli,
+        )
+        .expect("params");
+        assert_eq!(cfg.trusted_proxies(), &["10.0.0.0/8".to_string()]);
+        assert_eq!(cfg.log_level(), "debug");
+        assert!(parse_operational_config_with("log_level = \"verbose\"", &env, &cli).is_err());
     }
 
     #[test]

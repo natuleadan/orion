@@ -91,6 +91,58 @@ pub fn verify_asset_signature(
     Ok(())
 }
 
+/// Verified presigned-URL `302` redirect served through the REST pipeline.
+impl crate::pipeline::HttpPipeline {
+    /// Serves a verified presigned URL as `302` redirecting to the asset.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_transport_rest::{HttpPipeline, PipelinePolicy};
+    /// use orion_transport_rest::presign::presign_asset_url;
+    ///
+    /// let signed = presign_asset_url("a.txt", "https://cdn.example.com", b"s3cr3t", 60_000, 1_000).expect("sign");
+    /// let mut pipeline = HttpPipeline::new(PipelinePolicy::new());
+    /// let ok = pipeline.serve_presigned_redirect("a.txt", signed.expires_at_ms, &signed.url, b"s3cr3t", 1_000, "/a.txt");
+    /// assert_eq!(ok.status(), 302);
+    /// let bad = pipeline.serve_presigned_redirect("a.txt", signed.expires_at_ms, "sig=00", b"s3cr3t", 1_000, "/a.txt");
+    /// assert_eq!(bad.status(), 400);
+    /// ```
+    pub fn serve_presigned_redirect(
+        &mut self,
+        key: &str,
+        expires_at_ms: u64,
+        signature: &str,
+        secret: &[u8],
+        now_ms: u64,
+        location: &str,
+    ) -> crate::pipeline::HttpResponse {
+        match verify_asset_signature(
+            key,
+            expires_at_ms,
+            &Self::bare_presign_signature(signature),
+            secret,
+            now_ms,
+        ) {
+            Ok(()) => {
+                let mut response = crate::pipeline::HttpResponse::new(302);
+                response.push_header("Location", location);
+                response.push_header("Cache-Control", "no-store");
+                response
+            }
+            Err(error) => Self::error_response(&error),
+        }
+    }
+
+    fn bare_presign_signature(signature: &str) -> String {
+        if let Some((_, tail)) = signature.rsplit_once("sig=") {
+            tail.chars().take(64).collect()
+        } else {
+            signature.to_string()
+        }
+    }
+}
+
 /// Deterministic fuzz entry for signed URL generation and verification.
 pub fn fuzz_parse_presign(data: &[u8]) {
     let key = String::from_utf8_lossy(data);

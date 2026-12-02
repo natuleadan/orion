@@ -59,6 +59,34 @@ pub trait AssetStore: Send + Sync {
  ///     AssetStore::get_negotiated(&store, "missing", "gzip", 0);
  /// assert!(result.is_err());
  /// ```
+    /// Returns stale bytes ignoring TTL (`stale-on-error`); default honors expiry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError`] when the key is invalid or absent.
+    fn get_stale(&self, key: &str, now_ms: u64) -> Result<&[u8], RestError> {
+        self.get_at(key, now_ms)
+    }
+
+    /// Negotiates a precompressed variant for `accept_encoding`.
+    ///
+    /// The default implementation returns the plain asset with no coding, so
+    /// existing stores remain valid without changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::BadRequest`] or [`RestError::NotFound`] from the lookup.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_transport_rest::{RestError, assets::{AssetStore, InMemoryAssetStore}};
+    ///
+    /// let store = InMemoryAssetStore::new();
+    /// let result: Result<(Option<&'static str>, &[u8]), RestError> =
+    ///     AssetStore::get_negotiated(&store, "missing", "gzip", 0);
+    /// assert!(result.is_err());
+    /// ```
     fn get_negotiated(
         &self,
         key: &str,
@@ -162,6 +190,17 @@ impl InMemoryAssetStore {
         Ok(self.files.remove(&clean).is_some())
     }
 
+    /// Returns keys under `prefix` (`browse` mode).
+    #[must_use]
+    pub fn keys_with_prefix(&self, prefix: &str) -> Vec<String> {
+        let clean = prefix.trim_matches('/');
+        self.files
+            .keys()
+            .filter(|k| clean.is_empty() || *k == clean || k.starts_with(&format!("{clean}/")))
+            .cloned()
+            .collect()
+    }
+
  /// Resolves precompressed `.br` or `.gz` variant based on `Accept-Encoding`.
  ///
  /// # Errors
@@ -237,6 +276,68 @@ impl InMemoryAssetStore {
     }
 }
 
+/// Slices `bytes` per `Range` header (`bytes=start-end`, suffix, or open end).
+///
+/// # Errors
+///
+/// Returns [`RestError::BadRequest`] on malformed/multi-range or overflow.
+pub fn slice_asset_range<'a>(bytes: &'a [u8], range_header: &str) -> Result<(u64, u64, &'a [u8]), RestError> {
+    let total = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let spec = range_header
+        .trim()
+        .strip_prefix("bytes=")
+        .ok_or(RestError::BadRequest("invalid range prefix"))?;
+    if spec.contains(',') {
+        return Err(RestError::BadRequest("multi-range unsupported"));
+    }
+    let (start_s, end_s) = spec
+        .split_once('-')
+        .ok_or(RestError::BadRequest("invalid range syntax"))?;
+    let (start, end) = if start_s.is_empty() {
+        let suffix: u64 = end_s
+            .parse()
+            .map_err(|_e| RestError::BadRequest("invalid suffix range"))?;
+        if suffix == 0 || total == 0 {
+            return Err(RestError::BadRequest("empty suffix range"));
+        }
+        (total.saturating_sub(suffix), total - 1)
+    } else {
+        let s: u64 = start_s
+            .parse()
+            .map_err(|_e| RestError::BadRequest("invalid range start"))?;
+        let e = if end_s.is_empty() {
+            total.saturating_sub(1)
+        } else {
+            end_s
+                .parse()
+                .map_err(|_e| RestError::BadRequest("invalid range end"))?
+        };
+        if s > e || e >= total {
+            return Err(RestError::BadRequest("range out of bounds"));
+        }
+        (s, e)
+    };
+    let s_idx = usize::try_from(start).map_err(|_e| RestError::BadRequest("range overflow"))?;
+    let e_idx = usize::try_from(end).map_err(|_e| RestError::BadRequest("range overflow"))?;
+    Ok((start, end, &bytes[s_idx..=e_idx]))
+}
+
+impl InMemoryAssetStore {
+    /// Returns bytes ignoring TTL (`stale-on-error`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::BadRequest`] on invalid keys or [`RestError::NotFound`] if absent.
+    #[expect(clippy::same_name_method, reason = "inherent API preserved; trait mirrors it")]
+    pub fn get_stale(&self, key: &str) -> Result<&[u8], RestError> {
+        let clean = validate_platform_asset_key(key)?;
+        self.files
+            .get(&clean)
+            .map(|entry| entry.bytes.as_slice())
+            .ok_or(RestError::NotFound)
+    }
+}
+
 impl AssetStore for InMemoryAssetStore {
     fn put(&mut self, key: &str, bytes: Vec<u8>) -> Result<(), RestError> {
         self.put_with_ttl(key, bytes, None)
@@ -248,6 +349,10 @@ impl AssetStore for InMemoryAssetStore {
 
     fn get_at(&self, key: &str, now_ms: u64) -> Result<&[u8], RestError> {
         InMemoryAssetStore::get_at(self, key, now_ms)
+    }
+
+    fn get_stale(&self, key: &str, _now_ms: u64) -> Result<&[u8], RestError> {
+        InMemoryAssetStore::get_stale(self, key)
     }
 
     fn get_range(

@@ -1,8 +1,16 @@
 //! Engine-agnostic driver port and in-memory test driver with RLS, role projection, and soft-delete.
 
-use std::cmp::Ordering;
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use alloc::borrow::ToOwned;
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+use core::fmt;
+
+use crate::lock::{Lock, LockFactory};
 
 use orion_contracts::{
     BoxFuture, CallContext, Decimal, DomainError, ErrorKind, ProjectionRole, ReadConsistency,
@@ -10,7 +18,8 @@ use orion_contracts::{
 };
 
 use crate::query::{CrudOperation, FilterOp, QuerySpec, SortDirection, TableContract};
-use crate::uow::InMemoryUnitOfWork;
+use crate::outbox::OutboxRecord;
+use crate::uow::GenericInMemoryUnitOfWork;
 
 /// Engine kind descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -73,14 +82,37 @@ pub trait DriverPort: Send + Sync {
 }
 
 /// Deterministic in-memory [`DriverPort`] enforcing RLS, role projection, soft-delete, and sorting.
-#[derive(Debug, Default)]
-pub struct InMemoryDriver {
-    tables: Arc<Mutex<BTreeMap<String, Vec<DriverRow>>>>,
-    replica_tables: Arc<Mutex<BTreeMap<String, Vec<DriverRow>>>>,
-    audit_entries: Arc<Mutex<Vec<String>>>,
+///
+/// The lock primitive is injected through `F`, so `no_std` consumers provide
+/// their own mutex while hosts keep using [`InMemoryDriver`].
+pub struct GenericInMemoryDriver<F: LockFactory> {
+    tables: Arc<F::Lock<BTreeMap<String, Vec<DriverRow>>>>,
+    replica_tables: Arc<F::Lock<BTreeMap<String, Vec<DriverRow>>>>,
+    audit_entries: Arc<F::Lock<Vec<String>>>,
 }
 
-impl InMemoryDriver {
+impl<F: LockFactory> fmt::Debug for GenericInMemoryDriver<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GenericInMemoryDriver")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Host alias keeping the [`std`] mutex behind the generic driver.
+#[cfg(feature = "std")]
+pub type InMemoryDriver = GenericInMemoryDriver<crate::lock::StdFactory>;
+
+impl<F: LockFactory> Default for GenericInMemoryDriver<F> {
+    fn default() -> Self {
+        Self {
+            tables: Arc::new(F::Lock::new(BTreeMap::new())),
+            replica_tables: Arc::new(F::Lock::new(BTreeMap::new())),
+            audit_entries: Arc::new(F::Lock::new(Vec::new())),
+        }
+    }
+}
+
+impl<F: LockFactory> GenericInMemoryDriver<F> {
     /// Creates an empty in-memory driver.
     #[must_use]
     pub fn new() -> Self {
@@ -189,7 +221,12 @@ impl InMemoryDriver {
     }
 }
 
-impl DriverPort for InMemoryDriver {
+impl<F: LockFactory + 'static> DriverPort for GenericInMemoryDriver<F>
+where
+    F::Lock<BTreeMap<String, Vec<DriverRow>>>: Send + Sync,
+    F::Lock<Vec<String>>: Send + Sync,
+    F::Lock<Vec<OutboxRecord>>: Send + Sync + 'static,
+{
     fn driver_name(&self) -> &'static str {
         "in-memory"
     }
@@ -283,7 +320,7 @@ impl DriverPort for InMemoryDriver {
                     "call context cancelled",
                 ));
             }
-            let uow: Box<dyn UnitOfWork> = Box::new(InMemoryUnitOfWork::new());
+            let uow: Box<dyn UnitOfWork> = Box::new(GenericInMemoryUnitOfWork::<F>::new());
             Ok(uow)
         })
     }

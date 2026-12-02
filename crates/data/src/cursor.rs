@@ -1,6 +1,9 @@
 //! HMAC-authenticated opaque cursors for bounded pagination.
 
-use std::fmt::Write as _;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use orion_contracts::{DomainError, ErrorKind};
 use orion_crypto::{hmac_sha256, verify_hmac_sha256};

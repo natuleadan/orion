@@ -82,11 +82,14 @@ pub(crate) fn discover_corpus_dirs(members: &[WorkspaceMember]) -> Vec<PathBuf> 
 
 fn parse_metadata_members(metadata_json: &str) -> Vec<WorkspaceMember> {
     let mut members = Vec::new();
-    for chunk in metadata_json.split("{\"name\":\"").skip(1) {
-        let Some((name, rest)) = chunk.split_once('"') else {
-            continue;
-        };
-        let Some(manifest_path) = extract_str_field(rest, "manifest_path") else {
+    let Some(packages) = metadata_json.split_once("\"packages\":") else {
+        return members;
+    };
+    for object in split_top_level_objects(packages.1) {
+        let (Some(name), Some(manifest_path)) = (
+            top_level_str_field(&object, "name"),
+            top_level_str_field(&object, "manifest_path"),
+        ) else {
             continue;
         };
         let Some(crate_dir) = Path::new(&manifest_path).parent().map(Path::to_path_buf) else {
@@ -100,7 +103,7 @@ fn parse_metadata_members(metadata_json: &str) -> Vec<WorkspaceMember> {
             CrateProfile::StdOnly
         };
         members.push(WorkspaceMember {
-            name: name.to_string(),
+            name,
             crate_dir,
             has_lib,
             profile,
@@ -110,11 +113,150 @@ fn parse_metadata_members(metadata_json: &str) -> Vec<WorkspaceMember> {
     members
 }
 
-fn extract_str_field(json_fragment: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\":\"");
-    let (_, after) = json_fragment.split_once(&needle)?;
-    let (val, _) = after.split_once('"')?;
-    Some(val.replace("\\/", "/"))
+/// Splits a JSON array body into its top-level `{...}` objects.
+///
+/// Tracks brace depth while respecting strings and escapes, so nested
+/// objects (dependencies, targets, features) never leak into the result.
+/// Dependency entries such as `{"name":"spin", ...}` live inside the
+/// enclosing package object and are therefore never returned on their own.
+fn split_top_level_objects(array_json: &str) -> Vec<String> {
+    let bytes = array_json.as_bytes();
+    let mut objects = Vec::new();
+    let mut depth = 0_usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut start: Option<usize> = None;
+    let mut i = 0;
+    // Skip to the opening `[` of the array, if present.
+    while i < bytes.len() && bytes[i] != b'[' && bytes[i] != b'{' {
+        i += 1;
+    }
+    // Consume a leading array bracket so only `{...}` objects are tracked.
+    if i < bytes.len() && bytes[i] == b'[' {
+        i += 1;
+    }
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else if byte == b'"' {
+            in_string = true;
+        } else if byte == b'{' {
+            if depth == 0 {
+                start = Some(i);
+            }
+            depth += 1;
+        } else if byte == b'}' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                if let Some(s) = start.take() {
+                    if let Ok(object) = std::str::from_utf8(&bytes[s..=i]) {
+                        objects.push(object.to_string());
+                    }
+                }
+            }
+        } else if byte == b']' && depth == 0 {
+            break;
+        }
+        i += 1;
+    }
+    objects
+}
+
+/// Reads a top-level string field of a JSON object (depth-aware).
+///
+/// Only fields at depth 1 qualify, so nested `"name"` keys inside
+/// `dependencies` or `targets` arrays are ignored.
+fn top_level_str_field(object: &str, key: &str) -> Option<String> {
+    let bytes = object.as_bytes();
+    let mut depth = 0_usize;
+    let mut i = 0;
+    // Each iteration either consumes one structural byte or one full string.
+    while i < bytes.len() {
+        let byte = bytes[i];
+        match byte {
+            b'"' => {
+                // A string starts here; capture it, then decide key vs value.
+                let (text, next) = read_json_string(bytes, i)?;
+                i = next;
+                if depth == 1 {
+                    let mut j = next;
+                    while j < bytes.len() && is_json_ws(bytes[j]) {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b':' && text == key {
+                        return read_json_string_value(bytes, j + 1);
+                    }
+                }
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Reads `"..."` starting at `i` (which must point at the opening quote).
+/// Returns the unescaped text and the index just past the closing quote.
+fn read_json_string(bytes: &[u8], i: usize) -> Option<(String, usize)> {
+    debug_assert_eq!(
+        bytes.get(i),
+        Some(&b'"'),
+        "string reader must start at an opening quote"
+    );
+    let mut text = String::new();
+    let mut j = i + 1;
+    while j < bytes.len() {
+        let byte = bytes[j];
+        if byte == b'\\' && j + 1 < bytes.len() {
+            let unescaped = match bytes[j + 1] {
+                b'n' => '\n',
+                b't' => '\t',
+                b'r' => '\r',
+                other => char::from_u32(u32::from(other)).unwrap_or(char::REPLACEMENT_CHARACTER),
+            };
+            text.push(unescaped);
+            j += 2;
+        } else if byte == b'"' {
+            return Some((text, j + 1));
+        } else {
+            text.push(char::from_u32(u32::from(byte)).unwrap_or(char::REPLACEMENT_CHARACTER));
+            j += 1;
+        }
+    }
+    None
+}
+
+/// Reads a JSON string value starting at or after `i` (skips whitespace first).
+fn read_json_string_value(bytes: &[u8], i: usize) -> Option<String> {
+    let mut j = i;
+    while j < bytes.len() && is_json_ws(bytes[j]) {
+        j += 1;
+    }
+    if j < bytes.len() && bytes[j] == b'"' {
+        read_json_string(bytes, j).map(|(text, _)| text)
+    } else {
+        None
+    }
+}
+
+fn is_json_ws(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
 }
 
 fn detect_profile(crate_dir: &Path, lib_rs: &Path) -> CrateProfile {
@@ -191,5 +333,21 @@ mod tests {
         assert_eq!(members[0].name, "orion-reference");
         assert_eq!(members[0].profile, CrateProfile::StdOnly);
         assert_eq!(members[1].name, "xtask");
+    }
+
+    #[test]
+    fn ignores_dependency_entries_that_share_package_names() {
+        let sample = concat!(
+            r#"{"packages":[{"name":"orion-data","manifest_path":"/tmp/crates/data/Cargo.toml", "#,
+            r#""dependencies":[{"name":"spin","req":"=0.9.9"},{"name":"serde","req":"^1"}], "#,
+            r#""targets":[{"name":"orion_data","src_path":"/tmp/crates/data/src/lib.rs"}]}]}"#,
+        );
+        let members = parse_metadata_members(sample);
+        assert_eq!(members.len(), 1, "dependency entries must not become members");
+        assert_eq!(members[0].name, "orion-data");
+        assert!(
+            !members.iter().any(|member| member.name == "spin"),
+            "registry dependency leaked into workspace members"
+        );
     }
 }

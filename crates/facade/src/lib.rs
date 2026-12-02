@@ -30,6 +30,8 @@ pub mod data {
 }
 #[cfg(feature = "http3")]
 pub mod h3_adapter;
+#[cfg(feature = "wire-gateway")]
+pub mod gateway;
 pub mod harness;
 mod harness_redirect;
 #[cfg(feature = "resilience")]
@@ -39,9 +41,11 @@ pub(crate) mod http_targets;
 #[cfg(all(feature = "resilience", feature = "rest"))]
 pub(crate) mod http_redirect;
 #[cfg(feature = "resilience")]
-pub(crate) mod http_probe;
+pub mod http_probe;
 #[cfg(feature = "resilience")]
 pub mod http_server;
+#[cfg(all(feature = "resilience", feature = "rest", feature = "tls"))]
+pub mod https_server;
 pub mod mcp;
 #[cfg(feature = "mcp")]
 pub mod mcp_adapter;
@@ -76,7 +80,10 @@ pub mod pipeline_hooks;
 pub mod pipeline_request;
 #[cfg(all(feature = "resilience", feature = "auth"))]
 pub mod pipeline_auth;
+pub mod outbound;
+pub mod deterministic;
 pub mod reload;
+pub mod server_config;
 pub mod test_client;
 pub mod udp;
 pub mod webhook_ingress;
@@ -102,15 +109,16 @@ pub use audit_bridge::AuditBridge;
 pub use auth_audit::record_auth_failure;
 pub use dns_guard::validate_resolved;
 pub use header_sanitize::sanitize_inbound_headers;
-pub use webhook_ingress::{VerifiedWebhook, verify_ingress};
+pub use webhook_ingress::{VerifiedWebhook, verify_ingress, verify_webhook_http};
 pub use peer_auth::UdsPeerPolicy;
 #[cfg(feature = "wss")]
 pub use wss_gateway::{WssGateway, WssUpgrade};
 #[cfg(all(unix, feature = "uds"))]
 pub use client::extract_unix_peer_credentials;
 #[cfg(feature = "outbound-sse")]
-pub use client::SseClient;
-pub use client::{ClientTarget, ClientTlsConfig, OutboundHttpClient, PinConfig};
+pub use outbound::SseClient;
+pub use client::{ClientTarget, ClientTlsConfig, OutboundHttpClient};
+pub use outbound::PinConfig;
 #[cfg(feature = "rest-formats")]
 pub use formats::dispatch_formats;
 #[cfg(feature = "toml-config")]
@@ -122,14 +130,20 @@ pub use config_reload::{
 pub use config_resolve::parse_operational_config_with;
 #[cfg(feature = "http3")]
 pub use h3_adapter::H3ProtocolAdapter;
+#[cfg(feature = "wire-gateway")]
+pub use gateway::{GatewayOperation, GrpcStatus, WireGateway, gateway_rest_to_tlv, gateway_tlv_to_rest, translate_json_to_tlv, translate_tlv_to_json};
+#[cfg(feature = "resilience")]
+pub use http_probe::readiness_report;
 pub use harness::{
     EventRecorder, HarnessRedirectPolicy, HarnessResponse, PolicyMatrix, TestHarness, TestMesh,
     TokenForger,
 };
 #[cfg(feature = "resilience")]
 pub use http_server::{HttpRequest, read_request, serve_admin, write_response};
+#[cfg(all(feature = "resilience", feature = "rest", feature = "tls"))]
+pub use https_server::serve_https;
 #[cfg(feature = "resilience")]
-pub use request_hooks::dispatch_with_hooks;
+pub use request_hooks::{ErrorRecoveryChain, GuardOutcome, dispatch_with_hooks};
 pub use route_policies::RoutePolicies;
 pub use mcp::{
     JsonRpcErrorCode, McpOriginGuard, ToolAccess, ToolCallKind, ToolPolicy,
@@ -168,6 +182,8 @@ pub use reload::{
     fn_source, invalid_reload, run_reload_loop, FnReloadSource, ReloadOutcome, ReloadSignal,
     ReloadSource, Reloadable, SignalReceiver,
 };
+pub use server_config::{HostSettings, ServerListener, ServerTimeouts, TlsPaths};
+pub use deterministic::order_jobs_for_tick;
 pub use test_client::TestClient;
 #[cfg(feature = "udp")]
 pub use mux_udp::UdpGuardedAdapter;

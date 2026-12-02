@@ -16,10 +16,14 @@ use orion_contracts::{
 };
 use orion_data::{
     CrudOperation, CrudPolicy, DataValue, DriverPort, DriverRow, FilterExpr, FilterOp,
-    InMemoryDriver, InMemoryLedger, InMemoryOutbox, InMemoryUnitOfWork, OutboxContract,
-    OutboxRecord, OutboxStatus, QuerySpec, SortDirection, StandardErrorTranslator, TableContract,
-    camel_to_snake_whitelisted,
+    GenericInMemoryDriver, GenericInMemoryLedger, GenericInMemoryOutbox,
+    GenericInMemoryUnitOfWork, OutboxContract, OutboxRecord, OutboxStatus, QuerySpec,
+    SortDirection, StandardErrorTranslator, TableContract, camel_to_snake_whitelisted,
 };
+
+mod common;
+
+use common::SpinFactory;
 
 fn poll_once<F: Future>(fut: F) -> F::Output {
     let waker = Waker::noop();
@@ -141,7 +145,7 @@ fn sample_table() -> TableContract {
 
 #[test]
 fn uow_atomic_outbox_commit_explicit_rollback_and_drop() {
-    let outbox = InMemoryOutbox::new();
+    let outbox = GenericInMemoryOutbox::<SpinFactory>::new();
     let rec = OutboxRecord {
         id: "ev-rb".to_owned(),
         aggregate_id: "ord-1".to_owned(),
@@ -157,7 +161,7 @@ fn uow_atomic_outbox_commit_explicit_rollback_and_drop() {
     // Explicit rollback via Box<dyn UnitOfWork> must discard staged outbox records.
     let committed = Arc::new(AtomicBool::new(false));
     let rolled_back = Arc::new(AtomicBool::new(false));
-    let mut uow: Box<dyn UnitOfWork> = Box::new(InMemoryUnitOfWork::with_flags(
+    let mut uow: Box<dyn UnitOfWork> = Box::new(GenericInMemoryUnitOfWork::<SpinFactory>::with_flags(
         Arc::clone(&committed),
         Arc::clone(&rolled_back),
     ));
@@ -169,7 +173,7 @@ fn uow_atomic_outbox_commit_explicit_rollback_and_drop() {
     assert_eq!(outbox.snapshot().expect("snap").len(), 0);
 
     // Commit flushes staged record atomically and allows claiming/dispatching.
-    let mut uow2: Box<dyn UnitOfWork> = Box::new(InMemoryUnitOfWork::new());
+    let mut uow2: Box<dyn UnitOfWork> = Box::new(GenericInMemoryUnitOfWork::<SpinFactory>::new());
     outbox.append_in_tx(uow2.as_mut(), rec).expect("stage2");
     poll_once(uow2.commit()).expect("commit2");
     assert_eq!(outbox.snapshot().expect("snap2").len(), 1);
@@ -199,7 +203,7 @@ fn uow_atomic_outbox_commit_explicit_rollback_and_drop() {
 
 #[test]
 fn outbox_claim_is_exclusive_across_concurrent_workers() {
-    let outbox = Arc::new(InMemoryOutbox::new());
+    let outbox = Arc::new(GenericInMemoryOutbox::<SpinFactory>::new());
     let rec = OutboxRecord {
         id: "ev-concurrent".to_owned(),
         aggregate_id: "ord-1".to_owned(),
@@ -211,7 +215,7 @@ fn outbox_claim_is_exclusive_across_concurrent_workers() {
         lease_token: None,
         leased_until_ms: None,
     };
-    let mut uow: Box<dyn UnitOfWork> = Box::new(InMemoryUnitOfWork::new());
+    let mut uow: Box<dyn UnitOfWork> = Box::new(GenericInMemoryUnitOfWork::<SpinFactory>::new());
     outbox.append_in_tx(uow.as_mut(), rec).expect("stage");
     poll_once(uow.commit()).expect("commit");
 
@@ -229,7 +233,7 @@ fn outbox_claim_is_exclusive_across_concurrent_workers() {
 
 #[test]
 fn outbox_lease_expiry_reclaims_then_dead_letters() {
-    let outbox = InMemoryOutbox::new();
+    let outbox = GenericInMemoryOutbox::<SpinFactory>::new();
     let rec = OutboxRecord {
         id: "ev-expiry".to_owned(),
         aggregate_id: "ord-2".to_owned(),
@@ -241,7 +245,7 @@ fn outbox_lease_expiry_reclaims_then_dead_letters() {
         lease_token: None,
         leased_until_ms: None,
     };
-    let mut uow: Box<dyn UnitOfWork> = Box::new(InMemoryUnitOfWork::new());
+    let mut uow: Box<dyn UnitOfWork> = Box::new(GenericInMemoryUnitOfWork::<SpinFactory>::new());
     outbox.append_in_tx(uow.as_mut(), rec).expect("stage");
     poll_once(uow.commit()).expect("commit");
     let claimed = poll_once(outbox.claim_pending(&StubLock::new(), 1, 0)).expect("claim");
@@ -279,7 +283,7 @@ fn query_rls_role_projection_soft_delete_sorting_and_405_policy() {
     assert_eq!(method_err.kind(), ErrorKind::MethodNotAllowed);
     assert_eq!(method_err.kind().http_status(), 405);
 
-    let driver = InMemoryDriver::new();
+    let driver = GenericInMemoryDriver::<SpinFactory>::new();
     let t1 = Uuid::from_bytes([1; 16]);
     let t2 = Uuid::from_bytes([2; 16]);
     for (oid, tenant, name) in [(10_i64, t1, "beta"), (20, t1, "alpha"), (30, t2, "gamma")] {
@@ -357,7 +361,7 @@ fn error_translator_http_statuses_and_rfc9457_problem_json() {
 #[test]
 fn read_consistency_replica_routing_hmac_cursor_and_uuid_timestamp_values() {
     let table = sample_table();
-    let driver = InMemoryDriver::new();
+    let driver = GenericInMemoryDriver::<SpinFactory>::new();
     let t1 = Uuid::from_bytes([3; 16]);
     let mut primary_row = DriverRow::new();
     primary_row.insert("order_id".to_owned(), DataValue::I64(1));
@@ -409,7 +413,7 @@ fn read_consistency_replica_routing_hmac_cursor_and_uuid_timestamp_values() {
 #[test]
 fn decimal_scale_and_canonical_uuid_filters_match_exact_values() {
     let table = sample_table();
-    let driver = InMemoryDriver::new();
+    let driver = GenericInMemoryDriver::<SpinFactory>::new();
     let tenant = Uuid::from_bytes([9; 16]);
     let id = Uuid::from_bytes([7; 16]);
     let mut row = DriverRow::new();
@@ -444,7 +448,7 @@ fn decimal_scale_and_canonical_uuid_filters_match_exact_values() {
 
 #[test]
 fn concurrent_inventory_30_purchases_against_stock_10_prevents_oversell() {
-    let ledger = InMemoryLedger::new();
+    let ledger = GenericInMemoryLedger::<SpinFactory>::new();
     ledger.seed_stock("sku-1", 10).expect("seed");
     let ok_201 = AtomicUsize::new(0);
     let conflict_409 = AtomicUsize::new(0);
@@ -470,7 +474,7 @@ fn concurrent_inventory_30_purchases_against_stock_10_prevents_oversell() {
 
 #[test]
 fn monetary_ledger_conservation_and_self_transfer_property_1000_cases() {
-    let ledger = InMemoryLedger::new();
+    let ledger = GenericInMemoryLedger::<SpinFactory>::new();
     let accounts = ["acc-a", "acc-b", "acc-c"];
     for acc in accounts {
         ledger.seed_balance(acc, 1_000).expect("seed");

@@ -94,6 +94,31 @@ impl fmt::Display for RestError {
 
 impl std::error::Error for RestError {}
 
+/// Translates external engine error codes into sanitized [`DomainError`].
+///
+/// Used at the transport boundary so `hyper`/H2/H3 engine failures surface
+/// with stable taxonomy instead of leaking engine strings.
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct RestErrorTranslator;
+
+impl orion_contracts::ErrorTranslator for RestErrorTranslator {
+    fn translate_code(&self, external_code: &str) -> DomainError {
+        let normalized = external_code.to_ascii_lowercase();
+        if normalized.contains("timeout") || normalized.contains("deadline") {
+            DomainError::new(ErrorKind::Timeout, "TRANSLATED_TIMEOUT", "upstream timeout")
+        } else if normalized.contains("rate") || normalized.contains("429") || normalized.contains("quota") {
+            DomainError::new(ErrorKind::RateLimited, "TRANSLATED_RATE_LIMITED", "upstream rate limited")
+        } else if normalized.contains("cancel") {
+            DomainError::new(ErrorKind::Cancelled, "TRANSLATED_CANCELLED", "upstream cancelled")
+        } else if normalized.contains("unauth") || normalized.contains("401") {
+            DomainError::new(ErrorKind::Unauthorized, "TRANSLATED_UNAUTHORIZED", "upstream unauthorized")
+        } else {
+            DomainError::new(ErrorKind::Internal, "TRANSLATED_EXTERNAL", "upstream failure")
+        }
+    }
+}
+
 impl From<DomainError> for RestError {
     fn from(value: DomainError) -> Self {
         Self::Domain(value)

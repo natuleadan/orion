@@ -1,11 +1,17 @@
 //! Transactional outbox contract coordinated with [`UnitOfWork`] and [`DistributedLockPort`].
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::lock::{Lock, LockFactory};
 
 use orion_contracts::{BoxFuture, DistributedLockPort, DomainError, ErrorKind, UnitOfWork};
 
-use crate::uow::InMemoryUnitOfWork;
+use crate::uow::GenericInMemoryUnitOfWork;
 
 /// Lifecycle state of an outbox event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,13 +95,34 @@ pub trait OutboxContract: Send + Sync {
 }
 
 /// In-memory [`OutboxContract`] implementation for deterministic testing.
-#[derive(Debug, Default)]
-pub struct InMemoryOutbox {
-    records: Arc<Mutex<Vec<OutboxRecord>>>,
-    leases: Arc<Mutex<BTreeMap<String, u64>>>,
+///
+/// The lock primitive is injected through `F`; hosts keep using [`InMemoryOutbox`].
+pub struct GenericInMemoryOutbox<F: LockFactory> {
+    records: Arc<F::Lock<Vec<OutboxRecord>>>,
+    leases: Arc<F::Lock<BTreeMap<String, u64>>>,
 }
 
-impl InMemoryOutbox {
+impl<F: LockFactory> fmt::Debug for GenericInMemoryOutbox<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GenericInMemoryOutbox")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Host alias keeping the [`std`] mutex behind the generic outbox.
+#[cfg(feature = "std")]
+pub type InMemoryOutbox = GenericInMemoryOutbox<crate::lock::StdFactory>;
+
+impl<F: LockFactory> Default for GenericInMemoryOutbox<F> {
+    fn default() -> Self {
+        Self {
+            records: Arc::new(F::Lock::new(Vec::new())),
+            leases: Arc::new(F::Lock::new(BTreeMap::new())),
+        }
+    }
+}
+
+impl<F: LockFactory> GenericInMemoryOutbox<F> {
 
     /// Creates an empty in-memory outbox store.
     #[must_use]
@@ -220,13 +247,19 @@ impl InMemoryOutbox {
     }
 }
 
-impl OutboxContract for InMemoryOutbox {
+impl<F: LockFactory + 'static> OutboxContract for GenericInMemoryOutbox<F>
+where
+    F::Lock<Vec<OutboxRecord>>: Send + Sync + 'static,
+    F::Lock<BTreeMap<String, u64>>: Send + Sync,
+{
     fn append_in_tx(
         &self,
         uow: &mut dyn UnitOfWork,
         record: OutboxRecord,
     ) -> Result<(), DomainError> {
-        let Some(tx) = uow.as_any_mut().downcast_mut::<InMemoryUnitOfWork>() else {
+        let Some(tx) = uow
+            .as_any_mut()
+            .downcast_mut::<GenericInMemoryUnitOfWork<F>>() else {
             return Err(DomainError::new(
                 ErrorKind::Internal,
                 "ORION_DATA_UOW_MISMATCH",

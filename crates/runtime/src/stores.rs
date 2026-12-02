@@ -1,0 +1,186 @@
+//! Production port implementations: rate-limit, idempotency, single-node lock.
+//!
+//! These back the `*Store`/`DistributedLockPort` contracts on `std` hosts
+//! for use by the pipeline and by tests alike.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use orion_contracts::{
+    BoxFuture, DistributedLockPort, DomainError, ErrorKind, IdempotencyStore, RateLimitStore,
+};
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| {
+        u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+    })
+}
+
+/// In-memory [`RateLimitStore`] with per-key fixed windows.
+#[derive(Debug, Default)]
+pub struct InMemoryRateLimitStore {
+    windows: Mutex<BTreeMap<String, (u64, u64)>>,
+}
+
+impl InMemoryRateLimitStore {
+    /// Creates an empty store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl RateLimitStore for InMemoryRateLimitStore {
+    fn increment<'a>(
+        &'a self,
+        key: &'a str,
+        window_ms: u64,
+    ) -> BoxFuture<'a, Result<u64, DomainError>> {
+        Box::pin(async move {
+            let now = now_ms();
+            let mut windows = self.windows.lock().map_err(|_lock| {
+                DomainError::new(ErrorKind::Internal, "RATE_STORE_LOCK", "rate store poisoned")
+            })?;
+            let entry = windows.entry(key.to_string()).or_insert((now, 0));
+            if now.saturating_sub(entry.0) >= window_ms.max(1) {
+                *entry = (now, 0);
+            }
+            entry.1 = entry.1.saturating_add(1);
+            Ok(entry.1)
+        })
+    }
+}
+
+/// In-memory [`IdempotencyStore`] with TTL leases.
+#[derive(Debug, Default)]
+pub struct InMemoryIdempotencyStore {
+    leases: Mutex<BTreeMap<String, u64>>,
+}
+
+impl InMemoryIdempotencyStore {
+    /// Creates an empty store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl IdempotencyStore for InMemoryIdempotencyStore {
+    fn try_claim<'a>(
+        &'a self,
+        key: &'a str,
+        ttl_ms: u64,
+    ) -> BoxFuture<'a, Result<bool, DomainError>> {
+        Box::pin(async move {
+            let now = now_ms();
+            let mut leases = self.leases.lock().map_err(|_lock| {
+                DomainError::new(ErrorKind::Internal, "IDEMPOTENCY_LOCK", "store poisoned")
+            })?;
+            if let Some(expires) = leases.get(key) {
+                if now < *expires {
+                    return Ok(false);
+                }
+            }
+            leases.insert(key.to_string(), now.saturating_add(ttl_ms.max(1)));
+            Ok(true)
+        })
+    }
+}
+
+/// Single-node [`DistributedLockPort`]: grants immediately with fencing tokens.
+#[derive(Debug, Default)]
+pub struct SingleNodeLock {
+    state: Mutex<(u64, Option<(String, u64)>)>,
+}
+
+impl SingleNodeLock {
+    /// Creates an unlocked instance.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl DistributedLockPort for SingleNodeLock {
+    fn try_acquire<'a>(
+        &'a self,
+        lock_name: &'a str,
+        _ttl_ms: u64,
+    ) -> BoxFuture<'a, Result<Option<u64>, DomainError>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().map_err(|_lock| {
+                DomainError::new(ErrorKind::Internal, "LOCK_POISONED", "lock poisoned")
+            })?;
+            state.0 = state.0.wrapping_add(1);
+            let token = state.0;
+            state.1 = Some((lock_name.to_string(), token));
+            Ok(Some(token))
+        })
+    }
+
+    fn release<'a>(
+        &'a self,
+        lock_name: &'a str,
+        fencing_token: u64,
+    ) -> BoxFuture<'a, Result<(), DomainError>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().map_err(|_lock| {
+                DomainError::new(ErrorKind::Internal, "LOCK_POISONED", "lock poisoned")
+            })?;
+            match &state.1 {
+                Some((name, token)) if name == lock_name && *token == fencing_token => {
+                    state.1 = None;
+                    Ok(())
+                }
+                _ => Err(DomainError::new(
+                    ErrorKind::Conflict,
+                    "LOCK_NOT_HELD",
+                    "fencing token mismatch",
+                )),
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
+
+    fn block_on<F: Future>(future: F) -> F::Output {
+        let mut future = Box::pin(future);
+        let waker = Waker::noop();
+        let mut context = Context::from_waker(waker);
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("store future must be immediately ready"),
+        }
+    }
+
+    #[test]
+    fn rate_store_counts_inside_one_window() {
+        let store = InMemoryRateLimitStore::new();
+        let n = block_on(store.increment("k", 60_000)).expect("inc");
+        let m = block_on(store.increment("k", 60_000)).expect("inc");
+        assert_eq!((n, m), (1, 2));
+    }
+
+    #[test]
+    fn idempotency_claim_is_exclusive_until_ttl() {
+        let store = InMemoryIdempotencyStore::new();
+        assert!(block_on(store.try_claim("k", 60_000)).expect("claim"));
+        assert!(!block_on(store.try_claim("k", 60_000)).expect("reclaim"));
+    }
+
+    #[test]
+    fn single_node_lock_grants_and_releases() {
+        let lock = SingleNodeLock::new();
+        let token = block_on(lock.try_acquire("cron", 1_000))
+            .expect("acquire")
+            .expect("token");
+        assert!(block_on(lock.release("cron", token)).is_ok());
+        assert!(block_on(lock.release("cron", token)).is_err());
+    }
+}

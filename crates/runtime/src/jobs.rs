@@ -2,12 +2,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use orion_contracts::{
-    CallContext, CancellationToken, CorrelationId, DomainError, ErrorKind, OperationCall,
-    OutboundHttpPort, ProjectionRole, ReadConsistency, TenantScope,
-};
-use orion_crypto::hmac_sha256;
-use orion_resilience::{TripPhase, CallOutcome, TripGate};
+use orion_contracts::{DomainError, ErrorKind};
+use orion_resilience::TripGate;
 use orion_security::SsrfPolicy;
 
 use crate::job_events::JobEventBroker;
@@ -71,20 +67,21 @@ pub struct JobStatusEvent {
 /// Priority-laned job queue with SSRF-validated callbacks, concurrency caps, reaper, and DLQ.
 #[derive(Debug)]
 pub struct JobQueue {
-    jobs: BTreeMap<String, JobRecord>,
-    vip: VecDeque<String>,
-    standard: VecDeque<String>,
-    dlq: VecDeque<String>,
-    events: VecDeque<JobStatusEvent>,
+    pub(crate) jobs: BTreeMap<String, JobRecord>,
+    pub(crate) vip: VecDeque<String>,
+    pub(crate) standard: VecDeque<String>,
+    pub(crate) dlq: VecDeque<String>,
+    pub(crate) events: VecDeque<JobStatusEvent>,
     pub(crate) broker: JobEventBroker,
-    ssrf: SsrfPolicy,
-    vip_cap: usize,
-    standard_cap: usize,
-    vip_in_flight: usize,
-    standard_in_flight: usize,
-    max_dlq: usize,
-    max_events: usize,
-    breakers: BTreeMap<String, TripGate>,
+    pub(crate) ssrf: SsrfPolicy,
+    pub(crate) vip_cap: usize,
+    pub(crate) standard_cap: usize,
+    pub(crate) vip_in_flight: usize,
+    pub(crate) standard_in_flight: usize,
+    pub(crate) max_dlq: usize,
+    pub(crate) max_events: usize,
+    pub(crate) breakers: BTreeMap<String, TripGate>,
+    pub(crate) observer: orion_resilience::TransitionCounter,
 }
 
 impl Default for JobQueue {
@@ -111,6 +108,7 @@ impl JobQueue {
             max_dlq: 1_024,
             max_events: 1_024,
             breakers: BTreeMap::new(),
+            observer: orion_resilience::TransitionCounter::new(),
         }
     }
 
@@ -352,117 +350,7 @@ impl JobQueue {
         Ok(())
     }
 
- /// Delivers an HMAC-SHA256 signed webhook callback via [`OutboundHttpPort`] with per-target breaker.
- ///
- /// Retries `5xx`/`429` up to `max_retries` and stops immediately on `4xx`.
- ///
- /// # Errors
- ///
- /// Returns [`DomainError`] if SSRF policy, circuit breaker, or HTTP delivery fails.
-    pub async fn dispatch_callback(
-        &mut self,
-        id: &str,
-        hmac_secret: &[u8],
-        payload: &[u8],
-        http: &dyn OutboundHttpPort,
-        now_ms: u64,
-        max_retries: u32,
-    ) -> Result<Vec<u8>, DomainError> {
-        let Some(url) = self.jobs.get(id).and_then(|r| r.callback_url.clone()) else {
-            return Err(DomainError::new(
-                ErrorKind::NotFound,
-                "JOB_NO_CALLBACK",
-                "job has no callback url",
-            ));
-        };
-        self.ssrf.validate_url(&url).map_err(DomainError::from)?;
-        let target_key = url.split('/').nth(2).unwrap_or("unknown").to_string();
-        let breaker = self
-            .breakers
-            .entry(target_key)
-            .or_insert_with(|| TripGate::new(3, 30_000));
-        breaker.allow(now_ms, None).map_err(DomainError::from)?;
-
-        let sig = hmac_sha256(hmac_secret, payload);
-        let mut sig_hex = String::with_capacity(64);
-        for byte in sig {
-            let _ = core::fmt::Write::write_fmt(&mut sig_hex, format_args!("{byte:02x}"));
-        }
-        let header_val = format!("sha256={sig_hex}");
-        let ctx = CallContext::new(
-            TenantScope::Global,
-            CorrelationId::default(),
-            CancellationToken::new(),
-            ReadConsistency::Primary,
-            ProjectionRole::default(),
-        );
-        let mut attempt = 0_u32;
-        loop {
-            let mut metadata = BTreeMap::new();
-            metadata.insert(String::from("x-orion-signature"), header_val.clone());
-            let call = OperationCall {
-                operation: url.clone(),
-                payload: payload.to_vec(),
-                metadata,
-            };
-            match http.send(&ctx, call).await {
-                Ok(out) if out.status == 429 || out.status >= 500 => {
-                    breaker.record_outcome(CallOutcome::ServerFailure, now_ms, None);
-                    if attempt >= max_retries || breaker.state() == TripPhase::Open {
-                        return Err(DomainError::new(
-                            ErrorKind::Unavailable,
-                            "JOB_CALLBACK_UNAVAILABLE",
-                            "callback unavailable",
-                        ));
-                    }
-                    attempt += 1;
-                }
-                Ok(out) if out.status >= 400 => {
-                    breaker.record_outcome(CallOutcome::ClientError, now_ms, None);
-                    return Err(DomainError::new(
-                        ErrorKind::InvalidInput,
-                        "JOB_CALLBACK_REJECTED",
-                        "callback rejected",
-                    ));
-                }
-                Ok(out) => {
-                    breaker.record_outcome(CallOutcome::Success, now_ms, None);
-                    return Ok(out.payload);
-                }
-                Err(err) if err.kind() == ErrorKind::InvalidInput || err.kind() == ErrorKind::Forbidden => {
-                    breaker.record_outcome(CallOutcome::ClientError, now_ms, None);
-                    return Err(err);
-                }
-                Err(err) => {
-                    breaker.record_outcome(CallOutcome::ServerFailure, now_ms, None);
-                    if attempt >= max_retries || breaker.state() == TripPhase::Open {
-                        return Err(err);
-                    }
-                    attempt += 1;
-                }
-            }
-        }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.jobs.len()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.jobs.is_empty()
-    }
-
- /// Returns a snapshot of a job by `id`.
-    pub fn get(&self, id: &str) -> Option<&JobRecord> {
-        self.jobs.get(id)
-    }
-
- /// Returns the dead-lettered job IDs.
-    pub fn dlq(&self) -> &VecDeque<String> {
-        &self.dlq
-    }
-
- /// Drains pending status events for SSE multi-subscriber broadcast.
+    /// Drains pending status events for SSE multi-subscriber broadcast.
     pub fn drain_events(&mut self) -> Vec<JobStatusEvent> {
         self.events.drain(..).collect()
     }
@@ -487,5 +375,32 @@ impl JobQueue {
         }
         self.events.push_back(event.clone());
         self.broker.publish(&event);
+    }
+}
+
+impl JobQueue {
+    pub(crate) fn len(&self) -> usize {
+        self.jobs.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+ /// Returns breaker transition observations.
+    #[must_use]
+    pub fn observer(&self) -> &orion_resilience::TransitionCounter {
+        &self.observer
+    }
+
+    /// Returns a snapshot of a job by `id`.
+    #[must_use]
+    pub fn get(&self, id: &str) -> Option<&JobRecord> {
+        self.jobs.get(id)
+    }
+
+ /// Returns the dead-lettered job IDs.
+    pub fn dlq(&self) -> &VecDeque<String> {
+        &self.dlq
     }
 }

@@ -282,6 +282,20 @@ impl WssClient {
         self.codec.encode(&close_frame(1001, b"closing"), Some(mask))
     }
 
+ /// Answers a server `Ping` with a masked `Pong` carrying the same payload.
+ ///
+ /// Returns `None` when `bytes` do not decode to a `Ping` frame; the socket
+ /// read loop itself stays with the consumer (Sans-IO boundary).
+    #[must_use]
+    pub fn answer_ping(&self, bytes: &[u8], mask: [u8; 4]) -> Option<Vec<u8>> {
+        let (frame, _) = self.decode_server_frame(bytes).ok()?;
+        if frame.opcode == WssOpcode::Ping {
+            Some(self.encode_pong(&frame.payload, mask))
+        } else {
+            None
+        }
+    }
+
  /// Decodes an unmasked server frame.
  ///
  /// # Errors

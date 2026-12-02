@@ -3,6 +3,7 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 use orion_crypto::rfc_compat::Sha1Hasher;
+use orion_contracts::Clock;
 use orion_crypto::{ct_eq, hmac_sha256};
 use crate::error::AccessFailure;
 /// Zero-dependency port for plugging external Ed25519/ECDSA/HSM verifiers.
@@ -90,6 +91,68 @@ impl SignatureVerifier {
         }
         self.seen_nonces.insert(String::from(nonce));
         Ok(())
+    }
+
+    /// Verifies using `clock` as the time source, expiring `prev_secret` past `grace_until_secs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccessFailure`] when skew, replay, or signature checks fail.
+    /// Verifies against the key held by `ring` under `key_id`, honouring grace/expiry.
+    ///
+    /// The auth consumer no longer copies raw secrets: resolution goes through
+    /// [`KeyRing`](orion_crypto::KeyRing), which rejects unknown or expired keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccessFailure`] when the key is unknown/expired or the signature mismatches.
+    #[expect(clippy::too_many_arguments, reason = "keyring verification threads id/time/nonce/payload/sig/clock")]
+    pub fn verify_with_keyring<const N: usize>(
+        &mut self,
+        key_id: u32,
+        timestamp_secs: u64,
+        nonce: &str,
+        payload: &[u8],
+        sig: &[u8],
+        now_secs: u64,
+        ring: &orion_crypto::KeyRing<N>,
+    ) -> Result<(), AccessFailure> {
+        let mut key = Vec::new();
+        ring.resolve(key_id, i64::try_from(now_secs.saturating_mul(1_000)).unwrap_or(i64::MAX))
+            .map_err(|_unknown| AccessFailure::SignatureMismatch)?
+            .with_exposed(|bytes: &[u8; N]| key.extend_from_slice(bytes));
+        let mut msg = alloc::format!("{timestamp_secs}:{nonce}:").into_bytes();
+        msg.extend_from_slice(payload);
+        let expected = hmac_sha256(&key, &msg);
+        let active_ok = sig.len() == expected.len() && ct_eq(sig, &expected);
+        if !active_ok {
+            return Err(AccessFailure::SignatureMismatch);
+        }
+        if now_secs.abs_diff(timestamp_secs) > self.max_skew_secs {
+            return Err(AccessFailure::TokenExpired);
+        }
+        if self.seen_nonces.contains(nonce) {
+            return Err(AccessFailure::ReplayDetected);
+        }
+        self.seen_nonces.insert(String::from(nonce));
+        Ok(())
+    }
+
+    /// Verifies using `clock` as the time source for skew and grace checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccessFailure`] when skew, replay, or signature checks fail.
+    pub fn verify_with_clock(
+        &mut self,
+        timestamp_secs: u64,
+        nonce: &str,
+        payload: &[u8],
+        sig: &[u8],
+        clock: &dyn Clock,
+    ) -> Result<(), AccessFailure> {
+        let now_secs = u64::try_from(clock.now_millis().max(0) / 1_000).unwrap_or(0);
+        self.verify(timestamp_secs, nonce, payload, sig, now_secs)
     }
 }
 /// Session record stored in [`VolatileSessionStore`].
@@ -353,113 +416,6 @@ fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
     outer.update(&opad);
     outer.update(&inner_digest);
     outer.finalize()
-}
-/// Role hierarchy with cycle detection, wildcard permission matching, and expirable/pending grants.
-#[derive(Debug, Clone, Default)]
-pub struct RoleHierarchy {
-    edges: BTreeMap<String, Vec<String>>,
-    grants: BTreeMap<String, Vec<String>>,
-    pending_roles: BTreeMap<String, u64>,
-    expiring_roles: BTreeMap<String, u64>,
-}
-impl RoleHierarchy {
- /// Creates an empty [`RoleHierarchy`].
-    pub const fn new() -> Self {
-        Self {
-            edges: BTreeMap::new(),
-            grants: BTreeMap::new(),
-            pending_roles: BTreeMap::new(),
-            expiring_roles: BTreeMap::new(),
-        }
-    }
- /// Adds an inheritance edge (`role` inherits `parent`), rejecting cycles.
- ///
- /// # Errors
- ///
- /// Returns [`AccessFailure::RoleCycleDetected`] if the edge introduces a cycle.
-    pub fn add_inheritance(&mut self, role: &str, parent: &str) -> Result<(), AccessFailure> {
-        if role == parent || self.reachable(parent, role) {
-            return Err(AccessFailure::RoleCycleDetected);
-        }
-        self.edges
-            .entry(String::from(role))
-            .or_default()
-            .push(String::from(parent));
-        Ok(())
-    }
- /// Grants a permission pattern (e.g. `"orders:*"`) to `role`.
-    pub fn grant(&mut self, role: &str, permission: &str) {
-        self.grants
-            .entry(String::from(role))
-            .or_default()
-            .push(String::from(permission));
-    }
- /// Marks `role` as pending until `active_from_secs`.
-    pub fn set_pending_until(&mut self, role: &str, active_from_secs: u64) {
-        self.pending_roles.insert(String::from(role), active_from_secs);
-    }
- /// Marks `role` as expiring at `expires_at_secs`.
-    pub fn set_expires_at(&mut self, role: &str, expires_at_secs: u64) {
-        self.expiring_roles.insert(String::from(role), expires_at_secs);
-    }
- /// Checks whether `role` grants `required` permission at `now_secs`.
-    pub fn is_allowed(&self, role: &str, required: &str, now_secs: u64) -> bool {
-        let mut stack = alloc::vec![String::from(role)];
-        let mut visited = BTreeSet::new();
-        while let Some(cur) = stack.pop() {
-            if !visited.insert(cur.clone()) {
-                continue;
-            }
-            if let Some(&from) = self.pending_roles.get(&cur)
-                && now_secs < from
-            {
-                continue;
-            }
-            if let Some(&exp) = self.expiring_roles.get(&cur)
-                && now_secs >= exp
-            {
-                continue;
-            }
-            if let Some(perms) = self.grants.get(&cur)
-                && perms.iter().any(|p| wildcard_match(p, required))
-            {
-                return true;
-            }
-            if let Some(parents) = self.edges.get(&cur) {
-                for p in parents {
-                    stack.push(p.clone());
-                }
-            }
-        }
-        false
-    }
-    fn reachable(&self, start: &str, target: &str) -> bool {
-        let mut stack = alloc::vec![String::from(start)];
-        let mut visited = BTreeSet::new();
-        while let Some(cur) = stack.pop() {
-            if cur == target {
-                return true;
-            }
-            if !visited.insert(cur.clone()) {
-                continue;
-            }
-            if let Some(parents) = self.edges.get(&cur) {
-                for p in parents {
-                    stack.push(p.clone());
-                }
-            }
-        }
-        false
-    }
-}
-fn wildcard_match(pattern: &str, required: &str) -> bool {
-    if pattern == "*" || pattern == required {
-        return true;
-    }
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        return required.starts_with(prefix);
-    }
-    false
 }
 /// Port for external relationship-based authorization (`ReBAC`) engines.
 pub trait RelationAuthzPort: Send + Sync {

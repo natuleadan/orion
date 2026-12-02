@@ -169,7 +169,7 @@ pub async fn write_response<S: tokio::io::AsyncWrite + Unpin>(
         content_type
     };
     let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n",
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\nstrict-transport-security: max-age=31536000; includeSubDomains\r\n",
         body.len()
     );
     for (name, value) in extra {
@@ -489,7 +489,8 @@ mod tests {
         assert!(!head.contains('\u{202e}'));
         assert!(!head.contains("\r\nX: y"));
         assert!(head.contains("content-type: application/jsonX: y\r\ncontent-length: 4"));
-        assert_eq!(head.matches("\r\n").count(), 6);
+        assert!(head.contains("\r\nstrict-transport-security: max-age=31536000; includeSubDomains\r\n"));
+        assert_eq!(head.matches("\r\n").count(), 7);
     }
 
 }

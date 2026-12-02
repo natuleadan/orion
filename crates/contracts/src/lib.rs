@@ -33,7 +33,10 @@ pub use context::PortableAtomicU64;
 pub use error::{DomainError, ErrorKind, ErrorText, DomainErrorExt};
 pub use limits::{ByteQuota, MaxBytes, Offset64, PageRequest};
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
-pub use metrics::{HTTP_ERRORS_TOTAL, HttpErrorCounter, http_errors_total, record_http_error};
+pub use metrics::{
+    HTTP_ENDPOINT_STATUS_TOTAL, HTTP_ERRORS_TOTAL, AccessLogMode, HttpErrorCounter, RedMetrics,
+    RedSnapshot, StatusClass, http_errors_total, record_http_error, record_red, red_snapshot,
+};
 pub use patch::Patch;
 #[cfg(feature = "alloc")]
 pub use ports::BoxFuture;

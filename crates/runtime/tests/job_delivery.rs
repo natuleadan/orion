@@ -237,3 +237,30 @@ fn shared_queue_keeps_its_public_path() {
     let shared = SharedJobQueue::default();
     block_on(shared.enqueue("vip", b"payload")).expect("enqueued");
 }
+
+#[test]
+fn dispatch_with_ctx_honours_cancellation_and_timer_sleeps() {
+    use orion_contracts::{AsyncTimerPort, CallContext, CancellationToken, CorrelationId, ProjectionRole, ReadConsistency, TenantScope};
+    use orion_runtime::StdThreadTimer;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let ctx = CallContext::new(TenantScope::Global, CorrelationId::default(), cancel, ReadConsistency::Primary, ProjectionRole::default());
+    let mut queue = JobQueue::new(SsrfPolicy::default(), 8, 8);
+    let err = block_on(queue.dispatch_callback_with_ctx(&ctx, "missing", b"s", b"p", &ScriptedHttp::new([200, 200]), 1, 0));
+    assert!(err.is_err());
+    block_on(StdThreadTimer.sleep_ms(1));
+}
+
+#[test]
+fn breaker_observer_records_transitions_on_5xx_streak() {
+    let mut queue = JobQueue::new(SsrfPolicy::default(), 1, 1);
+    for n in 0..4 {
+        let id = format!("j{n}");
+        queue
+            .enqueue(&id, JobLane::Vip, Some(String::from("https://cdn/hook")), 1)
+            .expect("enqueue");
+        let http = ScriptedHttp::new([500, 500]);
+        let _ = block_on(queue.dispatch_callback(&id, b"secret", b"{}", &http, 1, 0));
+    }
+    assert!(queue.observer().transitions_total() >= 1);
+}

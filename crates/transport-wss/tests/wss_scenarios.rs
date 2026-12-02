@@ -245,3 +245,18 @@ fn rfc6455_hostile_lengths_rsv_and_close_codes_are_rejected() {
     let wire = client.encode(&valid_close, Some([1, 2, 3, 4]));
     assert_eq!(server.decode(&wire).expect("valid close").0.payload, valid_close.payload);
 }
+
+#[test]
+fn client_answers_ping_with_masked_pong_and_ignores_other_frames() {
+    use orion_transport_wss::{WssFrame, WssFrameCodec, WssOpcode, WssRole};
+    let server = WssFrameCodec::new(WssRole::Server, 4_096);
+    let ping = server.encode(&WssFrame { fin: true, opcode: WssOpcode::Ping, payload: b"hb".to_vec() }, None);
+    let client = WssClient::new(4_096, 100, 1_000, 3);
+    let reply = client.answer_ping(&ping, [1, 2, 3, 4]).expect("pong");
+    let (decoded, _) = server.decode(&reply).expect("server decodes masked pong");
+    assert_eq!(decoded.opcode, WssOpcode::Pong);
+    assert_eq!(decoded.payload, b"hb");
+    let text = server.encode(&WssFrame { fin: true, opcode: WssOpcode::Text, payload: b"hi".to_vec() }, None);
+    assert!(client.answer_ping(&text, [1, 2, 3, 4]).is_none());
+    assert!(client.answer_ping(b"\x82garbage", [1, 2, 3, 4]).is_none());
+}

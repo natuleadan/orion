@@ -172,7 +172,7 @@ fn operational_config_limits_concurrent_connections() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         drop(listener);
-        let config = OperationalConfig::try_new(1, 1, 600, Vec::new(), Vec::new()).expect("config");
+        let config = OperationalConfig::try_new(1, 1, 600, Vec::new(), Vec::new(), Vec::new(), String::from("info")).expect("config");
         let token = CancellationToken::new();
         let app = AppBuilder::new()
             .with_mode(StartMode::Serve)

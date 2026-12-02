@@ -199,3 +199,11 @@ fn concurrent_generation_has_exactly_one_owner() {
     );
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn gen_error_source_chains_io_and_nothing_else() {
+    use std::error::Error as _;
+    let io_err = GenError::from(std::io::Error::other("boom"));
+    assert!(io_err.source().is_some());
+    assert!(GenError::InvalidDomainName("x".to_owned()).source().is_none());
+}

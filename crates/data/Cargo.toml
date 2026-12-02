@@ -8,16 +8,22 @@ description = "Engine-agnostic data ports, query contracts, UnitOfWork, and erro
 
 [features]
 default = []
+alloc = ["orion-contracts/alloc", "orion-codec/alloc", "orion-codec/json", "orion-crypto/alloc"]
+std = ["alloc", "orion-contracts/std", "orion-codec/std", "orion-crypto/std"]
 crypto = ["dep:orion-crypto"]
 
 [dependencies]
-orion-contracts = { path = "../contracts", features = ["std"] }
-orion-codec = { path = "../codec", features = ["std", "json"] }
-orion-crypto = { path = "../crypto", features = ["alloc"], optional = true }
+orion-contracts = { path = "../contracts", default-features = false }
+orion-codec = { path = "../codec", default-features = false }
+orion-crypto = { path = "../crypto", default-features = false, optional = true }
 
 [dev-dependencies]
 orion-contracts = { path = "../contracts", features = ["std", "test-util"] }
-orion-data = { path = ".", features = ["crypto"] }
+orion-data = { path = ".", features = ["crypto", "alloc"] }
+# Test-only primitive proving the `Lock`/`LockFactory` port accepts an
+# external mutex. Never propagated to consumers: dev-dependencies do not
+# leak into downstream builds.
+spin = { version = "=0.12.3", default-features = false, features = ["spin_mutex"] }
 
 [lints]
 workspace = true

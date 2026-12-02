@@ -20,9 +20,24 @@ use crate::GrpcStatus;
 /// Returns [`GrpcStatus::InvalidArgument`] on malformed TLV, unknown fields when
 /// [`UnknownFieldsPolicy::Reject`] is configured, or non-UTF-8 strings.
 pub fn translate_tlv_to_json(
-    mut tlv: &[u8],
+    tlv: &[u8],
     schema: &SchemaDescriptor,
 ) -> Result<Vec<u8>, GrpcStatus> {
+    let fields_out = decode_fields_to_map(tlv, schema)?;
+    let json = to_json_string(&JsonValue::Object(fields_out)).map_err(|_e| GrpcStatus::Internal)?;
+    Ok(json.into_bytes())
+}
+
+/// Translates a JSON object into a compact wire TLV payload guided by [`SchemaDescriptor`].
+///
+/// # Errors
+///
+/// Returns [`GrpcStatus::InvalidArgument`] on malformed JSON, unknown keys under
+/// [`UnknownFieldsPolicy::Reject`], or encoding overflow.
+fn decode_fields_to_map(
+    mut tlv: &[u8],
+    schema: &SchemaDescriptor,
+) -> Result<BTreeMap<String, JsonValue>, GrpcStatus> {
     let mut fields_out: BTreeMap<String, JsonValue> = BTreeMap::new();
     while !tlv.is_empty() {
         let (tag, tag_len) = decode_varint_u32(tlv).map_err(|_e| GrpcStatus::InvalidArgument)?;
@@ -30,13 +45,11 @@ pub fn translate_tlv_to_json(
         let field_num = tag >> 3;
         let wire_type = TlvWireType::from_u8(u8::try_from(tag & 0x07).unwrap_or(7))
             .map_err(|_e| GrpcStatus::InvalidArgument)?;
-
         let idx = usize::try_from(field_num.saturating_sub(1)).unwrap_or(usize::MAX);
         let desc = schema.fields.get(idx);
         if desc.is_none() && schema.unknown_fields == UnknownFieldsPolicy::Reject {
             return Err(GrpcStatus::InvalidArgument);
         }
-
         let val_json = match wire_type {
             TlvWireType::Varint => {
                 let (v, used) = decode_varint_u64(tlv).map_err(|_e| GrpcStatus::InvalidArgument)?;
@@ -92,6 +105,9 @@ pub fn translate_tlv_to_json(
                             .map_err(|_e| GrpcStatus::InvalidArgument)?;
                         JsonValue::String(String::from(text))
                     }
+                    Some(SchemaNode::Object(sub)) => {
+                        JsonValue::Object(decode_fields_to_map(payload, sub)?)
+                    }
                     _ => {
                         let text = validate_tlv_utf8_string(payload)
                             .map_err(|_e| GrpcStatus::InvalidArgument)?;
@@ -100,13 +116,11 @@ pub fn translate_tlv_to_json(
                 }
             }
         };
-
         if let Some(d) = desc {
             insert_field(&mut fields_out, d.name, val_json);
         }
     }
-    let json = to_json_string(&JsonValue::Object(fields_out)).map_err(|_e| GrpcStatus::Internal)?;
-    Ok(json.into_bytes())
+    Ok(fields_out)
 }
 
 /// Translates a JSON object into a compact wire TLV payload guided by [`SchemaDescriptor`].
@@ -125,6 +139,13 @@ pub fn translate_json_to_tlv(
         return Err(GrpcStatus::InvalidArgument);
     };
 
+    encode_fields_to_vec(entries, schema)
+}
+
+fn encode_fields_to_vec(
+    entries: BTreeMap<String, JsonValue>,
+    schema: &SchemaDescriptor,
+) -> Result<Vec<u8>, GrpcStatus> {
     let mut out = Vec::new();
     let mut scratch = [0_u8; 16];
     for (k, v) in entries {
@@ -180,6 +201,10 @@ pub fn translate_json_to_tlv(
                 }
             }
             (SchemaNode::Option(_), JsonValue::Null) => {}
+            (SchemaNode::Object(sub), JsonValue::Object(map)) => {
+                let nested = encode_fields_to_vec(map, sub)?;
+                encode_tag_and_bytes(field_num, &nested, &mut scratch, &mut out)?;
+            }
             _ => return Err(GrpcStatus::InvalidArgument),
         }
     }

@@ -1,0 +1,172 @@
+//! Live TLS termination loop with reloaded certificates.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use orion_contracts::{CancellationToken, DomainError, OperationInvoker};
+use orion_runtime::HookRegistry;
+use tokio::net::TcpListener;
+
+use crate::http_drain;
+use crate::http_server::{handle_connection, internal, wait_cancelled};
+use crate::http_targets::ConnectionTargets;
+use crate::mux::ProtocolMux;
+use crate::pipeline::Pipeline;
+use crate::route_policies::RoutePolicies;
+
+/// Serves the TLS accept loop with live-reloaded termination.
+///
+/// Each connection completes the TLS handshake against the live acceptor
+/// before entering the shared connection path; failed handshakes
+/// are dropped without disturbing the loop. The acceptor handle is cheap to
+/// clone, so `reload()` on [`orion_transport_rest::ReloadableTlsAcceptor`]
+/// rotates certificates without cutting active connections.
+///
+/// # Errors
+/// Returns [`DomainError`] on bind or accept failure.
+#[cfg(all(feature = "rest", feature = "tls"))]
+#[expect(clippy::too_many_arguments, reason = "listener wiring mirrors serve_http plus tls")]
+pub async fn serve_https(
+    addr: SocketAddr,
+    tls: orion_transport_rest::ReloadableTlsAcceptor,
+    mux: Arc<ProtocolMux>,
+    invoker: Arc<dyn OperationInvoker>,
+    factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
+    admission: Option<crate::admission::ConnectionAdmission>,
+    policies: RoutePolicies,
+    cancellation: CancellationToken,
+    hooks: Option<Arc<HookRegistry>>,
+) -> Result<(), DomainError> {
+    #[cfg(feature = "wss")]
+    if let Some(gateway) = policies.wss.clone() {
+        gateway.spawn_keepalive(cancellation.clone());
+    }
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|_err| internal("bind failed"))?;
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, peer) = accepted.map_err(|_err| internal("accept failed"))?;
+                let acceptor = tls.acceptor();
+                let targets = ConnectionTargets {
+                    mux: Arc::clone(&mux),
+                    invoker: Arc::clone(&invoker),
+                    factory: Arc::clone(&factory),
+                    admission: admission.clone(),
+                    policies: policies.clone(),
+                    cancellation: cancellation.clone(),
+                    hooks: hooks.clone(),
+                };
+                tokio::spawn(async move {
+                    if let Ok(tls_stream) = acceptor.accept(stream).await {
+                        handle_connection(tls_stream, peer, targets).await;
+                    }
+                });
+            }
+            () = wait_cancelled(&cancellation) => {
+                http_drain::drain(
+                    &mux,
+                    #[cfg(feature = "wss")]
+                    policies.wss.as_deref(),
+                    2_000,
+                ).await;
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use orion_contracts::OperationInvoker;
+
+    struct NoopInvoker;
+
+    impl OperationInvoker for NoopInvoker {
+        fn invoke<'a>(
+            &'a self,
+            _ctx: &'a orion_contracts::CallContext,
+            _call: orion_contracts::OperationCall,
+        ) -> orion_contracts::BoxFuture<'a, Result<orion_contracts::OperationOutput, DomainError>> {
+            Box::pin(async {
+                Ok(orion_contracts::OperationOutput {
+                    status: 200,
+                    payload: Vec::new(),
+                    metadata: BTreeMap::new(),
+                })
+            })
+        }
+    }
+
+    fn ephemeral_server_identity() -> (Vec<u8>, Vec<u8>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("orion-tls-ephemeral-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("ephemeral tls dir");
+        let config_path = dir.join("openssl.cnf");
+        std::fs::write(
+            &config_path,
+            "[req]\ndistinguished_name = dn\nx509_extensions = v3_ext\nprompt = no\n[dn]\nCN = localhost\n[v3_ext]\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always\nbasicConstraints = CA:true\nkeyUsage = digitalSignature, keyEncipherment\nsubjectAltName = DNS:localhost, IP:127.0.0.1\n",
+        )
+        .expect("openssl config");
+        let key_path = dir.join("key.pem");
+        let cert_path = dir.join("cert.pem");
+        let output = std::process::Command::new("openssl")
+            .args([
+                "req", "-x509", "-newkey", "rsa:2048",
+                "-keyout", key_path.to_str().expect("key path utf8"),
+                "-out", cert_path.to_str().expect("cert path utf8"),
+                "-days", "1", "-nodes", "-config", config_path.to_str().expect("config path utf8"),
+            ])
+            .output()
+            .expect("openssl must be available for ephemeral test identity");
+        assert!(
+            output.status.success(),
+            "openssl identity generation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let cert = std::fs::read(&cert_path).expect("ephemeral cert");
+        let key = std::fs::read(&key_path).expect("ephemeral key");
+        let _ = std::fs::remove_dir_all(&dir);
+        (cert, key)
+    }
+
+    #[tokio::test]
+    async fn https_binds_reloads_and_drains_on_cancel() {
+        let (cert, key) = ephemeral_server_identity();
+        let initial = orion_transport_rest::ServerTlsConfig {
+            cert_chain_pem: cert.clone(),
+            private_key_pem: key.clone(),
+            client_ca_pem: None,
+        };
+        let acceptor = orion_transport_rest::ReloadableTlsAcceptor::new(&initial).expect("acceptor");
+        acceptor.reload(&initial).expect("reload");
+        assert_eq!(acceptor.reload_count(), 1);
+        let token = CancellationToken::new();
+        let child = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            child.cancel();
+        });
+        let mux = Arc::new(ProtocolMux::default());
+        let invoker: Arc<dyn OperationInvoker> = Arc::new(NoopInvoker);
+        let factory: Arc<dyn Fn() -> Pipeline + Send + Sync> = Arc::new(Pipeline::new);
+        serve_https(
+            "127.0.0.1:0".parse().expect("addr"),
+            acceptor,
+            mux,
+            invoker,
+            factory,
+            None,
+            RoutePolicies::default(),
+            token,
+            None,
+        )
+        .await
+        .expect("drain");
+    }
+}

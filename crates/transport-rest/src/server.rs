@@ -8,6 +8,7 @@ use bytes::Bytes;
 use http_body::{Body, Frame};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use orion_contracts::ErrorKind;
 use crate::error::RestError;
 
 /// Minimal zero-copy full body implementing `http_body::Body`.
@@ -55,11 +56,22 @@ impl Body for FullBody {
 pub async fn collect_limited<B>(mut body: B, max_bytes: usize) -> Result<Bytes, RestError>
 where
     B: Body<Data = Bytes> + Unpin,
+    B::Error: core::fmt::Debug,
 {
+    use orion_contracts::ErrorTranslator;
+    let translator = crate::error::RestErrorTranslator;
     let mut out = Vec::new();
     while let Some(frame_res) = poll_next_frame(&mut body).await {
         let Ok(frame) = frame_res else {
-            return Err(RestError::BadRequest("malformed request body"));
+            let detail = match &frame_res {
+                Err(error) => std::format!("{error:?}"),
+                Ok(_) => String::new(),
+            };
+            let translated = translator.translate_code(&detail);
+            if translated.kind() == ErrorKind::Internal {
+                return Err(RestError::BadRequest("malformed request body"));
+            }
+            return Err(RestError::Domain(translated));
         };
         if let Ok(chunk) = frame.into_data() {
             if out.len().saturating_add(chunk.len()) > max_bytes {

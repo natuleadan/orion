@@ -16,6 +16,8 @@ pub struct OperationalConfig {
     rate_limit_per_minute: u32,
     disabled_features: Vec<String>,
     cors_origins: Vec<String>,
+    trusted_proxies: Vec<String>,
+    log_level: String,
 }
 
 impl OperationalConfig {
@@ -30,9 +32,17 @@ impl OperationalConfig {
         rate_limit_per_minute: u32,
         disabled_features: Vec<String>,
         cors_origins: Vec<String>,
+        trusted_proxies: Vec<String>,
+        log_level: String,
     ) -> Result<Self, DomainError> {
         if max_connections == 0 || max_concurrent_requests == 0 || rate_limit_per_minute == 0 {
             return Err(config_failure("CONFIG_NON_POSITIVE_LIMIT"));
+        }
+        if !matches!(
+            log_level.as_str(),
+            "trace" | "debug" | "info" | "warn" | "error"
+        ) {
+            return Err(config_failure("CONFIG_LOG_LEVEL"));
         }
         Ok(Self {
             max_connections,
@@ -40,6 +50,8 @@ impl OperationalConfig {
             rate_limit_per_minute,
             disabled_features,
             cors_origins,
+            trusted_proxies,
+            log_level,
         })
     }
 
@@ -68,6 +80,17 @@ impl OperationalConfig {
         &self.cors_origins
     }
 
+    /// Returns trusted proxy CIDRs.
+    pub fn trusted_proxies(&self) -> &[String] {
+        &self.trusted_proxies
+    }
+
+    /// Returns the log level.
+    #[must_use]
+    pub fn log_level(&self) -> &str {
+        &self.log_level
+    }
+
     /// Returns a copy with a different disabled-feature list.
     #[must_use]
     pub fn with_disabled_features(mut self, features: Vec<String>) -> Self {
@@ -84,6 +107,8 @@ impl Default for OperationalConfig {
             rate_limit_per_minute: 600,
             disabled_features: Vec::new(),
             cors_origins: Vec::new(),
+            trusted_proxies: Vec::new(),
+            log_level: String::from("info"),
         }
     }
 }
@@ -267,9 +292,9 @@ mod tests {
 
     #[test]
     fn try_new_rejects_non_positive_limits() {
-        let config = OperationalConfig::try_new(0, 1, 1, Vec::new(), Vec::new());
+        let config = OperationalConfig::try_new(0, 1, 1, Vec::new(), Vec::new(), Vec::new(), String::from("info"));
         assert!(config.is_err());
-        assert!(OperationalConfig::try_new(4, 4, 4, Vec::new(), Vec::new()).is_ok());
+        assert!(OperationalConfig::try_new(4, 4, 4, Vec::new(), Vec::new(), Vec::new(), String::from("info")).is_ok());
     }
 
     #[test]

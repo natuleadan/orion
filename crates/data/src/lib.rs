@@ -1,26 +1,60 @@
 //! Engine-agnostic data ports, query contracts, `UnitOfWork`, outbox, ledger, and error translation.
 
-#[cfg(feature = "crypto")]
-pub mod access;
-#[cfg(feature = "crypto")]
-pub mod cursor;
+#![cfg_attr(not(feature = "std"), no_std)]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+// Shared stores need atomics when `std` is off: `std` provides
+// `std::sync::Mutex`, otherwise the consumer-provided [`Lock`] implementation
+// behind shared `Arc` handles requires atomic compare-and-swap, which targets
+// like `riscv32imc` lack. There the store modules stay compiled out, mirroring
+// the `orion-contracts` policy for atomics-gated items.
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub mod driver;
+#[cfg(all(feature = "crypto", any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr"))))]
+pub mod access;
+#[cfg(all(feature = "crypto", any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr"))))]
+pub mod cursor;
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub mod ledger;
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
+pub mod lock;
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub mod outbox;
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub mod query;
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub mod uow;
 
-pub use driver::{DataValue, DriverKind, DriverPort, DriverRow, InMemoryDriver};
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
+pub use driver::{DataValue, DriverKind, DriverPort, DriverRow, GenericInMemoryDriver};
+#[cfg(feature = "std")]
+pub use driver::InMemoryDriver;
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
+pub use ledger::GenericInMemoryLedger;
+#[cfg(feature = "std")]
 pub use ledger::InMemoryLedger;
-#[cfg(feature = "crypto")]
+#[cfg(all(feature = "crypto", any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr"))))]
 pub use access::{assert_crud_operations, purge_by_id, resolve_page};
-#[cfg(feature = "crypto")]
+#[cfg(all(feature = "crypto", any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr"))))]
 pub use cursor::{CursorRequest, sign_cursor, verify_cursor};
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
+pub use lock::{Lock, LockFactory, PoisonError};
+#[cfg(feature = "std")]
+pub use lock::StdFactory;
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub use outbox::{
-    InMemoryOutbox, OutboxContract, OutboxRecord, OutboxStatus, OUTBOX_LEASE_TTL_MS,
+    GenericInMemoryOutbox, OutboxContract, OutboxRecord, OutboxStatus, OUTBOX_LEASE_TTL_MS,
 };
+#[cfg(feature = "std")]
+pub use outbox::InMemoryOutbox;
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub use query::{
     CrudOperation, CrudPolicy, FilterExpr, FilterOp, MAX_QUERY_LIMIT, MAX_QUERY_OFFSET, Projection,
     QuerySpec, SortDirection, SortSpec, TableContract, camel_to_snake_whitelisted,
 };
-pub use uow::{InMemoryUnitOfWork, StandardErrorTranslator};
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
+pub use uow::{GenericInMemoryUnitOfWork, StandardErrorTranslator, TxScope};
+#[cfg(feature = "std")]
+pub use uow::InMemoryUnitOfWork;

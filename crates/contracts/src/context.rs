@@ -92,12 +92,25 @@ pub trait MonotonicClockPort {
 /// otherwise (with `feature = "std"`) it falls back to a `Mutex` so
 /// `InMemoryCacheStore`, RED metrics, and `BreakerObserver` keep working
 /// on 32-bit MCUs. Unavailable on `no_std` targets without 64-bit atomics.
+///
+/// # Examples
+///
+/// ```
+/// use orion_contracts::PortableAtomicU64;
+///
+/// let counter = PortableAtomicU64::new(1);
+/// assert_eq!(counter.fetch_add(2), 1);
+/// assert_eq!(counter.load(), 3);
+/// counter.store(0);
+/// assert_eq!(counter.load(), 0);
+/// ```
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
 #[derive(Debug)]
 pub struct PortableAtomicU64 {
     #[cfg(target_has_atomic = "64")]
     inner: core::sync::atomic::AtomicU64,
     #[cfg(all(not(target_has_atomic = "64"), feature = "std"))]
+    #[expect(clippy::mutex_integer, reason = "32-bit target lacks 64-bit atomics")]
     inner: std::sync::Mutex<u64>,
 }
 

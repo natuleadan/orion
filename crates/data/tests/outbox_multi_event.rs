@@ -7,8 +7,12 @@ use std::task::{Context, Poll, Waker};
 
 use orion_contracts::{BoxFuture, DistributedLockPort, DomainError, UnitOfWork};
 use orion_data::{
-    InMemoryOutbox, InMemoryUnitOfWork, OutboxContract, OutboxRecord, OutboxStatus,
+    GenericInMemoryOutbox, GenericInMemoryUnitOfWork, OutboxContract, OutboxRecord, OutboxStatus,
 };
+
+mod common;
+
+use common::SpinFactory;
 
 fn poll_once<F: Future>(future: F) -> F::Output {
     let waker = Waker::noop();
@@ -69,8 +73,9 @@ fn record(id: &str) -> OutboxRecord {
 
 #[test]
 fn one_transaction_commits_two_events_to_the_same_outbox() {
-    let outbox = InMemoryOutbox::new();
-    let mut transaction: Box<dyn UnitOfWork> = Box::new(InMemoryUnitOfWork::new());
+    let outbox = GenericInMemoryOutbox::<SpinFactory>::new();
+    let mut transaction: Box<dyn UnitOfWork> =
+        Box::new(GenericInMemoryUnitOfWork::<SpinFactory>::new());
     outbox
         .append_in_tx(transaction.as_mut(), record("event-1"))
         .expect("stage first");
@@ -93,4 +98,48 @@ fn one_transaction_commits_two_events_to_the_same_outbox() {
     assert!(stored
         .iter()
         .all(|event| event.status == OutboxStatus::Dispatched));
+}
+
+#[test]
+fn replay_frozen_outbox_corpus_with_assertions() {
+    use std::fs;
+    use std::path::Path;
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/outbox");
+    let mut files: Vec<_> = fs::read_dir(&dir)
+        .expect("corpus/outbox")
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    files.sort();
+    assert!(files.len() >= 3, "frozen outbox corpus");
+    for path in files {
+        let raw = fs::read_to_string(&path).expect("seed");
+        let name = path.file_name().expect("name").to_string_lossy().to_string();
+        let outbox = GenericInMemoryOutbox::<SpinFactory>::new();
+        let mut transaction: Box<dyn UnitOfWork> =
+            Box::new(GenericInMemoryUnitOfWork::<SpinFactory>::new());
+        let mut staged = 0_u64;
+        for chunk in raw.split("\"id\":\"").skip(1) {
+            let id = chunk.split('"').next().unwrap_or("");
+            let data = chunk
+                .split("\"data\":\"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .unwrap_or("");
+            let mut record = record(id);
+            record.payload = data.as_bytes().to_vec();
+            if outbox.append_in_tx(transaction.as_mut(), record).is_ok() {
+                staged += 1;
+            }
+        }
+        poll_once(transaction.commit()).expect("commit");
+        let stored = u64::try_from(outbox.snapshot().expect("snapshot").len()).unwrap_or(u64::MAX);
+        assert_eq!(stored, staged, "corpus seed {name} replays exactly");
+        if name.contains("two_events") {
+            assert_eq!(stored, 2);
+        }
+        if name.contains("empty") {
+            assert_eq!(stored, 0);
+        }
+    }
 }

@@ -1,6 +1,8 @@
 //! Safe query specifications, `camelCase` filter translation, and `TableContract`.
 
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use orion_codec::JsonValue;
 use orion_contracts::{DomainError, ErrorKind, SchemaNode};

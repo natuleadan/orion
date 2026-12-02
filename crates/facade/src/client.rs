@@ -1,5 +1,6 @@
 //! SSRF-guarded outbound clients, SPKI pinning, UDS peer credentials, and SSE client.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
@@ -7,10 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use orion_codec::GzipStreamDecoder;
-use orion_contracts::{DomainError, ErrorKind};
+use orion_contracts::{BoxFuture, DomainError, ErrorKind};
 #[cfg(all(unix, feature = "uds"))]
 use orion_contracts::PeerCredentials;
 use orion_security::{HeaderSanitize, SecurityError, SsrfPolicy};
+use crate::outbound::PinConfig;
 
 use crate::audit_bridge::AuditBridge;
 
@@ -22,32 +24,6 @@ pub enum ClientTarget {
     Url(String),
  /// Local Unix Domain Socket path (`API10` / local daemon communication).
     Unix(PathBuf),
-}
-
-/// SPKI SHA-256 pinning configuration (`sha256/<base64_or_hex>`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PinConfig {
- /// Allowed SPKI SHA-256 pin fingerprints.
-    pub allowed_pins: Vec<String>,
-}
-
-impl PinConfig {
- /// Verifies a presented SPKI fingerprint against the configured pin set.
- ///
- /// # Errors
- ///
- /// Returns [`DomainError`] (`Forbidden`) if the pin does not match.
-    pub fn verify_fingerprint(&self, presented: &str) -> Result<(), DomainError> {
-        if self.allowed_pins.iter().any(|p| p == presented) {
-            Ok(())
-        } else {
-            Err(DomainError::new(
-                ErrorKind::Forbidden,
-                "FACADE_SPKI_PIN_MISMATCH",
-                "outbound SPKI pin verification failed",
-            ))
-        }
-    }
 }
 
 /// Sovereign outbound TLS configuration (never exposes `rustls` types).
@@ -368,10 +344,99 @@ impl OutboundHttpClient {
         Ok((authority.to_owned(), path))
     }
 
+
+    fn fetch_blocking(target: &ClientTarget, payload: &[u8]) -> Result<Vec<u8>, DomainError> {
+        let _ = payload;
+        let ClientTarget::Url(url) = target else {
+            return Err(Self::error(
+                ErrorKind::InvalidInput,
+                "FACADE_UNSUPPORTED_FETCH",
+                "unix sockets require a dedicated transport",
+            ));
+        };
+        let (authority, path) = Self::split_url(url)?;
+        let addresses: Vec<SocketAddr> = authority.to_socket_addrs().map_err(|_io| {
+            Self::error(ErrorKind::Unavailable, "FACADE_DNS_FAILED", "outbound resolution failed")
+        })?.collect();
+        if addresses.is_empty() {
+            return Err(Self::error(
+                ErrorKind::Unavailable,
+                "FACADE_DNS_EMPTY",
+                "outbound resolution returned no addresses",
+            ));
+        }
+        let timeout = Duration::from_millis(10_000);
+        let mut stream = TcpStream::connect_timeout(&addresses[0], timeout).map_err(|_io| {
+            Self::error(ErrorKind::Unavailable, "FACADE_CONNECT_FAILED", "outbound connect failed")
+        })?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nAccept: */*\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).map_err(|_io| {
+            Self::error(ErrorKind::Unavailable, "FACADE_WRITE_FAILED", "outbound request failed")
+        })?;
+        let mut received = Vec::new();
+        let mut chunk = [0_u8; 8192];
+        let cap = 4 * 1024 * 1024;
+        while received.len() < cap {
+            let read = stream.read(&mut chunk).map_err(|_io| {
+                Self::error(ErrorKind::Unavailable, "FACADE_READ_FAILED", "outbound response failed")
+            })?;
+            if read == 0 {
+                break;
+            }
+            received.extend_from_slice(&chunk[..read]);
+        }
+        let split = received
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .ok_or_else(|| {
+                Self::error(ErrorKind::InvalidInput, "FACADE_MALFORMED_RESPONSE", "missing header terminator")
+            })?;
+        Ok(received[split + 4..].to_vec())
+    }
+
     fn error(kind: ErrorKind, code: &'static str, message: &'static str) -> DomainError {
         DomainError::new(kind, code, message)
     }
 }
+
+impl orion_contracts::OutboundHttpPort for OutboundHttpClient {
+    fn send<'a>(
+        &'a self,
+        _ctx: &'a orion_contracts::CallContext,
+        call: orion_contracts::OperationCall,
+    ) -> BoxFuture<'a, Result<orion_contracts::OperationOutput, DomainError>> {
+        Box::pin(async move {
+            let target = ClientTarget::Url(call.operation.clone());
+            self.validate_target(&target)?;
+            if let Some(pins) = &self.tls.spki_pins
+                && let Some(presented) = call.metadata.get("spki-pin")
+            {
+                pins.verify_fingerprint(presented)?;
+            }
+            let body = tokio::task::spawn_blocking(move || {
+                Self::fetch_blocking(&target, &call.payload)
+            })
+            .await
+            .map_err(|_io| {
+                DomainError::new(
+                    ErrorKind::Unavailable,
+                    "FACADE_HTTP_JOIN",
+                    "outbound worker failed",
+                )
+            })??;
+            Ok(orion_contracts::OperationOutput {
+                status: 200,
+                payload: body,
+                metadata: BTreeMap::new(),
+            })
+        })
+    }
+}
+
 
 /// Safe Unix Domain Socket peer credential extractor (`SO_PEERCRED` / `LOCAL_PEERCRED`).
 ///
@@ -396,60 +461,22 @@ pub fn extract_unix_peer_credentials(
     })
 }
 
-/// SSE client combining `SseFrameDecoder` and `ReconnectStateMachine`.
-#[cfg(feature = "outbound-sse")]
-#[derive(Debug, Clone)]
-pub struct SseClient {
-    decoder: orion_codec::SseFrameDecoder,
-    reconnect: orion_resilience::ReconnectStateMachine,
-}
-
-#[cfg(feature = "outbound-sse")]
-impl SseClient {
- /// Creates an [`SseClient`] with bounded event size and exponential reconnect backoff.
-    pub const fn new(
-        max_event_bytes: usize,
-        base_delay_ms: u64,
-        max_delay_ms: u64,
-        max_attempts: u32,
-    ) -> Self {
-        Self {
-            decoder: orion_codec::SseFrameDecoder::new(max_event_bytes),
-            reconnect: orion_resilience::ReconnectStateMachine::new(
-                base_delay_ms,
-                max_delay_ms,
-                max_attempts,
-            ),
-        }
-    }
-
- /// Feeds incoming SSE bytes and resets reconnect state upon valid event emission.
- ///
- /// # Errors
- ///
- /// Returns [`DomainError`] if frame decoding fails.
-    pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<orion_codec::SseEvent>, DomainError> {
-        let events = self.decoder.push(chunk).map_err(DomainError::from)?;
-        if !events.is_empty() {
-            self.reconnect.reset();
-        }
-        Ok(events)
-    }
-
- /// Returns the `Last-Event-ID` for `Reconnect` resume headers.
-    pub fn last_event_id(&self) -> Option<&str> {
-        self.decoder.last_event_id()
-    }
-
- /// Advances reconnect backoff after a dropped stream.
-    pub const fn next_reconnect_delay_ms(&mut self) -> Option<u64> {
-        self.reconnect.next_delay_ms()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spki_pins_verify_in_constant_time_with_canonical_forms() {
+        let pin = orion_crypto::spki_fingerprint(b"certificate-der");
+        let pins = PinConfig {
+            allowed_pins: vec![pin.clone()],
+        };
+        assert!(pins.verify_fingerprint(&pin).is_ok());
+        assert!(pins.verify_fingerprint(&pin.to_uppercase()).is_ok());
+        let other = orion_crypto::spki_fingerprint(b"other-der");
+        assert!(pins.verify_fingerprint(&other).is_err());
+        assert!(pins.verify_fingerprint("sha256/short").is_err());
+    }
 
     #[test]
     fn every_resolved_address_is_validated_before_connect() {

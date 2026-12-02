@@ -1,23 +1,44 @@
 //! Safe `UnitOfWork` implementation with atomic outbox staging and sanitized `ErrorTranslator`.
 
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::any::Any;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::lock::{Lock, LockFactory};
 
 use orion_contracts::{BoxFuture, DomainError, ErrorKind, ErrorTranslator, UnitOfWork};
 
 use crate::outbox::OutboxRecord;
 
 /// In-memory [`UnitOfWork`] supporting atomic outbox staging and best-effort `Drop` rollback.
-#[derive(Debug)]
-pub struct InMemoryUnitOfWork {
+///
+/// The lock primitive is injected through `F`; hosts keep using [`InMemoryUnitOfWork`].
+#[expect(clippy::type_complexity, reason = "staged entries pair one shared lock per record batch")]
+pub struct GenericInMemoryUnitOfWork<F: LockFactory> {
     committed: Arc<AtomicBool>,
     rolled_back: Arc<AtomicBool>,
     tx_tag: &'static str,
-    staged_outbox: Vec<(Arc<Mutex<Vec<OutboxRecord>>>, OutboxRecord)>,
+    staged_outbox: Vec<(Arc<F::Lock<Vec<OutboxRecord>>>, OutboxRecord)>,
 }
 
-impl InMemoryUnitOfWork {
+impl<F: LockFactory> fmt::Debug for GenericInMemoryUnitOfWork<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GenericInMemoryUnitOfWork")
+            .field("tx_tag", &self.tx_tag)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Host alias keeping the [`std`] mutex behind the generic unit of work.
+#[cfg(feature = "std")]
+pub type InMemoryUnitOfWork = GenericInMemoryUnitOfWork<crate::lock::StdFactory>;
+
+impl<F: LockFactory> GenericInMemoryUnitOfWork<F> {
     /// Creates a new uncommitted in-memory unit of work.
     #[must_use]
     pub fn new() -> Self {
@@ -44,7 +65,11 @@ impl InMemoryUnitOfWork {
     }
 
     /// Stages an [`OutboxRecord`] to be flushed atomically upon `commit()`.
-    pub fn stage_outbox(&mut self, target: Arc<Mutex<Vec<OutboxRecord>>>, record: OutboxRecord) {
+    pub fn stage_outbox(
+        &mut self,
+        target: Arc<F::Lock<Vec<OutboxRecord>>>,
+        record: OutboxRecord,
+    ) {
         self.staged_outbox.push((target, record));
     }
 
@@ -55,16 +80,19 @@ impl InMemoryUnitOfWork {
     }
 }
 
-impl Default for InMemoryUnitOfWork {
+impl<F: LockFactory> Default for GenericInMemoryUnitOfWork<F> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl UnitOfWork for InMemoryUnitOfWork {
+impl<F: LockFactory + 'static> UnitOfWork for GenericInMemoryUnitOfWork<F>
+where
+    F::Lock<Vec<OutboxRecord>>: Send + Sync + 'static,
+{
     fn commit(mut self: Box<Self>) -> BoxFuture<'static, Result<(), DomainError>> {
         Box::pin(async move {
-            let mut targets: Vec<Arc<Mutex<Vec<OutboxRecord>>>> = Vec::new();
+            let mut targets: Vec<Arc<F::Lock<Vec<OutboxRecord>>>> = Vec::new();
             let mut buckets: Vec<Vec<OutboxRecord>> = Vec::new();
             for (target, record) in self.staged_outbox.drain(..) {
                 let index = if let Some(index) =
@@ -109,7 +137,7 @@ impl UnitOfWork for InMemoryUnitOfWork {
     }
 }
 
-impl Drop for InMemoryUnitOfWork {
+impl<F: LockFactory> Drop for GenericInMemoryUnitOfWork<F> {
     fn drop(&mut self) {
         if !self.committed.load(Ordering::SeqCst) {
             self.staged_outbox.clear();
@@ -164,5 +192,66 @@ impl ErrorTranslator for StandardErrorTranslator {
                 "storage operation failed",
             ),
         }
+    }
+}
+
+/// Transaction scope binding a single consumable [`UnitOfWork`] to one case.
+///
+/// Cases receive `&CallContext` (immutable) plus `&mut TxScope` (or the boxed
+/// unit of work directly); the context never owns the unit of work.
+pub struct TxScope {
+    uow: Option<Box<dyn UnitOfWork>>,
+}
+
+impl TxScope {
+    /// Opens a scope around `uow`.
+    #[must_use]
+    pub fn new(uow: Box<dyn UnitOfWork>) -> Self {
+        Self { uow: Some(uow) }
+    }
+
+    /// Runs `f` against the inner unit of work without exposing it.
+    pub fn with_uow<R>(&self, f: impl FnOnce(&dyn UnitOfWork) -> R) -> Option<R> {
+        self.uow.as_deref().map(f)
+    }
+
+    /// Returns `true` after `commit`/`rollback` consumed the unit of work.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.uow.is_none()
+    }
+
+    /// Commits the scope, consuming the unit of work exactly once.
+    pub fn commit(&mut self) -> BoxFuture<'_, Result<(), DomainError>> {
+        Box::pin(async move {
+            let Some(uow) = self.uow.take() else {
+                return Err(DomainError::new(
+                    ErrorKind::Conflict,
+                    "TX_SCOPE_CLOSED",
+                    "transaction scope already closed",
+                ));
+            };
+            uow.commit().await
+        })
+    }
+
+    /// Rolls the scope back, consuming the unit of work exactly once.
+    pub fn rollback(&mut self) -> BoxFuture<'_, Result<(), DomainError>> {
+        Box::pin(async move {
+            let Some(uow) = self.uow.take() else {
+                return Err(DomainError::new(
+                    ErrorKind::Conflict,
+                    "TX_SCOPE_CLOSED",
+                    "transaction scope already closed",
+                ));
+            };
+            uow.rollback().await
+        })
+    }
+}
+
+impl core::fmt::Debug for TxScope {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("TxScope(..)")
     }
 }

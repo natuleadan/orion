@@ -17,7 +17,7 @@ pub struct RouteMatch<'a, H> {
     pub params: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Segment {
     Exact(String),
     Param(String),
@@ -44,6 +44,10 @@ impl<H> Router<H> {
     }
 
  /// Registers a route for `method` and `pattern` (e.g. `"/users/:id"` or `"/files/*rest"`).
+    ///
+    /// # Panics
+    ///
+    /// Panics on duplicate `method` + `pattern` to fail fast at startup.
     pub fn add_route(&mut self, method: &str, pattern: &str, handler: H) {
         let segments = split_path(pattern)
             .into_iter()
@@ -56,9 +60,17 @@ impl<H> Router<H> {
                     Segment::Exact(String::from(seg))
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let upper = method.to_ascii_uppercase();
+        assert!(
+            !self
+                .routes
+                .iter()
+                .any(|entry| entry.method == upper && entry.segments == segments),
+            "duplicate route: {upper} {pattern}"
+        );
         self.routes.push(RouteEntry {
-            method: method.to_ascii_uppercase(),
+            method: upper,
             segments,
             handler,
         });
@@ -432,4 +444,17 @@ pub fn apply_rate_limit(limiter: &mut RateLimiter, key: &str, now_ms: u64) -> Re
     limiter
         .check_and_consume(key, now_ms)
         .map_err(|_e| RestError::RateLimited)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "duplicate route")]
+    fn duplicate_route_fails_fast_at_startup() {
+        let mut router = Router::new();
+        router.add_route("GET", "/files/:id", "one");
+        router.add_route("GET", "/files/:id", "two");
+    }
 }

@@ -1,6 +1,7 @@
 //! HTTP/1.1 and HTTP/2 REST transport adapter with strict OWASP extractors and opt-in TLS.
 
 #[cfg(feature = "assets")]
+pub mod adapters;
 pub mod assets;
 #[cfg(feature = "crypto")]
 pub mod presign;
@@ -27,15 +28,16 @@ pub mod tls_reload;
 pub mod versioning;
 
 #[cfg(feature = "assets")]
-pub use assets::{AssetStore, InMemoryAssetStore};
+pub use adapters::{DiskAssetStore, EmbedAssetStore, RemoteAssetStore, browse_assets, resolve_index};
+pub use assets::{AssetStore, InMemoryAssetStore, slice_asset_range};
 #[cfg(feature = "assets")]
 pub use asset_response::{AssetDelivery, asset_etag};
 #[cfg(feature = "assets")]
 pub use contracts_bridge::PortAssetStore;
-pub use error::RestError;
+pub use error::{RestError, RestErrorTranslator};
 pub use extract::{
-    fuzz_parse_rest, parse_byte_range, query_is_safe, reject_smuggling, require_host,
-    sanitize_asset_key,
+    cookie_value, fuzz_parse_rest, parse_byte_range, query_is_safe, reject_smuggling,
+    require_host, sanitize_asset_key,
 };
 #[cfg(feature = "assets")]
 pub use extract::{RestParserOutcome, RestReplayOutcome, replay_rest};

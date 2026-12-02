@@ -64,6 +64,33 @@ fn derived_etag_drives_strong_conditional_responses() {
 }
 
 #[test]
+fn etag_is_stable_across_gzip_and_drives_304_before_compression() {
+    let payload = vec![b'x'; 2048];
+    let mut store = InMemoryAssetStore::new();
+    store.put("a.txt", payload.clone()).expect("put");
+    let mut pipeline = HttpPipeline::new(PipelinePolicy::new());
+    let plain = pipeline.serve_asset_with(&request(&[]), "a.txt", &store, &AssetDelivery::new());
+    let gzipped = pipeline.serve_asset_with(
+        &request(&[("accept-encoding", "gzip")]),
+        "a.txt",
+        &store,
+        &AssetDelivery::new(),
+    );
+    let etag_plain = plain.header("etag").expect("etag").to_string();
+    let etag_gzip = gzipped.header("etag").expect("etag").to_string();
+    assert_eq!(etag_plain, asset_etag(&payload));
+    assert_eq!(etag_gzip, etag_plain);
+    let conditional = pipeline.serve_asset_with(
+        &request(&[("accept-encoding", "gzip"), ("if-none-match", &etag_plain)]),
+        "a.txt",
+        &store,
+        &AssetDelivery::new(),
+    );
+    assert_eq!(conditional.status(), 304);
+    assert_eq!(conditional.header("etag"), Some(etag_plain.as_str()));
+}
+
+#[test]
 fn if_match_mismatch_returns_412_and_stale_if_range_is_ignored() {
     let mut store = InMemoryAssetStore::new();
     store.put("a.txt", b"0123456789".to_vec()).expect("put");
@@ -257,4 +284,66 @@ fn brotli_negotiation_and_derived_etag_are_deterministic() {
         .header("vary")
         .is_some_and(|value| value.contains("Accept-Encoding")));
     assert!(conditional.header("content-encoding").is_none());
+}
+
+#[test]
+fn adapters_disk_embed_remote_browse_and_index_modes() {
+    use orion_transport_rest::{browse_assets, resolve_index, DiskAssetStore, EmbedAssetStore, RemoteAssetStore};
+    use std::collections::BTreeMap;
+    // disk
+    let root = std::env::temp_dir().join(format!("orion-disk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut disk = DiskAssetStore::open(root.clone()).expect("open");
+    disk.put("docs/a.txt", b"hello".to_vec()).expect("put");
+    assert_eq!(disk.get("docs/a.txt").expect("get"), b"hello");
+    assert!(disk.get_at("docs/a.txt", 0).is_ok());
+    // embed read-only
+    let mut baked = BTreeMap::new();
+    baked.insert("i.html".to_string(), b"<h1>x</h1>".to_vec());
+    let mut embed = EmbedAssetStore::baked(baked);
+    assert_eq!(embed.get("i.html").expect("get"), b"<h1>x</h1>");
+    assert!(embed.put("n.txt", b"n".to_vec()).is_err());
+    // remote warmed
+    let mut remote = RemoteAssetStore::new(String::from("http://127.0.0.1:9"));
+    remote.warm("r.bin", b"data".to_vec()).expect("warm");
+    assert_eq!(remote.base_url(), "http://127.0.0.1:9");
+    assert_eq!(remote.get("r.bin").expect("get"), b"data");
+    assert!(remote.get("missing").is_err());
+    // browse + index over memory store
+    let mut mem = InMemoryAssetStore::new();
+    mem.put("docs/a.txt", b"a".to_vec()).expect("put");
+    mem.put("docs/b.txt", b"b".to_vec()).expect("put");
+    mem.put("index.html", b"home".to_vec()).expect("put");
+    let listed = browse_assets(&mem, "docs");
+    assert_eq!(listed, vec!["docs/a.txt".to_string(), "docs/b.txt".to_string()]);
+    assert_eq!(resolve_index(&mem, "", &["index.html", "index.htm"], 0), Some("index.html".to_string()));
+    assert_eq!(resolve_index(&mem, "docs", &["index.html"], 0), None);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn l2_posix_and_stale_on_error_behaviors() {
+    use orion_transport_rest::{DiskAssetStore, InMemoryAssetStore, AssetStore};
+    // stale: expired via TTL still served stale
+    let mut mem = InMemoryAssetStore::new();
+    mem.put_with_ttl("s.txt", b"stale-bytes".to_vec(), Some(100)).expect("put");
+    assert!(mem.get_at("s.txt", 200).is_err());
+    assert_eq!(mem.get_stale("s.txt").expect("stale"), b"stale-bytes");
+    // trait-level stale honoring expiry bypass
+    let store: &dyn AssetStore = &mem;
+    assert_eq!(store.get_stale("s.txt", 200).expect("trait stale"), b"stale-bytes");
+    // L2 disk + POSIX
+    let root = std::env::temp_dir().join(format!("orion-l2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut disk = DiskAssetStore::open(root.clone()).expect("open");
+    disk.put("l2/a.bin", b"0123456789".to_vec()).expect("put");
+    assert!(disk.evict_l2("l2/a.bin"));
+    assert!(disk.get("l2/a.bin").is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&root).expect("root").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -1,6 +1,12 @@
 //! Bulkhead concurrency caps, load shedding, timeout classes, retry policies, and fallbacks.
+//!
+//! `Bulkhead`/`BulkheadPermit` require shared ownership (`Arc`) and are only
+//! available where `target_has_atomic = "ptr"` holds. Atom-less targets keep
+//! the pure `core` policies (`LoadShedder`, `TimeoutPolicy`, `RetryPolicy`).
 
+#[cfg(target_has_atomic = "ptr")]
 use alloc::sync::Arc;
+#[cfg(target_has_atomic = "ptr")]
 use core::fmt;
 
 use crate::error::ResilienceError;
@@ -45,35 +51,10 @@ impl Counter {
     }
 }
 
-#[cfg(not(target_has_atomic = "ptr"))]
-#[derive(Debug)]
-struct Counter(core::cell::Cell<usize>);
-
-#[cfg(not(target_has_atomic = "ptr"))]
-impl Counter {
-    const fn new() -> Self {
-        Self(core::cell::Cell::new(0))
-    }
-
-    fn current(&self) -> usize {
-        self.0.get()
-    }
-
-    fn try_increment(&self, limit: usize) -> bool {
-        let cur = self.0.get();
-        if cur >= limit {
-            return false;
-        }
-        self.0.set(cur + 1);
-        true
-    }
-
-    fn decrement(&self) {
-        self.0.set(self.0.get().saturating_sub(1));
-    }
-}
-
 /// Concurrent execution bulkhead with RAII [`BulkheadPermit`] release on drop.
+///
+/// Requires `target_has_atomic = "ptr"` (shared `Arc` ownership). Atom-less
+/// targets use [`LoadShedder`] instead, which needs no shared state.
 ///
 /// # Examples
 ///
@@ -84,12 +65,14 @@ impl Counter {
 /// let _permit = bulkhead.try_acquire().expect("first slot");
 /// assert!(bulkhead.try_acquire().is_err());
 /// ```
+#[cfg(target_has_atomic = "ptr")]
 #[derive(Debug, Clone)]
 pub struct Bulkhead {
     max_concurrent: usize,
     in_flight: Arc<Counter>,
 }
 
+#[cfg(target_has_atomic = "ptr")]
 impl Bulkhead {
     /// Creates a [`Bulkhead`] allowing at most `max_concurrent` active permits.
     pub fn new(max_concurrent: usize) -> Self {
@@ -121,16 +104,19 @@ impl Bulkhead {
 }
 
 /// RAII permit releasing a [`Bulkhead`] slot on [`Drop`].
+#[cfg(target_has_atomic = "ptr")]
 pub struct BulkheadPermit {
     in_flight: Arc<Counter>,
 }
 
+#[cfg(target_has_atomic = "ptr")]
 impl Drop for BulkheadPermit {
     fn drop(&mut self) {
         self.in_flight.decrement();
     }
 }
 
+#[cfg(target_has_atomic = "ptr")]
 impl fmt::Debug for BulkheadPermit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BulkheadPermit")

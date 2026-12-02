@@ -110,6 +110,29 @@ impl CorsPolicy {
         }
     }
 
+ /// Answers a Private Network Access preflight when the validated origin
+ /// requests a private target (`Access-Control-Request-Private-Network`).
+ ///
+ /// Returns the `Access-Control-Allow-Private-Network` grant for validated
+ /// origins only; `None` otherwise (fail-closed, no ambient grant).
+    #[must_use]
+    pub fn private_network_grant(&self, validated_origin: &str, request_header: Option<&str>) -> Option<(&'static str, String)> {
+        if !matches!(request_header, Some("true")) {
+            return None;
+        }
+        if self
+            .allowed_origins
+            .iter()
+            .any(|o| o == "*" || o.eq_ignore_ascii_case(validated_origin))
+        {
+            return Some((
+                "access-control-allow-private-network",
+                String::from("true"),
+            ));
+        }
+        None
+    }
+
  /// Emits CORS response headers for a validated origin.
     pub fn response_headers(&self, validated_origin: &str) -> Vec<(&'static str, String)> {
         let mut out = alloc::vec![

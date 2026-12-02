@@ -1,5 +1,7 @@
 //! Bounded pagination, full CRUD guards and physical row removal helpers.
 
+use alloc::vec::Vec;
+
 use orion_contracts::{DomainError, ErrorKind};
 
 use crate::cursor::{CursorRequest, verify_cursor};
@@ -103,6 +105,7 @@ mod tests {
     use crate::{sign_cursor, verify_cursor};
 
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn page_resolves_a_signed_offset() {

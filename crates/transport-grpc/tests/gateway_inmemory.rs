@@ -327,6 +327,60 @@ fn gateway_schema_translation_17_status_roundtrip_mux_and_credits() {
     assert_eq!(credits.available(), 4);
 }
 
+#[test]
+fn gateway_schema_nested_objects_roundtrip() {
+    use orion_contracts::Presence;
+    static CITY_NODE: SchemaNode = SchemaNode::Primitive(PrimitiveKind::Str);
+    static INNER_FIELDS: [FieldDescriptor; 1] = [FieldDescriptor {
+        name: "city",
+        alias: None,
+        schema: &CITY_NODE,
+        presence: Presence::Required,
+        sensitivity: Sensitivity::Normal,
+        constraints: &[],
+        default_value: None,
+        min_role: ProjectionRole::Public,
+    }];
+    static INNER: SchemaDescriptor = SchemaDescriptor {
+        name: "Address",
+        unknown_fields: UnknownFieldsPolicy::Reject,
+        fields: &INNER_FIELDS,
+    };
+    static ADDR_NODE: SchemaNode = SchemaNode::Object(&INNER);
+    static OUTER_FIELDS: [FieldDescriptor; 2] = [
+        FieldDescriptor {
+            name: "name",
+            alias: None,
+            schema: &CITY_NODE,
+            presence: Presence::Required,
+            sensitivity: Sensitivity::Normal,
+            constraints: &[],
+            default_value: None,
+            min_role: ProjectionRole::Public,
+        },
+        FieldDescriptor {
+            name: "address",
+            alias: None,
+            schema: &ADDR_NODE,
+            presence: Presence::Required,
+            sensitivity: Sensitivity::Normal,
+            constraints: &[],
+            default_value: None,
+            min_role: ProjectionRole::Public,
+        },
+    ];
+    static OUTER: SchemaDescriptor = SchemaDescriptor {
+        name: "Person",
+        unknown_fields: UnknownFieldsPolicy::Reject,
+        fields: &OUTER_FIELDS,
+    };
+    let tlv = translate_json_to_tlv(br#"{"name":"ada","address":{"city":"lim"}}"#, &OUTER).expect("json->tlv");
+    let json = translate_tlv_to_json(&tlv, &OUTER).expect("tlv->json");
+    let s = core::str::from_utf8(&json).expect("utf8");
+    assert!(s.contains("\"city\":\"lim\""), "nested city survived: {s}");
+}
+
+
 static REQUIRE_ONLY: GrpcInterceptorChain<'static> = GrpcInterceptorChain::new(&[&REQUIRE_HOP]);
 
 fn ping_frame(correlation_id: u64) -> Vec<u8> {

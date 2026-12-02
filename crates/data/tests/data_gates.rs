@@ -2,14 +2,18 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+
+mod common;
+
+use common::{SpinFactory, SpinLock};
+use orion_data::lock::Lock;
 
 use orion_contracts::{
     ErrorTranslator, FieldDescriptor, Presence, PrimitiveKind, ProjectionRole, SchemaDescriptor,
     SchemaNode, Sensitivity, UnknownFieldsPolicy,
 };
 use orion_data::{
-    CrudOperation, CrudPolicy, CursorRequest, FilterOp, InMemoryUnitOfWork, OutboxRecord,
+    CrudOperation, CrudPolicy, CursorRequest, FilterOp, GenericInMemoryUnitOfWork, OutboxRecord,
     OutboxStatus, QuerySpec, StandardErrorTranslator, TableContract, assert_crud_operations,
     purge_by_id, resolve_page, sign_cursor,
 };
@@ -61,7 +65,7 @@ fn drop_marks_rollback_only_for_uncommitted_work() {
     let uncommitted = Arc::new(AtomicBool::new(false));
     let uncommitted_rollback = Arc::new(AtomicBool::new(false));
     {
-        let uow = InMemoryUnitOfWork::with_flags(
+        let uow = GenericInMemoryUnitOfWork::<SpinFactory>::with_flags(
             Arc::clone(&uncommitted),
             Arc::clone(&uncommitted_rollback),
         );
@@ -72,7 +76,7 @@ fn drop_marks_rollback_only_for_uncommitted_work() {
     let committed = Arc::new(AtomicBool::new(true));
     let committed_rollback = Arc::new(AtomicBool::new(false));
     {
-        let uow = InMemoryUnitOfWork::with_flags(
+        let uow = GenericInMemoryUnitOfWork::<SpinFactory>::with_flags(
             Arc::clone(&committed),
             Arc::clone(&committed_rollback),
         );
@@ -83,8 +87,8 @@ fn drop_marks_rollback_only_for_uncommitted_work() {
 
 #[test]
 fn drop_clears_staged_outbox_records() {
-    let target = Arc::new(Mutex::new(Vec::new()));
-    let mut uow = InMemoryUnitOfWork::new();
+    let target = Arc::new(SpinLock::new(Vec::new()));
+    let mut uow = GenericInMemoryUnitOfWork::<SpinFactory>::new();
     uow.stage_outbox(Arc::clone(&target), sample_record());
     drop(uow);
     assert!(target.lock().expect("target lock").is_empty());

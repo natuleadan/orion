@@ -34,10 +34,10 @@ impl TransportFamily {
     /// Returns the maximum accepted request or frame payload.
     pub const fn max_payload_bytes(self) -> u64 {
         match self {
-            Self::Rest => 1024 * 1024,
-            Self::Wss => 64 * 1024,
-            Self::Grpc => 4 * 1024 * 1024,
-            Self::Embedded => 4 * 1024,
+            Self::Rest => REST_MAX_PAYLOAD_BYTES,
+            Self::Wss => WSS_MAX_PAYLOAD_BYTES,
+            Self::Grpc => GRPC_MAX_PAYLOAD_BYTES,
+            Self::Embedded => EMBEDDED_MAX_PAYLOAD_BYTES,
         }
     }
 
@@ -64,6 +64,21 @@ impl TransportFamily {
         }
     }
 }
+
+/// Centralized policy constants (single source of truth for ceilings).
+pub const REST_MAX_PAYLOAD_BYTES: u64 = 1024 * 1024;
+/// WSS frame payload ceiling.
+pub const WSS_MAX_PAYLOAD_BYTES: u64 = 64 * 1024;
+/// gRPC message payload ceiling.
+pub const GRPC_MAX_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024;
+/// Embedded frame payload ceiling.
+pub const EMBEDDED_MAX_PAYLOAD_BYTES: u64 = 4 * 1024;
+/// Consecutive failures before the breaker opens.
+pub const BREAKER_FAILURE_THRESHOLD: u32 = 3;
+/// Breaker half-open retry delay in milliseconds.
+pub const BREAKER_RESET_TIMEOUT_MS: u64 = 30_000;
+/// Rate-limit and idempotency window in milliseconds.
+pub const POLICY_WINDOW_MS: u64 = 60_000;
 
 /// Concrete pipeline settings for one transport family.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,12 +155,12 @@ impl TransportProfile {
         pipeline = pipeline
             .with_max_body_bytes(self.max_payload_bytes)
             .with_bulkhead(Bulkhead::new(self.in_flight.max(1)))
-            .with_breaker(TripGate::new(3, 30_000));
+            .with_breaker(TripGate::new(BREAKER_FAILURE_THRESHOLD, BREAKER_RESET_TIMEOUT_MS));
         if self.rate_limit > 0 {
-            pipeline = pipeline.with_pre_rate_limit(RateLimiter::new(self.rate_limit, 60_000));
+            pipeline = pipeline.with_pre_rate_limit(RateLimiter::new(self.rate_limit, POLICY_WINDOW_MS));
         }
         if self.family.supports_idempotency() {
-            pipeline = pipeline.with_idempotency(IdempotencyGuard::new(60_000));
+            pipeline = pipeline.with_idempotency(IdempotencyGuard::new(POLICY_WINDOW_MS));
         }
         if !self.allowed_origins.is_empty() {
             pipeline = pipeline.with_allowed_origins(self.allowed_origins.clone());

@@ -172,6 +172,8 @@ pub struct SecurityHeadersPolicy {
     pub hsts_preload: bool,
  /// Comma-joined `Access-Control-Expose-Headers`.
     pub expose_headers: Vec<String>,
+ /// Named `Reporting-Endpoints` (`endpoint="url"`, joined with `, `).
+    pub reporting_endpoints: Vec<(String, String)>,
 }
 
 impl Default for SecurityHeadersPolicy {
@@ -187,6 +189,7 @@ impl Default for SecurityHeadersPolicy {
             hsts_max_age_secs: Some(31_536_000),
             hsts_preload: false,
             expose_headers: Vec::new(),
+            reporting_endpoints: Vec::new(),
         }
     }
 }
@@ -230,6 +233,15 @@ impl SecurityHeadersPolicy {
                 String::from("Access-Control-Expose-Headers"),
                 self.expose_headers.join(", "),
             ));
+        }
+        if !self.reporting_endpoints.is_empty() {
+            let joined = self
+                .reporting_endpoints
+                .iter()
+                .map(|(name, url)| alloc::format!("{name}=\"{url}\""))
+                .collect::<alloc::vec::Vec<_>>()
+                .join(", ");
+            out.push((String::from("Reporting-Endpoints"), joined));
         }
         out
     }

@@ -401,3 +401,25 @@ fn csp_nonce_comes_from_injected_entropy() {
     assert_ne!(first, second);
     assert_eq!(first.len(), 22);
 }
+
+#[test]
+fn pna_grant_is_fail_closed_and_reporting_renders() {
+    use orion_security::{CorsPolicy, CredentialsMode, SecurityHeadersPolicy};
+    let policy = CorsPolicy::new(["https://app.example.com"], CredentialsMode::Omit).expect("cors");
+    assert_eq!(
+        policy.private_network_grant("https://app.example.com", Some("true")),
+        Some((
+            "access-control-allow-private-network",
+            String::from("true")
+        ))
+    );
+    assert_eq!(policy.private_network_grant("https://app.example.com", None), None);
+    assert_eq!(policy.private_network_grant("https://evil.example.com", Some("true")), None);
+    let headers = SecurityHeadersPolicy {
+        reporting_endpoints: vec![(String::from("csp"), String::from("https://r.example.com/x"))],
+        ..Default::default()
+    };
+    let rendered = headers.render_headers();
+    assert!(rendered.iter().any(|(n, v)| n == "Reporting-Endpoints" && v == "csp=\"https://r.example.com/x\""));
+    assert!(rendered.iter().any(|(n, _)| n == "Strict-Transport-Security"));
+}

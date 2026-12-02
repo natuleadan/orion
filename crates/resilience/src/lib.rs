@@ -16,10 +16,12 @@ pub mod timer;
 
 pub use batch::BatchExecutor;
 pub use breaker::{BreakerObserver, TripPhase, CallOutcome, TripGate};
+#[cfg(target_has_atomic = "ptr")]
+pub use breaker::TransitionCounter;
 pub use policy::{FailurePolicy, decide};
-pub use concurrency::{
-    Bulkhead, BulkheadPermit, LoadShedder, RetryPolicy, TimeoutClass, TimeoutPolicy, with_fallback,
-};
+#[cfg(target_has_atomic = "ptr")]
+pub use concurrency::{Bulkhead, BulkheadPermit};
+pub use concurrency::{LoadShedder, RetryPolicy, TimeoutClass, TimeoutPolicy, with_fallback};
 pub use error::ResilienceError;
 pub use quota::{
     BandwidthQuota, BruteForceProtector, IdempotencyGuard, IdempotencyKey, IdempotencyPermit,

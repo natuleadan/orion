@@ -70,6 +70,36 @@ pub fn require_host(headers: &[(String, String)]) -> Result<&str, RestError> {
     found.ok_or(RestError::BadRequest("missing Host header"))
 }
 
+/// Returns the first `Cookie` header value for `name`, if present.
+///
+/// Cookie pairs are separated by `;`; names and values are trimmed and
+/// compared case-sensitively per RFC 6265. Returns `None` when absent.
+///
+/// # Examples
+///
+/// ```
+/// use orion_transport_rest::extract::cookie_value;
+///
+/// let headers = vec![(String::from("cookie"), String::from("sid=abc; theme=dark"))];
+/// assert_eq!(cookie_value(&headers, "sid"), Some("abc"));
+/// assert_eq!(cookie_value(&headers, "missing"), None);
+/// ```
+#[must_use]
+pub fn cookie_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    for (header, value) in headers {
+        if header.eq_ignore_ascii_case("cookie") {
+            for pair in value.split(';') {
+                let mut parts = pair.splitn(2, '=');
+                let key = parts.next().unwrap_or("").trim();
+                if key == name {
+                    return parts.next().map(str::trim);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Rejects HTTP/1.1 request-smuggling patterns (`CL` + `TE: chunked`, divergent `Content-Length`).
 ///
 /// # Errors

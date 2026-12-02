@@ -191,3 +191,19 @@ impl Scheduler {
 }
 
 pub use crate::cron::cron_matches_utc;
+
+/// Blocking thread timer implementing `AsyncTimerPort` on `std`.
+///
+/// Sleeps on the calling thread; correct for low-frequency scheduler ticks,
+/// not for high-frequency `TickMs` loops (which use `SyntheticClock` in tests).
+#[derive(Debug, Clone, Copy)]
+pub struct StdThreadTimer;
+
+impl orion_contracts::AsyncTimerPort for StdThreadTimer {
+    fn sleep_ms(&self, duration_ms: u64) -> orion_contracts::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            std::thread::sleep(std::time::Duration::from_millis(duration_ms));
+        })
+    }
+}
+

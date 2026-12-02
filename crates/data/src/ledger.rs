@@ -1,18 +1,43 @@
 //! Atomic in-memory inventory and monetary ledger enforcing strict conservation invariants.
 
-use std::collections::BTreeMap;
-use std::sync::Mutex;
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use core::fmt;
+
+use crate::lock::{Lock, LockFactory};
 
 use orion_contracts::{DomainError, ErrorKind};
 
 /// Thread-safe in-memory ledger for atomic stock reservation and self-transfer-safe transfers.
-#[derive(Debug, Default)]
-pub struct InMemoryLedger {
-    stock: Mutex<BTreeMap<String, u64>>,
-    balances: Mutex<BTreeMap<String, u64>>,
+///
+/// The lock primitive is injected through `F`; hosts keep using [`InMemoryLedger`].
+pub struct GenericInMemoryLedger<F: LockFactory> {
+    stock: F::Lock<BTreeMap<String, u64>>,
+    balances: F::Lock<BTreeMap<String, u64>>,
 }
 
-impl InMemoryLedger {
+impl<F: LockFactory> fmt::Debug for GenericInMemoryLedger<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GenericInMemoryLedger")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Host alias keeping the [`std`] mutex behind the generic ledger.
+#[cfg(feature = "std")]
+pub type InMemoryLedger = GenericInMemoryLedger<crate::lock::StdFactory>;
+
+impl<F: LockFactory> Default for GenericInMemoryLedger<F> {
+    fn default() -> Self {
+        Self {
+            stock: F::Lock::new(BTreeMap::new()),
+            balances: F::Lock::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl<F: LockFactory> GenericInMemoryLedger<F> {
     /// Creates an empty [`InMemoryLedger`].
     #[must_use]
     pub fn new() -> Self {

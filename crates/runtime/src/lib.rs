@@ -20,7 +20,10 @@ pub mod job_events;
 #[cfg(feature = "work")]
 pub mod job_shared;
 #[cfg(feature = "work")]
+pub mod jobs_callback;
+#[cfg(feature = "work")]
 pub mod jobs;
+pub mod stores;
 pub mod lifecycle;
 pub mod pipeline_chain;
 #[cfg(feature = "parallel")]
@@ -39,6 +42,11 @@ pub use channels::{
     CronExpr, LatestValueChannel, QueuePolicy, SeqReconciler, TwoLaneQueue, fuzz_parse_cron,
 };
 pub use error::RuntimeError;
+pub use orion_contracts::PortableAtomicU64;
+pub use orion_contracts::{
+    AccessLogMode, HTTP_ENDPOINT_STATUS_TOTAL, RedMetrics, RedSnapshot, StatusClass, record_red,
+    red_snapshot,
+};
 #[cfg(feature = "events")]
 pub use events::{BusEvent, TopicBus, SlowConsumerPolicy};
 pub use hooks::{ALL_HOOKS, HookRegistry, ExtensionDescriptor, STARTUP_HOOKS, SHUTDOWN_HOOKS};
@@ -48,6 +56,7 @@ pub use job_events::JobEventBroker;
 pub use job_shared::SharedJobQueue;
 #[cfg(feature = "work")]
 pub use jobs::{JobLane, JobQueue, JobRecord, JobStatus, JobStatusEvent};
+pub use stores::{InMemoryIdempotencyStore, InMemoryRateLimitStore, SingleNodeLock};
 pub use lifecycle::{
     LifecycleHook, ModuleCondition, ModuleGraph, OrionPlugin, PipelineStage, ExtensionFault,
     RequestId, ProviderCatalog, MAX_REQUEST_CACHE, Scope,
@@ -58,4 +67,4 @@ pub use pipeline_chain::{
 #[cfg(feature = "parallel")]
 pub use parallel::ParallelExecutor;
 #[cfg(feature = "scheduler")]
-pub use scheduler::{OverlapPolicy, Scheduler, cron_matches_utc};
+pub use scheduler::{OverlapPolicy, Scheduler, StdThreadTimer, cron_matches_utc};

@@ -35,10 +35,12 @@ impl AcceptVary {
 /// assert_eq!(delivery, delivery.clone());
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "delivery flags are orthogonal toggles")]
 pub struct AssetDelivery {
     precompressed: bool,
     download: bool,
     range_enabled: bool,
+    stale_on_error: bool,
 }
 
 impl Default for AssetDelivery {
@@ -62,6 +64,7 @@ impl AssetDelivery {
             precompressed: false,
             download: false,
             range_enabled: true,
+            stale_on_error: false,
         }
     }
 
@@ -111,6 +114,28 @@ impl AssetDelivery {
     pub const fn without_range(mut self) -> Self {
         self.range_enabled = false;
         self
+    }
+
+    /// Serves stale bytes when the fresh lookup fails (`stale-on-error`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_transport_rest::asset_response::AssetDelivery;
+    ///
+    /// let delivery = AssetDelivery::new().with_stale_on_error();
+    /// assert_ne!(delivery, AssetDelivery::new());
+    /// ```
+    #[must_use]
+    pub const fn with_stale_on_error(mut self) -> Self {
+        self.stale_on_error = true;
+        self
+    }
+
+    /// Returns whether stale bytes may serve on lookup failure.
+    #[must_use]
+    pub const fn stale_on_error(self) -> bool {
+        self.stale_on_error
     }
 }
 
@@ -226,17 +251,7 @@ impl HttpPipeline {
                 Err(error) => return Self::error_response(&error),
             }
         };
-        let mut body = plain_bytes.to_vec();
-        let mut coding = coding;
-        #[cfg(feature = "compression")]
-        if coding.is_none()
-            && accept_encoding.to_ascii_lowercase().contains("gzip")
-            && body.len() >= self.gzip_threshold()
-        {
-            body = orion_codec::gzip_compress(&body);
-            coding = Some("gzip");
-        }
-        let etag = asset_etag(&body);
+        let etag = asset_etag(plain_bytes);
         if let Err(error) = if_match_precondition(request.header("if-match"), &etag) {
             return Self::error_response(&error);
         }
@@ -249,6 +264,16 @@ impl HttpPipeline {
                 AcceptVary::from_coding(coding),
                 None,
             );
+        }
+        let mut body = plain_bytes.to_vec();
+        let mut coding = coding;
+        #[cfg(feature = "compression")]
+        if coding.is_none()
+            && accept_encoding.to_ascii_lowercase().contains("gzip")
+            && body.len() >= self.gzip_threshold()
+        {
+            body = orion_codec::gzip_compress(&body);
+            coding = Some("gzip");
         }
         if let Err(error) = check_max_response_bytes(
             u64::try_from(body.len()).unwrap_or(u64::MAX),

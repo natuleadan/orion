@@ -36,6 +36,70 @@ pub struct VerifiedWebhook {
 /// let mut cache = WebhookIdCache::new(8);
 /// assert!(verify_ingress(raw, 0, 0, &tag, b"secret", None, "delivery-1", &mut cache).is_ok());
 /// ```
+/// Verifies an inbound webhook at the HTTP boundary: sanitizes headers first,
+///
+/// then checks tag, freshness and delivery deduplication.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] when headers are unsafe or [`verify_ingress`] rejects.
+///
+/// # Examples
+///
+/// ```
+/// use orion_crypto::hmac_sha256;
+/// use orion_facade::webhook_ingress::verify_webhook_http;
+/// use orion_security::{ProxyTrust, WebhookIdCache};
+///
+/// let raw = br#"{ "b":1 }"#;
+/// let tag = hmac_sha256(b"secret", raw);
+/// let mut headers = vec![(String::from("Host"), String::from("example.test"))];
+/// let mut cache = WebhookIdCache::new(8);
+/// let out = verify_webhook_http(&mut headers, raw, 0, 0, &tag, b"secret", None, "d-1", &mut cache, ProxyTrust::Untrusted).expect("verified");
+/// assert_eq!(out.bytes, raw);
+/// let mut evil = vec![(String::from("X-Evil"), String::from("a\r\nb"))];
+/// let mut cache = WebhookIdCache::new(8);
+/// assert!(verify_webhook_http(&mut evil, raw, 0, 0, &tag, b"secret", None, "d-2", &mut cache, ProxyTrust::Untrusted).is_err());
+/// ```
+#[expect(clippy::too_many_arguments, reason = "explicit ingress inputs stay auditable")]
+pub fn verify_webhook_http(
+    headers: &mut Vec<(String, String)>,
+    raw: &[u8],
+    event_ts_ms: i64,
+    now_ms: i64,
+    tag: &[u8; 32],
+    secret: &[u8],
+    previous_secret: Option<&[u8]>,
+    delivery_id: &str,
+    cache: &mut WebhookIdCache,
+    trust: orion_security::ProxyTrust,
+) -> Result<VerifiedWebhook, DomainError> {
+    crate::header_sanitize::sanitize_inbound_headers(headers, trust)?;
+    verify_ingress(raw, event_ts_ms, now_ms, tag, secret, previous_secret, delivery_id, cache)
+}
+
+/// Verifies tag, freshness and delivery deduplication for an inbound webhook.
+///
+/// Both freshness bounds are independent, so a one-sided widening is observable.
+/// `now_ms` and `event_ts_ms` are supplied by the caller: no wall clock is read.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] when the timestamp is stale, the tag mismatches, the
+/// delivery ID replays, or the arithmetic bounds overflow.
+///
+/// # Examples
+///
+/// ```
+/// use orion_crypto::hmac_sha256;
+/// use orion_facade::webhook_ingress::verify_ingress;
+/// use orion_security::WebhookIdCache;
+///
+/// let raw = br#"{ "b":1, "a":2 }"#;
+/// let tag = hmac_sha256(b"secret", raw);
+/// let mut cache = WebhookIdCache::new(8);
+/// assert!(verify_ingress(raw, 0, 0, &tag, b"secret", None, "delivery-1", &mut cache).is_ok());
+/// ```
 #[expect(clippy::too_many_arguments, reason = "explicit ingress inputs stay auditable")]
 pub fn verify_ingress(
     raw: &[u8],
