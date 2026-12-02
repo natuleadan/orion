@@ -68,7 +68,7 @@ fn basic_header_accepts_unpadded_and_padded_vectors() {
     let router = AuthRouter::new(vec![CredentialSource::Basic]).with_basic_user("user", "pass");
     assert!(router.authenticate_basic(Some("Basic dXNlcjpwYXNz")).is_ok());
     assert_eq!(
-        router.authenticate(None, None, None, None, 1_000),
+        router.authenticate(None, None, None, None, None, 1_000),
         Err(AccessFailure::Unauthorized),
         "Basic in the order must remain an explicit no-op"
     );
@@ -146,7 +146,7 @@ fn issuer_debug_never_leaks_the_secret() {
 #[test]
 fn absolute_session_ttl_expires_even_while_idle_is_refreshed() {
     let mut store = VolatileSessionStore::new(100, 50);
-    store.create("s1", "user-1", 0);
+    store.create("s1", "user-1", 0).expect("create");
     assert!(store.touch("s1", 40).is_ok(), "idle still valid at 40");
     assert_eq!(store.touch("s1", 60), Err(AccessFailure::TokenExpired));
 }

@@ -30,6 +30,12 @@ pub enum AccessFailure {
     RoleCycleDetected,
  /// Cookie violates `__Host-` or `__Secure-` invariants.
     InvalidCookiePolicy,
+ /// Too large input or missing store clock source.
+    InvalidInput,
+ /// Too many failed MFA attempts; the subject is temporarily blocked.
+    AccountLocked,
+ /// Password hash creation failed.
+    PasswordHashFailed,
 }
 
 impl fmt::Display for AccessFailure {
@@ -46,12 +52,19 @@ impl fmt::Display for AccessFailure {
             Self::RecentAuthRequired => f.write_str("recent authentication required"),
             Self::RoleCycleDetected => f.write_str("cycle detected in role hierarchy"),
             Self::InvalidCookiePolicy => f.write_str("cookie prefix policy violated"),
+            Self::InvalidInput => f.write_str("invalid input"),
+            Self::AccountLocked => f.write_str("account temporarily locked"),
+            Self::PasswordHashFailed => f.write_str("password hash creation failed"),
         }
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for AccessFailure {}
+impl core::error::Error for AccessFailure {}
+
+const _: fn() = || {
+    fn assert_core_error<T: core::error::Error>() {}
+    assert_core_error::<AccessFailure>();
+};
 
 impl From<AccessFailure> for DomainError {
     fn from(err: AccessFailure) -> Self {
@@ -75,7 +88,27 @@ impl From<AccessFailure> for DomainError {
             AccessFailure::InvalidCookiePolicy => {
                 (ErrorKind::InvalidInput, "AUTH_COOKIE_POLICY", "cookie prefix policy violated")
             }
+            AccessFailure::InvalidInput => {
+                (ErrorKind::InvalidInput, "AUTH_INVALID_INPUT", "invalid input")
+            }
+            AccessFailure::AccountLocked => {
+                (ErrorKind::RateLimited, "AUTH_ACCOUNT_LOCKED", "account temporarily locked")
+            }
+            AccessFailure::PasswordHashFailed => {
+                (ErrorKind::Internal, "AUTH_PASSWORD_HASH_FAILED", "password hash creation failed")
+            }
         };
         Self::new(kind, code, msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AccessFailure;
+
+    #[test]
+    fn auth_error_implements_core_error_unconditionally() {
+        fn assert_core_error<T: core::error::Error>() {}
+        assert_core_error::<AccessFailure>();
     }
 }

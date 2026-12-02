@@ -174,6 +174,12 @@ fn consumer_profiles_respect_anti_olla() {
             "full-mux profile must enable {feature}"
         );
     }
+    let embedded_tokens = profile_tokens(&policy, "esp32-baremetal");
+    assert_eq!(
+        embedded_tokens.len(),
+        2,
+        "esp32-baremetal must enable no features"
+    );
 }
 
 fn facade_feature_map(manifest: &str) -> BTreeMap<String, Vec<String>> {

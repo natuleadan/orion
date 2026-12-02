@@ -1,8 +1,8 @@
 //! JSON-based `lint-check`: proves every workspace lint fires via the fixture crate.
 //!
 //! Runs `cargo clippy` and `cargo doc` with `--message-format=json` over
-//! `crates/lint-fixture`, requires every entry of `lints/lints.toml` to fire
-//! at least once (or be a documented companion/exclusion), and rejects any
+//! `crates/lint-fixture`, requires exactly one deliberate demo violation per
+//! expected lint (raw compiler diagnostics may repeat), and rejects any
 //! unexpected lint.
 
 use std::collections;
@@ -220,11 +220,53 @@ fn lint_table_entries(root: &Path) -> Result<Vec<String>, String> {
     Ok(entries)
 }
 
+/// Verifies the fixture carries exactly one deliberate demo marker per
+/// expected lint. Compiler diagnostics repeat across affected items, so the
+/// "exactly once" contract attaches to the fixture's demo, not to raw counts.
+fn check_demo_markers(root: &Path) -> Result<(), String> {
+    let fixture = root.join("crates").join("lint-fixture");
+    let mut markers = Vec::new();
+    for (relative, prefix) in [("src/lib.rs", "// demo:"), ("Cargo.toml", "# demo:")] {
+        let path = fixture.join(relative);
+        let source = fs::read_to_string(&path)
+            .map_err(|err| format!("lint-check: cannot read {}: {err}", path.display()))?;
+        for line in source.lines() {
+            if let Some(name) = line.trim().strip_prefix(prefix) {
+                markers.push(name.trim().to_owned());
+            }
+        }
+    }
+    let mut counts: collections::BTreeMap<&str, usize> = collections::BTreeMap::new();
+    for marker in &markers {
+        *counts.entry(marker.as_str()).or_insert(0) += 1;
+    }
+    let mut problems: Vec<String> = Vec::new();
+    for lint in EXPECTED_FIRES {
+        match counts.get(lint).copied().unwrap_or(0) {
+            1 => {}
+            0 => problems.push(format!("{lint} has no demo marker")),
+            count => problems.push(format!("{lint} has {count} demo markers, expected 1")),
+        }
+    }
+    for (lint, count) in &counts {
+        if !EXPECTED_FIRES.contains(lint) {
+            problems.push(format!("{lint} has {count} demo markers but is not expected"));
+        }
+    }
+    problems.sort_unstable();
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
 pub(crate) fn check_inner(root: &Path) -> Result<(), String> {
     let fixture_manifest = root.join("crates").join("lint-fixture").join("Cargo.toml");
     if !fixture_manifest.is_file() {
         return Err(format!("missing {}", fixture_manifest.display()));
     }
+    check_demo_markers(root)?;
     let mut fired = collect_codes(
         "cargo",
         &[
