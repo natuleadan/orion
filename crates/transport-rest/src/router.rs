@@ -72,6 +72,19 @@ impl RouteGroup {
     }
 }
 
+/// Prepends a group prefix to a relative route pattern, idempotently.
+fn join_group_prefix(prefix: &str, pattern: &str) -> String {
+    let trimmed = prefix.trim_matches('/');
+    if trimmed.is_empty() {
+        return String::from(pattern);
+    }
+    let relative = pattern.trim_start_matches('/');
+    if relative == trimmed || relative.starts_with(&format!("{trimmed}/")) {
+        return String::from(pattern);
+    }
+    format!("/{trimmed}/{relative}")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Segment {
     Exact(String),
@@ -146,10 +159,26 @@ impl<H> Router<H> {
         }
     }
 
- /// Registers every route in `routes` with the group's shared [`RoutePolicy`].
+ /// Registers every route in `routes` under the group's prefix with its shared [`RoutePolicy`].
+    ///
+    /// Patterns are relative to the group. The prefix is idempotent: an empty
+    /// prefix adds nothing, and a pattern already starting with the whole
+    /// prefix is left unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_transport_rest::router::{RouteGroup, RoutePolicy, Router};
+    ///
+    /// let mut router = Router::new();
+    /// let group = RouteGroup::new("/v1", RoutePolicy::new());
+    /// router.register_group(&group, vec![("GET", "/users", 1)]);
+    /// assert!(router.match_route("GET", "/v1/users").is_some());
+    /// ```
     pub fn register_group(&mut self, group: &RouteGroup, routes: Vec<(&str, &str, H)>) {
         for (method, pattern, handler) in routes {
-            self.add_route_with_policy(method, pattern, handler, group.policy.clone());
+            let joined = join_group_prefix(&group.prefix, pattern);
+            self.add_route_with_policy(method, &joined, handler, group.policy.clone());
         }
     }
 

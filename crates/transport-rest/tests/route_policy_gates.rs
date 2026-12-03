@@ -60,7 +60,7 @@ fn route_group_applies_shared_policy_to_many_routes() {
     let mut pipeline = HttpPipeline::new(
         PipelinePolicy::new().with_posture(RedirectPolicy::None, CachePolicy::NoStore),
     );
-    let group = RouteGroup::new("tight", RoutePolicy::new().with_max_bytes(1));
+    let group = RouteGroup::new("/tight", RoutePolicy::new().with_max_bytes(1));
     pipeline.register_group(
         &group,
         vec![("POST", "/a", b"a".to_vec()), ("POST", "/b", b"b".to_vec())],
@@ -69,10 +69,59 @@ fn route_group_applies_shared_policy_to_many_routes() {
     let mut headers = host;
     headers.push((String::from("content-length"), String::from("9")));
     headers.push((String::from("content-type"), String::from("application/json")));
-    for path in ["/a", "/b"] {
+    for path in ["/tight/a", "/tight/b"] {
         let req = request(HttpMethod::Post, path, &headers, b"012345678");
         assert_eq!(pipeline.handle(&req).status(), 413, "{path} capped");
     }
+}
+
+#[test]
+fn route_group_prefix_is_inherited_and_policy_shared() {
+    let mut pipeline = HttpPipeline::new(
+        PipelinePolicy::new().with_posture(RedirectPolicy::None, CachePolicy::NoStore),
+    );
+    let group = RouteGroup::new("/v1", RoutePolicy::new().with_max_bytes(1));
+    pipeline.register_group(&group, vec![("GET", "/users", b"ok".to_vec())]);
+    let headers = host_headers("api.example.com");
+    let ok = request(HttpMethod::Get, "/v1/users", &headers, b"");
+    assert_eq!(pipeline.handle(&ok).status(), 200);
+    let outside = request(HttpMethod::Get, "/users", &headers, b"");
+    assert_ne!(pipeline.handle(&outside).status(), 200);
+}
+
+#[test]
+fn route_group_prefix_normalization_is_idempotent() {
+    let mut empty = HttpPipeline::new(
+        PipelinePolicy::new().with_posture(RedirectPolicy::None, CachePolicy::NoStore),
+    );
+    empty.register_group(&RouteGroup::new("/", RoutePolicy::new()), vec![("GET", "/a", b"1".to_vec())]);
+    let headers = host_headers("api.example.com");
+    assert_eq!(
+        empty
+            .handle(&request(HttpMethod::Get, "/a", &headers, b""))
+            .status(),
+        200
+    );
+
+    let mut prefixed = HttpPipeline::new(
+        PipelinePolicy::new().with_posture(RedirectPolicy::None, CachePolicy::NoStore),
+    );
+    prefixed.register_group(
+        &RouteGroup::new("/v1", RoutePolicy::new()),
+        vec![("GET", "/v1/a", b"2".to_vec())],
+    );
+    assert_eq!(
+        prefixed
+            .handle(&request(HttpMethod::Get, "/v1/a", &headers, b""))
+            .status(),
+        200
+    );
+    assert_ne!(
+        prefixed
+            .handle(&request(HttpMethod::Get, "/v1/v1/a", &headers, b""))
+            .status(),
+        200
+    );
 }
 
 #[test]

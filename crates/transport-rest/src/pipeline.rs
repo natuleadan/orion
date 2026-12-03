@@ -175,6 +175,15 @@ impl HttpPipeline {
             .add_route_with_policy(method, pattern, body, policy);
     }
     /// Registers a named [`RouteGroup`] over several routes at once.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_transport_rest::{CachePolicy, HttpPipeline, PipelinePolicy, RedirectPolicy, RouteGroup, RoutePolicy};
+    /// let mut pipeline = HttpPipeline::new(PipelinePolicy::new().with_posture(RedirectPolicy::None, CachePolicy::NoStore));
+    /// let group = RouteGroup::new("/v1", RoutePolicy::new());
+    /// pipeline.register_group(&group, vec![("GET", "/users", b"ok".to_vec())]);
+    /// ```
     pub fn register_group(&mut self, group: &RouteGroup, routes: Vec<(&str, &str, Vec<u8>)>) {
         self.router.register_group(group, routes);
     }
