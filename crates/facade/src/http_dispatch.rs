@@ -149,6 +149,7 @@ pub(crate) async fn handle_connection<S>(
     mut stream: S,
     peer: SocketAddr,
     targets: ConnectionTargets,
+    version: crate::HttpTransportVersion,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -189,6 +190,7 @@ pub(crate) async fn handle_connection<S>(
             return;
         }
     };
+    request.is_http2 = version == crate::HttpTransportVersion::Http2;
     let request_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::start_request) {
         Some(Ok(guard)) => Some(guard),
         Some(Err(err)) => {
@@ -269,6 +271,19 @@ pub(crate) async fn dispatch(
         && let Some(result) = mux.dispatch_stream_h2(&request.body, now_ms, 0)
     {
         return result.map(|_| (200, Vec::new(), BTreeMap::new()));
+    }
+    if let Some(reply) = mux.dispatch_http_with_headers(
+        &request.method,
+        &request.body,
+        &request.headers,
+        if request.is_http2 {
+            crate::HttpTransportVersion::Http2
+        } else {
+            crate::HttpTransportVersion::Http1
+        },
+    ) {
+        let reply = reply?;
+        return Ok((reply.status, reply.body, reply.headers));
     }
     #[cfg(feature = "rest-formats")]
     #[cfg(feature = "auth")]

@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use crate::HttpTransportVersion;
 use orion_contracts::{CancellationToken, DomainError, OperationInvoker};
 use orion_runtime::HookRegistry;
 use orion_security::HeaderSanitize;
@@ -34,6 +35,8 @@ pub struct HttpRequest {
     pub headers: BTreeMap<String, String>,
     /// Raw request body.
     pub body: Vec<u8>,
+    /// True when the request arrived over an HTTP/2 transport (ALPN or h2c).
+    pub is_http2: bool,
 }
 /// Parses one HTTP/1.1 request with hard resource bounds.
 ///
@@ -98,6 +101,7 @@ pub async fn read_request<S: tokio::io::AsyncRead + Unpin>(
         path: path.to_owned(),
         headers,
         body,
+        is_http2: false,
     })
 }
 
@@ -224,7 +228,7 @@ pub async fn serve_http(
                     cancellation: cancellation.clone(),
                     hooks: hooks.clone(),
                 };
-                tokio::spawn(handle_connection(stream, peer, targets));
+                tokio::spawn(handle_connection(stream, peer, targets, HttpTransportVersion::Http1));
             }
             () = wait_cancelled(&cancellation) => {
                 http_drain::drain(

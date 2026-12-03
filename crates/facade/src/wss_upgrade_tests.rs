@@ -51,6 +51,7 @@ fn upgrade_request(origin: &str) -> HttpRequest {
             (String::from("origin"), String::from(origin)),
         ]),
         body: Vec::new(),
+        is_http2: false,
     }
 }
 

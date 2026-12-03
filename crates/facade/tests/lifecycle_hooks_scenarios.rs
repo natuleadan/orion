@@ -130,6 +130,7 @@ async fn request_hooks_fire_on_success_and_error_paths() {
         path: String::from("/_ready"),
         headers: std::collections::BTreeMap::new(),
         body: Vec::new(),
+        is_http2: false,
     };
     let addr: std::net::SocketAddr = "127.0.0.1:0".parse().expect("addr");
     let output = dispatch_with_hooks(

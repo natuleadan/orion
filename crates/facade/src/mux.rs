@@ -9,6 +9,8 @@ use orion_contracts::{
 };
 use orion_runtime::ModuleGraph;
 
+mod http_headers;
+
 /// Sniffing decision returned by [`StreamProtocolAdapter::sniff`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "3-state protocol mux sniffing decision")]
@@ -61,6 +63,8 @@ pub trait HttpProtocolAdapter: Send + Sync {
     fn name(&self) -> &'static str;
  /// Evaluates whether this adapter handles `(method, path, upgrade_header)`.
     fn matches_http(&self, method: &str, path: &str, upgrade: Option<&str>) -> MatchPriority;
+ /// Header-based match for content-type adapters.
+ fn matches_http_headers(&self, _headers: &BTreeMap<String, String>) -> bool { false }
  /// Declares `(method, path)` pairs served by this adapter.
     fn routes_metadata(&self) -> &'static [(&'static str, &'static str)] {
         &[]

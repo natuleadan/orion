@@ -61,7 +61,12 @@ pub async fn serve_https(
                 };
                 tokio::spawn(async move {
                     if let Ok(tls_stream) = acceptor.accept(stream).await {
-                        handle_connection(tls_stream, peer, targets).await;
+                        let version = if tls_stream.get_ref().1.alpn_protocol() == Some(b"h2") {
+                            crate::HttpTransportVersion::Http2
+                        } else {
+                            crate::HttpTransportVersion::Http1
+                        };
+                        handle_connection(tls_stream, peer, targets, version).await;
                     }
                 });
             }

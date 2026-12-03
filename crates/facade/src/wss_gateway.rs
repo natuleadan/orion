@@ -281,6 +281,7 @@ mod tests {
                 .map(|(name, value)| (String::from(*name), String::from(*value)))
                 .collect::<BTreeMap<_, _>>(),
             body: Vec::new(),
+            is_http2: false,
         }
     }
 

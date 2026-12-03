@@ -76,7 +76,7 @@ pub async fn serve_http_unix(
                     cancellation: cancellation.clone(),
                     hooks: hooks.clone(),
                 };
-                tokio::spawn(handle_connection(stream, peer, targets));
+                tokio::spawn(handle_connection(stream, peer, targets, crate::HttpTransportVersion::Http1));
             }
             () = wait_cancelled(&cancellation) => {
                 http_drain::drain(&mux,

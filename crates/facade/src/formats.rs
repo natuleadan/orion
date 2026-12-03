@@ -221,6 +221,7 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
             body: body.to_vec(),
+            is_http2: false,
         }
     }
 

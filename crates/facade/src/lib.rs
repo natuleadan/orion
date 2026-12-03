@@ -143,8 +143,12 @@ pub use harness::{
     EventRecorder, HarnessRedirectPolicy, HarnessResponse, PolicyMatrix, TestHarness, TestMesh,
     TokenForger,
 };
+mod http_version;
+pub use http_version::HttpTransportVersion;
 #[cfg(feature = "resilience")]
-pub use http_server::{HttpRequest, read_request, serve_admin, write_response};
+pub use http_server::{
+    HttpRequest, read_request, serve_admin, write_response,
+};
 #[cfg(all(feature = "resilience", feature = "rest", feature = "tls"))]
 pub use https_server::serve_https;
 #[cfg(feature = "resilience")]

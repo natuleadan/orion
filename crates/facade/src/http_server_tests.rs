@@ -81,6 +81,7 @@ use std::collections::BTreeMap;
             path: String::from("/probe"),
             headers: BTreeMap::new(),
             body: Vec::new(),
+            is_http2: false,
         };
         let addr: SocketAddr = "127.0.0.1:0".parse().expect("addr");
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -131,6 +132,7 @@ fn trusted_proxy_cidrs_gate_forwarded_headers() {
         path: String::from("/"),
         headers,
         body: Vec::new(),
+        is_http2: false,
     };
     assert_eq!(
         effective_client_ip(peer, &request, &lan),
@@ -218,6 +220,7 @@ fn traceparent_flows_into_correlation_id() {
         path: String::from("/t"),
         headers,
         body: Vec::new(),
+        is_http2: false,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -315,7 +318,7 @@ fn untrusted_spoofed_identity_is_stripped_before_auth() {
             )
             .await
             .expect("write request");
-        handle_connection(server, peer, targets).await;
+        handle_connection(server, peer, targets, crate::HttpTransportVersion::Http1).await;
         let mut out = Vec::new();
         tokio::time::timeout(std::time::Duration::from_secs(5), client.read_to_end(&mut out))
             .await
@@ -370,7 +373,7 @@ fn panicking_handler_yields_500_and_server_survives() {
             .write_all(b"GET /health HTTP/1.1\r\nHost: api.test\r\nConnection: close\r\n\r\n")
             .await
             .expect("write request");
-        handle_connection(server, peer, targets).await;
+        handle_connection(server, peer, targets, crate::HttpTransportVersion::Http1).await;
         let mut out = Vec::new();
         tokio::time::timeout(std::time::Duration::from_secs(5), client.read_to_end(&mut out))
             .await

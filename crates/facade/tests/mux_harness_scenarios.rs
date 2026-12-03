@@ -226,3 +226,61 @@ fn protocol_mux_registers_h3_adapter_and_emits_goaway() {
     assert_eq!(mux.route_http("GET", "/h3/ping", None), Some("http3"));
     assert_eq!(mux.route_http("GET", "/any", Some("h3")), Some("http3"));
 }
+
+#[test]
+fn grpc_content_type_dispatch_is_h2_only_and_delimited() {
+    use orion_facade::{HttpTransportVersion, ProtocolMux};
+
+    let mux = ProtocolMux::new();
+    let request_body = vec![0_u8, 0, 0, 0, 4, b'p', b'i', b'n', b'g'];
+    let mut headers = BTreeMap::new();
+    headers.insert(String::from("content-type"), String::from("APPLICATION/GRPC+proto"));
+    assert_eq!(
+        mux.route_http_with_headers("POST", "/x", &headers),
+        Some("grpc")
+    );
+    for value in ["application/grpc", "application/grpc;charset=utf-8"] {
+        let mut candidate = BTreeMap::new();
+        candidate.insert(String::from("content-type"), String::from(value));
+        assert_eq!(
+            mux.route_http_with_headers("POST", "/x", &candidate),
+            Some("grpc"),
+            "{value} must match"
+        );
+    }
+    for value in ["application/grpcx", "application/grpc-extra", "application/json"] {
+        let mut candidate = BTreeMap::new();
+        candidate.insert(String::from("content-type"), String::from(value));
+        assert_ne!(
+            mux.route_http_with_headers("POST", "/x", &candidate),
+            Some("grpc"),
+            "{value} must not match"
+        );
+    }
+    let accepted = mux
+        .dispatch_http_with_headers("POST", &request_body, &headers, HttpTransportVersion::Http2)
+        .expect("h2 dispatch")
+        .expect("h2 accepted");
+    assert_eq!(accepted.status, 200);
+    assert_eq!(accepted.body, request_body, "real gRPC frame must roundtrip");
+    assert_eq!(
+        accepted.headers.get("grpc-status").map(String::as_str),
+        Some("0")
+    );
+    let rejected = mux
+        .dispatch_http_with_headers("POST", &request_body, &headers, HttpTransportVersion::Http1)
+        .expect("h1 dispatch");
+    assert_eq!(
+        rejected.expect_err("h1 rejected").code(),
+        "GRPC_HTTP1_REJECTED"
+    );
+    let mut spoofed = headers.clone();
+    spoofed.insert(String::from(":version"), String::from("HTTP/2"));
+    let spoofed = mux
+        .dispatch_http_with_headers("POST", &request_body, &spoofed, HttpTransportVersion::Http1)
+        .expect("spoof dispatch");
+    assert_eq!(
+        spoofed.expect_err("header spoof rejected").code(),
+        "GRPC_HTTP1_REJECTED"
+    );
+}
