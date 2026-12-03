@@ -247,6 +247,11 @@ impl AuthRouter {
         self
     }
 
+ /// Returns the issuer and revocation floors used by MFA step-up checks.
+    pub(crate) fn step_up_context(&self) -> (Option<&TokenIssuer>, &BTreeMap<String, u64>) {
+        (self.issuer.as_ref(), &self.tokens_valid_after)
+    }
+
  /// Checks presented socket credentials against the pinned peer identity.
  ///
  /// Integer fields compare in constant time; without a pinned peer every

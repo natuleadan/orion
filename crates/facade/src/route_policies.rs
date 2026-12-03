@@ -60,6 +60,8 @@ pub struct RoutePolicy {
     pub timeout_ms: Option<u64>,
     /// Required feature flag; requests 404 when the pipeline lacks it.
     pub flag_gate: Option<String>,
+    /// Maximum age in seconds for a dedicated MFA step-up token.
+    pub mfa_step_up_max_age_secs: Option<u64>,
 }
 
 impl RoutePolicy {
@@ -115,6 +117,22 @@ impl RoutePolicy {
     #[must_use]
     pub fn with_flag_gate(mut self, gate: &str) -> Self {
         self.flag_gate = Some(String::from(gate));
+        self
+    }
+
+    /// Requires a fresh MFA step-up token for the route.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_facade::route_policies::RoutePolicy;
+    ///
+    /// let policy = RoutePolicy::new().with_mfa_step_up_max_age_secs(300);
+    /// assert_eq!(policy.mfa_step_up_max_age_secs, Some(300));
+    /// ```
+    #[must_use]
+    pub fn with_mfa_step_up_max_age_secs(mut self, max_age_secs: u64) -> Self {
+        self.mfa_step_up_max_age_secs = Some(max_age_secs);
         self
     }
 }

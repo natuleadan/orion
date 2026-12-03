@@ -2,12 +2,20 @@
 
 use std::collections::BTreeMap;
 
-use orion_auth::{AsymmetricSignatureVerifier, AuthRouter, CredentialSource, RoleHierarchy};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use orion_auth::{
+    AsymmetricSignatureVerifier, AuthRouter, CredentialSource, RoleHierarchy, TokenClaims,
+    TokenIssuer,
+};
 use orion_contracts::{
     BoxFuture, CallContext, CancellationToken, CorrelationId, DomainError, ErrorKind, OperationCall,
     OperationInvoker, OperationOutput, ProjectionRole, ReadConsistency, TenantScope, Uuid,
 };
-use orion_facade::{AuthHook, RouteGuard, Pipeline, PipelineRequest, RoleRouteGuard, RouterAuthHook};
+use orion_facade::{
+    AuthHook, RouteGuard, Pipeline, PipelineRequest, RoleRouteGuard, RoutePolicy, RouteTable,
+    RouterAuthHook,
+};
 
 #[derive(Debug)]
 struct EchoInvoker;
@@ -163,4 +171,91 @@ fn asymmetric_verifier_wires_through_auth_hook_and_peer_policy() {
     let policy = UdsPeerPolicy::new([1000], [1000]);
     assert!(policy.authorize(&orion_contracts::PeerCredentials { uid: 1000, gid: 1000, pid: None }).is_ok());
     assert!(policy.authorize(&orion_contracts::PeerCredentials { uid: 9999, gid: 9998, pid: None }).is_err());
+}
+
+#[test]
+fn mfa_step_up_guard_runs_inside_pipeline() {
+    run(async {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let issuer = TokenIssuer::new("k1", b"super-secret-signing-key".to_vec());
+        let access = TokenClaims {
+            sub: String::from("user-1"),
+            purpose: String::from("access"),
+            iat: now,
+            exp: now + 3_600,
+            auth_time: now,
+            ..Default::default()
+        };
+        let access_jwt = issuer.issue(&access).expect("access token");
+        let fresh = TokenClaims {
+            sub: String::from("user-1"),
+            purpose: String::from("mfa"),
+            iat: now,
+            exp: now + 3_600,
+            auth_time: now,
+            ..Default::default()
+        };
+        let fresh_jwt = issuer.issue(&fresh).expect("fresh step-up");
+        let stale = TokenClaims { auth_time: now - 1_000, ..fresh.clone() };
+        let stale_jwt = issuer.issue(&stale).expect("stale step-up");
+        let other = TokenClaims { sub: String::from("other"), ..fresh };
+        let other_jwt = issuer.issue(&other).expect("other step-up");
+        let router = AuthRouter::new(vec![CredentialSource::Bearer]).with_issuer(issuer);
+        let table = RouteTable::new()
+            .group("secure", RoutePolicy::new().with_mfa_step_up_max_age_secs(300))
+            .route("/orders", "secure");
+        let ctx = CallContext::new(
+            TenantScope::Global,
+            CorrelationId::new(Uuid::from_bytes([4; 16])),
+            CancellationToken::new(),
+            ReadConsistency::Primary,
+            ProjectionRole::Authenticated,
+        );
+        let call = OperationCall {
+            operation: String::from("orders.create"),
+            payload: b"ok".to_vec(),
+            metadata: BTreeMap::new(),
+        };
+        let invoker = EchoInvoker;
+        let mut pipeline = Pipeline::new()
+            .with_auth(Box::new(RouterAuthHook::new(router)))
+            .with_route_table(table.clone());
+        let no_step = BTreeMap::from([(String::from("authorization"), format!("Bearer {access_jwt}"))]);
+        let err = pipeline
+            .invoke(PipelineRequest::new(&ctx, &call, &invoker, &no_step, "POST", "/orders"))
+            .await
+            .expect_err("missing step-up");
+        assert_eq!(err.kind(), ErrorKind::Forbidden);
+        assert_eq!(err.code(), "PERMISSION_DENIED");
+        let mut headers = no_step;
+        headers.insert(String::from("x-mfa-token"), fresh_jwt);
+        let output = pipeline
+            .invoke(PipelineRequest::new(&ctx, &call, &invoker, &headers, "POST", "/orders"))
+            .await
+            .expect("fresh step-up");
+        assert_eq!(output.payload, b"ok");
+        headers.insert(String::from("x-mfa-token"), stale_jwt);
+        let err = pipeline
+            .invoke(PipelineRequest::new(&ctx, &call, &invoker, &headers, "POST", "/orders"))
+            .await
+            .expect_err("stale step-up");
+        assert_eq!(err.kind(), ErrorKind::Forbidden);
+        assert_eq!(err.code(), "AUTH_RECENT_REQUIRED");
+        headers.insert(String::from("x-mfa-token"), other_jwt);
+        let err = pipeline
+            .invoke(PipelineRequest::new(&ctx, &call, &invoker, &headers, "POST", "/orders"))
+            .await
+            .expect_err("other subject");
+        assert_eq!(err.code(), "PERMISSION_DENIED");
+        let mut unhooked = Pipeline::new().with_route_table(table);
+        let empty = BTreeMap::new();
+        let err = unhooked
+            .invoke(PipelineRequest::new(&ctx, &call, &invoker, &empty, "POST", "/orders"))
+            .await
+            .expect_err("no auth hook");
+        assert_eq!(err.kind(), ErrorKind::Forbidden);
+    });
 }

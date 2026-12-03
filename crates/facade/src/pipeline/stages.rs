@@ -273,6 +273,16 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
             }
         }
         let subject = auth_outcome?;
+        if let Some(max_age_secs) = route.and_then(|(_, policy)| policy.mfa_step_up_max_age_secs) {
+            let authenticated = subject
+                .as_deref()
+                .ok_or_else(|| denied(ErrorKind::Forbidden))?;
+            let hook = self
+                .auth
+                .as_ref()
+                .ok_or_else(|| denied(ErrorKind::Forbidden))?;
+            hook.require_mfa_step_up(req.headers(), authenticated, now_ms / 1_000, max_age_secs)?;
+        }
         Self::check_auth_modes(req, route)?;
         Ok(subject)
     }

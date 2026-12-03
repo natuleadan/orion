@@ -50,6 +50,19 @@ impl AuthHook for RouterAuthHook {
             Err(err) => Err(err.into()),
         }
     }
+
+    fn require_mfa_step_up(
+        &self,
+        headers: &BTreeMap<String, String>,
+        subject: &str,
+        now_unix: u64,
+        max_age_secs: u64,
+    ) -> Result<(), DomainError> {
+        let step_up = headers.get("x-mfa-token").map(String::as_str);
+        self.router
+            .require_mfa_step_up(step_up, subject, now_unix, max_age_secs)
+            .map_err(DomainError::from)
+    }
 }
 
 /// Exposes a [`RoleHierarchy`] as a [`RouteGuard`].

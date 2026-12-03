@@ -34,6 +34,21 @@ pub trait AuthHook: Send + Sync {
         &self,
         headers: &BTreeMap<String, String>,
     ) -> Result<Option<String>, DomainError>;
+
+    /// Verifies a fresh MFA step-up token for an authenticated subject.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] (`Forbidden`) when step-up is unavailable.
+    fn require_mfa_step_up(
+        &self,
+        _headers: &BTreeMap<String, String>,
+        _subject: &str,
+        _now_unix: u64,
+        _max_age_secs: u64,
+    ) -> Result<(), DomainError> {
+        Err(DomainError::new(ErrorKind::Forbidden, "AUTH_MFA_UNSUPPORTED", "step-up unavailable"))
+    }
 }
 /// Authorization hook used by stage 4.
 pub trait RouteGuard: Send + Sync {
