@@ -387,7 +387,7 @@ impl JobQueue {
         self.jobs.is_empty()
     }
 
- /// Returns breaker transition observations.
+    /// Returns breaker transition observations.
     #[must_use]
     pub fn observer(&self) -> &orion_resilience::TransitionCounter {
         &self.observer

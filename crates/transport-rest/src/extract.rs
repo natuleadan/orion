@@ -102,10 +102,15 @@ pub fn cookie_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&
 
 /// Rejects HTTP/1.1 request-smuggling patterns (`CL` + `TE: chunked`, divergent `Content-Length`).
 ///
+/// Transfer codings other than plain `chunked` or `identity` are rejected
+/// outright: parameters (`chunked;ext=1`) and unknown codings are treated as
+/// obfuscation attempts, since this edge never decodes them itself.
+///
 /// # Errors
 ///
-/// Returns [`RestError::BadRequest`] on `CL` + `TE: chunked` coexistence or on
-/// multiple `Content-Length` values that disagree.
+/// Returns [`RestError::BadRequest`] on `CL` + `TE: chunked` coexistence, on
+/// multiple `Content-Length` values that disagree, or on any non-identity,
+/// non-plain-`chunked` coding.
 pub fn reject_smuggling(headers: &[(String, String)]) -> Result<(), RestError> {
     let mut lengths: Vec<&str> = Vec::new();
     let mut chunked = false;
@@ -114,8 +119,11 @@ pub fn reject_smuggling(headers: &[(String, String)]) -> Result<(), RestError> {
             lengths.push(value.trim());
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             for coding in value.split(',') {
-                if coding.trim().eq_ignore_ascii_case("chunked") {
+                let token = coding.split(';').next().unwrap_or("").trim();
+                if token.eq_ignore_ascii_case("chunked") {
                     chunked = true;
+                } else if !token.eq_ignore_ascii_case("identity") && !token.is_empty() {
+                    return Err(RestError::BadRequest("unsupported Transfer-Encoding"));
                 }
             }
         }

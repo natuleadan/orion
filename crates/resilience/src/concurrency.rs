@@ -161,6 +161,8 @@ pub enum TimeoutClass {
     Standard,
     /// Long-running batch or streaming operation (`30_000 ms` default).
     Batch,
+    /// Background reconciliation without an interactive deadline (`120_000 ms` default).
+    Long,
     /// Explicit custom deadline in milliseconds.
     CustomMs(u64),
 }
@@ -174,6 +176,8 @@ pub struct TimeoutPolicy {
     pub standard_ms: u64,
     /// Batch class budget in milliseconds.
     pub batch_ms: u64,
+    /// Long class budget in milliseconds.
+    pub long_ms: u64,
 }
 
 impl Default for TimeoutPolicy {
@@ -182,6 +186,7 @@ impl Default for TimeoutPolicy {
             fast_ms: 500,
             standard_ms: 5_000,
             batch_ms: 30_000,
+            long_ms: 120_000,
         }
     }
 }
@@ -193,6 +198,7 @@ impl TimeoutPolicy {
             TimeoutClass::Fast => self.fast_ms,
             TimeoutClass::Standard => self.standard_ms,
             TimeoutClass::Batch => self.batch_ms,
+            TimeoutClass::Long => self.long_ms,
             TimeoutClass::CustomMs(ms) => ms,
         }
     }

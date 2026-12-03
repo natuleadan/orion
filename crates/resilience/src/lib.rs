@@ -10,6 +10,7 @@ pub mod batch;
 pub mod breaker;
 pub mod concurrency;
 pub mod error;
+pub mod idempotency;
 pub mod policy;
 pub mod quota;
 pub mod timer;
@@ -23,8 +24,10 @@ pub use policy::{FailurePolicy, decide};
 pub use concurrency::{Bulkhead, BulkheadPermit};
 pub use concurrency::{LoadShedder, RetryPolicy, TimeoutClass, TimeoutPolicy, with_fallback};
 pub use error::ResilienceError;
+pub use idempotency::{IdempotencyGuard, IdempotencyKey, IdempotencyPermit};
 pub use quota::{
-    BandwidthQuota, BruteForceProtector, IdempotencyGuard, IdempotencyKey, IdempotencyPermit,
-    RateLimiter, ReconnectStateMachine, StreamBackpressure, StreamMemoryBudget,
+    BandwidthQuota, BruteForceProtector, GIB_PER_SEC, RateLimitDimension, RateLimiter,
+    ReconnectStateMachine, Reloadable, ScopedBandwidthQuota, StreamBackpressure, StreamMemoryBudget,
+    UNLIMITED_BANDWIDTH,
 };
 pub use timer::DeadlineWheel;

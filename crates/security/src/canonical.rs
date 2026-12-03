@@ -7,11 +7,22 @@ use crate::error::SecurityError;
 
 /// Decodes one percent-encoding pass and collapses path segments.
 ///
+/// A literal `%25` is rejected before decoding: `/%252e%252e/x` would
+/// otherwise decode to `/%2e%2e/x` (no literal `..`) and smuggle a second
+/// decode layer downstream.
+///
 /// # Errors
 ///
-/// Returns [`SecurityError::InvalidUrl`] when the decoded path still contains
-/// traversal, backslash or NUL bytes.
+/// Returns [`SecurityError::InvalidUrl`] on a literal `%25`, or when the
+/// decoded path still contains traversal, backslash or NUL bytes.
 pub fn canonicalize_path(input: &str) -> Result<String, SecurityError> {
+    if input
+        .as_bytes()
+        .windows(3)
+        .any(|window| window == b"%25")
+    {
+        return Err(SecurityError::InvalidUrl);
+    }
     let decoded = percent_decode_once(input);
     if decoded.contains("..") || decoded.contains('\\') || decoded.contains('\0') {
         return Err(SecurityError::InvalidUrl);
@@ -69,5 +80,8 @@ mod tests {
         assert_eq!(canonicalize_path("/a/./b//c").expect("dots"), "/a/b/c");
         assert!(canonicalize_path("/%2e%2e/admin").is_err());
         assert!(canonicalize_path("/a\\b").is_err());
+        assert!(canonicalize_path("/%252e%252e/x").is_err());
+        assert!(canonicalize_path("/%2525252e").is_err());
+        assert!(canonicalize_path("/static/%2541").is_err());
     }
 }

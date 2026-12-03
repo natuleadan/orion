@@ -106,7 +106,7 @@ fn secret_redaction_and_digest_chain() {
 
 #[test]
 fn crypto_property_1000_cases_aead_base64_and_incremental_sha() {
-    let mut rng = Xoshiro256StarStar::from_env_or_default(0xC006_C013_C042);
+    let mut rng = Xoshiro256StarStar::from_env_or_default(0xA006_A013_A042);
     let cipher = AeadCipher::new(2, SecretBytes::new([0x42_u8; 32]));
     for idx in 0..1_000_u64 {
         let len = usize::try_from(rng.gen_u64_below(140)).unwrap_or(0);

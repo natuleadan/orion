@@ -1,10 +1,11 @@
-//! Radix/segment router (`exact >:param > *rest`), OWASP extractors, ETag/304, CSV, and limits.
+//! Radix/segment router (`exact >:param > *rest`) with OWASP path extractors.
+//!
+//! Preconditions and egress guards live in `preconditions` and are re-exported
+//! here so existing `router::` paths keep resolving.
 
 use std::collections::BTreeMap;
 
 use orion_contracts::{Constraint, DecodedStr, MaxBytes, Uuid};
-use orion_resilience::RateLimiter;
-use orion_security::HeaderSanitize;
 
 use crate::error::RestError;
 
@@ -15,6 +16,60 @@ pub struct RouteMatch<'a, H> {
     pub handler: &'a H,
  /// Extracted `:param` and `*rest` captures.
     pub params: BTreeMap<String, String>,
+ /// Policy attached to the matched route.
+    pub policy: &'a RoutePolicy,
+}
+
+/// Per-route policy carried by [`Router`] matches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoutePolicy {
+ /// Per-route request body cap in bytes (overrides the pipeline default).
+    pub max_bytes: Option<u64>,
+ /// Names a policy group for downstream CORS/CSRF/CSP wiring.
+    pub group: Option<String>,
+}
+
+impl RoutePolicy {
+ /// Creates an empty per-route policy (pipeline defaults apply).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            max_bytes: None,
+            group: None,
+        }
+    }
+
+ /// Overrides the request body cap for the route.
+    #[must_use]
+    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = Some(max_bytes);
+        self
+    }
+
+ /// Tags the route with a policy group name for downstream wiring.
+    #[must_use]
+    pub fn with_group(mut self, group: &str) -> Self {
+        self.group = Some(String::from(group));
+        self
+    }
+}
+
+/// A named group of routes sharing one [`RoutePolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteGroup {
+    prefix: String,
+    policy: RoutePolicy,
+}
+
+impl RouteGroup {
+ /// Creates a group binding `prefix` to `policy`.
+    #[must_use]
+    pub fn new(prefix: &str, policy: RoutePolicy) -> Self {
+        Self {
+            prefix: String::from(prefix),
+            policy,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +84,7 @@ struct RouteEntry<H> {
     method: String,
     segments: Vec<Segment>,
     handler: H,
+    policy: RoutePolicy,
 }
 
 /// Deterministic REST router enforcing exact precedence: `exact >:param > *rest`.
@@ -73,7 +129,28 @@ impl<H> Router<H> {
             method: upper,
             segments,
             handler,
+            policy: RoutePolicy::new(),
         });
+    }
+
+ /// Registers a route with an explicit per-route [`RoutePolicy`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on duplicate `method` + `pattern` to fail fast at startup.
+    pub fn add_route_with_policy(&mut self, method: &str, pattern: &str, handler: H, policy: RoutePolicy) {
+        let before = self.routes.len();
+        self.add_route(method, pattern, handler);
+        if let Some(entry) = self.routes.get_mut(before) {
+            entry.policy = policy;
+        }
+    }
+
+ /// Registers every route in `routes` with the group's shared [`RoutePolicy`].
+    pub fn register_group(&mut self, group: &RouteGroup, routes: Vec<(&str, &str, H)>) {
+        for (method, pattern, handler) in routes {
+            self.add_route_with_policy(method, pattern, handler, group.policy.clone());
+        }
     }
 
  /// Matches `(method, path)` picking the highest-precedence route.
@@ -97,6 +174,7 @@ impl<H> Router<H> {
                         RouteMatch {
                             handler: &entry.handler,
                             params,
+                            policy: &entry.policy,
                         },
                     ));
                 }
@@ -317,143 +395,18 @@ pub fn negotiate_accept<'a>(accept: Option<&str>, offered: &[&'a str]) -> Result
     best.map(|(_, m)| m).ok_or(RestError::NotAcceptable)
 }
 
-/// Evaluates `If-None-Match` against a strong or weak RFC 9110 `ETag` (`true` -> `304`).
-pub fn etag_matches(if_none_match: Option<&str>, current_etag: &str) -> bool {
-    let Some(hdr) = if_none_match else {
-        return false;
-    };
-    let norm_cur = current_etag.trim().strip_prefix("W/").unwrap_or(current_etag.trim());
-    hdr.split(',')
-        .map(str::trim)
-        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == norm_cur)
-}
-
-/// Evaluates a strong `If-Match` precondition against the current entity tag.
-///
-/// # Errors
-///
-/// Returns [`RestError::PreconditionFailed`] when the strong tag does not match.
-pub fn if_match_precondition(if_match: Option<&str>, current_etag: &str) -> Result<(), RestError> {
-    let Some(header) = if_match else {
-        return Ok(());
-    };
-    let current = current_etag.trim();
-    if current.starts_with("W/") {
-        return Err(RestError::PreconditionFailed);
-    }
-    if header
-        .split(',')
-        .map(str::trim)
-        .any(|tag| tag == "*" || tag == current)
-    {
-        Ok(())
-    } else {
-        Err(RestError::PreconditionFailed)
-    }
-}
-
-/// Reports whether `If-Range` allows serving a partial response.
-#[must_use]
-pub fn if_range_applies(if_range: Option<&str>, current_etag: &str) -> bool {
-    let Some(header) = if_range else {
-        return true;
-    };
-    let current = current_etag.trim();
-    !current.starts_with("W/") && header == current
-}
-
-/// Neutralizes CSV formula-injection prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`) per OWASP.
-pub fn sanitize_csv_cell(cell: &str) -> String {
-    if cell.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-        let mut out = String::with_capacity(cell.len() + 1);
-        out.push('\'');
-        out.push_str(cell);
-        out
-    } else {
-        String::from(cell)
-    }
-}
-
-/// Enforces dynamic `MaxResponseBytes` egress limit.
-///
-/// # Errors
-///
-/// Returns [`RestError::PayloadLimitExceeded`] if `len > max_response_bytes`.
-pub const fn check_max_response_bytes(len: u64, max_response_bytes: u64) -> Result<(), RestError> {
-    if len > max_response_bytes {
-        return Err(RestError::PayloadLimitExceeded);
-    }
-    Ok(())
-}
-
-/// Enforces HTTP/2 `CONTINUATION` / header block bounds (`431` on overflow).
-///
-/// # Errors
-///
-/// Returns [`RestError::HeadersTooLarge`] if header count or bytes exceed caps.
-pub fn check_header_block_limits<'a>(
-    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
-    max_count: usize,
-    max_total_bytes: usize,
-) -> Result<(), RestError> {
-    let mut count = 0_usize;
-    let mut total = 0_usize;
-    for (k, v) in headers {
-        count += 1;
-        total = total.saturating_add(k.len()).saturating_add(v.len());
-        if count > max_count || total > max_total_bytes {
-            return Err(RestError::HeadersTooLarge);
-        }
-    }
-    Ok(())
-}
-
-/// Builds RFC 8288 pagination `Link` header (`rel="next"` / `rel="prev"`).
-pub fn build_pagination_link(next_url: Option<&str>, prev_url: Option<&str>) -> Option<String> {
-    let mut parts = Vec::new();
-    if let Some(next) = next_url {
-        parts.push(format!("<{next}>; rel=\"next\""));
-    }
-    if let Some(prev) = prev_url {
-        parts.push(format!("<{prev}>; rel=\"prev\""));
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(", "))
-    }
-}
-
-/// Builds a `308 Permanent Redirect` HTTPS location for an HTTP request.
-pub fn https_redirect_location(host: &str, path_and_query: &str) -> String {
-    let component = HeaderSanitize::sanitize_component(&format!("{host}{path_and_query}"));
-    let target = format!("https://{component}");
-    if component.contains('@') || HeaderSanitize::validate_location(&target).is_err() {
-        String::from("https://invalid/")
-    } else {
-        target
-    }
-}
-
-/// Applies per-key rate limiting inside the REST pipeline.
-///
-/// # Errors
-///
-/// Returns [`RestError::RateLimited`] when the window is exhausted.
-pub fn apply_rate_limit(limiter: &mut RateLimiter, key: &str, now_ms: u64) -> Result<u32, RestError> {
-    limiter
-        .check_and_consume(key, now_ms)
-        .map_err(|_e| RestError::RateLimited)
-}
+pub use crate::preconditions::{
+    apply_rate_limit, build_pagination_link, check_header_block_limits, check_max_response_bytes,
+    etag_matches, https_redirect_location, if_match_precondition, if_range_applies,
+    sanitize_csv_cell,
+};
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     #[should_panic(expected = "duplicate route")]
     fn duplicate_route_fails_fast_at_startup() {
-        let mut router = Router::new();
+        let mut router = super::Router::new();
         router.add_route("GET", "/files/:id", "one");
         router.add_route("GET", "/files/:id", "two");
     }

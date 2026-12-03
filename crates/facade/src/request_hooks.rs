@@ -6,7 +6,8 @@ use std::net::SocketAddr;
 use orion_contracts::{CancellationToken, DomainError, ErrorKind, OperationInvoker};
 use orion_runtime::{HookRegistry, LifecycleHook};
 
-use crate::http_server::{HttpRequest, dispatch};
+use crate::http_dispatch::dispatch;
+use crate::http_server::HttpRequest;
 use crate::mux::ProtocolMux;
 use crate::pipeline::Pipeline;
 use crate::route_policies::RoutePolicies;

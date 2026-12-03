@@ -10,7 +10,8 @@ use orion_contracts::{
 use orion_transport_wss::{HandshakePolicy, RoomHub};
 use tokio::runtime::Builder;
 
-use crate::http_server::{HttpRequest, dispatch};
+use crate::http_dispatch::dispatch;
+use crate::http_server::HttpRequest;
 use crate::mux::ProtocolMux;
 use crate::pipeline::Pipeline;
 use crate::route_policies::RoutePolicies;
@@ -64,6 +65,7 @@ fn dispatch_hands_websocket_upgrades_to_the_production_gateway() {
         auth: None,
         wss: Some(Arc::clone(&gateway)),
         https_policy: crate::route_policies::HttpsPolicy::Optional,
+        trusted_proxies: Vec::new(),
     };
     let addr: SocketAddr = "127.0.0.1:0".parse().expect("addr");
     let runtime = Builder::new_current_thread()

@@ -9,7 +9,8 @@ use orion_contracts::{CancellationToken, DomainError, OperationInvoker};
 
 use crate::http_drain;
 use crate::client::extract_unix_peer_credentials;
-use crate::http_server::{error_body, handle_connection, internal, wait_cancelled, write_response};
+use crate::http_dispatch::{error_body, handle_connection, internal};
+use crate::http_server::{wait_cancelled, write_response};
 use crate::http_targets::ConnectionTargets;
 use crate::mux::ProtocolMux;
 use crate::peer_auth::UdsPeerPolicy;

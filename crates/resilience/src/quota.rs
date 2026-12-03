@@ -1,8 +1,9 @@
 //! Dynamic bandwidth quotas, O(1) stream memory budgets, rate limiting, idempotency, and reconnect.
 
 use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
+
+use orion_contracts::EntropySource;
 
 use crate::error::ResilienceError;
 
@@ -47,6 +48,63 @@ impl BandwidthQuota {
         }
         self.used_in_window = next;
         Ok(())
+    }
+}
+
+/// One gibibyte per second, the ceiling for authorized high-throughput links.
+pub const GIB_PER_SEC: u64 = 1_u64 << 30;
+
+/// Unlimited bandwidth marker for explicitly authorized paths (no cap enforced by itself).
+pub const UNLIMITED_BANDWIDTH: u64 = u64::MAX;
+
+/// Reloadable dynamic value: the consumer swaps the budget without rebuilding the owner.
+pub trait Reloadable<T> {
+    /// Replaces the live value with `value`.
+    fn reload(&mut self, value: T);
+}
+
+impl Reloadable<u64> for BandwidthQuota {
+    /// Reloads the per-second cap (same as [`BandwidthQuota::set_bytes_per_sec`]).
+    fn reload(&mut self, bytes_per_sec: u64) {
+        self.set_bytes_per_sec(bytes_per_sec);
+    }
+}
+
+/// Per-scope bandwidth quotas sharing one default with named overrides.
+///
+/// Scopes are plain strings (`tenant:acme`, `role:api`, `route:/upload`); the
+/// default applies when a scope has no explicit entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedBandwidthQuota {
+    default: BandwidthQuota,
+    scopes: BTreeMap<String, BandwidthQuota>,
+}
+
+impl ScopedBandwidthQuota {
+    /// Creates a scoped quota set with `default` for unlisted scopes.
+    #[must_use]
+    pub fn new(default: BandwidthQuota) -> Self {
+        Self {
+            default,
+            scopes: BTreeMap::new(),
+        }
+    }
+
+    /// Assigns an explicit quota to `scope`.
+    pub fn set_scope(&mut self, scope: &str, quota: BandwidthQuota) {
+        self.scopes.insert(String::from(scope), quota);
+    }
+
+    /// Consumes `bytes` from the scope (or default) quota at `now_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResilienceError::BandwidthExceeded`] if the window quota would overflow.
+    pub fn try_consume(&mut self, scope: &str, bytes: u64, now_ms: u64) -> Result<(), ResilienceError> {
+        if let Some(quota) = self.scopes.get_mut(scope) {
+            return quota.try_consume(bytes, now_ms);
+        }
+        self.default.try_consume(bytes, now_ms)
     }
 }
 
@@ -155,6 +213,74 @@ impl RateLimiter {
         entry.1 += 1;
         Ok(self.limit - entry.1)
     }
+
+    /// Returns remaining permits for `key` at `now_ms` without consuming.
+    #[must_use]
+    pub fn remaining(&self, key: &str, now_ms: u64) -> u32 {
+        match self.buckets.get(key) {
+            Some((start, used)) if now_ms.saturating_sub(*start) < self.window_ms => {
+                self.limit.saturating_sub(*used)
+            }
+            _ => self.limit,
+        }
+    }
+
+    /// Returns milliseconds until `key`'s window resets at `now_ms` (0 when fresh).
+    #[must_use]
+    pub fn window_resets_in_ms(&self, key: &str, now_ms: u64) -> u64 {
+        match self.buckets.get(key) {
+            Some((start, _)) => start.saturating_add(self.window_ms).saturating_sub(now_ms),
+            None => 0,
+        }
+    }
+
+    /// Releases one consumed permit for `key` (skip failed requests on errors).
+    pub fn release(&mut self, key: &str) {
+        if let Some(entry) = self.buckets.get_mut(key) {
+            entry.1 = entry.1.saturating_sub(1);
+        }
+    }
+
+    /// Drops the whole bucket for `key` (cancel on persistent failures).
+    pub fn reset(&mut self, key: &str) {
+        let _ = self.buckets.remove(key);
+    }
+}
+
+/// Dimension naming for keyed rate limiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RateLimitDimension {
+    /// Single global bucket.
+    Global,
+    /// Per client IP address.
+    Ip,
+    /// Per authenticated identity.
+    Identity,
+    /// Per API key.
+    ApiKey,
+    /// Per role.
+    Role,
+    /// Per tenant.
+    Tenant,
+    /// Per operation endpoint.
+    Endpoint,
+}
+
+impl RateLimitDimension {
+    /// Builds the canonical bucket key for `dimension` and `value`.
+    #[must_use]
+    pub fn scoped_key(&self, value: &str) -> String {
+        match self {
+            Self::Global => String::from("global"),
+            Self::Ip => alloc::format!("ip:{value}"),
+            Self::Identity => alloc::format!("identity:{value}"),
+            Self::ApiKey => alloc::format!("apikey:{value}"),
+            Self::Role => alloc::format!("role:{value}"),
+            Self::Tenant => alloc::format!("tenant:{value}"),
+            Self::Endpoint => alloc::format!("endpoint:{value}"),
+        }
+    }
 }
 
 /// Progressive brute-force protector keyed by `(endpoint, actor)`.
@@ -209,231 +335,6 @@ impl BruteForceProtector {
     }
 }
 
-/// Stored state for an idempotency key.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum IdempotencyEntry {
-    InFlight { fingerprint: [u8; 32], expires_at_ms: u64 },
-    Completed { fingerprint: [u8; 32], response: alloc::vec::Vec<u8>, expires_at_ms: u64 },
-}
-
-/// Five-field idempotency key with an injective, length-prefixed canonical form.
-///
-/// # Examples
-///
-/// ```
-/// use orion_resilience::IdempotencyKey;
-///
-/// let key = IdempotencyKey::new("POST", "/orders", "tenant", "user", [7_u8; 32]);
-/// assert!(key.canonical().contains("6:tenant"));
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IdempotencyKey {
-    /// HTTP method.
-    pub method: String,
-    /// Request path.
-    pub path: String,
-    /// Tenant identifier.
-    pub tenant: String,
-    /// Subject identifier.
-    pub subject: String,
-    /// Hash of the canonical request body.
-    pub body_hash: [u8; 32],
-}
-
-impl IdempotencyKey {
-    /// Builds a key from its five fields.
-    #[must_use]
-    pub fn new(
-        method: &str,
-        path: &str,
-        tenant: &str,
-        subject: &str,
-        body_hash: [u8; 32],
-    ) -> Self {
-        Self {
-            method: String::from(method),
-            path: String::from(path),
-            tenant: String::from(tenant),
-            subject: String::from(subject),
-            body_hash,
-        }
-    }
-
-    /// Returns the length-prefixed canonical representation.
-    #[must_use]
-    pub fn canonical(&self) -> String {
-        format!(
-            "{}:{}|{}:{}|{}:{}|{}:{}|32:{:?}",
-            self.method.len(),
-            self.method,
-            self.path.len(),
-            self.path,
-            self.tenant.len(),
-            self.tenant,
-            self.subject.len(),
-            self.subject,
-            self.body_hash
-        )
-    }
-}
-
-/// RAII release of an in-flight idempotency lease.
-///
-/// # Examples
-///
-/// ```
-/// use orion_resilience::{IdempotencyGuard, IdempotencyPermit};
-///
-/// let mut guard = IdempotencyGuard::new(1_000);
-/// let permit = IdempotencyPermit::new(&mut guard, "key");
-/// permit.release_now();
-/// ```
-#[derive(Debug)]
-pub struct IdempotencyPermit<'a> {
-    guard: &'a mut IdempotencyGuard,
-    key: String,
-}
-
-impl<'a> IdempotencyPermit<'a> {
-    /// Binds a permit to `key` in `guard`; dropping it releases the lease.
-    #[must_use]
-    pub fn new(guard: &'a mut IdempotencyGuard, key: &str) -> Self {
-        Self {
-            guard,
-            key: String::from(key),
-        }
-    }
-
-    /// Releases the lease explicitly before the end of scope.
-    pub fn release_now(self) {
-        self.guard.release(&self.key);
-    }
-}
-
-impl Drop for IdempotencyPermit<'_> {
-    fn drop(&mut self) {
-        self.guard.release(&self.key);
-    }
-}
-
-/// Lease-TTL idempotency guard preventing duplicate execution under concurrent storms.
-#[derive(Debug, Clone)]
-pub struct IdempotencyGuard {
-    lease_ttl_ms: u64,
-    entries: BTreeMap<String, IdempotencyEntry>,
-}
-
-impl IdempotencyGuard {
- /// Creates an [`IdempotencyGuard`] with the given `lease_ttl_ms`.
-    pub const fn new(lease_ttl_ms: u64) -> Self {
-        Self {
-            lease_ttl_ms,
-            entries: BTreeMap::new(),
-        }
-    }
-
- /// Acquires an execution lease for `key` and `fingerprint`, or returns a cached response.
- ///
- /// # Errors
- ///
- /// Returns [`ResilienceError::IdempotencyInFlight`] or [`ResilienceError::IdempotencyConflict`].
-    pub fn acquire(
-        &mut self,
-        key: &str,
-        fingerprint: [u8; 32],
-        now_ms: u64,
-    ) -> Result<Option<alloc::vec::Vec<u8>>, ResilienceError> {
-        if let Some(existing) = self.entries.get(key) {
-            match existing {
-                IdempotencyEntry::InFlight {
-                    fingerprint: fp,
-                    expires_at_ms,
-                } if now_ms < *expires_at_ms => {
-                    if *fp != fingerprint {
-                        return Err(ResilienceError::IdempotencyConflict);
-                    }
-                    return Err(ResilienceError::IdempotencyInFlight);
-                }
-                IdempotencyEntry::Completed {
-                    fingerprint: fp,
-                    response,
-                    expires_at_ms,
-                } if now_ms < *expires_at_ms => {
-                    if *fp != fingerprint {
-                        return Err(ResilienceError::IdempotencyConflict);
-                    }
-                    return Ok(Some(response.clone()));
-                }
-                _ => {}
-            }
-        }
-        self.entries.insert(
-            String::from(key),
-            IdempotencyEntry::InFlight {
-                fingerprint,
-                expires_at_ms: now_ms.saturating_add(self.lease_ttl_ms),
-            },
-        );
-        Ok(None)
-    }
-
- /// Acquires a lease using the canonical form of a five-field key.
- ///
- /// # Errors
- ///
- /// Returns [`ResilienceError::IdempotencyInFlight`] or
- /// [`ResilienceError::IdempotencyConflict`], like [`Self::acquire`].
- ///
- /// # Examples
- ///
- /// ```
- /// use orion_resilience::{IdempotencyGuard, IdempotencyKey};
- ///
- /// let mut guard = IdempotencyGuard::new(1_000);
- /// let key = IdempotencyKey::new("POST", "/orders", "t1", "u1", [1_u8; 32]);
- /// assert!(guard.acquire_key(&key, [1_u8; 32], 0).is_ok());
- /// ```
-    pub fn acquire_key(
-        &mut self,
-        key: &IdempotencyKey,
-        fingerprint: [u8; 32],
-        now_ms: u64,
-    ) -> Result<Option<alloc::vec::Vec<u8>>, ResilienceError> {
-        self.acquire(&key.canonical(), fingerprint, now_ms)
-    }
-
- /// Releases an in-flight lease without touching a completed response.
- ///
- /// # Examples
- ///
- /// ```
- /// use orion_resilience::IdempotencyGuard;
- ///
- /// let mut guard = IdempotencyGuard::new(1_000);
- /// guard.release("missing");
- /// ```
-    pub fn release(&mut self, key: &str) {
-        if matches!(
-            self.entries.get(key),
-            Some(IdempotencyEntry::InFlight { .. })
-        ) {
-            let _ = self.entries.remove(key);
-        }
-    }
-
- /// Marks `key` completed and stores `response` for future replays.
-    pub fn complete(&mut self, key: &str, fingerprint: [u8; 32], response: alloc::vec::Vec<u8>, now_ms: u64) {
-        self.entries.insert(
-            String::from(key),
-            IdempotencyEntry::Completed {
-                fingerprint,
-                response,
-                expires_at_ms: now_ms.saturating_add(self.lease_ttl_ms),
-            },
-        );
-    }
-}
-
 /// Deterministic exponential-backoff reconnection state machine (`wasm32`/`no_std` safe).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReconnectStateMachine {
@@ -441,6 +342,7 @@ pub struct ReconnectStateMachine {
     max_delay_ms: u64,
     max_attempts: u32,
     attempts: u32,
+    last_heartbeat_ms: Option<u64>,
 }
 
 impl ReconnectStateMachine {
@@ -451,6 +353,7 @@ impl ReconnectStateMachine {
             max_delay_ms,
             max_attempts,
             attempts: 0,
+            last_heartbeat_ms: None,
         }
     }
 
@@ -473,5 +376,40 @@ impl ReconnectStateMachine {
  /// Resets attempt counter after a healthy connection.
     pub const fn reset(&mut self) {
         self.attempts = 0;
+    }
+
+ /// Records a successful heartbeat (e.g. a `pong` frame) for liveness tracking.
+    pub const fn note_heartbeat(&mut self, now_ms: u64) {
+        self.last_heartbeat_ms = Some(now_ms);
+    }
+
+ /// Returns `true` when no heartbeat arrived within `timeout_ms` (or never).
+    #[must_use]
+    pub const fn is_stale(&self, now_ms: u64, timeout_ms: u64) -> bool {
+        match self.last_heartbeat_ms {
+            Some(last) => now_ms.saturating_sub(last) > timeout_ms,
+            None => true,
+        }
+    }
+
+ /// Suspends reconnection while the circuit breaker is open; reset the attempts when it closes.
+    pub const fn note_breaker_open(&mut self) {
+        self.attempts = self.max_attempts;
+    }
+
+ /// Advances the backoff with `±25%` equal jitter drawn from `entropy`.
+ ///
+ /// Returns `None` when the attempt budget is exhausted, mirroring the plain backoff.
+    pub fn next_delay_with_jitter_ms(
+        &mut self,
+        entropy: &mut impl EntropySource,
+    ) -> Option<u64> {
+        let base = self.next_delay_ms()?;
+        let mut buf = [0_u8; 8];
+        entropy.fill_bytes(&mut buf);
+        let quarter = base / 4;
+        let span = quarter.saturating_mul(2).saturating_add(1);
+        let jitter = u64::from_le_bytes(buf) % span;
+        Some(base.saturating_sub(quarter).saturating_add(jitter))
     }
 }

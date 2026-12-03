@@ -37,6 +37,8 @@ mod harness_redirect;
 #[cfg(feature = "resilience")]
 pub(crate) mod http_drain;
 #[cfg(feature = "resilience")]
+pub(crate) mod http_dispatch;
+#[cfg(feature = "resilience")]
 pub(crate) mod http_targets;
 #[cfg(all(feature = "resilience", feature = "rest"))]
 pub(crate) mod http_redirect;
@@ -84,6 +86,8 @@ pub mod outbound;
 pub mod deterministic;
 pub mod reload;
 pub mod server_config;
+#[cfg(feature = "resilience")]
+pub mod shared;
 pub mod test_client;
 pub mod udp;
 pub mod webhook_ingress;
@@ -103,7 +107,8 @@ pub use admission::{
 };
 pub use bidi_session::{BidiCarrier, BidiSession};
 #[cfg(feature = "resilience")]
-pub use builder::{App, AppBuilder, BindAddress, StartMode};
+pub use builder::{App, AppBuilder};
+pub use server_config::{BindAddress, StartMode};
 pub use audit_bridge::AuditBridge;
 #[cfg(feature = "auth")]
 pub use auth_audit::record_auth_failure;
@@ -145,6 +150,8 @@ pub use https_server::serve_https;
 #[cfg(feature = "resilience")]
 pub use request_hooks::{ErrorRecoveryChain, GuardOutcome, dispatch_with_hooks};
 pub use route_policies::RoutePolicies;
+#[cfg(feature = "resilience")]
+pub use route_policies::{CsrfEnforcement, RoutePolicy, RouteTable};
 pub use mcp::{
     JsonRpcErrorCode, McpOriginGuard, ToolAccess, ToolCallKind, ToolPolicy,
     is_jsonrpc_notification,

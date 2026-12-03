@@ -83,6 +83,39 @@ where
     Ok(Bytes::from(out))
 }
 
+/// Collects a bounded ingress body, transparently inflating `gzip` content.
+///
+/// Bodies are collected with the same byte cap first, then inflated with a
+/// bounded decoder when `content_encoding` names `gzip`, so a compression
+/// bomb can never exceed `max_bytes` in flight.
+///
+/// # Errors
+///
+/// Returns [`RestError::PayloadLimitExceeded`] if the collected body exceeds
+/// `max_bytes` or inflation exceeds the cap (bomb).
+#[cfg(feature = "compression")]
+pub async fn collect_gunzipped_limited<B>(
+    body: B,
+    content_encoding: Option<&str>,
+    max_bytes: usize,
+) -> Result<Bytes, RestError>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: core::fmt::Debug,
+{
+    let raw = collect_limited(body, max_bytes).await?;
+    let is_gzip = content_encoding.is_some_and(|enc| {
+        enc.split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("gzip"))
+    });
+    if !is_gzip {
+        return Ok(raw);
+    }
+    orion_codec::gzip_decompress_bounded(&raw, max_bytes)
+        .map(Bytes::from)
+        .map_err(|_bomb| RestError::PayloadLimitExceeded)
+}
+
 async fn poll_next_frame<B>(body: &mut B) -> Option<Result<Frame<Bytes>, B::Error>>
 where
     B: Body<Data = Bytes> + Unpin,

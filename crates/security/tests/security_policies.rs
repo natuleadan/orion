@@ -394,6 +394,27 @@ fn owasp_headers_cover_cross_origin_and_preload() {
 }
 
 #[test]
+fn hsts_preload_warns_at_boot_validation() {
+    assert_eq!(SecurityHeadersPolicy::default().validate(), Vec::<&str>::new());
+    let preload = SecurityHeadersPolicy {
+        hsts_preload: true,
+        ..SecurityHeadersPolicy::default()
+    };
+    assert_eq!(preload.validate().len(), 1);
+    let short = SecurityHeadersPolicy {
+        hsts_preload: true,
+        hsts_max_age_secs: Some(1_000),
+        ..SecurityHeadersPolicy::default()
+    };
+    assert_eq!(short.validate().len(), 2);
+    let no_hsts = SecurityHeadersPolicy {
+        hsts_max_age_secs: None,
+        ..SecurityHeadersPolicy::default()
+    };
+    assert_eq!(no_hsts.validate(), Vec::<&str>::new());
+}
+
+#[test]
 fn csp_nonce_comes_from_injected_entropy() {
     let mut source = Xoshiro256StarStar::from_seed(0x5eed_c5a0);
     let first = nonce_from_entropy(&mut source);

@@ -3,53 +3,28 @@
 //! The pipeline is independent of the socket layer: it can be mounted behind the
 //! opt-in TLS acceptor or behind a trusted reverse proxy without changing behavior.
 use orion_contracts::record_http_error;
-use orion_resilience::RateLimiter;
+use orion_resilience::{
+    Bulkhead, BulkheadPermit, CallOutcome, TripGate, RateLimitDimension, RateLimiter,
+};
+use orion_security::canonicalize_path;
 use crate::ceiling::MaxResponseBytes;
 use crate::error::RestError;
 use crate::extract::{reject_smuggling, require_host};
 use crate::response::{ChunkSink, ResponseBody, ResponseBudget};
 use crate::redirect::https_redirect_response;
 use crate::router::{
-    Router, apply_rate_limit, check_header_block_limits, check_max_response_bytes, etag_matches,
-    if_match_precondition, require_content_type,
+    RouteGroup, RoutePolicy, Router, apply_rate_limit, check_header_block_limits,
+    check_max_response_bytes, etag_matches, if_match_precondition, require_content_type,
 };
-/// Shared bucket key so a caller cannot rotate the quota by changing `Host`.
-///
-/// The trade-off is a single global quota per pipeline; callers needing per-tenant buckets
-/// compose separate pipelines with their own limiters.
-const RATE_KEY: &str = "orion-rest";
-/// HTTP methods relevant to the REST pipeline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum HttpMethod {
- /// Read-only request.
-    Get,
- /// Read-only request without a response body.
-    Head,
- /// Mutating request requiring an explicit `Content-Type`.
-    Post,
- /// Mutating request requiring an explicit `Content-Type`.
-    Put,
- /// Mutating request requiring an explicit `Content-Type`.
-    Patch,
- /// Mutating request requiring an explicit `Content-Type`.
-    Delete,
-}
-impl HttpMethod {
- /// Returns the canonical uppercase method token.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Get => "GET",
-            Self::Head => "HEAD",
-            Self::Post => "POST",
-            Self::Put => "PUT",
-            Self::Patch => "PATCH",
-            Self::Delete => "DELETE",
+pub use crate::http_types::{HttpRequest, HttpResponse};
+/// Builds the per-host rate-limit bucket key, falling back to the global bucket.
+fn bucket_key<'a>(host: Option<&'a str>, fallback: &'a mut String) -> &'a str {
+    match host {
+        Some(host) => {
+            *fallback = RateLimitDimension::Ip.scoped_key(host);
+            fallback.as_str()
         }
-    }
- /// Returns `true` for methods that require `Content-Type: application/json`.
-    pub const fn is_mutation(self) -> bool {
-        matches!(self, Self::Post | Self::Put | Self::Patch | Self::Delete)
+        None => "global",
     }
 }
 /// Policy for HTTP-to-HTTPS redirects.
@@ -157,85 +132,6 @@ impl PipelinePolicy {
         (self.rate_limit, self.rate_window_ms)
     }
 }
-/// Owned HTTP request fed into the pipeline.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HttpRequest {
-    method: HttpMethod,
-    path: String,
-    query: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-    pub(crate) now_ms: u64,
-}
-impl HttpRequest {
- /// Creates a request from its parts, copying borrowed views into owned storage.
-    pub fn new(
-        method: HttpMethod,
-        path: &str,
-        query: &str,
-        headers: &[(String, String)],
-        body: &[u8],
-        now_ms: u64,
-    ) -> Self {
-        Self {
-            method,
-            path: String::from(path),
-            query: String::from(query),
-            headers: headers.to_vec(),
-            body: body.to_vec(),
-            now_ms,
-        }
-    }
- /// Returns the first value of a case-insensitive header.
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
-    }
- /// Returns the request method.
-    pub const fn method(&self) -> HttpMethod {
-        self.method
-    }
- /// Returns the buffered request body.
-    pub fn body(&self) -> &[u8] {
-        &self.body
-    }
-}
-/// Owned HTTP response emitted by the pipeline.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HttpResponse {
-    status: u16,
-    headers: Vec<(String, String)>,
-    pub(crate) body: Vec<u8>,
-}
-impl HttpResponse {
-    pub(crate) fn new(status: u16) -> Self {
-        Self {
-            status,
-            headers: Vec::new(),
-            body: Vec::new(),
-        }
-    }
-    pub(crate) fn push_header(&mut self, name: &str, value: &str) {
-        self.headers.push((String::from(name), String::from(value)));
-    }
- /// Returns the status code.
-    pub const fn status(&self) -> u16 {
-        self.status
-    }
- /// Returns the response body.
-    pub fn body(&self) -> &[u8] {
-        &self.body
-    }
- /// Returns the first value of a case-insensitive response header.
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
-    }
-}
 /// Deterministic REST pipeline: guards, rate limit, dispatch, preconditions, and egress policy.
 #[derive(Debug, Clone)]
 pub struct HttpPipeline {
@@ -244,6 +140,9 @@ pub struct HttpPipeline {
     limiter: RateLimiter,
     pub(crate) etag: String,
     deprecation_link: Option<String>,
+    skip_paths: Vec<String>,
+    breaker: Option<TripGate>,
+    bulkhead: Option<Bulkhead>,
 }
 impl HttpPipeline {
  /// Creates an empty pipeline with the given guard policy.
@@ -255,11 +154,49 @@ impl HttpPipeline {
             policy,
             etag: String::from("\"orion-v1\""),
             deprecation_link: None,
+            skip_paths: Vec::new(),
+            breaker: None,
+            bulkhead: None,
         }
     }
  /// Registers a route with a static response body.
     pub fn add_route(&mut self, method: &str, pattern: &str, body: Vec<u8>) {
         self.router.add_route(method, pattern, body);
+    }
+ /// Registers a route carrying an explicit per-route [`RoutePolicy`].
+    pub fn add_route_with_policy(
+        &mut self,
+        method: &str,
+        pattern: &str,
+        body: Vec<u8>,
+        policy: RoutePolicy,
+    ) {
+        self.router
+            .add_route_with_policy(method, pattern, body, policy);
+    }
+    /// Registers a named [`RouteGroup`] over several routes at once.
+    pub fn register_group(&mut self, group: &RouteGroup, routes: Vec<(&str, &str, Vec<u8>)>) {
+        self.router.register_group(group, routes);
+    }
+ /// Registers a canonical-path prefix bypassing rate limiting (e.g. health probes under storms).
+    #[must_use]
+    pub fn with_skip_path(mut self, prefix: &str) -> Self {
+        if !prefix.is_empty() {
+            self.skip_paths.push(String::from(prefix));
+        }
+        self
+    }
+ /// Sets the circuit breaker consulted before dispatch.
+    #[must_use]
+    pub fn with_breaker(mut self, breaker: TripGate) -> Self {
+        self.breaker = Some(breaker);
+        self
+    }
+ /// Sets the concurrency bulkhead bounding in-flight dispatches.
+    #[must_use]
+    pub fn with_bulkhead(mut self, bulkhead: Bulkhead) -> Self {
+        self.bulkhead = Some(bulkhead);
+        self
     }
  /// Sets the current entity tag used for `If-None-Match` preconditions.
     pub fn set_etag(&mut self, etag: &str) {
@@ -274,13 +211,42 @@ impl HttpPipeline {
     pub(crate) fn deprecation_link(&self) -> Option<&str> { self.deprecation_link.as_deref() }
     #[cfg(feature = "compression")]
     pub(crate) const fn gzip_threshold(&self) -> usize { self.policy.gzip_threshold }
+    fn acquire_bulkhead(&self) -> Result<Option<BulkheadPermit>, RestError> {
+        match self.bulkhead.as_ref() {
+            Some(bulkhead) => bulkhead
+                .try_acquire()
+                .map(Some)
+                .map_err(|_exhausted| RestError::ServiceUnavailable),
+            None => Ok(None),
+        }
+    }
  /// Processes a request and always returns a concrete response, including error statuses.
     pub fn handle(&mut self, request: &HttpRequest) -> HttpResponse {
+        let Ok(canonical) = canonicalize_path(request.path()) else {
+            return Self::error_response(&RestError::BadRequest("non-canonical path"));
+        };
+        if let Some(ref mut breaker) = self.breaker {
+            if breaker.allow(request.now_ms, None).is_err() {
+                return Self::error_response(&RestError::ServiceUnavailable);
+            }
+        }
+        let response = self.handle_inner(request, &canonical);
+        if let Some(ref mut breaker) = self.breaker {
+            let outcome = match response.status() {
+                0..=399 => CallOutcome::Success,
+                400..=499 => CallOutcome::ClientError,
+                _ => CallOutcome::ServerFailure,
+            };
+            breaker.record_outcome(outcome, request.now_ms, None);
+        }
+        response
+    }
+    fn handle_inner(&mut self, request: &HttpRequest, canonical: &str) -> HttpResponse {
         let host = match self.guards(request) {
             Ok(host) => host,
             Err(error) => return Self::error_response(&error),
         };
-        if !crate::extract::query_is_safe(&request.query) {
+        if !crate::extract::query_is_safe(request.query()) {
             return Self::error_response(&RestError::BadRequest("invalid query parameter"));
         }
         if request.method().is_mutation()
@@ -288,17 +254,35 @@ impl HttpPipeline {
         {
             return Self::error_response(&error);
         }
-        if apply_rate_limit(&mut self.limiter, RATE_KEY, request.now_ms).is_err() {
-            return self.rate_limited_response();
+        let skip = self
+            .skip_paths
+            .iter()
+            .any(|prefix| canonical.starts_with(prefix));
+        if !skip {
+            let mut fallback = String::new();
+            let key = bucket_key(request.header("host"), &mut fallback);
+            if apply_rate_limit(&mut self.limiter, key, request.now_ms).is_err() {
+                return self.rate_limited_response();
+            }
         }
         if self.policy.redirect == RedirectPolicy::Https {
             return Self::redirect_response(host, request);
         }
         let Some(matched) = self
             .router
-            .match_route(request.method().as_str(), &request.path)
+            .match_route(request.method().as_str(), canonical)
         else {
             return Self::error_response(&RestError::NotFound);
+        };
+        let cap = matched.policy.max_bytes.or(Some(self.policy.max_body_bytes));
+        if let Some(cap) = cap
+            && u64::try_from(request.body().len()).unwrap_or(u64::MAX) > cap
+        {
+            return Self::error_response(&RestError::PayloadLimitExceeded);
+        }
+        let _permit = match self.acquire_bulkhead() {
+            Ok(permit) => permit,
+            Err(error) => return Self::error_response(&error),
         };
         if let Err(error) = if_match_precondition(request.header("if-match"), &self.etag) {
             return Self::error_response(&error);
@@ -309,7 +293,7 @@ impl HttpPipeline {
         let body = matched.handler.clone();
         if let Err(error) = check_max_response_bytes(
             u64::try_from(body.len()).unwrap_or(u64::MAX),
-            self.policy.response_limit(),
+            self.response_limit(),
         ) {
             return Self::error_response(&error);
         }
@@ -329,7 +313,7 @@ impl HttpPipeline {
             Ok(host) => host,
             Err(error) => return Self::error_response(&error),
         };
-        if !crate::extract::query_is_safe(&request.query) {
+        if !crate::extract::query_is_safe(request.query()) {
             return Self::error_response(&RestError::BadRequest("invalid query parameter"));
         }
         if request.method().is_mutation()
@@ -337,7 +321,9 @@ impl HttpPipeline {
         {
             return Self::error_response(&error);
         }
-        if apply_rate_limit(&mut self.limiter, RATE_KEY, request.now_ms).is_err() {
+        let mut fallback = String::new();
+        let key = bucket_key(request.header("host"), &mut fallback);
+        if apply_rate_limit(&mut self.limiter, key, request.now_ms).is_err() {
             return self.rate_limited_response();
         }
         if self.policy.redirect == RedirectPolicy::Https {
@@ -363,10 +349,10 @@ impl HttpPipeline {
         response
     }
     pub(crate) fn guards<'a>(&self, request: &'a HttpRequest) -> Result<&'a str, RestError> {
-        let host = require_host(&request.headers)?;
-        reject_smuggling(&request.headers)?;
+        let host = require_host(request.headers())?;
+        reject_smuggling(request.headers())?;
         let pairs: Vec<(&str, &str)> = request
-            .headers
+            .headers()
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
@@ -375,14 +361,14 @@ impl HttpPipeline {
             self.policy.max_header_count,
             self.policy.max_header_bytes,
         )?;
-        let target_len = request.path.len().saturating_add(1).saturating_add(request.query.len());
+        let target_len = request.path().len().saturating_add(1).saturating_add(request.query().len());
         if target_len > self.policy.max_uri_bytes {
             return Err(RestError::UriTooLong);
         }
         if request
             .header("expect")
             .is_some_and(|value| value.eq_ignore_ascii_case("100-continue"))
-            && u64::try_from(request.body.len()).unwrap_or(u64::MAX) > self.policy.max_body_bytes
+            && u64::try_from(request.body().len()).unwrap_or(u64::MAX) > self.policy.max_body_bytes
         {
             return Err(RestError::PayloadLimitExceeded);
         }
@@ -391,7 +377,7 @@ impl HttpPipeline {
     fn redirect_response(host: &str, request: &HttpRequest) -> HttpResponse {
         let (status, headers, body) = https_redirect_response(
             host,
-            &format!("{}{}", request.path, Self::query_suffix(&request.query)),
+            &format!("{}{}", request.path(), Self::query_suffix(request.query())),
         );
         let mut response = HttpResponse::new(status);
         for (name, value) in headers {
@@ -408,7 +394,9 @@ impl HttpPipeline {
         if let Err(error) = self.guards(request) {
             return Err(Self::error_response(&error));
         }
-        if apply_rate_limit(&mut self.limiter, RATE_KEY, request.now_ms).is_err() {
+        let mut fallback = String::new();
+        let key = bucket_key(request.header("host"), &mut fallback);
+        if apply_rate_limit(&mut self.limiter, key, request.now_ms).is_err() {
             return Err(self.rate_limited_response());
         }
         Ok(())
@@ -441,13 +429,13 @@ impl HttpPipeline {
         response.push_header("ETag", &self.etag);
         response.push_header("Content-Type", "application/json");
         let mut vary = String::new();
-        if self.policy.cache == CachePolicy::NoStore {
+        if self.cache_policy() == CachePolicy::NoStore {
             response.push_header("Cache-Control", "no-store");
             vary.push_str("Authorization, Cookie");
         } else {
             response.push_header("Cache-Control", "public, max-age=60");
         }
-        if let Some(link) = &self.deprecation_link {
+        if let Some(link) = self.deprecation_link() {
             response.push_header("Link", &format!("<{link}>; rel=\"deprecation\""));
             response.push_header("Deprecation", "true");
             response.push_header("Sunset", "Wed, 31 Dec 2031 23:59:59 GMT");
@@ -471,7 +459,7 @@ impl HttpPipeline {
             }
             if let Err(error) = check_max_response_bytes(
                 u64::try_from(body.len()).unwrap_or(u64::MAX),
-                self.policy.response_limit(),
+                self.response_limit(),
             ) {
                 return Self::error_response(&error);
             }

@@ -140,7 +140,7 @@ fn room_hub_revocation_slow_consumer_and_wss_client() {
 
 #[test]
 fn property_1000_cases_arbitrary_split_invariance() {
-    let mut rng = Xoshiro256StarStar::from_env_or_default(0xE227_0001);
+    let mut rng = Xoshiro256StarStar::from_env_or_default(0x9227_0001);
     let client = WssFrameCodec::new(WssRole::Client, 4_096);
     let server = WssFrameCodec::new(WssRole::Server, 4_096);
     for idx in 0..1_000_u64 {

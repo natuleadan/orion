@@ -24,6 +24,8 @@ pub enum RestError {
     PayloadLimitExceeded,
  /// Rate limit exceeded (`429`).
     RateLimited,
+ /// Service temporarily unavailable: breaker open or bulkhead saturated (`503`).
+    ServiceUnavailable,
  /// Requested API version was retired (`410`).
     Gone,
  /// `If-Match` precondition failed (`412`).
@@ -48,6 +50,7 @@ impl RestError {
             Self::HeadersTooLarge => 431,
             Self::PayloadLimitExceeded => 413,
             Self::RateLimited => 429,
+            Self::ServiceUnavailable => 503,
             Self::Gone => 410,
             Self::PreconditionFailed => 412,
             Self::RangeNotSatisfiable => 416,
@@ -68,6 +71,7 @@ impl RestError {
             Self::HeadersTooLarge => ("Request Header Fields Too Large", "headers exceed limit"),
             Self::PayloadLimitExceeded => ("Payload Too Large", "payload or response exceeds cap"),
             Self::RateLimited => ("Too Many Requests", "rate limit exceeded"),
+            Self::ServiceUnavailable => ("Service Unavailable", "service temporarily unavailable"),
             Self::Gone => ("Gone", "requested api version is retired"),
             Self::PreconditionFailed => ("Precondition Failed", "precondition failed"),
             Self::RangeNotSatisfiable => {

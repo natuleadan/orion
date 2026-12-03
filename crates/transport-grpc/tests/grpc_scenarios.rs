@@ -212,7 +212,7 @@ fn streaming_half_close_reflection_and_client_idle() {
 }
 #[test]
 fn property_1000_cases_wire_status_preservation_and_framing() {
-    let mut rng = Xoshiro256StarStar::from_env_or_default(0xE228_0001);
+    let mut rng = Xoshiro256StarStar::from_env_or_default(0x9228_0001);
     let wire_statuses = [
         WireStatus::Ok,
         WireStatus::Cancelled,
@@ -448,7 +448,7 @@ fn gateway_schema_roundtrips_sequence_float_bytes_and_optional() {
 }
 #[test]
 fn property_1000_cases_nested_schema_roundtrip() {
-    let mut rng = Xoshiro256StarStar::from_env_or_default(0xE228_0002);
+    let mut rng = Xoshiro256StarStar::from_env_or_default(0x9228_0002);
     for idx in 0..1_000_u64 {
         let ratio = format!("{:.3}", f64::from(u32::try_from(idx % 1_000).unwrap_or(0)) / 1_000.0)
             .parse::<f64>()

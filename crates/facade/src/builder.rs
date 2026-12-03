@@ -5,7 +5,6 @@
 //! consumer never pays for a transport it did not select.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use orion_contracts::{
@@ -13,6 +12,7 @@ use orion_contracts::{
     OperationInvoker, OperationOutput, ProjectionRole, ReadConsistency, TenantScope, Uuid,
 };
 use crate::route_policies::HttpsPolicy;
+use crate::server_config::{BindAddress, StartMode};
 #[cfg(all(feature = "resilience", feature = "toml-config"))]
 use crate::config_reload::OperationalConfig;
 #[cfg(all(feature = "resilience", feature = "toml-config"))]
@@ -21,47 +21,6 @@ use orion_resilience::RateLimiter;
 use crate::http_server::serve_http;
 use crate::mux::ProtocolMux;
 use crate::pipeline::{Pipeline, PipelineRequest};
-
-/// Listener address selected at composition time.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[expect(clippy::exhaustive_enums, reason = "fixed listener address set")]
-pub enum BindAddress {
-    /// TCP socket for HTTP/1.1 and HTTP/2 cleartext.
-    Tcp(SocketAddr),
-    /// UDP socket reserved for datagram adapters.
-    Udp(SocketAddr),
-    /// Unix domain socket (`#[cfg(unix)]`).
-    #[cfg(unix)]
-    Unix(PathBuf),
-}
-
-/// Runtime start mode selected at composition time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[expect(clippy::exhaustive_enums, reason = "fixed start mode set")]
-pub enum StartMode {
-    /// HTTP listener only.
-    Serve,
-    /// HTTP listener plus background worker loop.
-    ServeAndWork,
-    /// Background worker loop only.
-    WorkOnly,
-    /// Library embedding with no owned listener.
-    Embedded,
-    /// Alias for [`StartMode::ServeAndWork`] with all adapters enabled.
-    All,
-}
-
-impl StartMode {
-    /// Returns whether this mode owns a network listener.
-    pub const fn serves(self) -> bool {
-        matches!(self, Self::Serve | Self::ServeAndWork | Self::All)
-    }
-
-    /// Returns whether this mode runs the background worker loop.
-    pub const fn works(self) -> bool {
-        matches!(self, Self::WorkOnly | Self::ServeAndWork | Self::All)
-    }
-}
 
 impl std::fmt::Debug for AppBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -90,6 +49,7 @@ pub struct AppBuilder {
     mux: ProtocolMux,
     invoker: Option<Arc<dyn OperationInvoker>>,
     factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
+    shared_guards: crate::shared::SharedGuards,
     cancellation: CancellationToken,
     hooks: Option<Arc<orion_runtime::HookRegistry>>,
     uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
@@ -115,6 +75,7 @@ impl Default for AppBuilder {
             mux: ProtocolMux::new(),
             invoker: None,
             factory: Arc::new(Pipeline::new),
+            shared_guards: crate::shared::SharedGuards::new(),
             cancellation: CancellationToken::new(),
             hooks: None,
             uds_peer_policy: None,
@@ -221,6 +182,17 @@ impl AppBuilder {
         self
     }
 
+    /// Shares one policy-guard set across every pipeline the factory builds.
+    ///
+    /// The bundle is installed per listener: all connections served from this
+    /// composition observe the same rate-limit, breaker, idempotency and
+    /// brute-force state instead of resetting it on every request.
+    #[must_use]
+    pub fn with_shared_guards(mut self, guards: crate::shared::SharedGuards) -> Self {
+        self.shared_guards = guards;
+        self
+    }
+
     /// Shares a cancellation token with the composed application.
     #[must_use]
     pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
@@ -256,6 +228,11 @@ impl AppBuilder {
         #[cfg(all(feature = "resilience", feature = "toml-config"))]
         let operational = self.operational;
         #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        let trusted_proxies = operational
+            .as_ref()
+            .map(|config| config.trusted_proxies().to_vec())
+            .unwrap_or_default();
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
         let admission = self.admission.or_else(|| {
             operational.as_ref().map(|config| {
                 crate::admission::ConnectionAdmission::new(
@@ -268,7 +245,7 @@ impl AppBuilder {
         let admission = self.admission;
         let base_factory = self.factory;
         #[cfg(all(feature = "resilience", feature = "toml-config"))]
-        let factory: Arc<dyn Fn() -> Pipeline + Send + Sync> = match operational {
+        let unshared_factory: Arc<dyn Fn() -> Pipeline + Send + Sync> = match operational {
             Some(config) => {
                 let origins = config.cors_origins().to_vec();
                 let rate = config.rate_limit_per_minute();
@@ -281,7 +258,10 @@ impl AppBuilder {
             None => base_factory,
         };
         #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
-        let factory = base_factory;
+        let unshared_factory = base_factory;
+        let shared = Arc::new(self.shared_guards);
+        let factory: Arc<dyn Fn() -> Pipeline + Send + Sync> =
+            Arc::new(move || unshared_factory().with_shared_bundle(&shared));
         Ok(App {
             mode: self.mode,
             bind: self.bind,
@@ -301,6 +281,10 @@ impl AppBuilder {
             uds_peer_policy: self.uds_peer_policy,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             reload: self.reload,
+            #[cfg(all(feature = "resilience", feature = "toml-config"))]
+            trusted_proxies,
+            #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
+            trusted_proxies: Vec::new(),
         })
     }
 }
@@ -340,6 +324,8 @@ pub struct App {
     uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
     pub(crate) reload: Option<crate::app_reload::ReloadConfig>,
+    /// Trusted proxy CIDRs allowed to set `X-Forwarded-For` (from operational config).
+    trusted_proxies: Vec<String>,
 }
 
 impl App {
@@ -410,6 +396,10 @@ impl App {
                         #[cfg(feature = "wss")]
                         wss: self.wss.clone(),
                         https_policy: self.https_policy,
+                        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+                        trusted_proxies: self.trusted_proxies.clone(),
+                        #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
+                        trusted_proxies: Vec::new(),
                     },
                     self.cancellation.clone(),
                     self.hooks.clone(),
@@ -443,6 +433,9 @@ impl App {
                         #[cfg(feature = "wss")]
                         wss: self.wss.clone(),
                         https_policy: self.https_policy,
+                        // UDS peers authenticate via peer credentials, never via
+                        // forwarded headers: XFF is never trusted here.
+                        trusted_proxies: Vec::new(),
                     },
                     self.cancellation.clone(),
                     self.uds_peer_policy.clone(),

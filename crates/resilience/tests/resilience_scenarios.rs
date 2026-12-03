@@ -97,3 +97,98 @@ fn resilience_property_1000_cases_rate_limiter_and_bulkhead_invariant() {
         assert_eq!(bulkhead.active(), 0);
     }
 }
+
+#[test]
+fn timeout_long_class_and_dynamic_quotas() {
+    use orion_resilience::{
+        GIB_PER_SEC, Reloadable, ScopedBandwidthQuota, UNLIMITED_BANDWIDTH,
+    };
+
+    let policy = TimeoutPolicy::default();
+    assert_eq!(policy.budget_ms(TimeoutClass::Long), 120_000);
+
+    let mut scoped = ScopedBandwidthQuota::new(BandwidthQuota::new(1_000));
+    scoped.set_scope("tenant:acme", BandwidthQuota::new(GIB_PER_SEC));
+    assert!(scoped.try_consume("tenant:acme", 1 << 20, 0).is_ok());
+    assert!(scoped.try_consume("tenant:other", 1_001, 0).is_err());
+    assert_eq!(UNLIMITED_BANDWIDTH, u64::MAX);
+    scoped.set_scope("tenant:tiny", BandwidthQuota::new(10));
+    assert!(scoped.try_consume("tenant:tiny", 100, 0).is_err());
+
+    let mut quota = BandwidthQuota::new(10);
+    quota.reload(1_000);
+    assert!(quota.try_consume(999, 0).is_ok());
+}
+
+#[test]
+fn rate_limit_dimensions_metadata_and_release() {
+    use orion_resilience::RateLimitDimension;
+
+    assert_eq!(RateLimitDimension::Ip.scoped_key("1.2.3.4"), "ip:1.2.3.4");
+    assert_eq!(RateLimitDimension::Global.scoped_key(""), "global");
+    let mut limiter = RateLimiter::new(2, 1_000);
+    let key = RateLimitDimension::ApiKey.scoped_key("sk-1");
+    assert_eq!(limiter.remaining(&key, 0), 2);
+    assert!(limiter.check_and_consume(&key, 0).is_ok());
+    assert_eq!(limiter.remaining(&key, 0), 1);
+    assert!(limiter.window_resets_in_ms(&key, 0) <= 1_000);
+    limiter.release(&key);
+    assert_eq!(limiter.remaining(&key, 0), 2);
+    assert!(limiter.check_and_consume(&key, 0).is_ok());
+    assert!(limiter.check_and_consume(&key, 0).is_ok());
+    assert!(limiter.check_and_consume(&key, 0).is_err());
+    limiter.reset(&key);
+    assert_eq!(limiter.remaining(&key, 0), 2);
+}
+
+#[test]
+fn failed_requests_release_their_quota() {
+    use orion_resilience::Reloadable;
+
+    let mut quota = BandwidthQuota::new(10);
+    quota.reload(5);
+    assert!(quota.try_consume(5, 0).is_ok());
+    assert_eq!(quota.try_consume(1, 0), Err(ResilienceError::BandwidthExceeded));
+}
+
+#[test]
+fn reconnect_jitter_staleness_and_breaker_pause() {
+    use orion_contracts::EntropySource;
+
+    struct Fixed(u64);
+    impl EntropySource for Fixed {
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            let bytes = self.0.to_le_bytes();
+            for (i, slot) in dest.iter_mut().enumerate() {
+                *slot = bytes[i % bytes.len()];
+            }
+        }
+    }
+
+    let mut machine = ReconnectStateMachine::new(1_000, 8_000, 5);
+    // Equal jitter stays within ±25% of the nominal backoff, is deterministic
+    // for a fixed entropy stream, and varies with the entropy input.
+    let d1 = machine
+        .next_delay_with_jitter_ms(&mut Fixed(7))
+        .expect("budget");
+    assert!((750..=1_250).contains(&d1), "equal jitter within ±25%: {d1}");
+    let mut machine_b = ReconnectStateMachine::new(1_000, 8_000, 5);
+    let d1b = machine_b
+        .next_delay_with_jitter_ms(&mut Fixed(7))
+        .expect("budget");
+    assert_eq!(d1, d1b, "same entropy stream gives the same delay");
+    let mut machine_c = ReconnectStateMachine::new(1_000, 8_000, 5);
+    let d2 = machine_c
+        .next_delay_with_jitter_ms(&mut Fixed(200))
+        .expect("budget");
+    assert!((750..=1_250).contains(&d2), "equal jitter within ±25%: {d2}");
+    assert_ne!(d1, d2, "delay must depend on the entropy stream");
+    assert!(machine.has_budget());
+    machine.note_heartbeat(10_000);
+    assert!(!machine.is_stale(10_500, 1_000));
+    assert!(machine.is_stale(12_000, 1_000));
+    machine.note_breaker_open();
+    assert!(!machine.has_budget());
+    machine.reset();
+    assert!(machine.has_budget());
+}

@@ -245,4 +245,40 @@ impl SecurityHeadersPolicy {
         }
         out
     }
+
+  /// Validates the policy and returns boot-time warnings.
+  ///
+  /// `no_std` crates cannot log: the composition root must surface these at
+  /// startup (e.g. fail-closed banner or startup checklist).
+  ///
+  /// # Examples
+  ///
+  /// ```
+  /// use orion_security::SecurityHeadersPolicy;
+  ///
+  /// let policy = SecurityHeadersPolicy {
+  ///     hsts_preload: true,
+  ///     ..SecurityHeadersPolicy::default()
+  /// };
+  /// assert!(policy.validate().iter().any(|w| w.contains("preload")));
+  /// ```
+    #[must_use]
+    pub fn validate(&self) -> alloc::vec::Vec<&'static str> {
+        let mut warnings = alloc::vec::Vec::new();
+        if self.hsts_preload {
+            warnings.push(
+                "hsts_preload is irreversible once browsers pin the domain: \
+                 confirm full-HTTPS coverage and includeSubDomains before enabling",
+            );
+            if self
+                .hsts_max_age_secs
+                .is_none_or(|max_age| max_age < 31_536_000)
+            {
+                warnings.push(
+                    "hsts_preload with max-age under one year is ineligible for preload lists",
+                );
+            }
+        }
+        warnings
+    }
 }

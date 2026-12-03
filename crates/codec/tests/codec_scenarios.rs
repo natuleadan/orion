@@ -126,7 +126,7 @@ fn sse_ndjson_and_gzip_ratio_bomb_guard() {
 
 #[test]
 fn codec_property_1000_cases_json_and_gzip_roundtrip() {
-    let mut rng = Xoshiro256StarStar::from_env_or_default(0xC0DE_C008_0001);
+    let mut rng = Xoshiro256StarStar::from_env_or_default(0xC0DE_7008_0001);
     for idx in 0..1_000_u64 {
         let val = rng.gen_range_i64(-10_000, 10_000);
         let payload = format!("{{\"seq\":{idx},\"val\":{val}}}");

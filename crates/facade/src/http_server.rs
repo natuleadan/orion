@@ -7,24 +7,20 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-use orion_contracts::{
-    CancellationToken, CallContext, CorrelationId, DomainError, ErrorKind, OperationCall,
-    OperationInvoker, ProjectionRole, ReadConsistency, TenantScope, Uuid,
-};
+use orion_contracts::{CancellationToken, DomainError, OperationInvoker};
 use orion_runtime::HookRegistry;
 use orion_security::HeaderSanitize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use crate::http_dispatch::{error_body, handle_connection, internal};
 use crate::http_drain;
-use crate::http_util::{bad_request, fnv_digest};
+use crate::http_util::bad_request;
 use crate::http_metrics::metrics_body;
 use crate::http_probe::probe_state;
-use crate::request_hooks::dispatch_with_hooks;
 use crate::http_targets::ConnectionTargets;
-use crate::mux::{DetectedProtocol, ProtocolMux, sniff_preface};
+use crate::mux::ProtocolMux;
 use crate::route_policies::RoutePolicies;
-use crate::pipeline::{Pipeline, PipelineRequest};
+use crate::pipeline::Pipeline;
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 /// Parsed HTTP request head and bounded body.
@@ -104,6 +100,7 @@ pub async fn read_request<S: tokio::io::AsyncRead + Unpin>(
         body,
     })
 }
+
 /// Serves admin probes on a dedicated listener.
 ///
 /// # Errors
@@ -241,186 +238,11 @@ pub async fn serve_http(
         }
     }
 }
-pub(crate) async fn handle_connection<S>(
-    mut stream: S,
-    peer: SocketAddr,
-    targets: ConnectionTargets,
-) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let ConnectionTargets {
-        mux,
-        invoker,
-        factory,
-        admission,
-        policies,
-        cancellation,
-        hooks,
-    } = targets;
-    let socket_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
-        Some(Ok(guard)) => Some(guard),
-        Some(Err(err)) => {
-            let body = error_body(&err);
-            let _ = write_response(&mut stream, 503, &body, &BTreeMap::new()).await;
-            return;
-        }
-        None => None,
-    };
-    let request = match tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        read_request(&mut stream),
-    )
-    .await
-    {
-        Ok(Ok(request)) => request,
-        Ok(Err(err)) => {
-            let body = error_body(&err);
-            let _ = write_response(&mut stream, err.kind().http_status(), &body, &BTreeMap::new()).await;
-            return;
-        }
-        Err(_) => {
-            let err = internal("request timeout");
-            let body = error_body(&err);
-            let _ = write_response(&mut stream, 504, &body, &BTreeMap::new()).await;
-            return;
-        }
-    };
-    let request_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::start_request) {
-        Some(Ok(guard)) => Some(guard),
-        Some(Err(err)) => {
-            let body = error_body(&err);
-            let _ = write_response(&mut stream, err.kind().http_status(), &body, &BTreeMap::new()).await;
-            return;
-        }
-        None => None,
-    };
-    let response = dispatch_with_hooks(
-        mux.as_ref(),
-        invoker.as_ref(),
-        factory.as_ref(),
-        &request,
-        peer,
-        &policies,
-        &cancellation,
-        hooks.as_deref(),
-    )
-    .await;
-    match response {
-        Ok((status, body, extra)) => {
-            if extra.contains_key("upgrade") && body.starts_with(b"HTTP/1.1 ") {
-                let _ = stream.write_all(&body).await;
-                return;
-            }
-            let _ = write_response(&mut stream, status, &body, &extra).await;
-        }
-        Err(err) => {
-            let body = error_body(&err);
-            let _ = write_response(&mut stream, err.kind().http_status(), &body, &BTreeMap::new()).await;
-        }
-    }
-    drop(request_guard);
-    drop(socket_guard);
-}
+
 pub(crate) async fn wait_cancelled(token: &CancellationToken) {
     while !token.is_cancelled() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-}
-pub(crate) async fn dispatch(
-    mux: &ProtocolMux,
-    invoker: &dyn OperationInvoker,
-    factory: &(dyn Fn() -> Pipeline + Send + Sync),
-    request: &HttpRequest,
-    peer: SocketAddr,
-    policies: &RoutePolicies,
-    cancellation: &CancellationToken,
-) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
-    #[cfg(feature = "wss")]
-    if let Some(gateway) = policies.wss.as_deref()
-        && let Some(upgrade) = gateway.dispatch_upgrade(request, now_ms)
-    {
-        let upgrade = upgrade?;
-        return Ok((upgrade.status, upgrade.body, upgrade.headers));
-    }
-    #[cfg(feature = "rest")]
-    if let Some(reply) = crate::http_redirect::apply(request, policies) {
-        return reply;
-    }
-    if let Some((status, text)) = ProtocolMux::handle_admin_probe(&request.path, probe_state(cancellation)) {
-        return Ok((status, text.as_bytes().to_vec(), BTreeMap::new()));
-    }
-    if let Some(error) = mux.observe_h2_frame(&request.body, now_ms) {
-        return Err(error);
-    }
-    if sniff_preface(&request.body) == DetectedProtocol::Http2Cleartext
-        && request.body.len() >= 9
-        && request.body[3] == 0x03
-        && let Some(result) = mux.dispatch_stream_h2(&request.body, now_ms, 0)
-    {
-        return result.map(|_| (200, Vec::new(), BTreeMap::new()));
-    }
-    #[cfg(feature = "rest-formats")]
-    #[cfg(feature = "auth")]
-    let dispatched = crate::formats::dispatch_formats_with_auth(request, policies.auth.as_deref());
-    #[cfg(all(feature = "rest-formats", not(feature = "auth")))]
-    let dispatched = crate::formats::dispatch_formats(request);
-    #[cfg(feature = "rest-formats")]
-    if let Some(response) = dispatched {
-        let response = response?;
-        return Ok((response.status, response.body, response.headers));
-    }
-    if let Some(response) = mux.dispatch_http_with(
-        &request.method,
-        &request.path,
-        &request.body,
-        &request.headers,
-        invoker,
-    ) {
-        let response = response?;
-        return Ok((response.status, response.body, response.headers));
-    }
-    let digest = fnv_digest(&request.method, &request.path, &request.body);
-    let mut id_bytes = [0_u8; 16];
-    id_bytes[..8].copy_from_slice(&digest.to_le_bytes());
-    let ctx = CallContext::new(
-        TenantScope::Global,
-        CorrelationId::new(Uuid::from_bytes(id_bytes)),
-        CancellationToken::new(),
-        ReadConsistency::Primary,
-        ProjectionRole::Authenticated,
-    );
-    let call = OperationCall {
-        operation: format!("{} {}", request.method, request.path),
-        payload: request.body.clone(),
-        metadata: BTreeMap::new(),
-    };
-    let host = request.headers.get("host").map(String::as_str);
-    let ip = peer.ip().to_string();
-    let view = PipelineRequest::new(&ctx, &call, invoker, &request.headers, &request.method, &request.path)
-        .with_client_ip(&ip);
-    let view = match host {
-        Some(host) => view.with_host(host),
-        None => view,
-    };
-    let output = factory().invoke(view).await?;
-    Ok((output.status, output.payload, output.metadata))
-}
-pub(crate) fn error_body(err: &DomainError) -> Vec<u8> {
-    let code = HeaderSanitize::sanitize_component(err.code());
-    let message = HeaderSanitize::sanitize_component(err.message());
-    format!(
-        "{{\"error\":{{\"code\":\"{}\",\"message\":\"{}\"}},\"status\":{}}}",
-        code,
-        message,
-        err.kind().http_status()
-    )
-    .into_bytes()
-}
-pub(crate) fn internal(message: &'static str) -> DomainError {
-    DomainError::new(ErrorKind::Unavailable, "HTTP_SERVER", message)
 }
 fn reason_phrase(status: u16) -> &'static str {
     match status {

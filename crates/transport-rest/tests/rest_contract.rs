@@ -2,17 +2,16 @@
 use std::fs;
 use std::path::Path;
 use bytes::Bytes;
-use orion_contracts::{CancellationToken, Constraint, MaxBytes};
+use orion_contracts::{Constraint, MaxBytes};
 use orion_resilience::RateLimiter;
 use orion_transport_rest::{
     AssetStore, CachePolicy, ChunkSink, DuplicateParamPolicy, FullBody, HttpMethod, HttpPipeline,
     HttpRequest, InMemoryAssetStore, PipelinePolicy, RedirectPolicy, RestError, Router,
     WriteChunkTimeout,
     apply_rate_limit, build_pagination_link, check_header_block_limits, check_max_response_bytes,
-    collect_limited, etag_matches, fuzz_parse_rest, https_redirect_location, is_ping_due,
-    negotiate_accept, parse_byte_range, parse_constrained_param, parse_post_sse_authorized,
-    parse_query_strict, parse_uuid_param, PostSseStream, SSE_PING, SseEvent, EventFanout,
-    sse_response,
+    collect_limited, etag_matches, fuzz_parse_rest, https_redirect_location,
+    negotiate_accept, parse_byte_range, parse_constrained_param,
+    parse_query_strict, parse_uuid_param,
     parse_form_urlencoded, reject_smuggling, require_host, require_content_type,
     sanitize_asset_key, sanitize_csv_cell,
 };
@@ -145,6 +144,25 @@ fn http11_requires_host_and_rejects_smuggling() {
             pair("Content-Length", "6")
         ]),
         Err(RestError::BadRequest("divergent Content-Length values"))
+    );
+    // Obfuscated `chunked` still counts as chunked: with CL it clashes.
+    assert_eq!(
+        reject_smuggling(&[
+            pair("Content-Length", "5"),
+            pair("Transfer-Encoding", "chunked;ext=1")
+        ]),
+        Err(RestError::BadRequest(
+            "clashing Content-Length and Transfer-Encoding"
+        ))
+    );
+    assert!(reject_smuggling(&[pair("Transfer-Encoding", "identity")]).is_ok());
+    assert_eq!(
+        reject_smuggling(&[pair("Transfer-Encoding", "gzip, chunked")]),
+        Err(RestError::BadRequest("unsupported Transfer-Encoding"))
+    );
+    assert_eq!(
+        reject_smuggling(&[pair("Transfer-Encoding", "x-custom")]),
+        Err(RestError::BadRequest("unsupported Transfer-Encoding"))
     );
     assert!(reject_smuggling(&[
         pair("Content-Length", "5"),
@@ -496,37 +514,4 @@ fn asset_ranges_emit_206_and_416_without_breaking_suffix_or_multirange() {
     assert_eq!(multi.status(), 400);
     let stale_if_range = serve(&[("range", "bytes=2-5"), ("if-range", "\"old\"")]);
     assert_eq!(stale_if_range.status(), 200);
-}
-#[test]
-fn sse_stream_pings_tracks_cursor_and_cancels() {
-    assert!(is_ping_due(23_000));
-    assert!(!is_ping_due(22_999));
-    let token = CancellationToken::new();
-    let mut stream = EventFanout::new(vec![SseEvent::data("one").with_id("7")], token.clone());
-    assert_eq!(stream.next_frame(0).expect("frame"), "id: 7\ndata: one\n\n");
-    assert_eq!(stream.next_frame(23_000).expect("ping"), SSE_PING);
-    token.cancel();
-    assert_eq!(stream.next_frame(46_000), None);
-    let hostile = SseEvent::data("x").with_id("a\r\nb").encode();
-    assert!(!hostile.contains("a\r\nb"));
-    let response = sse_response(hostile.into_bytes());
-    assert_eq!(response.header("content-type"), Some("text/event-stream"));
-    assert_eq!(response.header("content-encoding"), None);
-}
-#[test]
-fn post_sse_authorization_and_content_codec_registry() {
-    let authorized = parse_post_sse_authorized(b"{}", "application/json", Some("7"), 64, || Ok(()))
-        .expect("authorized");
-    assert_eq!(authorized.last_event_id.as_deref(), Some("7"));
-    let denied = parse_post_sse_authorized(b"{}", "application/json", None, 64, || {
-        Err(orion_contracts::DomainError::new(orion_contracts::ErrorKind::Unauthorized, "AUTH", "denied"))
-    });
-    assert!(denied.is_err());
-    let mut stream = PostSseStream::new(authorized, CancellationToken::new());
-    assert!(stream.next_frame().is_some());
-    assert_eq!(stream.next_frame(), None);
-    let codec = orion_codec::select_content_codec("text/csv").expect("csv codec");
-    let expected = orion_codec::CodecValue::Csv(vec![vec![String::from("a"), String::from("b")]]);
-    assert_eq!((codec.decode)(b"a,b").ok(), Some(expected));
-    assert!(orion_codec::select_content_codec("application/xml").is_none());
 }

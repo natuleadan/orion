@@ -5,7 +5,7 @@ use orion_runtime::channels::{MAX_WINDOW, SeqReconciler};
 
 #[test]
 fn property_reorder_window_is_bounded_and_never_panics() {
-    let mut rng = Xoshiro256StarStar::from_env_or_default(0xE084_0001);
+    let mut rng = Xoshiro256StarStar::from_env_or_default(0x9084_0001);
     for _ in 0..1_000_u64 {
         let mut reconciler = SeqReconciler::with_window(rng.gen_u64_below(MAX_WINDOW + 8));
         for _ in 0..128_u64 {

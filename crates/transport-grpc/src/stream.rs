@@ -5,7 +5,9 @@ use std::fmt;
 use orion_contracts::{
     BoxFuture, CallContext, DomainError, OperationCall, OperationOutput, OutboundGrpcPort,
 };
-use orion_contracts::{CancellationToken, MonotonicClockPort};
+use orion_contracts::CancellationToken;
+#[cfg(feature = "outbound-grpc")]
+use orion_contracts::MonotonicClockPort;
 use orion_resilience::{CallOutcome, TripGate};
 use crate::clock::SystemMonotonicClock;
 use crate::status::GrpcStatus;
@@ -405,6 +407,7 @@ impl GrpcClient {
         cb.record_outcome(outcome, now_ms, None);
     }
 }
+#[cfg(feature = "outbound-grpc")]
 static HOST_CLOCK: SystemMonotonicClock = SystemMonotonicClock;
 /// In-memory `OutboundGrpcPort` adapter with injected clock and interceptor chain.
 #[cfg(feature = "outbound-grpc")]

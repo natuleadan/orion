@@ -8,7 +8,8 @@ use orion_runtime::HookRegistry;
 use tokio::net::TcpListener;
 
 use crate::http_drain;
-use crate::http_server::{handle_connection, internal, wait_cancelled};
+use crate::http_dispatch::{handle_connection, internal};
+use crate::http_server::wait_cancelled;
 use crate::http_targets::ConnectionTargets;
 use crate::mux::ProtocolMux;
 use crate::pipeline::Pipeline;

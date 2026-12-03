@@ -1,0 +1,198 @@
+//! Shared serving state: one guard set per listener, many pipelines.
+//!
+//! A [`Pipeline`](crate::pipeline::Pipeline) built per request loses every
+//! policy counter on the next request (rate-limit buckets, breaker state,
+//! idempotency leases, brute-force tallies). [`SharedGuards`] holds one set of
+//! guards per listener; each per-request pipeline borrows them through
+//! [`Shared`], so limits hold across connections while dispatch stays parallel.
+//!
+//! ```rust
+//! use orion_facade::shared::{Shared, SharedGuards};
+//! use orion_resilience::RateLimiter;
+//!
+//! let bundle = SharedGuards::new()
+//!     .with_pre_rate_limiter(RateLimiter::new(4, 60_000));
+//! let mut client = bundle.pre_rate_limiter().expect("configured");
+//! # let mut guard = client.lock();
+//! # let _ = guard;
+//! ```
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use orion_resilience::{
+    BruteForceProtector, Bulkhead, TripGate, IdempotencyGuard, RateLimiter,
+};
+
+/// Policy state owned privately or borrowed from a shared listener bundle.
+#[derive(Debug)]
+#[expect(clippy::exhaustive_enums, reason = "owned-or-shared is the complete sharing ontology")]
+pub enum Shared<T> {
+    /// Per-pipeline state, dropped with its pipeline.
+    Owned(T),
+    /// Listener-wide state shared across pipelines through a mutex.
+    Shared(Arc<Mutex<T>>),
+}
+
+impl<T> Shared<T> {
+    /// Locks shared state or borrows owned state for one guarded section.
+    ///
+    /// Keep the returned guard scoped to synchronous sections only; holding it
+    /// across `.await` would block every pipeline sharing the guard.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a shared mutex is poisoned by a panicking holder.
+    #[must_use]
+    pub fn lock(&mut self) -> SharedGuard<'_, T> {
+        match self {
+            Self::Owned(value) => SharedGuard::Owned(value),
+            Self::Shared(slot) => SharedGuard::Locked(
+                slot.lock()
+                    .expect("shared policy guard lock poisoned"),
+            ),
+        }
+    }
+}
+
+/// One guarded section over owned or shared policy state.
+#[derive(Debug)]
+#[expect(clippy::exhaustive_enums, reason = "owned-or-locked is the complete guard ontology")]
+pub enum SharedGuard<'a, T> {
+    /// Borrow of per-pipeline state.
+    Owned(&'a mut T),
+    /// Locked listener-wide state.
+    Locked(MutexGuard<'a, T>),
+}
+
+impl<T> std::ops::Deref for SharedGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(value) => value,
+            Self::Locked(guard) => guard,
+        }
+    }
+}
+
+impl<T> std::ops::DerefMut for SharedGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Owned(value) => value,
+            Self::Locked(guard) => guard,
+        }
+    }
+}
+
+/// Listener-wide policy guards shared by every per-request pipeline.
+///
+/// All fields start empty (`None` = keep the pipeline's own guard), so a
+/// default bundle changes nothing; only configured entries override.
+#[derive(Debug, Default, Clone)]
+pub struct SharedGuards {
+    pre_rate: Option<Arc<Mutex<RateLimiter>>>,
+    post_rate: Option<Arc<Mutex<RateLimiter>>>,
+    idempotency: Option<Arc<Mutex<IdempotencyGuard>>>,
+    breaker: Option<Arc<Mutex<TripGate>>>,
+    bulkhead: Option<Arc<Mutex<Bulkhead>>>,
+    bruteforce: Option<Arc<Mutex<BruteForceProtector>>>,
+}
+
+impl SharedGuards {
+    /// Creates an empty bundle that overrides nothing.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Shares one pre-authentication quota across pipelines.
+    #[must_use]
+    pub fn with_pre_rate_limiter(mut self, limiter: RateLimiter) -> Self {
+        self.pre_rate = Some(Arc::new(Mutex::new(limiter)));
+        self
+    }
+    /// Shares one post-authentication quota across pipelines.
+    #[must_use]
+    pub fn with_post_rate_limiter(mut self, limiter: RateLimiter) -> Self {
+        self.post_rate = Some(Arc::new(Mutex::new(limiter)));
+        self
+    }
+    /// Shares one idempotency guard across pipelines.
+    #[must_use]
+    pub fn with_idempotency(mut self, guard: IdempotencyGuard) -> Self {
+        self.idempotency = Some(Arc::new(Mutex::new(guard)));
+        self
+    }
+    /// Shares one circuit breaker across pipelines.
+    #[must_use]
+    pub fn with_breaker(mut self, breaker: TripGate) -> Self {
+        self.breaker = Some(Arc::new(Mutex::new(breaker)));
+        self
+    }
+    /// Shares one concurrency bulkhead across pipelines.
+    #[must_use]
+    pub fn with_bulkhead(mut self, bulkhead: Bulkhead) -> Self {
+        self.bulkhead = Some(Arc::new(Mutex::new(bulkhead)));
+        self
+    }
+    /// Shares one brute-force protector across pipelines.
+    #[must_use]
+    pub fn with_brute_force(mut self, protector: BruteForceProtector) -> Self {
+        self.bruteforce = Some(Arc::new(Mutex::new(protector)));
+        self
+    }
+    /// Returns the shared pre-authentication quota, if configured.
+    #[must_use]
+    pub fn pre_rate_limiter(&self) -> Option<Shared<RateLimiter>> {
+        self.pre_rate
+            .as_ref()
+            .map(|slot| Shared::Shared(Arc::clone(slot)))
+    }
+    /// Returns the shared post-authentication quota, if configured.
+    #[must_use]
+    pub fn post_rate_limiter(&self) -> Option<Shared<RateLimiter>> {
+        self.post_rate
+            .as_ref()
+            .map(|slot| Shared::Shared(Arc::clone(slot)))
+    }
+    /// Returns the shared idempotency guard, if configured.
+    #[must_use]
+    pub fn idempotency_guard(&self) -> Option<Shared<IdempotencyGuard>> {
+        self.idempotency
+            .as_ref()
+            .map(|slot| Shared::Shared(Arc::clone(slot)))
+    }
+    /// Returns the shared circuit breaker, if configured.
+    #[must_use]
+    pub fn circuit_breaker(&self) -> Option<Shared<TripGate>> {
+        self.breaker
+            .as_ref()
+            .map(|slot| Shared::Shared(Arc::clone(slot)))
+    }
+    /// Returns the shared concurrency bulkhead, if configured.
+    #[must_use]
+    pub fn concurrency_bulkhead(&self) -> Option<Shared<Bulkhead>> {
+        self.bulkhead
+            .as_ref()
+            .map(|slot| Shared::Shared(Arc::clone(slot)))
+    }
+    /// Returns the shared brute-force protector, if configured.
+    #[must_use]
+    pub fn brute_force_protector(&self) -> Option<Shared<BruteForceProtector>> {
+        self.bruteforce
+            .as_ref()
+            .map(|slot| Shared::Shared(Arc::clone(slot)))
+    }
+    /// Names every configured entry, for tests and diagnostics.
+    #[must_use]
+    pub fn configured(&self) -> BTreeMap<&'static str, bool> {
+        BTreeMap::from([
+            ("pre_rate", self.pre_rate.is_some()),
+            ("post_rate", self.post_rate.is_some()),
+            ("idempotency", self.idempotency.is_some()),
+            ("breaker", self.breaker.is_some()),
+            ("bulkhead", self.bulkhead.is_some()),
+            ("bruteforce", self.bruteforce.is_some()),
+        ])
+    }
+}
