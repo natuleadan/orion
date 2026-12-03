@@ -105,6 +105,106 @@ impl InMemoryTotpReplayStore {
             Err(AccessFailure::Unauthorized)
         }
     }
+
+    /// Registers `subject_id` for shared-step claims without resetting it.
+    ///
+    /// Returns `true` when the subject was newly inserted and `false` when it
+    /// was already registered. An existing cell is never overwritten: lowering
+    /// a step would reopen an already replayed TOTP window.
+    #[cfg(target_has_atomic = "64")]
+    pub fn register_subject(&mut self, subject_id: impl Into<String>, initial_step: u64) -> bool {
+        match self.last_step.entry(subject_id.into()) {
+            alloc::collections::btree_map::Entry::Occupied(_) => false,
+            alloc::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(AtomicU64::new(initial_step));
+                true
+            }
+        }
+    }
+
+    /// Claims `step` through `&self` for a subject registered with [`Self::register_subject`].
+    ///
+    /// The claim is a single `compare_exchange` on the subject's atomic cell,
+    /// so concurrent callers need no external lock and no `unsafe` aliasing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccessFailure::Unauthorized`] when `subject_id` was not registered,
+    /// and [`AccessFailure::ReplayDetected`] when `step` is not newer than the last
+    /// claimed step.
+    #[cfg(target_has_atomic = "64")]
+    pub fn claim_step_shared(&self, subject_id: &str, step: u64) -> Result<(), AccessFailure> {
+        self.claim_step_shared_with_probe(subject_id, step, || {})
+    }
+
+    /// Claim path with a rendezvous probe so tests can force an interleaving
+    /// between loading `prev` and the atomic transition.
+    #[cfg(target_has_atomic = "64")]
+    fn claim_step_shared_with_probe(
+        &self,
+        subject_id: &str,
+        step: u64,
+        probe: impl Fn(),
+    ) -> Result<(), AccessFailure> {
+        let Some(cell) = self.last_step.get(subject_id) else {
+            return Err(AccessFailure::Unauthorized);
+        };
+        let mut prev = cell.load(Ordering::Acquire);
+        probe();
+        loop {
+            if step <= prev {
+                return Err(AccessFailure::ReplayDetected);
+            }
+            match cell.compare_exchange(prev, step, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(()),
+                Err(seen) => prev = seen,
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_has_atomic = "64"))]
+mod tests {
+    extern crate std;
+
+    use super::{InMemoryTotpReplayStore, Ordering};
+    use crate::error::AccessFailure;
+    use alloc::vec::Vec;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    #[test]
+    fn shared_claim_cas_is_load_bearing() {
+        let mut store = InMemoryTotpReplayStore::default();
+        assert!(store.register_subject("racer", 0));
+        let shared = Arc::new(store);
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let claimant = Arc::clone(&shared);
+                let gate = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    claimant.claim_step_shared_with_probe("racer", 7_000, || {
+                        gate.wait();
+                    })
+                })
+            })
+            .collect();
+        let outcomes: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("worker"))
+            .collect();
+        assert_eq!(outcomes.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|result| matches!(result, Err(AccessFailure::ReplayDetected)))
+                .count(),
+            1
+        );
+        let cell = shared.last_step.get("racer").expect("registered");
+        assert_eq!(cell.load(Ordering::Acquire), 7_000);
+    }
 }
 
 impl TotpReplayStore for InMemoryTotpReplayStore {
