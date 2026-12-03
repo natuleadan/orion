@@ -383,12 +383,22 @@ impl ReconnectStateMachine {
         self.last_heartbeat_ms = Some(now_ms);
     }
 
- /// Returns `true` when no heartbeat arrived within `timeout_ms` (or never).
+ /// Returns `true` once a heartbeat has been recorded.
+    #[must_use]
+    pub const fn has_heartbeat(&self) -> bool {
+        self.last_heartbeat_ms.is_some()
+    }
+
+ /// Returns `true` when a recorded heartbeat is older than `timeout_ms`.
+    ///
+    /// A machine with no recorded heartbeat stays fresh until the first
+    /// heartbeat is observed; staleness is then measured from that timestamp
+    /// with `saturating_sub`.
     #[must_use]
     pub const fn is_stale(&self, now_ms: u64, timeout_ms: u64) -> bool {
         match self.last_heartbeat_ms {
             Some(last) => now_ms.saturating_sub(last) > timeout_ms,
-            None => true,
+            None => false,
         }
     }
 

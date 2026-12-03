@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use orion_contracts::ErrorKind;
+use orion_contracts::{EntropySource, ErrorKind};
 use orion_facade::{
     DetectedProtocol, McpOriginGuard, RapidResetGuard, ToolAccess, ToolCallKind, ToolPolicy,
     fuzz_parse_mux, sniff_preface,
@@ -410,4 +410,46 @@ fn cancellation_stops_drain_with_items_still_queued() {
     session.cancel();
     assert_eq!(session.recv(), None);
     assert_eq!(session.drain(), Vec::<&str>::new());
+}
+
+#[cfg(feature = "wss")]
+struct Fixed(u64);
+
+#[cfg(feature = "wss")]
+impl EntropySource for Fixed {
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        let bytes = self.0.to_le_bytes();
+        for (index, byte) in dest.iter_mut().enumerate() {
+            *byte = bytes[index % 8];
+        }
+    }
+}
+
+#[cfg(feature = "wss")]
+#[test]
+fn reconnect_primitives_are_wired_through_bidi_carrier() {
+    use orion_facade::{BidiCarrier, BidiSession};
+    use orion_transport_wss::WssClient;
+
+    let mut client = WssClient::new(4_096, 1_000, 8_000, 4);
+    let plain = client.next_reconnect_delay_ms().expect("plain delay");
+    client.reset_reconnect();
+    let jittered = client
+        .next_reconnect_delay_with_jitter_ms(&mut Fixed(7))
+        .expect("jittered delay");
+    assert_ne!(jittered, plain, "jitter must differ from the plain backoff");
+    assert!((750..=1_250).contains(&jittered), "jitter within ±25%");
+
+    let mut session = BidiSession::<&str, _>::new(4, client);
+    assert!(session.can_carry(0), "fresh carrier has no stale heartbeat");
+    assert!(!session.carrier().has_reconnect_heartbeat());
+    session.send_data("ping", 1_000).expect("activity recorded");
+    assert!(session.carrier().has_reconnect_heartbeat());
+    assert!(!session.carrier().reconnect_is_stale(2_000));
+
+    session.carrier_mut().note_reconnect_breaker();
+    assert!(!session.can_carry(2_000), "open breaker freezes budget");
+    session.carrier_mut().reset_reconnect();
+    assert!(session.can_carry(2_000), "closed breaker restores budget");
+    assert!(!session.carrier().reconnect_is_stale(2_000));
 }

@@ -2,6 +2,10 @@
 
 use orion_contracts::{DomainError, ErrorKind};
 
+/// Default heartbeat timeout for outbound SSE reconnect liveness.
+#[cfg(feature = "outbound-sse")]
+const DEFAULT_SSE_STALE_TIMEOUT_MS: u64 = 30_000;
+
 
 /// SPKI SHA-256 pinning configuration (`sha256/<base64_or_hex>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +44,7 @@ impl PinConfig {
 pub struct SseClient {
     decoder: orion_codec::SseFrameDecoder,
     reconnect: orion_resilience::ReconnectStateMachine,
+    reconnect_stale_timeout_ms: u64,
 }
 
 #[cfg(feature = "outbound-sse")]
@@ -59,7 +64,126 @@ impl SseClient {
                 max_delay_ms,
                 max_attempts,
             ),
+            reconnect_stale_timeout_ms: DEFAULT_SSE_STALE_TIMEOUT_MS,
         }
+    }
+
+ /// Returns `true` while the reconnect policy still allows an attempt.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_facade::outbound::SseClient;
+ ///
+ /// let client = SseClient::new(4_096, 100, 1_000, 3);
+ /// assert!(client.has_reconnect_budget());
+ /// ```
+ #[must_use]
+    pub const fn has_reconnect_budget(&self) -> bool {
+        self.reconnect.has_budget()
+    }
+
+ /// Advances reconnect backoff with host-supplied jitter.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_contracts::EntropySource;
+ /// use orion_facade::outbound::SseClient;
+ ///
+ /// struct Seeded;
+ /// impl EntropySource for Seeded {
+ ///     fn fill_bytes(&mut self, dest: &mut [u8]) {
+ ///         for byte in dest { *byte = 7; }
+ ///     }
+ /// }
+ /// let mut client = SseClient::new(4_096, 100, 1_000, 3);
+ /// assert!(client.next_reconnect_delay_with_jitter_ms(&mut Seeded).is_some());
+ /// ```
+    pub fn next_reconnect_delay_with_jitter_ms(
+        &mut self,
+        entropy: &mut impl orion_contracts::EntropySource,
+    ) -> Option<u64> {
+        self.reconnect.next_delay_with_jitter_ms(entropy)
+    }
+
+ /// Suspends reconnect while the circuit breaker is open; reset resumes it.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_facade::outbound::SseClient;
+ ///
+ /// let mut client = SseClient::new(4_096, 100, 1_000, 1);
+ /// client.note_breaker_open();
+ /// assert!(!client.has_reconnect_budget());
+ /// ```
+    pub const fn note_breaker_open(&mut self) {
+        self.reconnect.note_breaker_open();
+    }
+
+ /// Records remote activity for reconnect liveness.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_facade::outbound::SseClient;
+ ///
+ /// let mut client = SseClient::new(4_096, 100, 1_000, 3);
+ /// client.note_heartbeat(1_000);
+ /// assert!(!client.is_reconnect_stale(2_000));
+ /// ```
+    pub const fn note_heartbeat(&mut self, now_ms: u64) {
+        self.reconnect.note_heartbeat(now_ms);
+    }
+
+ /// Returns `true` once a reconnect heartbeat has been recorded.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_facade::outbound::SseClient;
+ ///
+ /// let mut client = SseClient::new(4_096, 100, 1_000, 3);
+ /// assert!(!client.has_reconnect_heartbeat());
+ /// client.note_heartbeat(1_000);
+ /// assert!(client.has_reconnect_heartbeat());
+ /// ```
+ #[must_use]
+    pub const fn has_reconnect_heartbeat(&self) -> bool {
+        self.reconnect.has_heartbeat()
+    }
+
+ /// Returns `true` when the recorded heartbeat is older than the timeout.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_facade::outbound::SseClient;
+ ///
+ /// let client = SseClient::new(4_096, 100, 1_000, 3);
+ /// assert!(!client.is_reconnect_stale(0));
+ /// ```
+ #[must_use]
+    pub const fn is_reconnect_stale(&self, now_ms: u64) -> bool {
+        self.reconnect
+            .is_stale(now_ms, self.reconnect_stale_timeout_ms)
+    }
+
+ /// Resets backoff after a healthy stream, including the breaker pause.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_facade::outbound::SseClient;
+ ///
+ /// let mut client = SseClient::new(4_096, 100, 1_000, 1);
+ /// client.note_breaker_open();
+ /// client.reset_reconnect();
+ /// assert!(client.has_reconnect_budget());
+ /// ```
+    pub const fn reset_reconnect(&mut self) {
+        self.reconnect.reset();
     }
 
  /// Feeds incoming SSE bytes and resets reconnect state upon valid event emission.

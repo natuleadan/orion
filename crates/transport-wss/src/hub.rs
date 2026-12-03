@@ -9,6 +9,9 @@ use orion_resilience::ReconnectStateMachine;
 
 use crate::codec::{WssError, WssFrame, WssFrameCodec, WssOpcode, WssRole};
 
+/// Default heartbeat timeout for outbound reconnect liveness.
+const DEFAULT_RECONNECT_STALE_TIMEOUT_MS: u64 = 30_000;
+
 #[derive(Debug, Clone)]
 struct ClientSession {
     subject_id: String,
@@ -237,6 +240,7 @@ fn close_frame(code: u16, reason: &[u8]) -> WssFrame {
 pub struct WssClient {
     codec: WssFrameCodec,
     reconnect: ReconnectStateMachine,
+    reconnect_stale_timeout_ms: u64,
 }
 
 impl WssClient {
@@ -250,7 +254,24 @@ impl WssClient {
         Self {
             codec: WssFrameCodec::new(WssRole::Client, max_frame_bytes),
             reconnect: ReconnectStateMachine::new(base_delay_ms, max_delay_ms, max_attempts),
+            reconnect_stale_timeout_ms: DEFAULT_RECONNECT_STALE_TIMEOUT_MS,
         }
+    }
+
+ /// Sets the heartbeat timeout used to consider a reconnect stale.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_transport_wss::WssClient;
+ ///
+ /// let client = WssClient::new(4_096, 100, 1_000, 3).with_reconnect_stale_timeout_ms(5_000);
+ /// assert!(!client.is_reconnect_stale(4_000));
+ /// ```
+ #[must_use]
+    pub const fn with_reconnect_stale_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.reconnect_stale_timeout_ms = timeout_ms;
+        self
     }
 
  /// Encodes a masked client text frame.
@@ -318,5 +339,95 @@ impl WssClient {
  /// Resets reconnect backoff after a healthy connection.
     pub const fn reset_reconnect(&mut self) {
         self.reconnect.reset();
+    }
+
+ /// Advances reconnect backoff with jitter supplied by the host's entropy port.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_contracts::EntropySource;
+ /// use orion_transport_wss::WssClient;
+ ///
+ /// struct Seeded;
+ /// impl EntropySource for Seeded {
+ ///     fn fill_bytes(&mut self, dest: &mut [u8]) {
+ ///         for byte in dest { *byte = 7; }
+ ///     }
+ /// }
+ /// let mut client = WssClient::new(4_096, 100, 1_000, 3);
+ /// assert!(client.next_reconnect_delay_with_jitter_ms(&mut Seeded).is_some());
+ /// ```
+    pub fn next_reconnect_delay_with_jitter_ms(
+        &mut self,
+        entropy: &mut impl orion_contracts::EntropySource,
+    ) -> Option<u64> {
+        self.reconnect.next_delay_with_jitter_ms(entropy)
+    }
+
+ /// Suspends reconnection while the circuit breaker is open.
+ ///
+ /// The budget stays frozen until [`Self::reset_reconnect`] is called when the
+ /// breaker closes again.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_transport_wss::WssClient;
+ ///
+ /// let mut client = WssClient::new(4_096, 100, 1_000, 1);
+ /// client.note_breaker_open();
+ /// assert!(!client.has_reconnect_budget());
+ /// ```
+    pub const fn note_breaker_open(&mut self) {
+        self.reconnect.note_breaker_open();
+    }
+
+ /// Records a remote heartbeat for reconnect liveness.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_transport_wss::WssClient;
+ ///
+ /// let mut client = WssClient::new(4_096, 100, 1_000, 3);
+ /// client.note_heartbeat(1_000);
+ /// assert!(!client.is_reconnect_stale(2_000));
+ /// ```
+    pub const fn note_heartbeat(&mut self, now_ms: u64) {
+        self.reconnect.note_heartbeat(now_ms);
+    }
+
+ /// Returns `true` once a reconnect heartbeat has been recorded.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_transport_wss::WssClient;
+ ///
+ /// let mut client = WssClient::new(4_096, 100, 1_000, 3);
+ /// assert!(!client.has_reconnect_heartbeat());
+ /// client.note_heartbeat(1_000);
+ /// assert!(client.has_reconnect_heartbeat());
+ /// ```
+ #[must_use]
+    pub const fn has_reconnect_heartbeat(&self) -> bool {
+        self.reconnect.has_heartbeat()
+    }
+
+ /// Returns `true` when the recorded heartbeat is older than the timeout.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_transport_wss::WssClient;
+ ///
+ /// let client = WssClient::new(4_096, 100, 1_000, 3);
+ /// assert!(!client.is_reconnect_stale(0));
+ /// ```
+ #[must_use]
+    pub const fn is_reconnect_stale(&self, now_ms: u64) -> bool {
+        self.reconnect
+            .is_stale(now_ms, self.reconnect_stale_timeout_ms)
     }
 }

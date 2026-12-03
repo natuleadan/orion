@@ -184,6 +184,7 @@ fn reconnect_jitter_staleness_and_breaker_pause() {
     assert!((750..=1_250).contains(&d2), "equal jitter within ±25%: {d2}");
     assert_ne!(d1, d2, "delay must depend on the entropy stream");
     assert!(machine.has_budget());
+    assert!(!machine.is_stale(0, 1_000), "no heartbeat yet is fresh");
     machine.note_heartbeat(10_000);
     assert!(!machine.is_stale(10_500, 1_000));
     assert!(machine.is_stale(12_000, 1_000));

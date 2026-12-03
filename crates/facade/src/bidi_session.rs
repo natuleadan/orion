@@ -14,15 +14,88 @@ pub trait BidiCarrier {
 
     /// Records outbound activity at `now_ms` after a successful send.
     fn record_activity(&mut self, now_ms: u64);
+
+    /// Suspends reconnect while the circuit breaker is open.
+    ///
+    /// Defaults to a no-op for carriers without a reconnect machine.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_facade::BidiCarrier;
+    ///
+    /// struct Stub;
+    /// impl BidiCarrier for Stub {
+    ///     fn can_carry(&self, _now_ms: u64) -> bool { true }
+    ///     fn record_activity(&mut self, _now_ms: u64) {}
+    /// }
+    /// let mut carrier = Stub;
+    /// carrier.note_reconnect_breaker();
+    /// assert!(!carrier.reconnect_is_stale(0));
+    /// ```
+    fn note_reconnect_breaker(&mut self) {}
+
+    /// Resumes reconnect after the circuit breaker closes.
+    ///
+    /// Defaults to a no-op for carriers without a reconnect machine.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_facade::BidiCarrier;
+    ///
+    /// struct Stub;
+    /// impl BidiCarrier for Stub {
+    ///     fn can_carry(&self, _now_ms: u64) -> bool { true }
+    ///     fn record_activity(&mut self, _now_ms: u64) {}
+    /// }
+    /// let mut carrier = Stub;
+    /// carrier.reset_reconnect();
+    /// ```
+    fn reset_reconnect(&mut self) {}
+
+    /// Returns `true` when the carrier's reconnect heartbeat is stale.
+    ///
+    /// Defaults to `false` for carriers without reconnect liveness.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_facade::BidiCarrier;
+    ///
+    /// struct Stub;
+    /// impl BidiCarrier for Stub {
+    ///     fn can_carry(&self, _now_ms: u64) -> bool { true }
+    ///     fn record_activity(&mut self, _now_ms: u64) {}
+    /// }
+    /// assert!(!Stub.reconnect_is_stale(0));
+    /// ```
+    fn reconnect_is_stale(&self, _now_ms: u64) -> bool {
+        false
+    }
 }
 
 #[cfg(feature = "wss")]
 impl BidiCarrier for orion_transport_wss::WssClient {
-    fn can_carry(&self, _now_ms: u64) -> bool {
-        self.has_reconnect_budget()
+    fn can_carry(&self, now_ms: u64) -> bool {
+        self.has_reconnect_budget() && !self.reconnect_is_stale(now_ms)
     }
 
-    fn record_activity(&mut self, _now_ms: u64) {}
+    fn record_activity(&mut self, now_ms: u64) {
+        self.note_heartbeat(now_ms);
+    }
+
+    fn note_reconnect_breaker(&mut self) {
+        self.note_breaker_open();
+    }
+
+    fn reset_reconnect(&mut self) {
+        orion_transport_wss::WssClient::reset_reconnect(self);
+    }
+
+    fn reconnect_is_stale(&self, now_ms: u64) -> bool {
+        self.is_reconnect_stale(now_ms)
+    }
 }
 
 #[cfg(feature = "grpc")]
@@ -75,6 +148,26 @@ impl<T, C: BidiCarrier> BidiSession<T, C> {
     #[must_use]
     pub const fn carrier(&self) -> &C {
         &self.carrier
+    }
+
+    /// Returns the attached outbound carrier for mutable policy updates.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_facade::{BidiCarrier, BidiSession};
+    ///
+    /// struct Stub;
+    /// impl BidiCarrier for Stub {
+    ///     fn can_carry(&self, _now_ms: u64) -> bool { true }
+    ///     fn record_activity(&mut self, _now_ms: u64) {}
+    /// }
+    /// let mut session = BidiSession::<u8, Stub>::new(2, Stub);
+    /// session.carrier_mut().note_reconnect_breaker();
+    /// ```
+    #[must_use]
+    pub fn carrier_mut(&mut self) -> &mut C {
+        &mut self.carrier
     }
 
     /// Returns `true` once any peer requested cancellation.
