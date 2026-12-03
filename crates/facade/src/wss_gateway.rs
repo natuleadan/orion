@@ -188,6 +188,43 @@ impl WssGateway {
         }
     }
 
+    /// Charges one inbound frame against the client's session quota.
+    ///
+    /// The host socket loop calls this before decoding a frame; the quota is
+    /// per session, so one noisy client cannot starve another.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::{Arc, Mutex};
+    ///
+    /// use orion_facade::WssGateway;
+    /// use orion_transport_wss::{HandshakePolicy, RoomHub};
+    ///
+    /// let hub = Arc::new(Mutex::new(RoomHub::new().with_session_frame_quota(2, 1_000, 4_096)));
+    /// hub.lock().expect("lock").bind_session("c1", "u1", 0);
+    /// let gateway = WssGateway::new(HandshakePolicy::default(), hub);
+    /// assert!(gateway.admit_client_frame("c1", 8, 0).is_ok());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] with `RateLimited` when the frame window is
+    /// exhausted, the client is unbound or the hub lock is poisoned, and with
+    /// the bandwidth error when the byte budget is exceeded.
+    pub fn admit_client_frame(
+        &self,
+        client_id: &str,
+        byte_len: u64,
+        now_ms: u64,
+    ) -> Result<(), DomainError> {
+        let mut hub = self.hub.lock().map_err(|_err| {
+            DomainError::new(ErrorKind::RateLimited, "WSS_HUB_LOCK", "hub lock unavailable")
+        })?;
+        hub.admit_client_frame(client_id, byte_len, now_ms)
+            .map_err(DomainError::from)
+    }
+
     /// Records a `Pong` received by the consumer for `client_id`.
     pub fn observe_pong(&self, client_id: &str, now_ms: u64) {
         if let Ok(mut hub) = self.hub.lock() {

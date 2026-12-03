@@ -5,18 +5,25 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use orion_contracts::{DomainError, PubSubPort};
-use orion_resilience::ReconnectStateMachine;
+use orion_resilience::{BandwidthQuota, RateLimiter, ReconnectStateMachine};
 
 use crate::codec::{WssError, WssFrame, WssFrameCodec, WssOpcode, WssRole};
 
+mod session_quota;
+
 /// Default heartbeat timeout for outbound reconnect liveness.
 const DEFAULT_RECONNECT_STALE_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_SESSION_FRAME_LIMIT: u32 = 300;
+const DEFAULT_SESSION_FRAME_WINDOW_MS: u64 = 60_000;
+const DEFAULT_SESSION_BYTES_PER_SEC: u64 = 65_536;
 
 #[derive(Debug, Clone)]
 struct ClientSession {
     subject_id: String,
     issued_at_unix: u64,
     last_pong_ms: u64,
+    frame_limiter: RateLimiter,
+    byte_quota: BandwidthQuota,
 }
 
 /// In-memory pub/sub room hub with bounded per-client inboxes, slow-consumer eviction, and live revocation.
@@ -26,6 +33,9 @@ pub struct RoomHub {
     inbox: BTreeMap<String, VecDeque<Vec<u8>>>,
     sessions: BTreeMap<String, ClientSession>,
     max_inbox_per_client: usize,
+    session_frame_limit: u32,
+    session_frame_window_ms: u64,
+    session_bytes_per_sec: u64,
 }
 
 impl Default for RoomHub {
@@ -47,7 +57,33 @@ impl RoomHub {
             inbox: BTreeMap::new(),
             sessions: BTreeMap::new(),
             max_inbox_per_client: max_inbox_per_client.max(1),
+            session_frame_limit: DEFAULT_SESSION_FRAME_LIMIT,
+            session_frame_window_ms: DEFAULT_SESSION_FRAME_WINDOW_MS,
+            session_bytes_per_sec: DEFAULT_SESSION_BYTES_PER_SEC,
         }
+    }
+
+ /// Sets the per-session frame and byte quotas for future bound sessions.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_transport_wss::RoomHub;
+ ///
+ /// let hub = RoomHub::new().with_session_frame_quota(10, 1_000, 4_096);
+ /// let _ = hub;
+ /// ```
+ #[must_use]
+    pub const fn with_session_frame_quota(
+        mut self,
+        limit: u32,
+        window_ms: u64,
+        bytes_per_sec: u64,
+    ) -> Self {
+        self.session_frame_limit = limit;
+        self.session_frame_window_ms = window_ms;
+        self.session_bytes_per_sec = bytes_per_sec;
+        self
     }
 
  /// Joins `client_id` to `room`.
@@ -66,6 +102,8 @@ impl RoomHub {
                 subject_id: String::from(subject_id),
                 issued_at_unix,
                 last_pong_ms: issued_at_unix,
+                frame_limiter: RateLimiter::new(self.session_frame_limit, self.session_frame_window_ms),
+                byte_quota: BandwidthQuota::new(self.session_bytes_per_sec),
             },
         );
     }

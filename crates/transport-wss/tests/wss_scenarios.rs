@@ -2,6 +2,7 @@
 
 use orion_contracts::test_util::Xoshiro256StarStar;
 use orion_contracts::{BoxFuture, DomainError, PubSubPort};
+use orion_resilience::{RateLimitDimension, RateLimiter, ResilienceError};
 use orion_transport_wss::{
     HandshakePolicy, RoomHub, WssClient, WssError, WssFrame, WssFrameCodec,
     WssMessageReassembler, WssOpcode, WssRole, parse_h1_upgrade_request, parse_h2_connect_request,
@@ -259,4 +260,37 @@ fn client_answers_ping_with_masked_pong_and_ignores_other_frames() {
     let text = server.encode(&WssFrame { fin: true, opcode: WssOpcode::Text, payload: b"hi".to_vec() }, None);
     assert!(client.answer_ping(&text, [1, 2, 3, 4]).is_none());
     assert!(client.answer_ping(b"\x82garbage", [1, 2, 3, 4]).is_none());
+}
+
+#[test]
+fn session_frame_and_byte_quotas_reject_only_the_offending_client() {
+    let mut hub = RoomHub::new().with_session_frame_quota(2, 1_000, 64);
+    hub.bind_session("c1", "u1", 0);
+    hub.bind_session("c2", "u2", 0);
+    assert!(hub.admit_client_frame("c1", 8, 0).is_ok());
+    assert!(hub.admit_client_frame("c1", 8, 10).is_ok());
+    assert_eq!(
+        hub.admit_client_frame("c1", 8, 20),
+        Err(ResilienceError::RateLimited)
+    );
+    assert!(hub.admit_client_frame("c2", 8, 20).is_ok(), "neighbor unaffected");
+    assert_eq!(
+        hub.admit_client_frame("c2", 65, 20),
+        Err(ResilienceError::BandwidthExceeded)
+    );
+    assert_eq!(
+        hub.admit_client_frame("unknown", 8, 20),
+        Err(ResilienceError::RateLimited)
+    );
+    assert!(hub.admit_client_frame("c1", 8, 1_100).is_ok(), "window recovery");
+}
+
+#[test]
+fn identical_session_keys_in_separate_limiters_are_independent() {
+    let key = RateLimitDimension::Identity.scoped_key("c1");
+    let mut first = RateLimiter::new(1, 1_000);
+    let mut second = RateLimiter::new(1, 1_000);
+    assert!(first.check_and_consume(&key, 0).is_ok());
+    assert!(first.check_and_consume(&key, 0).is_err());
+    assert!(second.check_and_consume(&key, 0).is_ok());
 }
