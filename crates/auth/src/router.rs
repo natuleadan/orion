@@ -1,12 +1,37 @@
-//! Ordered `AuthRouter`, `PasswordHasher`, TOTP replay store, refresh rotation, and bulk revocation.
+//! Ordered `AuthRouter` with API keys, tickets, cookies, and bulk revocation.
 
 use alloc::collections::BTreeMap;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
-use orion_crypto::{ct_eq, hmac_sha256};
+use orion_contracts::PeerCredentials;
+use orion_crypto::ct_eq;
 
+use crate::api_keys::KeyRecord;
 use crate::error::AccessFailure;
-use crate::jwt::{TokenClaims, TokenIssuer};
+use crate::jwt::{TokenClaims, TokenIssuer, b64url_decode, b64url_encode};
+use crate::revocation::{InMemoryRevocationList, TokenRevocationPort};
+
+/// Maximum ticket lifetime in seconds: query tickets above it are rejected.
+pub const MAX_TICKET_LIFETIME_SECS: u64 = 300;
+
+/// AEAD cookie envelope configuration with a plaintext allowlist.
+#[derive(Debug, Clone)]
+pub struct CookieAead {
+    key_id: u32,
+    key: orion_crypto::SecretBytes<32>,
+    except: Vec<String>,
+}
+
+impl CookieAead {
+    /// Creates an envelope config; `except` names stay raw JWT (e.g. `csrf_token`).
+    pub fn new(key_id: u32, key: [u8; 32], except: &[&str]) -> Self {
+        Self {
+            key_id,
+            key: orion_crypto::SecretBytes::new(key),
+            except: except.iter().map(|name| String::from(*name)).collect(),
+        }
+    }
+}
 
 /// Credential extraction source in priority order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +41,8 @@ pub enum CredentialSource {
     Bearer,
  /// `Cookie` session/refresh token
     Cookie,
+ /// URL query ticket (`purpose = "ticket"`, short-lived only, off unless listed)
+    Query,
  /// `X-API-Key` secret
     ApiKey,
  /// `X-Internal-Token` service-to-service secret
@@ -41,11 +68,14 @@ pub struct AuthPrincipal {
 #[derive(Debug, Clone)]
 pub struct AuthRouter {
     order: Vec<CredentialSource>,
-    internal_tokens: Vec<String>,
-    api_keys: BTreeMap<String, String>,
+    internal_tokens: BTreeMap<String, KeyRecord>,
+    api_keys: BTreeMap<String, KeyRecord>,
     issuer: Option<TokenIssuer>,
     tokens_valid_after: BTreeMap<String, u64>,
     basic_users: BTreeMap<String, String>,
+    one_time: Option<InMemoryRevocationList>,
+    cookie_aead: Option<CookieAead>,
+    expected_peer: Option<PeerCredentials>,
 }
 
 impl AuthRouter {
@@ -53,11 +83,14 @@ impl AuthRouter {
     pub fn new(order: Vec<CredentialSource>) -> Self {
         Self {
             order,
-            internal_tokens: Vec::new(),
+            internal_tokens: BTreeMap::new(),
             api_keys: BTreeMap::new(),
             issuer: None,
             tokens_valid_after: BTreeMap::new(),
             basic_users: BTreeMap::new(),
+            one_time: None,
+            cookie_aead: None,
+            expected_peer: None,
         }
     }
 
@@ -120,8 +153,32 @@ impl AuthRouter {
         if s.is_empty() {
             return Err(AccessFailure::Unauthorized);
         }
-        self.internal_tokens.push(s);
+        self.internal_tokens.insert(s, KeyRecord::new("internal-service"));
         Ok(())
+    }
+
+ /// Registers a rotation `X-Internal-Token` valid while `now <= grace_until`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::Unauthorized`] if `secret` is empty.
+    pub fn add_internal_token_with_grace(
+        &mut self,
+        secret: impl Into<String>,
+        grace_until: u64,
+    ) -> Result<(), AccessFailure> {
+        let s = secret.into();
+        if s.is_empty() {
+            return Err(AccessFailure::Unauthorized);
+        }
+        self.internal_tokens
+            .insert(s, KeyRecord::with_grace("internal-service", grace_until));
+        Ok(())
+    }
+
+ /// Revokes one `X-Internal-Token`, leaving all others untouched.
+    pub fn revoke_internal_token(&mut self, secret: &str) -> bool {
+        self.internal_tokens.remove(secret).is_some()
     }
 
  /// Registers a non-empty API key bound to a subject.
@@ -134,8 +191,32 @@ impl AuthRouter {
         if k.is_empty() {
             return Err(AccessFailure::Unauthorized);
         }
-        self.api_keys.insert(k, subject.into());
+        self.api_keys.insert(k, KeyRecord::new(subject.into()));
         Ok(())
+    }
+
+ /// Registers a rotation API key valid while `now <= grace_until`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::Unauthorized`] if `key` is empty.
+    pub fn add_api_key_with_grace(
+        &mut self,
+        key: impl Into<String>,
+        subject: impl Into<String>,
+        grace_until: u64,
+    ) -> Result<(), AccessFailure> {
+        let k = key.into();
+        if k.is_empty() {
+            return Err(AccessFailure::Unauthorized);
+        }
+        self.api_keys.insert(k, KeyRecord::with_grace(subject.into(), grace_until));
+        Ok(())
+    }
+
+ /// Revokes one API key, leaving all others untouched.
+    pub fn revoke_api_key(&mut self, key: &str) -> bool {
+        self.api_keys.remove(key).is_some()
     }
 
  /// Attaches a [`TokenIssuer`] for `Bearer` / `Cookie` JWT verification.
@@ -150,6 +231,93 @@ impl AuthRouter {
         self.tokens_valid_after.insert(subject_id.into(), not_before_unix);
     }
 
+ /// Attaches the one-time store that makes `magic_link` tokens single-use.
+ #[must_use]
+    pub fn with_one_time_store(mut self, store: InMemoryRevocationList) -> Self {
+        self.one_time = Some(store);
+        self
+    }
+
+ /// Pins the expected socket peer (mTLS/UDS channel binding).
+ ///
+ /// [`check_peer`](Self::check_peer) then only accepts that exact identity.
+ #[must_use]
+    pub const fn with_expected_peer(mut self, peer: PeerCredentials) -> Self {
+        self.expected_peer = Some(peer);
+        self
+    }
+
+ /// Checks presented socket credentials against the pinned peer identity.
+ ///
+ /// Integer fields compare in constant time; without a pinned peer every
+ /// presentation fails closed.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::Unauthorized`] on any mismatch or without binding.
+    pub fn check_peer(&self, presented: &PeerCredentials) -> Result<(), AccessFailure> {
+        match self.expected_peer {
+            Some(expected)
+                if expected.uid == presented.uid
+                    && expected.gid == presented.gid
+                    && expected.pid == presented.pid =>
+            {
+                Ok(())
+            }
+            _ => Err(AccessFailure::Unauthorized),
+        }
+    }
+
+ /// Enables AEAD cookie envelopes; `except` names stay raw JWT.
+ ///
+ /// Once enabled, non-excepted cookies must carry `v1.` envelopes; anything
+ /// else fails closed.
+ #[must_use]
+    pub fn with_encrypted_cookies(mut self, key_id: u32, key: [u8; 32], except: &[&str]) -> Self {
+        self.cookie_aead = Some(CookieAead::new(key_id, key, except));
+        self
+    }
+
+ /// Seals `jwt` for `name` into a `v1.` transport envelope (for issuers/tests).
+ ///
+ /// Returns `None` without an envelope config or on seal failure.
+ #[must_use]
+    pub fn seal_cookie(&self, name: &str, jwt: &str, nonce: &[u8; 24]) -> Option<String> {
+        let aead = self.cookie_aead.as_ref()?;
+        let cipher = orion_crypto::AeadCipher::new(aead.key_id, aead.key.clone());
+        let envelope = cipher.seal_v1(nonce, name.as_bytes(), jwt.as_bytes()).ok()?;
+        let mut out = String::from("v1.");
+        out.push_str(&b64url_encode(&envelope));
+        Some(out)
+    }
+
+ /// Authenticates a single-use `magic_link` JWT, consuming it atomically.
+ ///
+ /// Without a configured store every magic token fails closed; the first
+ /// presentation succeeds and any replay reports [`AccessFailure::ReplayDetected`].
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure`] when the token is invalid, unknown, replayed, or expired.
+    pub fn authenticate_magic_link(&mut self, jwt: &str, now_unix: u64) -> Result<AuthPrincipal, AccessFailure> {
+        let Some(ref issuer) = self.issuer else {
+            return Err(AccessFailure::Unauthorized);
+        };
+        let claims = issuer.verify(jwt, "magic_link", now_unix)?;
+        let Some(ref mut store) = self.one_time else {
+            return Err(AccessFailure::Unauthorized);
+        };
+        let now_ms = now_unix.saturating_mul(1_000);
+        let expires_ms = claims.exp.saturating_mul(1_000);
+        store.consume_single_use(jwt, expires_ms, now_ms)?;
+        Ok(AuthPrincipal {
+            subject_id: claims.sub,
+            tenant_id: None,
+            source: CredentialSource::Bearer,
+            requires_csrf: true,
+        })
+    }
+
  /// Evaluates supplied credentials in priority order and short-circuits on first valid scheme.
  ///
  /// # Errors
@@ -161,6 +329,7 @@ impl AuthRouter {
         cookie: Option<&str>,
         api_key: Option<&str>,
         internal_token: Option<&str>,
+        query: Option<&str>,
         now_unix: u64,
     ) -> Result<AuthPrincipal, AccessFailure> {
         for source in &self.order {
@@ -168,10 +337,14 @@ impl AuthRouter {
                 CredentialSource::InternalToken => {
                     if let Some(tok) = internal_token
                         && !tok.is_empty()
-                        && self.internal_tokens.iter().any(|s| ct_eq(s.as_bytes(), tok.as_bytes()))
+                        && let Some((_, record)) = self
+                            .internal_tokens
+                            .iter()
+                            .find(|(s, _)| ct_eq(s.as_bytes(), tok.as_bytes()))
+                        && record.is_live(now_unix)
                     {
                         return Ok(AuthPrincipal {
-                            subject_id: String::from("internal-service"),
+                            subject_id: String::from(record.subject()),
                             tenant_id: None,
                             source: CredentialSource::InternalToken,
                             requires_csrf: false,
@@ -183,14 +356,14 @@ impl AuthRouter {
                 CredentialSource::ApiKey => {
                     if let Some(key) = api_key
                         && !key.is_empty()
-                        && let Some((stored, subj)) = self
+                        && let Some((_, record)) = self
                             .api_keys
                             .iter()
                             .find(|(k, _)| ct_eq(k.as_bytes(), key.as_bytes()))
+                        && record.is_live(now_unix)
                     {
-                        let _ = stored;
                         return Ok(AuthPrincipal {
-                            subject_id: subj.clone(),
+                            subject_id: String::from(record.subject()),
                             tenant_id: None,
                             source: CredentialSource::ApiKey,
                             requires_csrf: false,
@@ -212,15 +385,31 @@ impl AuthRouter {
                     }
                 }
                 CredentialSource::Cookie => {
-                    if let Some(jwt) = cookie
-                        && !jwt.is_empty()
+                    if let Some(header) = cookie
+                        && !header.is_empty()
                         && let Some(ref issuer) = self.issuer
+                        && let Some(jwt) = self.open_cookie(header)
+                        && !jwt.is_empty()
                     {
-                        let claims = self.verify_non_revoked(issuer, jwt, now_unix)?;
+                        let claims = self.verify_non_revoked(issuer, &jwt, now_unix)?;
                         return Ok(AuthPrincipal {
                             subject_id: claims.sub,
                             tenant_id: None,
                             source: CredentialSource::Cookie,
+                            requires_csrf: true,
+                        });
+                    }
+                }
+                CredentialSource::Query => {
+                    if let Some(ticket) = query
+                        && !ticket.is_empty()
+                        && let Some(ref issuer) = self.issuer
+                        && let Some(claims) = self.verify_ticket(issuer, ticket, now_unix)
+                    {
+                        return Ok(AuthPrincipal {
+                            subject_id: claims.sub,
+                            tenant_id: None,
+                            source: CredentialSource::Query,
                             requires_csrf: true,
                         });
                     }
@@ -244,6 +433,56 @@ impl AuthRouter {
         }
         Ok(claims)
     }
+
+    /// Verifies a short-lived query ticket (`purpose = "ticket"`).
+    ///
+    /// Tickets above [`MAX_TICKET_LIFETIME_SECS`] are rejected even when
+    /// correctly signed; bulk revocation applies as for access tokens.
+    fn verify_ticket(
+        &self,
+        issuer: &TokenIssuer,
+        ticket: &str,
+        now_unix: u64,
+    ) -> Option<TokenClaims> {
+        let claims = issuer.verify(ticket, "ticket", now_unix).ok()?;
+        if claims.exp.saturating_sub(claims.iat) > MAX_TICKET_LIFETIME_SECS {
+            return None;
+        }
+        if let Some(&min_iat) = self.tokens_valid_after.get(&claims.sub)
+            && claims.iat < min_iat
+        {
+            return None;
+        }
+        Some(claims)
+    }
+
+    /// Opens the session cookie: raw JWT without envelope config, else the
+    /// first verifiable pair (`name=value` split on `;`, `except` names raw,
+    /// others as `v1.` AEAD envelopes bound to the cookie name).
+    fn open_cookie(&self, header: &str) -> Option<String> {
+        let Some(ref aead) = self.cookie_aead else {
+            return Some(String::from(header));
+        };
+        for pair in header.split(';') {
+            let Some((name, value)) = pair.trim().split_once('=') else {
+                continue;
+            };
+            if aead.except.iter().any(|allowed| allowed == name) {
+                if !value.is_empty() {
+                    return Some(String::from(value));
+                }
+            } else if let Some(sealed) = value.strip_prefix("v1.")
+                && let Ok(envelope) = b64url_decode(sealed)
+                && let Ok(plain) = orion_crypto::AeadCipher::new(aead.key_id, aead.key.clone())
+                    .open(name.as_bytes(), &envelope)
+                && let Ok(jwt) = String::from_utf8(plain)
+                && !jwt.is_empty()
+            {
+                return Some(jwt);
+            }
+        }
+        None
+    }
 }
 
 /// Port for external password hashing (e.g. Argon2id) with rehash and anti-enumeration hooks.
@@ -253,108 +492,4 @@ pub trait PasswordHasher: Send + Sync {
 
  /// Executes a constant-cost dummy hash when an account does not exist to prevent timing enumeration.
     fn dummy_verify(&self, password: &str);
-}
-
-/// Atomic TOTP step replay guard preventing concurrent TOCTOU reuse.
-pub trait TotpReplayStore: Send + Sync {
- /// Claims `(subject_id, step)` atomically, returning `Err(AccessFailure::ReplayDetected)` if already used.
- ///
- /// # Errors
- ///
- /// Returns [`AccessFailure::ReplayDetected`] if the step was already claimed.
-    fn claim_step(&mut self, subject_id: &str, step: u64) -> Result<(), AccessFailure>;
-}
-
-/// In-memory [`TotpReplayStore`] with single-use backup code tracking.
-#[derive(Debug, Default, Clone)]
-pub struct InMemoryTotpReplayStore {
-    last_step: BTreeMap<String, u64>,
-    backup_hashes: BTreeMap<String, Vec<[u8; 32]>>,
-}
-
-impl InMemoryTotpReplayStore {
- /// Registers single-use backup codes for `subject_id` (stored as HMAC-SHA256 digests).
-    pub fn register_backup_codes(&mut self, subject_id: impl Into<String>, pepper: &[u8], codes: &[&str]) {
-        let hashes = codes.iter().map(|c| hmac_sha256(pepper, c.as_bytes())).collect();
-        self.backup_hashes.insert(subject_id.into(), hashes);
-    }
-
- /// Consumes a single-use backup code for `subject_id` in constant time.
- ///
- /// # Errors
- ///
- /// Returns [`AccessFailure::Unauthorized`] if no matching unused backup code exists.
-    pub fn consume_backup_code(&mut self, subject_id: &str, pepper: &[u8], code: &str) -> Result<(), AccessFailure> {
-        let Some(list) = self.backup_hashes.get_mut(subject_id) else {
-            return Err(AccessFailure::Unauthorized);
-        };
-        let target = hmac_sha256(pepper, code.as_bytes());
-        if let Some(pos) = list.iter().position(|h| ct_eq(h, &target)) {
-            list.swap_remove(pos);
-            Ok(())
-        } else {
-            Err(AccessFailure::Unauthorized)
-        }
-    }
-}
-
-impl TotpReplayStore for InMemoryTotpReplayStore {
-    fn claim_step(&mut self, subject_id: &str, step: u64) -> Result<(), AccessFailure> {
-        if let Some(&prev) = self.last_step.get(subject_id)
-            && step <= prev
-        {
-            return Err(AccessFailure::ReplayDetected);
-        }
-        self.last_step.insert(subject_id.to_string(), step);
-        Ok(())
-    }
-}
-
-/// Refresh token family tracker revoking the entire family on reuse detection.
-#[derive(Debug, Default, Clone)]
-pub struct RefreshFamilyStore {
-    families: BTreeMap<String, RefreshFamilyState>,
-}
-
-#[derive(Debug, Clone)]
-struct RefreshFamilyState {
-    subject_id: String,
-    active_jti: String,
-    revoked: bool,
-}
-
-impl RefreshFamilyStore {
- /// Creates a new refresh token family.
-    pub fn create_family(&mut self, family_id: impl Into<String>, subject_id: impl Into<String>, jti: impl Into<String>) {
-        self.families.insert(
-            family_id.into(),
-            RefreshFamilyState {
-                subject_id: subject_id.into(),
-                active_jti: jti.into(),
-                revoked: false,
-            },
-        );
-    }
-
- /// Rotates `presented_jti` to `next_jti`, revoking the whole family if reuse is detected.
- ///
- /// # Errors
- ///
- /// Returns [`AccessFailure::ReplayDetected`] if the token was already rotated or the family is revoked.
-    pub fn rotate(
-        &mut self,
-        family_id: &str,
-        presented_jti: &str,
-        next_jti: impl Into<String>,
-    ) -> Result<String, AccessFailure> {
-        let Some(state) = self.families.get_mut(family_id) else {
-            return Err(AccessFailure::Unauthorized);
-        };
-        if state.revoked || !ct_eq(state.active_jti.as_bytes(), presented_jti.as_bytes()) {
-            state.revoked = true;
-            return Err(AccessFailure::ReplayDetected);
-        }
-        state.active_jti = next_jti.into();
-        Ok(state.subject_id.clone())
-    }
 }

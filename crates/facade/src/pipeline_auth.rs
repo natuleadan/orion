@@ -37,7 +37,7 @@ impl AuthHook for RouterAuthHook {
         let cookie = headers.get("cookie").map(String::as_str);
         let api_key = headers.get("x-api-key").map(String::as_str);
         let internal = headers.get("x-internal-token").map(String::as_str);
-        match self.router.authenticate(bearer, cookie, api_key, internal, now_unix()) {
+        match self.router.authenticate(bearer, cookie, api_key, internal, None, now_unix()) {
             Ok(principal) => Ok(Some(principal.subject_id)),
             Err(AccessFailure::Unauthorized)
                 if bearer.is_none()

@@ -28,7 +28,7 @@ pub fn dispatch_formats_with_auth(
             .and_then(|value| value.strip_prefix("Bearer "));
         let api_key = request.headers.get("x-api-key").map(String::as_str);
         let internal = request.headers.get("x-internal-token").map(String::as_str);
-        if let Err(error) = router.authenticate(bearer, None, api_key, internal, 0) {
+        if let Err(error) = router.authenticate(bearer, None, api_key, internal, None, 0) {
             return Some(Err(DomainError::from(error)));
         }
     }

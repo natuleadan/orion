@@ -107,8 +107,13 @@ fn wildcard_match(pattern: &str, required: &str) -> bool {
     if pattern == "*" || pattern == required {
         return true;
     }
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        return required.starts_with(prefix);
+    let Some(prefix) = pattern.strip_suffix('*') else {
+        return false;
+    };
+    if prefix.is_empty() || !required.starts_with(prefix) {
+        return false;
     }
-    false
+    // Segment boundary: `orders:*` covers `orders:read` but never
+    // `orders_admin:read`; mid-segment prefixes stay atomic.
+    prefix.ends_with(':') || required[prefix.len()..].starts_with(':')
 }

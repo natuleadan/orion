@@ -1,5 +1,5 @@
-//! M2M signatures, `AsymmetricSignatureVerifier` port, `VolatileSessionStore`, TOTP CAS, and `RoleHierarchy`.
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+//! M2M signatures, `AsymmetricSignatureVerifier` port, TOTP verifier, and cookie policy.
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 use orion_crypto::rfc_compat::Sha1Hasher;
@@ -103,6 +103,9 @@ impl SignatureVerifier {
     /// The auth consumer no longer copies raw secrets: resolution goes through
     /// [`KeyRing`](orion_crypto::KeyRing), which rejects unknown or expired keys.
     ///
+    /// Cheap checks run first: skew and replay short-circuit before key
+    /// resolution and HMAC, so stale or replayed inputs never trigger crypto.
+    ///
     /// # Errors
     ///
     /// Returns [`AccessFailure`] when the key is unknown/expired or the signature mismatches.
@@ -117,6 +120,12 @@ impl SignatureVerifier {
         now_secs: u64,
         ring: &orion_crypto::KeyRing<N>,
     ) -> Result<(), AccessFailure> {
+        if now_secs.abs_diff(timestamp_secs) > self.max_skew_secs {
+            return Err(AccessFailure::TokenExpired);
+        }
+        if self.seen_nonces.contains(nonce) {
+            return Err(AccessFailure::ReplayDetected);
+        }
         let mut key = Vec::new();
         ring.resolve(key_id, i64::try_from(now_secs.saturating_mul(1_000)).unwrap_or(i64::MAX))
             .map_err(|_unknown| AccessFailure::SignatureMismatch)?
@@ -127,12 +136,6 @@ impl SignatureVerifier {
         let active_ok = sig.len() == expected.len() && ct_eq(sig, &expected);
         if !active_ok {
             return Err(AccessFailure::SignatureMismatch);
-        }
-        if now_secs.abs_diff(timestamp_secs) > self.max_skew_secs {
-            return Err(AccessFailure::TokenExpired);
-        }
-        if self.seen_nonces.contains(nonce) {
-            return Err(AccessFailure::ReplayDetected);
         }
         self.seen_nonces.insert(String::from(nonce));
         Ok(())
@@ -155,157 +158,7 @@ impl SignatureVerifier {
         self.verify(timestamp_secs, nonce, payload, sig, now_secs)
     }
 }
-/// Session record stored in [`VolatileSessionStore`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionRecord {
- /// Subject identifier.
-    pub subject: String,
- /// Absolute expiration timestamp in seconds.
-    pub abs_expires_at: u64,
- /// Idle expiration timestamp in seconds.
-    pub idle_expires_at: u64,
-}
-/// Storage port for sessions, including upsert and destructive read.
-pub trait SessionVaultPort {
-    /// Inserts or replaces a session for `subject`.
-    fn save(&mut self, session_id: &str, subject: &str, now_secs: u64);
-    /// Removes and returns a session without validating its TTL.
-    fn remove(&mut self, session_id: &str) -> Option<SessionRecord>;
-}
-/// In-memory session store with idle/absolute TTL, rotation, LRU and flash reads.
-#[derive(Debug, Clone)]
-pub struct VolatileSessionStore {
-    idle_ttl_secs: u64,
-    abs_ttl_secs: u64,
-    max_per_subject: usize,
-    sessions: BTreeMap<String, SessionRecord>,
-    by_subject: BTreeMap<String, VecDeque<String>>,
-}
-impl VolatileSessionStore {
- /// Creates an [`VolatileSessionStore`].
-    pub const fn new(idle_ttl_secs: u64, abs_ttl_secs: u64) -> Self {
-        Self {
-            idle_ttl_secs,
-            abs_ttl_secs,
-            max_per_subject: 0,
-            sessions: BTreeMap::new(),
-            by_subject: BTreeMap::new(),
-        }
-    }
- /// Caps concurrent sessions per subject with least-recently-used eviction.
- #[must_use]
-    pub const fn with_max_sessions_per_subject(mut self, max: usize) -> Self {
-        self.max_per_subject = max;
-        self
-    }
- /// Inserts a fresh session identifier for `subject`.
-    pub fn create(&mut self, session_id: impl Into<String>, subject: impl Into<String>, now_secs: u64) {
-        let session_id = session_id.into();
-        let subject = subject.into();
-        self.insert_record(session_id.clone(), subject.clone(), now_secs);
-        self.register(&session_id, &subject);
-    }
-    fn insert_record(&mut self, session_id: String, subject: String, now_secs: u64) {
-        self.sessions.insert(
-            session_id,
-            SessionRecord {
-                subject,
-                abs_expires_at: now_secs.saturating_add(self.abs_ttl_secs),
-                idle_expires_at: now_secs.saturating_add(self.idle_ttl_secs),
-            },
-        );
-    }
-    fn register(&mut self, session_id: &str, subject: &str) {
-        let queue = self.by_subject.entry(String::from(subject)).or_default();
-        if let Some(position) = queue.iter().position(|id| id == session_id) {
-            queue.remove(position);
-        }
-        queue.push_back(String::from(session_id));
-        if self.max_per_subject > 0 && queue.len() > self.max_per_subject {
-            if let Some(evicted) = queue.pop_front() {
-                self.sessions.remove(&evicted);
-            }
-        }
-    }
-    fn promote(&mut self, session_id: &str, subject: &str) {
-        if let Some(queue) = self.by_subject.get_mut(subject) {
-            if let Some(position) = queue.iter().position(|id| id == session_id) {
-                let id = queue.remove(position).expect("position exists");
-                queue.push_back(id);
-            }
-        }
-    }
-    fn unregister(&mut self, session_id: &str, subject: &str) {
-        if let Some(queue) = self.by_subject.get_mut(subject) {
-            if let Some(position) = queue.iter().position(|id| id == session_id) {
-                queue.remove(position);
-            }
-        }
-    }
- /// Validates and refreshes idle TTL, or rejects expired/revoked sessions.
- ///
- /// # Errors
- ///
- /// Returns [`AccessFailure::Unauthorized`] or [`AccessFailure::TokenExpired`].
-    pub fn touch(&mut self, session_id: &str, now_secs: u64) -> Result<SessionRecord, AccessFailure> {
-        let expired = {
-            let rec = self.sessions.get(session_id).ok_or(AccessFailure::Unauthorized)?;
-            now_secs >= rec.abs_expires_at || now_secs >= rec.idle_expires_at
-        };
-        if expired {
-            self.sessions.remove(session_id);
-            return Err(AccessFailure::TokenExpired);
-        }
-        let subject = {
-            let rec = self.sessions.get(session_id).ok_or(AccessFailure::Unauthorized)?;
-            rec.subject.clone()
-        };
-        let rec = self.sessions.get_mut(session_id).ok_or(AccessFailure::Unauthorized)?;
-        rec.idle_expires_at = now_secs.saturating_add(self.idle_ttl_secs);
-        let clone = rec.clone();
-        self.promote(session_id, &subject);
-        Ok(clone)
-    }
- /// Rotates `old_id` to `new_id` (mitigating session fixation).
- ///
- /// # Errors
- ///
- /// Returns [`AccessFailure::Unauthorized`] if `old_id` does not exist.
-    pub fn rotate(&mut self, old_id: &str, new_id: impl Into<String>, now_secs: u64) -> Result<(), AccessFailure> {
-        let mut rec = self.sessions.remove(old_id).ok_or(AccessFailure::Unauthorized)?;
-        if now_secs >= rec.abs_expires_at || now_secs >= rec.idle_expires_at {
-            return Err(AccessFailure::TokenExpired);
-        }
-        let subject = rec.subject.clone();
-        self.unregister(old_id, &subject);
-        rec.idle_expires_at = now_secs.saturating_add(self.idle_ttl_secs);
-        let new_id = new_id.into();
-        self.sessions.insert(new_id.clone(), rec);
-        self.register(&new_id, &subject);
-        Ok(())
-    }
- /// Revokes a session immediately.
-    pub fn revoke(&mut self, session_id: &str) {
-        if let Some(rec) = self.sessions.remove(session_id) {
-            self.unregister(session_id, &rec.subject);
-        }
-    }
-}
-impl SessionVaultPort for VolatileSessionStore {
-    fn save(&mut self, session_id: &str, subject: &str, now_secs: u64) {
-        if let Some(existing) = self.sessions.get(session_id) {
-            let old_subject = existing.subject.clone();
-            self.unregister(session_id, &old_subject);
-        }
-        self.insert_record(String::from(session_id), String::from(subject), now_secs);
-        self.register(session_id, subject);
-    }
-    fn remove(&mut self, session_id: &str) -> Option<SessionRecord> {
-        let rec = self.sessions.remove(session_id)?;
-        self.unregister(session_id, &rec.subject);
-        Some(rec)
-    }
-}
+
 /// Cookie attribute flags verified by [`validate_cookie_policy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CookieFlags {
@@ -351,12 +204,20 @@ impl core::fmt::Debug for TotpVerifier {
     }
 }
 impl TotpVerifier {
- /// Creates a [`TotpVerifier`].
-    pub fn new(secret: impl Into<Vec<u8>>) -> Self {
-        Self {
-            secret: secret.into(),
-            last_accepted_step: None,
+ /// Creates a [`TotpVerifier`]; secrets shorter than 16 bytes are rejected.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::Unauthorized`] if `secret` holds fewer than 16 bytes.
+    pub fn new(secret: impl Into<Vec<u8>>) -> Result<Self, AccessFailure> {
+        let bytes = secret.into();
+        if bytes.len() < 16 {
+            return Err(AccessFailure::Unauthorized);
         }
+        Ok(Self {
+            secret: bytes,
+            last_accepted_step: None,
+        })
     }
  /// Computes a 6-digit TOTP code for `step`.
     pub fn code_for_step(&self, step: u64) -> u32 {
@@ -391,6 +252,34 @@ impl TotpVerifier {
             }
         }
         Err(AccessFailure::Unauthorized)
+    }
+ /// Verifies `code` for `subject`, enforcing the MFA lockout around it.
+ ///
+ /// The lock is checked before any crypto; success clears the failure
+ /// record while any failure (including replays) counts toward the lock.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::AccountLocked`] while locked, else the inner result.
+    pub fn verify_for_subject(
+        &mut self,
+        code: u32,
+        now_secs: u64,
+        subject: &str,
+        guard: &mut crate::lockout::MfaLockout,
+        now_ms: u64,
+    ) -> Result<(), AccessFailure> {
+        guard.check(subject, now_ms)?;
+        match self.verify(code, now_secs) {
+            Ok(()) => {
+                guard.record_success(subject);
+                Ok(())
+            }
+            Err(error) => {
+                guard.record_failure(subject, now_ms);
+                Err(error)
+            }
+        }
     }
 }
 fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {

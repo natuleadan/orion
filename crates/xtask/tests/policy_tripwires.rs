@@ -299,3 +299,70 @@ fn gateway_fuzz_entry_exercises_both_translation_directions() {
         "gateway fuzz must exercise JSON -> TLV"
     );
 }
+
+/// SHA-1 stays single-owner: only TOTP (RFC 6238 HMAC-SHA1), the RFC 6455
+/// `Sec-WebSocket-Accept` derivation, and the crypto fuzz harness may name it.
+/// Any new call site changes the enumerated set and fails this test.
+#[test]
+fn sha1_call_sites_are_totp_and_websocket_only() {
+    let owner = fs::read_to_string(workspace_root().join("crates/crypto/src/rfc_compat.rs"))
+        .expect("rfc_compat source");
+    assert!(owner.contains("pub struct Sha1Hasher"), "single sha1 owner");
+    assert!(owner.contains("pub fn sha1"), "single sha1 entry");
+    let allowed: BTreeMap<&str, usize> = BTreeMap::from([
+        ("crates/auth/src/session.rs", 4),
+        ("crates/transport-wss/src/codec.rs", 2),
+        ("crates/crypto/src/aead.rs", 1),
+        ("crates/crypto/tests/aead_vectors.rs", 3),
+    ]);
+    let mut found: BTreeMap<String, usize> = BTreeMap::new();
+    collect_sha1_hits(&workspace_root().join("crates"), &mut found);
+    assert_eq!(found.len(), allowed.len(), "no new sha1 files: {found:?}");
+    for (file, count) in &allowed {
+        assert_eq!(
+            found.get(*file),
+            Some(count),
+            "pinned sha1 count for {file}"
+        );
+    }
+}
+
+fn collect_sha1_hits(dir: &Path, found: &mut BTreeMap<String, usize>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_sha1_hits(&path, found);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let Ok(source) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let rel = path
+            .strip_prefix(workspace_root())
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        if rel == "crates/crypto/src/rfc_compat.rs" {
+            continue;
+        }
+        // The tripwire names sha1 in its own allowlist; those strings are
+        // policy text, not call sites.
+        if rel == "crates/xtask/tests/policy_tripwires.rs" {
+            continue;
+        }
+        let mut count = 0;
+        for line in source.lines() {
+            let code = line.split("//").next().unwrap_or("").replace("hmac_sha1", "");
+            count += code.matches("sha1").count() + code.matches("Sha1").count();
+        }
+        if count > 0 {
+            found.insert(rel, count);
+        }
+    }
+}

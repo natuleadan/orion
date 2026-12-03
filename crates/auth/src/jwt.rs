@@ -1,4 +1,4 @@
-//! Strict `#![no_std]` JWT (`HS256`) issuer/verifier rejecting unsafe headers and confusion.
+//! Strict `#![no_std]` JWT (`HS256`/`HS384`/`HS512`) issuer/verifier rejecting unsafe headers and confusion.
 
 fn reject_unsafe_header(hdr: &BTreeMap<String, JsonValue>) -> Result<(), AccessFailure> {
     if hdr.contains_key("jku")
@@ -11,19 +11,52 @@ fn reject_unsafe_header(hdr: &BTreeMap<String, JsonValue>) -> Result<(), AccessF
     Ok(())
 }
 
+/// Returns `true` when `kid` uses only the safe alphabet (`[A-Za-z0-9_.-]`).
+///
+/// Key IDs travel inside the unverified header, so hostile characters (path
+/// separators, whitespace, control bytes) are rejected before any comparison.
+const fn is_valid_kid(kid: &str) -> bool {
+    let bytes = kid.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        let ok = matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-');
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use orion_codec::{JsonValue, parse_json, to_json_string};
-use orion_crypto::{ct_eq, hmac_sha256};
+use orion_crypto::{ct_eq, hmac_sha256, hmac_sha384, hmac_sha512};
 
 use crate::error::AccessFailure;
 use crate::jwt_replay::{JwtReplay, replay_jwt};
 
 pub use crate::jwt_claims::TokenClaims;
 
-/// Strict HS256 JWT issuer and verifier with key-id pinning.
+/// Computes the HMAC tag for `alg` (`HS256`/`HS384`/`HS512`).
+///
+/// Callers gate `alg` first (`issue_with_alg`/`verify_with_alg` reject other
+/// names); the fallback arm is unreachable through the public API.
+fn mac_for_alg(secret: &[u8], alg: &str, input: &[u8]) -> Vec<u8> {
+    match alg {
+        "HS384" => hmac_sha384(secret, input).to_vec(),
+        "HS512" => hmac_sha512(secret, input).to_vec(),
+        _ => hmac_sha256(secret, input).to_vec(),
+    }
+}
+
+/// Strict HS256/HS384/HS512 JWT issuer and verifier with key-id pinning.
 #[derive(Clone)]
 pub struct TokenIssuer {
     key_id: String,
@@ -92,8 +125,36 @@ impl TokenIssuer {
  ///
  /// Returns [`AccessFailure::InvalidToken`] if JSON serialization fails.
     pub fn issue(&self, claims: &TokenClaims) -> Result<String, AccessFailure> {
+        self.issue_with_alg(claims, "HS256")
+    }
+ /// Issues a signed `HS384` JWT.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::InvalidToken`] if JSON serialization fails.
+    pub fn issue_hs384(&self, claims: &TokenClaims) -> Result<String, AccessFailure> {
+        self.issue_with_alg(claims, "HS384")
+    }
+ /// Issues a signed `HS512` JWT.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::InvalidToken`] if JSON serialization fails.
+    pub fn issue_hs512(&self, claims: &TokenClaims) -> Result<String, AccessFailure> {
+        self.issue_with_alg(claims, "HS512")
+    }
+ /// Issues a signed JWT with the given `HS256`/`HS384`/`HS512` algorithm.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::TokenAlgorithmRejected`] for other algorithms or
+ /// [`AccessFailure::InvalidToken`] if JSON serialization fails.
+    pub fn issue_with_alg(&self, claims: &TokenClaims, alg: &str) -> Result<String, AccessFailure> {
+        if !matches!(alg, "HS256" | "HS384" | "HS512") {
+            return Err(AccessFailure::TokenAlgorithmRejected);
+        }
         let mut hdr = BTreeMap::new();
-        hdr.insert(String::from("alg"), JsonValue::String(String::from("HS256")));
+        hdr.insert(String::from("alg"), JsonValue::String(String::from(alg)));
         hdr.insert(String::from("typ"), JsonValue::String(String::from("JWT")));
         hdr.insert(String::from("kid"), JsonValue::String(self.key_id.clone()));
         let hdr_json = to_json_string(&JsonValue::Object(hdr)).map_err(|_e| AccessFailure::InvalidToken)?;
@@ -130,7 +191,7 @@ impl TokenIssuer {
         let mut signing_input = b64url_encode(hdr_json.as_bytes());
         signing_input.push('.');
         signing_input.push_str(&b64url_encode(pay_json.as_bytes()));
-        let sig = hmac_sha256(&self.secret, signing_input.as_bytes());
+        let sig = mac_for_alg(&self.secret, alg, signing_input.as_bytes());
         signing_input.push('.');
         signing_input.push_str(&b64url_encode(&sig));
         Ok(signing_input)
@@ -148,6 +209,49 @@ impl TokenIssuer {
         expected_purpose: &str,
         now_secs: u64,
     ) -> Result<TokenClaims, AccessFailure> {
+        self.verify_with_alg(token, expected_purpose, now_secs, "HS256")
+    }
+ /// Verifies a JWT pinned to `HS384`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure`] on any header, signature, purpose, or expiration failure.
+    pub fn verify_hs384(
+        &self,
+        token: &str,
+        expected_purpose: &str,
+        now_secs: u64,
+    ) -> Result<TokenClaims, AccessFailure> {
+        self.verify_with_alg(token, expected_purpose, now_secs, "HS384")
+    }
+ /// Verifies a JWT pinned to `HS512`.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure`] on any header, signature, purpose, or expiration failure.
+    pub fn verify_hs512(
+        &self,
+        token: &str,
+        expected_purpose: &str,
+        now_secs: u64,
+    ) -> Result<TokenClaims, AccessFailure> {
+        self.verify_with_alg(token, expected_purpose, now_secs, "HS512")
+    }
+ /// Verifies a JWT strictly against the expected `HS256`/`HS384`/`HS512` algorithm.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure`] on any header, signature, purpose, or expiration failure.
+    pub fn verify_with_alg(
+        &self,
+        token: &str,
+        expected_purpose: &str,
+        now_secs: u64,
+        expected_alg: &str,
+    ) -> Result<TokenClaims, AccessFailure> {
+        if !matches!(expected_alg, "HS256" | "HS384" | "HS512") {
+            return Err(AccessFailure::TokenAlgorithmRejected);
+        }
         let mut parts = token.split('.');
         let hdr_b64 = parts.next().ok_or(AccessFailure::InvalidToken)?;
         let pay_b64 = parts.next().ok_or(AccessFailure::InvalidToken)?;
@@ -163,17 +267,17 @@ impl TokenIssuer {
         };
         reject_unsafe_header(&hdr)?;
         match hdr.get("alg") {
-            Some(JsonValue::String(alg)) if alg == "HS256" => {}
+            Some(JsonValue::String(alg)) if alg == expected_alg => {}
             _ => return Err(AccessFailure::TokenAlgorithmRejected),
         }
         match hdr.get("kid") {
-            Some(JsonValue::String(kid)) if kid == &self.key_id => {}
+            Some(JsonValue::String(kid)) if is_valid_kid(kid) && kid == &self.key_id => {}
             _ => return Err(AccessFailure::SignatureMismatch),
         }
 
         let sig_bytes = b64url_decode(sig_b64)?;
         let signing_input = alloc::format!("{hdr_b64}.{pay_b64}");
-        let expected_sig = hmac_sha256(&self.secret, signing_input.as_bytes());
+        let expected_sig = mac_for_alg(&self.secret, expected_alg, signing_input.as_bytes());
         if sig_bytes.len() != expected_sig.len() || !ct_eq(&sig_bytes, &expected_sig) {
             return Err(AccessFailure::SignatureMismatch);
         }
@@ -261,6 +365,26 @@ pub const fn require_recent_auth(
         return Err(AccessFailure::RecentAuthRequired);
     }
     Ok(())
+}
+
+/// Requires a fresh multi-factor step-up: `purpose` must be `"mfa"` and `auth_time` recent.
+///
+/// Sensitive flows call this after [`require_recent_auth`] passed for a login
+/// token, demanding a dedicated MFA step-up token instead.
+///
+/// # Errors
+///
+/// Returns [`AccessFailure::Forbidden`] when the token purpose is not `"mfa"`;
+/// returns [`AccessFailure::RecentAuthRequired`] when the step-up is stale.
+pub fn require_mfa_verified(
+    claims: &TokenClaims,
+    now_secs: u64,
+    max_age_secs: u64,
+) -> Result<(), AccessFailure> {
+    if claims.purpose != "mfa" {
+        return Err(AccessFailure::Forbidden);
+    }
+    require_recent_auth(claims, now_secs, max_age_secs)
 }
 
 fn extract_u64(map: &BTreeMap<String, JsonValue>, key: &str) -> Result<u64, AccessFailure> {
