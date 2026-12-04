@@ -71,6 +71,8 @@ pub mod tls_wiring;
 #[cfg(feature = "resilience")]
 pub mod transport_profile;
 #[cfg(feature = "resilience")]
+pub mod transport_quotas;
+#[cfg(feature = "resilience")]
 pub mod pipeline;
 #[cfg(feature = "resilience")]
 pub mod pipeline_edge;
@@ -176,7 +178,12 @@ pub use mux_guard::{GoAwayFrame, RapidResetGuard};
 #[cfg(feature = "udp")]
 pub use mux_udp::UdpEchoAdapter;
 #[cfg(feature = "resilience")]
-pub use transport_profile::{TransportFamily, TransportProfile, has_parity_stages};
+pub use transport_profile::{
+    H3_MAX_PAYLOAD_BYTES, SSE_MAX_PAYLOAD_BYTES, UDP_MAX_PAYLOAD_BYTES, TransportFamily,
+    TransportProfile, has_parity_stages,
+};
+#[cfg(feature = "resilience")]
+pub use transport_quotas::UniformQuota;
 #[cfg(feature = "uds")]
 pub use uds::{UnixBindingSupport, binding_support};
 #[cfg(all(feature = "rest", feature = "tls"))]

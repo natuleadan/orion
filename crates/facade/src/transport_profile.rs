@@ -1,10 +1,11 @@
 //! Transport parity profiles derived from the canonical capability matrix.
 
-use orion_resilience::{Bulkhead, TripGate, IdempotencyGuard, RateLimiter};
+use orion_resilience::{Bulkhead, TripGate, GIB_PER_SEC, IdempotencyGuard, RateLimiter};
 use orion_runtime::PipelineStage;
 
 use crate::admission::ConnectionAdmission;
 use crate::pipeline::Pipeline;
+use crate::transport_quotas::UniformQuota;
 
 /// Transport family whose parity is verified by the pipeline profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -16,6 +17,12 @@ pub enum TransportFamily {
     Wss,
     /// gRPC over HTTP/2.
     Grpc,
+    /// Server-sent events over HTTP.
+    Sse,
+    /// HTTP/3 over QUIC.
+    H3,
+    /// UDP datagram transport.
+    Udp,
     /// `no_std` embedded binary transport.
     Embedded,
 }
@@ -27,6 +34,9 @@ impl TransportFamily {
             Self::Rest => "rest",
             Self::Wss => "wss",
             Self::Grpc => "grpc",
+            Self::Sse => "sse",
+            Self::H3 => "h3",
+            Self::Udp => "udp",
             Self::Embedded => "embedded",
         }
     }
@@ -37,6 +47,9 @@ impl TransportFamily {
             Self::Rest => REST_MAX_PAYLOAD_BYTES,
             Self::Wss => WSS_MAX_PAYLOAD_BYTES,
             Self::Grpc => GRPC_MAX_PAYLOAD_BYTES,
+            Self::Sse => SSE_MAX_PAYLOAD_BYTES,
+            Self::H3 => H3_MAX_PAYLOAD_BYTES,
+            Self::Udp => UDP_MAX_PAYLOAD_BYTES,
             Self::Embedded => EMBEDDED_MAX_PAYLOAD_BYTES,
         }
     }
@@ -71,6 +84,12 @@ pub const REST_MAX_PAYLOAD_BYTES: u64 = 1024 * 1024;
 pub const WSS_MAX_PAYLOAD_BYTES: u64 = 64 * 1024;
 /// gRPC message payload ceiling.
 pub const GRPC_MAX_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024;
+/// SSE event payload ceiling.
+pub const SSE_MAX_PAYLOAD_BYTES: u64 = 1024 * 1024;
+/// HTTP/3 frame payload ceiling.
+pub const H3_MAX_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024;
+/// UDP datagram payload ceiling.
+pub const UDP_MAX_PAYLOAD_BYTES: u64 = 64 * 1024;
 /// Embedded frame payload ceiling.
 pub const EMBEDDED_MAX_PAYLOAD_BYTES: u64 = 4 * 1024;
 /// Consecutive failures before the breaker opens.
@@ -89,6 +108,7 @@ pub struct TransportProfile {
     in_flight: usize,
     rate_limit: u32,
     allowed_origins: Vec<String>,
+    uniform_quota: UniformQuota,
 }
 
 impl TransportProfile {
@@ -99,6 +119,9 @@ impl TransportProfile {
             TransportFamily::Rest => (1_024, 256, 600),
             TransportFamily::Wss => (512, 128, 300),
             TransportFamily::Grpc => (256, 64, 1_200),
+            TransportFamily::Sse => (768, 192, 600),
+            TransportFamily::H3 => (384, 96, 300),
+            TransportFamily::Udp => (128, 32, 1_200),
             TransportFamily::Embedded => (1, 1, 0),
         };
         Self {
@@ -108,7 +131,14 @@ impl TransportProfile {
             in_flight,
             rate_limit,
             allowed_origins: Vec::new(),
+            uniform_quota: UniformQuota::new(family.max_payload_bytes(), GIB_PER_SEC, family.max_payload_bytes()),
         }
+    }
+
+    /// Returns the uniform quota triple shared by this family.
+    #[must_use]
+    pub const fn uniform_quota(&self) -> UniformQuota {
+        self.uniform_quota
     }
 
     /// Sets the origins accepted by the edge stage.
@@ -153,6 +183,7 @@ impl TransportProfile {
     #[must_use]
     pub fn configure(&self, mut pipeline: Pipeline) -> Pipeline {
         pipeline = pipeline
+            .with_uniform_quota(self.uniform_quota)
             .with_max_body_bytes(self.max_payload_bytes)
             .with_bulkhead(Bulkhead::new(self.in_flight.max(1)))
             .with_breaker(TripGate::new(BREAKER_FAILURE_THRESHOLD, BREAKER_RESET_TIMEOUT_MS));
@@ -188,10 +219,13 @@ pub fn has_parity_stages(stages: &[PipelineStage]) -> bool {
 mod tests {
     use super::*;
 
-    const FAMILIES: [TransportFamily; 4] = [
+    const FAMILIES: [TransportFamily; 7] = [
         TransportFamily::Rest,
         TransportFamily::Wss,
         TransportFamily::Grpc,
+        TransportFamily::Sse,
+        TransportFamily::H3,
+        TransportFamily::Udp,
         TransportFamily::Embedded,
     ];
 

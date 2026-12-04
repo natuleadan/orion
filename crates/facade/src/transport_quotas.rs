@@ -1,0 +1,110 @@
+//! Uniform response, bandwidth and memory quotas shared by transport families.
+//!
+//! The three primitives come from `orion-resilience`; this module only gives
+//! every transport profile the same shape without adding dependencies.
+
+use std::sync::Arc;
+
+use orion_contracts::{DomainError, ErrorKind};
+use orion_resilience::{BandwidthQuota, StreamMemoryBudget};
+
+use crate::builder::AppBuilder;
+use crate::pipeline::Pipeline;
+use crate::transport_profile::{TransportFamily, TransportProfile};
+
+/// O(1) quota triple applied identically to every transport family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UniformQuota {
+    max_response_bytes: u64,
+    bandwidth: BandwidthQuota,
+    memory: StreamMemoryBudget,
+}
+
+impl UniformQuota {
+    /// Creates a quota with a response ceiling, a byte rate and an in-flight cap.
+    #[must_use]
+    pub const fn new(max_response_bytes: u64, bytes_per_sec: u64, max_in_flight: u64) -> Self {
+        Self {
+            max_response_bytes,
+            bandwidth: BandwidthQuota::new(bytes_per_sec),
+            memory: StreamMemoryBudget::new(max_in_flight),
+        }
+    }
+
+    /// Returns the response ceiling in bytes.
+    #[must_use]
+    pub const fn max_response_bytes(self) -> u64 {
+        self.max_response_bytes
+    }
+
+    /// Charges one inbound chunk against the bandwidth and memory budgets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when either O(1) budget is exhausted.
+    pub fn charge(&mut self, bytes: u64, now_ms: u64) -> Result<(), DomainError> {
+        self.bandwidth.try_consume(bytes, now_ms)?;
+        self.memory.try_reserve(bytes)?;
+        Ok(())
+    }
+
+    /// Returns the in-flight bytes currently reserved.
+    #[must_use]
+    pub const fn in_use(self) -> u64 {
+        self.memory.in_use()
+    }
+
+    /// Releases in-flight memory after a chunk has been handled.
+    pub fn release(&mut self, bytes: u64) {
+        self.memory.release(bytes);
+    }
+
+    /// Checks an outbound payload against the response ceiling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when `bytes` exceeds the ceiling.
+    pub fn check_response(self, bytes: u64) -> Result<(), DomainError> {
+        if bytes > self.max_response_bytes {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "UNIFORM_RESPONSE_LIMIT",
+                "response exceeds the transport quota",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl AppBuilder {
+    /// Selects the transport family whose uniform profile is installed on build.
+    #[must_use]
+    pub fn with_transport_family(mut self, family: TransportFamily) -> Self {
+        self.transport_family = Some(family);
+        self
+    }
+}
+
+/// Installs the selected family's uniform profile on every pipeline the factory builds.
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use orion_facade::{Pipeline, TransportFamily, transport_quotas::apply_family};
+///
+/// let factory = apply_family(Arc::new(Pipeline::new), Some(TransportFamily::Udp));
+/// let _ = factory();
+/// ```
+pub fn apply_family(
+    factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
+    family: Option<TransportFamily>,
+) -> Arc<dyn Fn() -> Pipeline + Send + Sync> {
+    match family {
+        Some(family) => {
+            let profile = TransportProfile::for_family(family);
+            Arc::new(move || profile.configure(factory()))
+        }
+        None => factory,
+    }
+}

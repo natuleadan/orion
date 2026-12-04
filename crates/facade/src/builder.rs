@@ -52,6 +52,7 @@ pub struct AppBuilder {
     shared_guards: crate::shared::SharedGuards,
     cancellation: CancellationToken,
     pub(crate) shutdown_drain_ms: u64,
+    pub(crate) transport_family: Option<crate::transport_profile::TransportFamily>,
     hooks: Option<Arc<orion_runtime::HookRegistry>>,
     uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
@@ -79,6 +80,7 @@ impl Default for AppBuilder {
             shared_guards: crate::shared::SharedGuards::new(),
             cancellation: CancellationToken::new(),
             shutdown_drain_ms: crate::server_config::ServerTimeouts::default().shutdown_drain_ms,
+            transport_family: None,
             hooks: None,
             uds_peer_policy: None,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
@@ -93,21 +95,18 @@ impl AppBuilder {
     pub fn new() -> Self {
         Self::default()
     }
-
     /// Selects the start mode.
     #[must_use]
     pub const fn with_mode(mut self, mode: StartMode) -> Self {
         self.mode = mode;
         self
     }
-
     /// Selects the listener address.
     #[must_use]
     pub fn with_bind(mut self, bind: BindAddress) -> Self {
         self.bind = Some(bind);
         self
     }
-
     /// Adds a dedicated administrative probe listener.
     #[must_use]
     pub const fn with_admin_bind(mut self, addr: SocketAddr) -> Self {
@@ -264,6 +263,7 @@ impl AppBuilder {
         let shared = Arc::new(self.shared_guards);
         let factory: Arc<dyn Fn() -> Pipeline + Send + Sync> =
             Arc::new(move || unshared_factory().with_shared_bundle(&shared));
+        let factory = crate::transport_quotas::apply_family(factory, self.transport_family);
         Ok(App {
             mode: self.mode,
             bind: self.bind,

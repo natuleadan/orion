@@ -17,10 +17,10 @@ use crate::pipeline_edge::validate_edge as validate_edge_request;
 use crate::pipeline_hooks::{StageHook, run_hooks_before, run_remaining_hooks};
 use crate::route_policies::{RoutePolicy, RouteTable};
 use crate::shared::{Shared, SharedGuards};
-pub use crate::pipeline_request::PipelineRequest;
+pub use crate::pipeline_request::PipelineRequest; use crate::transport_quotas::UniformQuota;
 
 /// Stage implementations live in `stages`; this keeps the root under budget.
-mod stages;
+mod stages; mod quotas;
 /// Response policies live beside the stages; same budget rationale.
 mod response_policies;
 /// Authentication hook used by stage 3.
@@ -64,7 +64,7 @@ pub struct Pipeline {
     allowed_hosts: Option<AllowedHosts>,
     allowed_origins: Option<Vec<String>>,
     skip_paths: Vec<String>,
-    max_body_bytes: Option<u64>,
+    max_body_bytes: Option<u64>, uniform_quota: Option<UniformQuota>,
     pre_rate: Option<Shared<RateLimiter>>,
     post_rate: Option<Shared<RateLimiter>>,
     auth: Option<Box<dyn AuthHook>>,
@@ -90,7 +90,7 @@ impl Default for Pipeline {
             allowed_hosts: None,
             allowed_origins: None,
             skip_paths: Vec::new(),
-            max_body_bytes: None,
+            max_body_bytes: None, uniform_quota: None,
             pre_rate: None,
             post_rate: None,
             auth: None,
@@ -398,6 +398,7 @@ impl Pipeline {
         if let Some(replayed) =
             self.resilience_stage(&req, &idem, now_ms, &mut executed_hooks)?
         {
+            self.release_uniform_ingress(req.call().payload.len());
             return Ok(replayed);
         }
         if !self.allows("handler") {
@@ -406,14 +407,14 @@ impl Pipeline {
         early!("handler", self, req, executed_hooks);
         let permit = self.acquire_concurrency()?;
         self.check_breaker(now_ms)?;
-        self.stages.push(PipelineStage::Handler);
+        self.stages.push(PipelineStage::Handler); self.charge_uniform_ingress(req.call().payload.len(), now_ms)?;
         let timeout = rv
             .and_then(|(_, policy)| policy.timeout_ms)
             .or(self.timeout_ms);
         let outcome = self
             .invoke_with_resilience(&req, subject.as_deref(), now_ms, timeout)
             .await;
-        drop(permit);
+        drop(permit); self.release_uniform_ingress(req.call().payload.len());
         if self.allows("egress") {
             early!("egress", self, req, executed_hooks);
             self.stages.push(PipelineStage::Egress);
@@ -431,7 +432,7 @@ impl Pipeline {
                 return Err(error);
             }
         };
-        Self::attach_response_policies(&req, rv, &mut output)?;
+        Self::attach_response_policies(&req, rv, &mut output)?; self.check_uniform_egress(output.payload.len())?;
         self.check_parity()?;
         Ok(output)
     }
