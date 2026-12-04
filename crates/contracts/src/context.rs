@@ -179,6 +179,48 @@ impl PortableAtomicU64 {
                 .unwrap_or(0)
         }
     }
+
+    /// Atomically sets `new` when the current value equals `current`.
+    ///
+    /// Returns `true` when the swap happened.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_contracts::PortableAtomicU64;
+    ///
+    /// let counter = PortableAtomicU64::new(0);
+    /// assert!(counter.compare_exchange(0, 1));
+    /// assert!(!counter.compare_exchange(0, 2));
+    /// assert_eq!(counter.load(), 1);
+    /// ```
+    pub fn compare_exchange(&self, current: u64, new: u64) -> bool {
+        #[cfg(target_has_atomic = "64")]
+        {
+            self.inner
+                .compare_exchange(
+                    current,
+                    new,
+                    core::sync::atomic::Ordering::Relaxed,
+                    core::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+        }
+        #[cfg(all(not(target_has_atomic = "64"), feature = "std"))]
+        {
+            self.inner
+                .lock()
+                .map(|mut guard| {
+                    if *guard == current {
+                        *guard = new;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false)
+        }
+    }
 }
 
 /// Cooperative cancellation signal safe to share across async tasks.

@@ -4,6 +4,8 @@
 pub mod bloom;
 #[cfg(feature = "cache")]
 pub mod cache;
+pub mod cgroup;
+pub mod single_flight;
 #[cfg(all(feature = "work", feature = "events"))]
 pub mod audit;
 pub mod channels;
@@ -36,6 +38,8 @@ pub use cache::{
     BloomFilter, CacheRead, HttpCacheKey, HttpCacheMetadata, InMemoryCacheStore, TieredCache,
     apply_ttl_jitter, is_http_response_cacheable,
 };
+pub use cgroup::read_cgroup_limit;
+pub use single_flight::SingleFlight;
 #[cfg(all(feature = "work", feature = "events"))]
 pub use audit::SecurityAuditLog;
 pub use channels::{

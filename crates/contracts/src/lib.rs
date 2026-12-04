@@ -14,6 +14,8 @@ pub mod error;
 pub mod limits;
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
 pub mod metrics;
+#[cfg(any(target_has_atomic = "64", feature = "std"))]
+pub mod observe;
 pub mod patch;
 pub mod ports;
 pub mod protocol;
@@ -36,6 +38,11 @@ pub use limits::{ByteQuota, MaxBytes, Offset64, PageRequest};
 pub use metrics::{
     HTTP_ENDPOINT_STATUS_TOTAL, HTTP_ERRORS_TOTAL, AccessLogMode, HttpErrorCounter, RedMetrics,
     RedSnapshot, StatusClass, http_errors_total, record_http_error, record_red, red_snapshot,
+};
+#[cfg(any(target_has_atomic = "64", feature = "std"))]
+pub use observe::{
+    RED_SHARDS, UNMATCHED_TOTAL, SampleRate, ShardedRedMetrics, SingleHandleGuard, TraceContext,
+    UnmatchedCounter,
 };
 pub use patch::Patch;
 #[cfg(feature = "alloc")]

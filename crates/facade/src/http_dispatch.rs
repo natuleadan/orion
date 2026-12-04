@@ -57,35 +57,12 @@ pub(crate) fn effective_client_ip(
 }
 
 /// Parses a W3C `traceparent` header into a trace ID, if valid.
+///
+/// Delegates to the contracts-owned parser so the header has a single owner;
+/// the span half is ignored on this path today.
 pub(crate) fn parse_traceparent(header: Option<&str>) -> Option<Uuid> {
-    let header = header?;
-    let mut parts = header.split('-');
-    let version = parts.next()?;
-    let trace_id = parts.next()?;
-    let parent_id = parts.next()?;
-    let flags = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    if version.len() != 2
-        || trace_id.len() != 32
-        || parent_id.len() != 16
-        || flags.len() != 2
-    {
-        return None;
-    }
-    if version == "ff" || !trace_id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut id = [0_u8; 16];
-    for (i, chunk) in trace_id.as_bytes().chunks(2).enumerate() {
-        let text = core::str::from_utf8(chunk).ok()?;
-        id[i] = u8::from_str_radix(text, 16).ok()?;
-    }
-    if id == [0_u8; 16] {
-        return None;
-    }
-    Some(Uuid::from_bytes(id))
+    let parsed = orion_contracts::TraceContext::parse_traceparent(header?)?;
+    Some(Uuid::from_bytes(parsed.trace_id))
 }
 
 /// Strips spoofable identity/proxy headers for untrusted peers. Trusted
