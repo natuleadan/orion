@@ -114,8 +114,9 @@ pub fn dispatch_formats(request: &HttpRequest) -> Option<Result<HttpAdapterRespo
 }
 
 fn dispatch_version(request: &HttpRequest) -> Option<Result<HttpAdapterResponse, DomainError>> {
-    let header = request.headers.get("accept-version")?;
-    match negotiate_version(Some(header), &SUPPORTED) {
+    let version = crate::version_negotiation::resolve_version(request)?;
+    let requested = version.to_string();
+    match negotiate_version(Some(&requested), &SUPPORTED) {
         Ok(version) => {
             let mut response = negotiate_ok();
             if version == ApiVersion::new(2) {

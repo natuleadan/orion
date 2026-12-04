@@ -29,6 +29,7 @@ pub mod server;
 #[cfg(feature = "tls")]
 pub mod tls_reload;
 pub mod versioning;
+pub mod versioning_strategy;
 
 #[cfg(feature = "assets")]
 pub use adapters::{DiskAssetStore, EmbedAssetStore, RemoteAssetStore, browse_assets, resolve_index};
@@ -76,6 +77,7 @@ pub use sse::{
 pub use versioning::{
     ApiVersion, MediaType, deprecation_headers, negotiate_version, parse_media_type,
 };
+pub use versioning_strategy::VersionStrategy;
 #[cfg(feature = "tls")]
 pub use server::build_tls_acceptor;
 #[cfg(feature = "tls")]

@@ -19,6 +19,8 @@ pub mod config_resolve;
 pub mod app_reload;
 #[cfg(feature = "rest-formats")]
 pub mod formats;
+#[cfg(feature = "rest-formats")]
+mod version_negotiation;
 #[cfg(feature = "data")]
 pub mod data {
     //! Opt-in data-layer contracts, unit-of-work, ledger, and outbox re-exports.
