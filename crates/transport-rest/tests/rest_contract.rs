@@ -333,7 +333,7 @@ fn ephemeral_server_identity() -> (Vec<u8>, Vec<u8>) {
 #[cfg(feature = "tls")]
 #[test]
 fn tls_acceptor_builds_valid_server_and_mtls_without_leaking_types() {
-    use orion_transport_rest::{ServerTlsConfig, build_tls_acceptor};
+    use orion_transport_rest::{ServerTlsConfig, TlsMinVersion, build_tls_acceptor};
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/tls");
     let (cert, key) = ephemeral_server_identity();
     let ca = fs::read(dir.join("client-ca.pem")).expect("client CA");
@@ -341,24 +341,28 @@ fn tls_acceptor_builds_valid_server_and_mtls_without_leaking_types() {
         cert_chain_pem: b"not a certificate".to_vec(),
         private_key_pem: b"not a key".to_vec(),
         client_ca_pem: None,
+        min_tls_version: TlsMinVersion::default(),
     };
     assert!(build_tls_acceptor(&bad).is_err());
     let server = ServerTlsConfig {
         cert_chain_pem: cert.clone(),
         private_key_pem: key.clone(),
         client_ca_pem: None,
+        min_tls_version: TlsMinVersion::default(),
     };
     assert!(build_tls_acceptor(&server).is_ok());
     let mtls = ServerTlsConfig {
         cert_chain_pem: cert,
         private_key_pem: key,
         client_ca_pem: Some(ca),
+        min_tls_version: TlsMinVersion::default(),
     };
     assert!(build_tls_acceptor(&mtls).is_ok());
     let bad_ca = ServerTlsConfig {
         cert_chain_pem: b"not a certificate".to_vec(),
         private_key_pem: b"not a key".to_vec(),
         client_ca_pem: Some(b"not a CA".to_vec()),
+        min_tls_version: TlsMinVersion::default(),
     };
     assert!(build_tls_acceptor(&bad_ca).is_err());
 }

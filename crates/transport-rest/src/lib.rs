@@ -82,6 +82,6 @@ pub use versioning_strategy::VersionStrategy;
 pub use server::build_tls_acceptor;
 #[cfg(feature = "tls")]
 pub use tls_reload::ReloadableTlsAcceptor;
-pub use server::{FullBody, ServerTlsConfig, TokioIo, WriteChunkTimeout, collect_limited};
+pub use server::{FullBody, ServerTlsConfig, TlsMinVersion, TokioIo, WriteChunkTimeout, collect_limited};
 #[cfg(feature = "compression")]
 pub use server::collect_gunzipped_limited;

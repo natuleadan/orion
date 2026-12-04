@@ -81,6 +81,7 @@ impl ReloadableTlsAcceptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::TlsMinVersion;
 
     fn ephemeral_server_identity() -> (Vec<u8>, Vec<u8>) {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -122,6 +123,7 @@ mod tests {
             cert_chain_pem: cert,
             private_key_pem: key,
             client_ca_pem: None,
+            min_tls_version: TlsMinVersion::default(),
         }
     }
 
@@ -133,6 +135,7 @@ mod tests {
             cert_chain_pem: b"not a pem".to_vec(),
             private_key_pem: b"also invalid".to_vec(),
             client_ca_pem: None,
+            min_tls_version: TlsMinVersion::default(),
         };
         assert!(live.reload(&bad).is_err());
         assert_eq!(live.reload_count(), 0);

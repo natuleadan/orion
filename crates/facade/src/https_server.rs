@@ -169,6 +169,7 @@ mod tests {
             cert_chain_pem: cert.clone(),
             private_key_pem: key.clone(),
             client_ca_pem: None,
+            min_tls_version: orion_transport_rest::TlsMinVersion::default(),
         };
         let acceptor = orion_transport_rest::ReloadableTlsAcceptor::new(&initial).expect("acceptor");
         acceptor.reload(&initial).expect("reload");

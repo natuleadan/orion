@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use orion_contracts::{CancellationToken, DomainError, ErrorKind};
-use orion_transport_rest::{ReloadableTlsAcceptor, ServerTlsConfig, build_tls_acceptor};
+use orion_transport_rest::{ReloadableTlsAcceptor, ServerTlsConfig, TlsMinVersion, build_tls_acceptor};
 
 use crate::reload::{ReloadSignal, ReloadSource, SignalReceiver};
 
@@ -49,6 +49,7 @@ impl ReloadSource<ServerTlsConfig> for PemReloadSource {
                 .map(std::fs::read)
                 .transpose()
                 .map_err(|_err| tls_failure("TLS_CA_READ"))?,
+            min_tls_version: TlsMinVersion::default(),
         };
         build_tls_acceptor(&config).map_err(|_err| tls_failure("TLS_PEM_VALIDATION"))?;
         Ok(config)
@@ -182,6 +183,7 @@ mod tests {
             cert_chain_pem: std::fs::read(cert_path).expect("cert"),
             private_key_pem: std::fs::read(key_path).expect("key"),
             client_ca_pem: None,
+            min_tls_version: TlsMinVersion::default(),
         }
     }
 

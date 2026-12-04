@@ -183,10 +183,23 @@ impl<T: AsyncWrite + Unpin> hyper::rt::Write for TokioIo<T> {
 pub struct ServerTlsConfig {
  /// PEM-encoded certificate chain bytes.
     pub cert_chain_pem: Vec<u8>,
- /// PEM-encoded private key bytes.
+ /// PEM-encoded server private key bytes.
     pub private_key_pem: Vec<u8>,
  /// Optional PEM-encoded client CA bundle enabling mTLS verification.
     pub client_ca_pem: Option<Vec<u8>>,
+ /// Minimum TLS protocol version accepted by the server.
+    pub min_tls_version: TlsMinVersion,
+}
+
+/// Minimum TLS protocol version accepted by the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum TlsMinVersion {
+ /// Accept TLS 1.2 and above (preserves rustls default behavior).
+    #[default]
+    Tls12,
+ /// Accept TLS 1.3 only.
+    Tls13,
 }
 
 /// Slow-read / slow-drain guard for long-lived streams.
@@ -215,6 +228,9 @@ impl WriteChunkTimeout {
 
 /// Validates and builds an internal TLS acceptor under `feature = "tls"`.
 ///
+/// A `Tls13` minimum pins the acceptor to TLS 1.3; the default keeps rustls
+/// behavior byte-for-byte.
+///
 /// # Errors
 ///
 /// Returns [`RestError::TlsConfigError`] if PEM certificates, keys, or client CA fail to parse.
@@ -230,6 +246,15 @@ pub fn build_tls_acceptor(cfg: &ServerTlsConfig) -> Result<tokio_rustls::TlsAcce
     let key = PrivateKeyDer::from_pem_slice(&cfg.private_key_pem)
         .map_err(|_e| RestError::TlsConfigError)?;
 
+    let wants_verifier = match cfg.min_tls_version {
+        TlsMinVersion::Tls12 => rustls::ServerConfig::builder(),
+        TlsMinVersion::Tls13 => {
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(tls_protocol_versions(TlsMinVersion::Tls13))
+                .map_err(|_e| RestError::TlsConfigError)?
+        }
+    };
     let mut server_cfg = if let Some(ref ca_pem) = cfg.client_ca_pem {
         let mut roots = rustls::RootCertStore::empty();
         for ca in CertificateDer::pem_slice_iter(ca_pem) {
@@ -239,16 +264,104 @@ pub fn build_tls_acceptor(cfg: &ServerTlsConfig) -> Result<tokio_rustls::TlsAcce
         let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
             .build()
             .map_err(|_e| RestError::TlsConfigError)?;
-        rustls::ServerConfig::builder()
+        wants_verifier
             .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)
             .map_err(|_e| RestError::TlsConfigError)?
     } else {
-        rustls::ServerConfig::builder()
+        wants_verifier
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .map_err(|_e| RestError::TlsConfigError)?
     };
     server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg)))
+}
+
+/// Maps a sovereign minimum to rustls protocol versions.
+#[cfg(feature = "tls")]
+fn tls_protocol_versions(min: TlsMinVersion) -> &'static [&'static rustls::SupportedProtocolVersion] {
+    static TLS12_UP: [&rustls::SupportedProtocolVersion; 2] =
+        [&rustls::version::TLS12, &rustls::version::TLS13];
+    static TLS13_ONLY: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
+    match min {
+        TlsMinVersion::Tls12 => &TLS12_UP,
+        TlsMinVersion::Tls13 => &TLS13_ONLY,
+    }
+}
+
+#[cfg(all(test, feature = "tls"))]
+mod tests {
+    use super::tls_protocol_versions;
+    use super::TlsMinVersion;
+
+    #[test]
+    fn minimum_version_maps_to_pinned_suites() {
+        assert_eq!(
+            tls_protocol_versions(TlsMinVersion::Tls12).len(),
+            2,
+            "default keeps both versions"
+        );
+        assert_eq!(
+            tls_protocol_versions(TlsMinVersion::Tls13).len(),
+            1,
+            "strict pins TLS 1.3 only"
+        );
+        assert_eq!(
+            TlsMinVersion::default(),
+            TlsMinVersion::Tls12,
+            "default preserves rustls behavior"
+        );
+    }
+
+    fn ephemeral_server_identity() -> (Vec<u8>, Vec<u8>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("orion-tls-ephemeral-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("ephemeral tls dir");
+        let config_path = dir.join("openssl.cnf");
+        std::fs::write(
+            &config_path,
+            "[req]\ndistinguished_name = dn\nx509_extensions = v3_ext\nprompt = no\n[dn]\nCN = localhost\n[v3_ext]\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always\nbasicConstraints = CA:true\nkeyUsage = digitalSignature, keyEncipherment\nsubjectAltName = DNS:localhost, IP:127.0.0.1\n",
+        )
+        .expect("openssl config");
+        let key_path = dir.join("key.pem");
+        let cert_path = dir.join("cert.pem");
+        let output = std::process::Command::new("openssl")
+            .args([
+                "req", "-x509", "-newkey", "rsa:2048",
+                "-keyout", key_path.to_str().expect("key path utf8"),
+                "-out", cert_path.to_str().expect("cert path utf8"),
+                "-days", "1", "-nodes", "-config", config_path.to_str().expect("config path utf8"),
+            ])
+            .output()
+            .expect("openssl must be available for ephemeral test identity");
+        assert!(
+            output.status.success(),
+            "openssl identity generation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let cert = std::fs::read(&cert_path).expect("ephemeral cert");
+        let key = std::fs::read(&key_path).expect("ephemeral key");
+        let _ = std::fs::remove_dir_all(&dir);
+        (cert, key)
+    }
+
+    #[test]
+    fn strict_minimum_builds_acceptor() {
+        use super::{ServerTlsConfig, build_tls_acceptor};
+
+        let (cert, key) = ephemeral_server_identity();
+        let strict = ServerTlsConfig {
+            cert_chain_pem: cert,
+            private_key_pem: key,
+            client_ca_pem: None,
+            min_tls_version: TlsMinVersion::Tls13,
+        };
+        assert!(
+            build_tls_acceptor(&strict).is_ok(),
+            "TLS 1.3-only acceptor must build"
+        );
+    }
 }

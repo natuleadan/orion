@@ -195,7 +195,7 @@ pub use uds::{UnixBindingSupport, binding_support};
 #[cfg(all(feature = "rest", feature = "tls"))]
 pub use tls_wiring::{PemReloadSource, TlsReloadBridge, run_tls_reload_loop};
 #[cfg(all(feature = "rest", feature = "tls"))]
-pub use orion_transport_rest::ServerTlsConfig;
+pub use orion_transport_rest::{ServerTlsConfig, TlsMinVersion};
 #[cfg(all(feature = "resilience", feature = "auth"))]
 pub use pipeline_auth::{RoleRouteGuard, RouterAuthHook};
 #[cfg(feature = "resilience")]

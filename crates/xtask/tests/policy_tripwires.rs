@@ -1,4 +1,4 @@
-//! Anti-duplication tripwire for stream backpressure policy ownership.
+//! Anti-duplication check for stream backpressure policy ownership.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -174,11 +174,36 @@ fn consumer_profiles_respect_anti_olla() {
             "full-mux profile must enable {feature}"
         );
     }
+    let sa_tokens = profile_tokens(&policy, "standalone-auth");
+    let standalone = expand_features(&features, &sa_tokens);
+    for feature in ["auth", "rest", "resilience"] {
+        assert!(
+            standalone.contains(feature),
+            "standalone-auth profile must enable {feature}"
+        );
+    }
+    for dep in [
+        "orion-wire",
+        "orion-embedded",
+        "orion-transport-wss",
+        "orion-transport-grpc",
+        "orion-transport-h3",
+        "orion-data",
+    ] {
+        assert!(
+            !standalone.contains(dep),
+            "standalone-auth must not transitively enable {dep}"
+        );
+    }
     let embedded_tokens = profile_tokens(&policy, "esp32-baremetal");
     assert_eq!(
         embedded_tokens.len(),
         2,
         "esp32-baremetal must enable no features"
+    );
+    assert!(
+        embedded_tokens.contains(&String::from("orion-embedded")),
+        "esp32-baremetal must target the orion-embedded package"
     );
 }
 
@@ -351,7 +376,7 @@ fn collect_sha1_hits(dir: &Path, found: &mut BTreeMap<String, usize>) {
         if rel == "crates/crypto/src/rfc_compat.rs" {
             continue;
         }
-        // The tripwire names sha1 in its own allowlist; those strings are
+        // The check names sha1 in its own allowlist; those strings are
         // policy text, not call sites.
         if rel == "crates/xtask/tests/policy_tripwires.rs" {
             continue;
