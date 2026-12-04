@@ -2,9 +2,9 @@
 
 use orion_contracts::test_util::Xoshiro256StarStar;
 use orion_contracts::{
-    Constraint, DecodedStr, Decimal, DomainError, EntropySource, ErrorKind, DomainErrorExt, MaxBytes,
-    Patch, Priority, ProtocolVersion, StreamFrameHeader, StreamFrameKind, SyncRunner, Timestamp,
-    Uuid,
+    Constraint, DecodedStr, Decimal, DomainError, EntropySource, ErrorKind, DomainErrorExt,
+    MAX_CHUNK_BYTES, MIN_CHUNK_BYTES, MaxBytes, Patch, Priority, ProtocolVersion, StreamFrameHeader,
+    StreamFrameKind, SyncRunner, Timestamp, Uuid, validate_chunk_len,
 };
 
 #[test]
@@ -82,7 +82,7 @@ fn patch_decoded_str_frame_and_exception_ext_invariants() {
         stream_id: 7,
         seq: 99,
         timestamp_ms: 1_234,
-        payload_len: 64,
+        payload_len: MIN_CHUNK_BYTES,
         kind: StreamFrameKind::Data,
         priority: Priority::Emergency,
     };
@@ -206,7 +206,7 @@ fn property_suite_exercises_contracts_deterministically_over_1000_cases() {
             stream_id: rng.next_u64(),
             seq: idx,
             timestamp_ms: clock.get_ms(),
-            payload_len: idx % 4_096,
+            payload_len: MIN_CHUNK_BYTES + (idx % 1_024),
             kind: StreamFrameKind::Data,
             priority: Priority::Normal,
         };
@@ -323,4 +323,59 @@ fn sync_runner_gat_output_borrows_from_the_request() {
     let output = runner.run(&request).expect("borrowed output");
     assert!(core::ptr::eq(output.as_ptr(), request.as_ptr()));
     assert_eq!(output, &[1, 2]);
+}
+
+#[test]
+fn stream_chunk_range_is_exact_and_enforced_on_decode() {
+    assert_eq!(MIN_CHUNK_BYTES, 65_536, "minimum chunk must be 64 KiB");
+    assert_eq!(MAX_CHUNK_BYTES, 1_048_576, "maximum chunk must be 1 MiB");
+
+    for (len, expected) in [
+        (65_535_u64, false),
+        (65_536, true),
+        (65_537, true),
+        (1_048_576, true),
+        (1_048_577, false),
+        (u64::MAX, false),
+    ] {
+        assert_eq!(
+            validate_chunk_len(len).is_ok(),
+            expected,
+            "chunk length {len}"
+        );
+    }
+
+    let header = StreamFrameHeader {
+        stream_id: 7,
+        seq: 9,
+        timestamp_ms: 1_234,
+        payload_len: MIN_CHUNK_BYTES,
+        kind: StreamFrameKind::Data,
+        priority: Priority::Emergency,
+    };
+    let encoded = header.encode_le();
+    assert_eq!(encoded.len(), 34, "header must stay binary and fixed width");
+    assert_eq!(&encoded[24..32], &MIN_CHUNK_BYTES.to_le_bytes());
+    assert_eq!(encoded[32], StreamFrameKind::Data.to_u8());
+    assert_eq!(
+        StreamFrameHeader::decode_le(&encoded).expect("in-range decode"),
+        header
+    );
+
+    for rejected in [65_535_u64, 1_048_577, u64::MAX] {
+        let mut bad = header;
+        bad.payload_len = rejected;
+        let bytes = bad.encode_le();
+        assert!(
+            StreamFrameHeader::decode_le(&bytes).is_err(),
+            "decode must reject out-of-range payload_len {rejected}"
+        );
+    }
+
+    let mut bad_kind = encoded;
+    bad_kind[32] = u8::MAX;
+    assert!(
+        StreamFrameHeader::decode_le(&bad_kind).is_err(),
+        "decode must reject an invalid frame kind byte"
+    );
 }

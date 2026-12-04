@@ -208,6 +208,38 @@ impl StreamFrameKind {
     }
 }
 
+/// Minimum binary stream chunk length (64 KiB).
+pub const MIN_CHUNK_BYTES: u64 = 64 * 1024;
+
+/// Maximum binary stream chunk length (1 MiB).
+pub const MAX_CHUNK_BYTES: u64 = 1024 * 1024;
+
+/// Validates a binary stream chunk length against the 64 KiB–1 MiB range.
+///
+/// # Examples
+///
+/// ```
+/// use orion_contracts::{MIN_CHUNK_BYTES, validate_chunk_len};
+///
+/// assert!(validate_chunk_len(MIN_CHUNK_BYTES).is_ok());
+/// assert!(validate_chunk_len(MIN_CHUNK_BYTES - 1).is_err());
+/// ```
+///
+/// # Errors
+///
+/// Returns [`DomainError`] with [`ErrorKind::InvalidInput`] when `len` is
+/// below [`MIN_CHUNK_BYTES`] or above [`MAX_CHUNK_BYTES`].
+pub const fn validate_chunk_len(len: u64) -> Result<(), DomainError> {
+    if len < MIN_CHUNK_BYTES || len > MAX_CHUNK_BYTES {
+        return Err(DomainError::new(
+            ErrorKind::InvalidInput,
+            "STREAM_CHUNK_OUT_OF_RANGE",
+            "stream chunk length outside 64 KiB..=1 MiB",
+        ));
+    }
+    Ok(())
+}
+
 /// Fixed 34-byte little-endian binary header for high-throughput stream frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StreamFrameHeader {
@@ -250,10 +282,15 @@ impl StreamFrameHeader {
  ///
  /// # Errors
  ///
- /// Returns [`ErrorKind::InvalidInput`] if the frame kind byte is invalid.
+ /// Returns [`ErrorKind::InvalidInput`] if the frame kind byte is invalid or
+    /// the encoded payload length is outside the 64 KiB–1 MiB chunk range.
     pub fn decode_le(buf: &[u8; Self::ENCODED_LEN]) -> Result<Self, DomainError> {
         let kind = StreamFrameKind::from_u8(buf[32])?;
         let flags = WireFlags::from_raw(buf[33]);
+        let payload_len = u64::from_le_bytes([
+            buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
+        ]);
+        validate_chunk_len(payload_len)?;
         Ok(Self {
             stream_id: u64::from_le_bytes([
                 buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
@@ -264,9 +301,7 @@ impl StreamFrameHeader {
             timestamp_ms: u64::from_le_bytes([
                 buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
             ]),
-            payload_len: u64::from_le_bytes([
-                buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
-            ]),
+            payload_len,
             kind,
             priority: flags.priority(),
         })

@@ -51,8 +51,8 @@ pub use ports::{Decoder, Encoder, PoolHealth, PoolHealthState, RecordDecode, Rec
 #[cfg(feature = "alloc")]
 pub use protocol::CapabilityManifest;
 pub use protocol::{
-    PeerCredentials, Priority, ProtocolVersion, StreamFrame, StreamFrameHeader, StreamFrameKind,
-    WireFlags,
+    MAX_CHUNK_BYTES, MIN_CHUNK_BYTES, PeerCredentials, Priority, ProtocolVersion, StreamFrame,
+    StreamFrameHeader, StreamFrameKind, WireFlags, validate_chunk_len,
 };
 pub use schema::{
     DescribeSchema, FieldDescriptor, ParamKind, Presence, PrimitiveKind, SchemaDescriptor, SchemaNode,
