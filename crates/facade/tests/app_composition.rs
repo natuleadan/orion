@@ -10,7 +10,10 @@ use orion_contracts::{
     BoxFuture, CancellationToken, CallContext, DomainError, OperationCall, OperationInvoker,
     OperationOutput,
 };
-use orion_facade::{AppBuilder, BindAddress, StartMode};
+use orion_facade::{
+    AppBuilder, BindAddress, Pipeline, ProbeState, ProtocolMux, RoutePolicies,
+    SniffDecision, StartMode, StreamProtocolAdapter,
+};
 
 #[derive(Debug)]
 struct EchoInvoker;
@@ -52,6 +55,67 @@ fn roundtrip(addr: SocketAddr, request: &str) -> String {
     let mut response = Vec::new();
     stream.read_to_end(&mut response).expect("read");
     String::from_utf8(response).expect("utf-8")
+}
+
+#[derive(Debug)]
+struct RecordingDrain {
+    observed: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl StreamProtocolAdapter for RecordingDrain {
+    fn name(&self) -> &'static str {
+        "recorder"
+    }
+
+    fn sniff(&self, _prefix: &[u8]) -> SniffDecision {
+        SniffDecision::NoMatch
+    }
+
+    fn drain(&self, timeout_ms: u64) -> BoxFuture<'_, ()> {
+        let observed = Arc::clone(&self.observed);
+        Box::pin(async move {
+            observed.store(timeout_ms, std::sync::atomic::Ordering::SeqCst);
+        })
+    }
+}
+
+#[test]
+fn shutdown_signal_uses_configured_drain_timeout() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let observed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut mux = ProtocolMux::new();
+        mux.register_stream(Box::new(RecordingDrain {
+            observed: Arc::clone(&observed),
+        }));
+        let token = CancellationToken::new();
+        token.cancel();
+        orion_facade::http_server::serve_http_with_drain_ms(
+            ephemeral_addr(),
+            Arc::new(mux),
+            Arc::new(EchoInvoker),
+            Arc::new(Pipeline::new),
+            None,
+            RoutePolicies::default(),
+            token,
+            None,
+            7_500,
+        )
+        .await
+        .expect("drained listener");
+        assert_eq!(
+            observed.load(std::sync::atomic::Ordering::SeqCst),
+            7_500,
+            "configured drain timeout must reach adapters"
+        );
+        let (status, body) =
+            ProtocolMux::handle_admin_probe("/_ready", ProbeState::Draining).expect("probe");
+        assert_eq!(status, 503, "draining probe must be unavailable");
+        assert_eq!(body, "draining");
+    });
 }
 
 #[test]

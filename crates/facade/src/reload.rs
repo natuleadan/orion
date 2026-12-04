@@ -9,7 +9,7 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use orion_contracts::{CancellationToken, DomainError, ErrorKind};
+use orion_contracts::{BoxFuture, CancellationToken, DomainError, ErrorKind};
 
 /// Signal that requested a configuration or certificate reload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -226,6 +226,37 @@ impl SignalReceiver {
     }
 }
 
+/// Source of reload and shutdown signals, injectable for deterministic tests.
+pub trait SignalSource: Send {
+    /// Waits for the next signal.
+    fn recv_signal(&mut self) -> BoxFuture<'_, ReloadSignal>;
+}
+
+impl SignalSource for SignalReceiver {
+    fn recv_signal(&mut self) -> BoxFuture<'_, ReloadSignal> {
+        Box::pin(async move { SignalReceiver::recv(self).await })
+    }
+}
+
+/// Waits until a shutdown signal arrives, then invokes `on_shutdown` once.
+///
+/// `Hangup` is a reload request and is ignored here; `Terminate` and
+/// `Interrupt` both request graceful shutdown.
+pub async fn drive_shutdown<S: SignalSource>(
+    source: &mut S,
+    on_shutdown: impl FnOnce(),
+) {
+    loop {
+        match source.recv_signal().await {
+            ReloadSignal::Hangup => {}
+            ReloadSignal::Terminate | ReloadSignal::Interrupt => {
+                on_shutdown();
+                return;
+            }
+        }
+    }
+}
+
 /// Drives a reload source into a [`Reloadable`] until cancellation.
 ///
 /// # Errors
@@ -283,3 +314,57 @@ pub fn invalid_reload() -> DomainError {
 
 /// Exposes the atomic flag type used by administrative probes.
 pub type ReloadFlag = AtomicBool;
+
+#[cfg(test)]
+mod shutdown_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::{ReloadSignal, SignalSource, drive_shutdown};
+    use orion_contracts::BoxFuture;
+
+    struct FakeSource {
+        signals: Vec<ReloadSignal>,
+    }
+
+    impl SignalSource for FakeSource {
+        fn recv_signal(&mut self) -> BoxFuture<'_, ReloadSignal> {
+            let next = self.signals.remove(0);
+            Box::pin(async move { next })
+        }
+    }
+
+    #[test]
+    fn drive_shutdown_ignores_hangup_and_fires_on_terminate() {
+        let mut source = FakeSource {
+            signals: vec![ReloadSignal::Hangup, ReloadSignal::Terminate],
+        };
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&fired);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(drive_shutdown(&mut source, move || {
+                flag.store(true, Ordering::SeqCst);
+            }));
+        assert!(fired.load(Ordering::SeqCst), "terminate must invoke shutdown");
+    }
+
+    #[test]
+    fn drive_shutdown_also_fires_on_interrupt() {
+        let mut source = FakeSource {
+            signals: vec![ReloadSignal::Interrupt],
+        };
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&fired);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(drive_shutdown(&mut source, move || {
+                flag.store(true, Ordering::SeqCst);
+            }));
+        assert!(fired.load(Ordering::SeqCst), "interrupt must invoke shutdown");
+    }
+}

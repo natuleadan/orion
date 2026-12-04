@@ -3,6 +3,8 @@
 pub mod admission;
 #[cfg(feature = "auth")]
 pub mod auth_audit;
+#[cfg(feature = "resilience")]
+pub mod app_signal;
 pub mod audit_bridge;
 pub mod bidi_session;
 #[cfg(feature = "resilience")]

@@ -27,7 +27,7 @@ use crate::route_policies::RoutePolicies;
 /// Returns [`DomainError`] on bind or accept failure.
 #[cfg(all(feature = "rest", feature = "tls"))]
 #[expect(clippy::too_many_arguments, reason = "listener wiring mirrors serve_http plus tls")]
-pub async fn serve_https(
+pub async fn serve_https_with_drain_ms(
     addr: SocketAddr,
     tls: orion_transport_rest::ReloadableTlsAcceptor,
     mux: Arc<ProtocolMux>,
@@ -37,6 +37,7 @@ pub async fn serve_https(
     policies: RoutePolicies,
     cancellation: CancellationToken,
     hooks: Option<Arc<HookRegistry>>,
+    shutdown_drain_ms: u64,
 ) -> Result<(), DomainError> {
     #[cfg(feature = "wss")]
     if let Some(gateway) = policies.wss.clone() {
@@ -75,12 +76,32 @@ pub async fn serve_https(
                     &mux,
                     #[cfg(feature = "wss")]
                     policies.wss.as_deref(),
-                    2_000,
+                    shutdown_drain_ms,
                 ).await;
                 return Ok(());
             }
         }
     }
+}
+
+/// Serves HTTPS with the default drain timeout.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] on bind or accept failure.
+#[expect(clippy::too_many_arguments, reason = "listener wiring mirrors serve_http plus tls")]
+pub async fn serve_https(
+    addr: SocketAddr,
+    tls: orion_transport_rest::ReloadableTlsAcceptor,
+    mux: Arc<ProtocolMux>,
+    invoker: Arc<dyn OperationInvoker>,
+    factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
+    admission: Option<crate::admission::ConnectionAdmission>,
+    policies: RoutePolicies,
+    cancellation: CancellationToken,
+    hooks: Option<Arc<HookRegistry>>,
+) -> Result<(), DomainError> {
+    serve_https_with_drain_ms(addr, tls, mux, invoker, factory, admission, policies, cancellation, hooks, crate::server_config::ServerTimeouts::default().shutdown_drain_ms).await
 }
 
 #[cfg(test)]

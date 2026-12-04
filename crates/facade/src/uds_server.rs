@@ -29,7 +29,7 @@ use crate::route_policies::RoutePolicies;
 /// Panics only if the synthetic peer address cannot be parsed (constant input).
 #[cfg(all(feature = "uds", unix))]
 #[expect(clippy::too_many_arguments, reason = "mirrors the TCP listener wiring")]
-pub async fn serve_http_unix(
+pub async fn serve_http_unix_with_drain_ms(
     path: std::path::PathBuf,
     mux: Arc<ProtocolMux>,
     invoker: Arc<dyn OperationInvoker>,
@@ -39,6 +39,7 @@ pub async fn serve_http_unix(
     cancellation: CancellationToken,
     peer_policy: Option<UdsPeerPolicy>,
     hooks: Option<Arc<HookRegistry>>,
+    shutdown_drain_ms: u64,
 ) -> Result<(), DomainError> {
     #[cfg(feature = "wss")]
     if let Some(gateway) = policies.wss.clone() {
@@ -82,7 +83,7 @@ pub async fn serve_http_unix(
                 http_drain::drain(&mux,
                     #[cfg(feature = "wss")]
                     policies.wss.as_deref(),
-                    2_000,
+                    shutdown_drain_ms,
                 ).await;
                 let _ = std::fs::remove_file(&path);
                 return Ok(());
@@ -91,4 +92,23 @@ pub async fn serve_http_unix(
     }
 }
 
+/// Serves UDS with the default drain timeout.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] on bind or accept failure.
+#[expect(clippy::too_many_arguments, reason = "mirrors the TCP listener wiring")]
+pub async fn serve_http_unix(
+    path: std::path::PathBuf,
+    mux: Arc<ProtocolMux>,
+    invoker: Arc<dyn OperationInvoker>,
+    factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
+    admission: Option<crate::admission::ConnectionAdmission>,
+    policies: RoutePolicies,
+    cancellation: CancellationToken,
+    peer_policy: Option<UdsPeerPolicy>,
+    hooks: Option<Arc<HookRegistry>>,
+) -> Result<(), DomainError> {
+    serve_http_unix_with_drain_ms(path, mux, invoker, factory, admission, policies, cancellation, peer_policy, hooks, crate::server_config::ServerTimeouts::default().shutdown_drain_ms).await
+}
 

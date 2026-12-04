@@ -18,7 +18,7 @@ use crate::config_reload::OperationalConfig;
 #[cfg(all(feature = "resilience", feature = "toml-config"))]
 use orion_resilience::RateLimiter;
 
-use crate::http_server::serve_http;
+use crate::http_server::serve_http_with_drain_ms;
 use crate::mux::ProtocolMux;
 use crate::pipeline::{Pipeline, PipelineRequest};
 
@@ -51,6 +51,7 @@ pub struct AppBuilder {
     factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
     shared_guards: crate::shared::SharedGuards,
     cancellation: CancellationToken,
+    pub(crate) shutdown_drain_ms: u64,
     hooks: Option<Arc<orion_runtime::HookRegistry>>,
     uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
@@ -77,6 +78,7 @@ impl Default for AppBuilder {
             factory: Arc::new(Pipeline::new),
             shared_guards: crate::shared::SharedGuards::new(),
             cancellation: CancellationToken::new(),
+            shutdown_drain_ms: crate::server_config::ServerTimeouts::default().shutdown_drain_ms,
             hooks: None,
             uds_peer_policy: None,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
@@ -277,6 +279,7 @@ impl AppBuilder {
             factory,
             https_policy: self.https_policy,
             cancellation: self.cancellation,
+            shutdown_drain_ms: self.shutdown_drain_ms,
             hooks: self.hooks,
             uds_peer_policy: self.uds_peer_policy,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
@@ -320,6 +323,7 @@ pub struct App {
     invoker: Option<Arc<dyn OperationInvoker>>,
     factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
     cancellation: CancellationToken,
+    shutdown_drain_ms: u64,
     hooks: Option<Arc<orion_runtime::HookRegistry>>,
     uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
@@ -357,6 +361,7 @@ impl App {
             .unwrap_or_default();
         #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
         let reload_task: crate::app_reload::ReloadTask = Vec::new();
+        crate::app_signal::spawn_shutdown(self.cancellation.clone());
         let result = match self.mode {
             StartMode::Embedded => Ok(()),
             StartMode::WorkOnly => self.run_work().await,
@@ -384,7 +389,7 @@ impl App {
         };
         match bind {
             BindAddress::Tcp(addr) => {
-                let http = serve_http(
+                let http = serve_http_with_drain_ms(
                     *addr,
                     Arc::clone(&self.mux),
                     Arc::clone(self.invoker.as_ref().ok_or_else(|| missing("operation invoker"))?),
@@ -403,6 +408,7 @@ impl App {
                     },
                     self.cancellation.clone(),
                     self.hooks.clone(),
+                    self.shutdown_drain_ms,
                 );
                 match self.admin_bind {
                     Some(admin) => {
@@ -421,7 +427,7 @@ impl App {
             BindAddress::Udp(_) => Err(unsupported("udp listener")),
             #[cfg(all(feature = "uds", unix))]
             BindAddress::Unix(path) => {
-                crate::uds_server::serve_http_unix(
+                crate::uds_server::serve_http_unix_with_drain_ms(
                     path.clone(),
                     Arc::clone(&self.mux),
                     Arc::clone(self.invoker.as_ref().ok_or_else(|| missing("operation invoker"))?),
@@ -440,6 +446,7 @@ impl App {
                     self.cancellation.clone(),
                     self.uds_peer_policy.clone(),
                     self.hooks.clone(),
+                    self.shutdown_drain_ms,
                 )
                 .await
             }
