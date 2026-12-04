@@ -1,12 +1,38 @@
 //! Behavioral scenarios for the real MCP JSON-RPC adapter.
 
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::time::Duration;
 
 use orion_codec::json::{JsonValue, parse_json};
-use orion_contracts::{DomainError, ErrorKind, UnknownFieldsPolicy};
-use orion_facade::{
-    EchoToolHandler, McpAdapter, McpOriginGuard, ProtocolMux, ToolAccess, ToolPolicy,
+use orion_contracts::{
+    BoxFuture, CallContext, DomainError, ErrorKind, OperationCall, OperationInvoker, OperationOutput,
+    UnknownFieldsPolicy,
 };
+use orion_facade::{
+    AppBuilder, BindAddress, EchoToolHandler, McpAdapter, McpOriginGuard, ProtocolMux, StartMode,
+    ToolAccess, ToolPolicy,
+};
+
+struct WireInvoker;
+
+impl OperationInvoker for WireInvoker {
+    fn invoke<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        call: OperationCall,
+    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+        Box::pin(async move {
+            Ok(OperationOutput {
+                status: 200,
+                payload: call.payload,
+                metadata: BTreeMap::new(),
+            })
+        })
+    }
+}
 
 fn adapter() -> McpAdapter {
     McpAdapter::new(McpOriginGuard::new(["https://app.example.com"]))
@@ -332,4 +358,119 @@ fn guard_error_type_is_domain_error() {
         )
         .expect_err("guard rejects");
     assert_ne!(err.message(), "");
+}
+
+fn post(addr: SocketAddr, target: &str, origin: Option<&str>, payload: &str) -> String {
+    let mut request = format!(
+        "POST {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    if let Some(origin) = origin {
+        request.push_str("Origin: ");
+        request.push_str(origin);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    request.push_str(payload);
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    stream.write_all(request.as_bytes()).expect("write");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).expect("read");
+    String::from_utf8(response).expect("utf-8")
+}
+
+#[test]
+fn builder_wires_mcp_regardless_of_call_order() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _guard = rt.enter();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral bind");
+    let addr = listener.local_addr().expect("local addr");
+    drop(listener);
+
+    for mcp_first in [true, false] {
+        let mut builder = AppBuilder::new()
+            .with_mode(StartMode::Serve)
+            .with_bind(BindAddress::Tcp(addr))
+            .with_invoker(Arc::new(WireInvoker));
+        if mcp_first {
+            builder = builder.with_mcp(adapter());
+        }
+        let mux = ProtocolMux::new();
+        builder = builder.with_mux(mux);
+        if !mcp_first {
+            builder = builder.with_mcp(adapter());
+        }
+        let app = builder.build().expect("built");
+        let token = app.cancellation();
+        let task = tokio::spawn(async move { app.run().await });
+
+        rt.block_on(async {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let allowed = tokio::task::spawn_blocking(move || {
+                post(
+                    addr,
+                    "/v2/mcp",
+                    Some("https://app.example.com"),
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+                )
+            })
+            .await
+            .expect("join");
+            assert!(allowed.starts_with("HTTP/1.1 200 OK"), "{allowed}");
+            assert!(
+                allowed.contains("\"result\"") || allowed.contains("\"tools\""),
+                "MCP adapter must answer the request: {allowed}"
+            );
+
+            let denied = tokio::task::spawn_blocking(move || {
+                post(
+                    addr,
+                    "/mcp",
+                    Some("https://evil.test"),
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+                )
+            })
+            .await
+            .expect("join");
+            assert!(denied.starts_with("HTTP/1.1 403 Forbidden"), "{denied}");
+            assert!(denied.contains("MCP_ORIGIN_FORBIDDEN"), "{denied}");
+
+            let missing = tokio::task::spawn_blocking(move || {
+                post(
+                    addr,
+                    "/mcp",
+                    None,
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+                )
+            })
+            .await
+            .expect("join");
+            assert!(missing.starts_with("HTTP/1.1 403 Forbidden"), "{missing}");
+            assert!(missing.contains("MCP_ORIGIN_MISSING"), "{missing}");
+
+            let invalid = tokio::task::spawn_blocking(move || {
+                post(
+                    addr,
+                    "/mcp",
+                    Some("https://app.example.com"),
+                    r#"{"jsonrpc":"1.0","id":1,"method":"tools/list"}"#,
+                )
+            })
+            .await
+            .expect("join");
+            assert!(invalid.starts_with("HTTP/1.1 200 OK"), "{invalid}");
+            assert!(invalid.contains("-32600"), "{invalid}");
+
+        });
+        rt.block_on(async move {
+            token.cancel();
+            task.await.expect("join").expect("run");
+        });
+    }
 }

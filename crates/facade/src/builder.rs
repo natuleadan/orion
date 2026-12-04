@@ -46,7 +46,7 @@ pub struct AppBuilder {
     operational: Option<OperationalConfig>,
     https_policy: HttpsPolicy,
     metrics: Option<Arc<crate::admission::ProviderVitals>>,
-    mux: ProtocolMux,
+    mux: ProtocolMux, pub(crate) extra_http: Vec<Box<dyn crate::mux::HttpProtocolAdapter>>,
     invoker: Option<Arc<dyn OperationInvoker>>,
     factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
     shared_guards: crate::shared::SharedGuards,
@@ -58,7 +58,6 @@ pub struct AppBuilder {
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
     pub(crate) reload: Option<crate::app_reload::ReloadConfig>,
 }
-
 impl Default for AppBuilder {
     fn default() -> Self {
         Self {
@@ -74,7 +73,7 @@ impl Default for AppBuilder {
             operational: None,
             https_policy: HttpsPolicy::Optional,
             metrics: None,
-            mux: ProtocolMux::new(),
+            mux: ProtocolMux::new(), extra_http: Vec::new(),
             invoker: None,
             factory: Arc::new(Pipeline::new),
             shared_guards: crate::shared::SharedGuards::new(),
@@ -88,7 +87,6 @@ impl Default for AppBuilder {
         }
     }
 }
-
 impl AppBuilder {
     /// Creates an empty builder.
     #[must_use]
@@ -264,6 +262,8 @@ impl AppBuilder {
         let factory: Arc<dyn Fn() -> Pipeline + Send + Sync> =
             Arc::new(move || unshared_factory().with_shared_bundle(&shared));
         let factory = crate::transport_quotas::apply_family(factory, self.transport_family);
+        let mut mux = self.mux;
+        crate::http_adapters::register_extra(&mut mux, self.extra_http);
         Ok(App {
             mode: self.mode,
             bind: self.bind,
@@ -274,7 +274,7 @@ impl AppBuilder {
             #[cfg(feature = "wss")]
             wss: self.wss,
             metrics: self.metrics,
-            mux: Arc::new(self.mux),
+            mux: Arc::new(mux),
             invoker: self.invoker,
             factory,
             https_policy: self.https_policy,

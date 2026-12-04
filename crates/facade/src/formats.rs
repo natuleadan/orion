@@ -114,6 +114,9 @@ pub fn dispatch_formats(request: &HttpRequest) -> Option<Result<HttpAdapterRespo
 }
 
 fn dispatch_version(request: &HttpRequest) -> Option<Result<HttpAdapterResponse, DomainError>> {
+    if request.path.contains("/mcp") {
+        return None;
+    }
     let version = crate::version_negotiation::resolve_version(request)?;
     let requested = version.to_string();
     match negotiate_version(Some(&requested), &SUPPORTED) {

@@ -55,6 +55,10 @@ pub mod https_server;
 pub mod mcp;
 #[cfg(feature = "mcp")]
 pub mod mcp_adapter;
+#[cfg(all(feature = "mcp", feature = "resilience"))]
+mod mcp_wiring;
+#[cfg(feature = "resilience")]
+mod http_adapters;
 pub mod mux;
 pub mod mux_dispatch;
 pub mod mux_guard;
