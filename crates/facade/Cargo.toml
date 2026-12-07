@@ -27,12 +27,14 @@ data = ["dep:orion-data", "orion-data/crypto", "orion-data/std"]
 toml-config = ["orion-codec/toml", "orion-runtime/toml-config"]
 crypto = []
 auth = ["dep:orion-auth", "orion-auth/std"]
+pq = ["dep:orion-pq", "orion-auth?/pq"]
 test-util = ["orion-contracts/test-util"]
 
 [dependencies]
 orion-contracts = { path = "../contracts", features = ["std"] }
 orion-runtime = { path = "../runtime", features = ["work", "events"] }
 orion-crypto = { path = "../crypto", features = ["std"] }
+orion-pq = { path = "../pq", default-features = false, optional = true }
 orion-auth = { path = "../auth", features = ["std"], optional = true }
 orion-data = { path = "../data", optional = true }
 orion-codec = { path = "../codec", features = ["std", "json", "compression"] }

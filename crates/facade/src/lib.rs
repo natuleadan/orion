@@ -1,5 +1,22 @@
 //! Ergonomic facade, `ProtocolMux`, SSRF-guarded outbound clients, UDS peer credentials, and isolated `TestHarness`.
 
+/// Opt-in post-quantum SDK surface, present only with the `pq` feature.
+///
+/// Consumers needing the full parameter set can depend on `orion_pq`
+/// directly; this module is the curated zero-cost entry point.
+#[cfg(feature = "pq")]
+pub mod pq {
+    pub use orion_pq::kem::{MlKem1024, MlKem512};
+    pub use orion_pq::ml_kem::MlKem768;
+    pub use orion_pq::slh_dsa::{
+        SlhDsaSha2_128f, SlhDsaSha2_128s, SlhDsaShake128f, SlhDsaShake128s,
+    };
+    pub use orion_pq::xwing::MlKem768XWing;
+    pub use orion_pq::{
+        MlDsa44, MlDsa65, MlDsa87, PqError, X25519PublicKey, X25519SecretKey, wipe_bytes,
+    };
+}
+
 pub mod admission;
 #[cfg(feature = "auth")]
 pub mod auth_audit;

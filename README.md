@@ -20,7 +20,7 @@ Orion is a sovereign, protocol-agnostic universal framework and modular runtime 
 
 Orion implements a hexagonal multi-crate microkernel (`contracts`, `crypto`, `codec`, `wire`, `auth`, `security`, `resilience`, `runtime`, `data`, `embedded`, `transport-{rest,wss,grpc,h3}`, `facade`, `gen`, `xtask`, `apps/cli`) governed by eight native validation gates, offline corpus replay, and a 3-day dependency cooldown.
 
-> **Current scope:** Phases 1–6 are complete: core contracts, `#![no_std]` crypto/wire/embedded, Sans-IO auth/security/resilience/codec, runtime lifecycle, REST/WSS/gRPC/`http3` (QUIC) transports, `wire-gateway`, `ProtocolMux`, `orion-gen`, `apps/cli`, `orion-data`, and 14 active `fuzz/` targets.
+> **Current scope:** Phases 1–6 are complete: core contracts, `#![no_std]` crypto/wire/embedded, Sans-IO auth/security/resilience/codec, runtime lifecycle, REST/WSS/gRPC/`http3` (QUIC) transports, `wire-gateway`, `ProtocolMux`, `orion-gen`, `apps/cli`, `orion-data`, and 25 active `fuzz/` targets.
 
 ## 2. Why Orion?
 
@@ -109,7 +109,7 @@ Requests from any target device or client enter through a transport `controller`
 ├── .github/                 # Issue templates, dependabot config, and CI workflows
 ├── apps/cli/                # Operational CLI (`start`, `routes`, `openapi`, `proto`, `graph`, `doctor`, `gen`)
 ├── crates/                  # Hexagonal microkernel crates (`contracts`..`facade`, `gen`, `xtask`, `lint-fixture`)
-├── fuzz/                    # Excluded fuzzing workspace (14 active targets + corpus replay)
+├── fuzz/                    # Excluded fuzzing workspace (25 active targets + corpus replay)
 ├── .env.example             # Environment contract template (copy to git-ignored .env)
 ├── Cargo.toml               # Workspace manifest (rust-version = "1.85", [workspace.lints])
 ├── clippy.toml              # Strict Clippy policy (max-fn-params-bools = 0)

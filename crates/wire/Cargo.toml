@@ -13,14 +13,16 @@ std = ["alloc", "orion-contracts/std"]
 framing-cobs = []
 framing-crc = []
 hmac = ["dep:orion-crypto", "orion-crypto/alloc"]
+pq = ["dep:orion-pq"]
 
 [dependencies]
 orion-contracts = { path = "../contracts", default-features = false }
 orion-crypto = { path = "../crypto", default-features = false, optional = true }
+orion-pq = { path = "../pq", default-features = false, optional = true }
 
 [dev-dependencies]
 orion-contracts = { path = "../contracts", features = ["test-util"] }
-orion-wire = { path = ".", features = ["std", "framing-cobs", "framing-crc", "hmac"] }
+orion-wire = { path = ".", features = ["std", "framing-cobs", "framing-crc", "hmac", "pq"] }
 
 [lints]
 workspace = true

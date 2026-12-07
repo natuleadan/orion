@@ -1,0 +1,23 @@
+[package]
+name = "orion-pq"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sovereign post-quantum and hybrid cryptography for Orion."
+
+[features]
+default = ["alloc"]
+alloc = []
+std = ["alloc"]
+test-util = []
+
+[dependencies]
+orion-crypto = { path = "../crypto", default-features = false }
+
+[dev-dependencies]
+orion-contracts = { path = "../contracts", features = ["test-util"] }
+orion-pq = { path = ".", features = ["std", "test-util"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,99 @@
+//! Small zeroize-on-drop guards for secret stack buffers.
+//!
+//! Wipes fixed-size byte, word and polynomial buffers on every exit path,
+//! including early returns and rejected retries. The write is followed by a
+//! `black_box` read barrier and a compiler fence so an optimizer cannot
+//! discard it; no `unsafe` is required under `unsafe_code = forbid`.
+
+use core::hint::black_box;
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{Ordering, compiler_fence};
+
+/// Overwrites a byte buffer with zero through an optimizer barrier.
+pub fn wipe_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    let _ = black_box(&*buf);
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Fixed-size buffer that is overwritten with zero on drop.
+pub(crate) struct Zeroing<T: Wipe>(pub T);
+
+/// Internal contract for the arrays the guard can wipe.
+pub(crate) trait Wipe {
+    /// Overwrites the whole buffer with zero through an optimizer barrier.
+    fn wipe(&mut self);
+}
+
+impl<const N: usize> Wipe for [u8; N] {
+    fn wipe(&mut self) {
+        self.fill(0);
+        let _ = black_box(&*self);
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+impl<const N: usize> Wipe for [i32; N] {
+    fn wipe(&mut self) {
+        self.fill(0);
+        let _ = black_box(&*self);
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+impl Wipe for crate::dsa_poly::DsaPoly {
+    fn wipe(&mut self) {
+        *self = crate::dsa_poly::DsaPoly::zero();
+        let _ = black_box(&*self);
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+impl Wipe for crate::dsa_poly::NttDsaPoly {
+    fn wipe(&mut self) {
+        *self = crate::dsa_poly::NttDsaPoly::zero();
+        let _ = black_box(&*self);
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+impl<T: Wipe, const N: usize> Wipe for [T; N] {
+    fn wipe(&mut self) {
+        for slot in self.iter_mut() {
+            slot.wipe();
+        }
+    }
+}
+
+impl<T: Wipe> Drop for Zeroing<T> {
+    fn drop(&mut self) {
+        self.0.wipe();
+    }
+}
+
+impl<T: Wipe> Deref for Zeroing<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: Wipe> DerefMut for Zeroing<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Wipe;
+    use super::Zeroing;
+
+    #[test]
+    fn wipe_clears_the_whole_buffer() {
+        let mut guarded = Zeroing([0xa5_u8; 64]);
+        guarded.wipe();
+        assert!(guarded.iter().all(|byte| *byte == 0), "all bytes cleared");
+    }
+}

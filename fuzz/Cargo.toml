@@ -20,7 +20,8 @@ orion-transport-grpc = { path = "../crates/transport-grpc", features = ["wire-ga
 orion-transport-h3 = { path = "../crates/transport-h3", features = ["http3"] }
 orion-transport-rest = { path = "../crates/transport-rest", features = ["assets", "crypto", "multipart", "sse"] }
 orion-transport-wss = { path = "../crates/transport-wss" }
-orion-wire = { path = "../crates/wire", features = ["alloc", "hmac"] }
+orion-wire = { path = "../crates/wire", features = ["alloc", "hmac", "pq"] }
+orion-pq = { path = "../crates/pq" }
 
 [[bin]]
 name = "fuzz_json_parser"
@@ -101,6 +102,26 @@ path = "fuzz_targets/fuzz_presign_url.rs"
 [[bin]]
 name = "fuzz_webhook_verify"
 path = "fuzz_targets/fuzz_webhook_verify.rs"
+
+[[bin]]
+name = "fuzz_dsa_decode"
+path = "fuzz_targets/fuzz_dsa_decode.rs"
+
+[[bin]]
+name = "fuzz_mlkem_decap"
+path = "fuzz_targets/fuzz_mlkem_decap.rs"
+
+[[bin]]
+name = "fuzz_xwing_decap"
+path = "fuzz_targets/fuzz_xwing_decap.rs"
+
+[[bin]]
+name = "fuzz_slh_verify"
+path = "fuzz_targets/fuzz_slh_verify.rs"
+
+[[bin]]
+name = "fuzz_hybrid_hello"
+path = "fuzz_targets/fuzz_hybrid_hello.rs"
 
 [lints.rust]
 unsafe_code = "forbid"

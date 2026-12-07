@@ -10,14 +10,17 @@ description = "Zero-dependency no_std authentication, strict JWT, sessions, TOTP
 default = ["alloc"]
 alloc = ["orion-contracts/alloc", "orion-crypto/alloc", "orion-codec/alloc"]
 std = ["alloc", "orion-contracts/std", "orion-crypto/std", "orion-codec/std"]
+pq = ["dep:orion-pq"]
 
 [dependencies]
 orion-contracts = { path = "../contracts", default-features = false }
 orion-crypto = { path = "../crypto", default-features = false }
 orion-codec = { path = "../codec", default-features = false, features = ["json"] }
+orion-pq = { path = "../pq", default-features = false, optional = true }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
 orion-contracts = { path = "../contracts", features = ["test-util"] }
+orion-auth = { path = ".", features = ["std", "pq"] }

@@ -5,7 +5,7 @@ use std::process::Command;
 
 use crate::workspace::{self, CrateProfile, WorkspaceMember};
 
-const EXPECTED_NO_STD_CRATES: usize = 10;
+const EXPECTED_NO_STD_CRATES: usize = 11;
 const WASM_TARGET: &str = "wasm32-unknown-unknown";
 const EMBEDDED_TARGETS: &[&str] = &[
     "riscv32imc-unknown-none-elf",

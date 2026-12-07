@@ -10,6 +10,8 @@ extern crate std;
 pub mod codec;
 pub mod envelope;
 pub mod error;
+#[cfg(feature = "pq")]
+pub mod hybrid;
 pub mod reassembler;
 pub mod replay;
 
@@ -27,6 +29,8 @@ pub use envelope::{
     encode_bounded_metadata, validate_bounded_metadata,
 };
 pub use error::WireError;
+#[cfg(feature = "pq")]
+pub use hybrid::{ClientHello, ClientState, ServerHello, SessionKeys};
 #[cfg(feature = "alloc")]
 pub use reassembler::{BoundedRingQueue, QueueOverflowPolicy};
 pub use reassembler::{

@@ -439,6 +439,7 @@ dependencies = [
  "orion-codec",
  "orion-crypto",
  "orion-facade",
+ "orion-pq",
  "orion-runtime",
  "orion-security",
  "orion-transport-grpc",
@@ -446,6 +447,13 @@ dependencies = [
  "orion-transport-rest",
  "orion-transport-wss",
  "orion-wire",
+]
+
+[[package]]
+name = "orion-pq"
+version = "0.2.0"
+dependencies = [
+ "orion-crypto",
 ]
 
 [[package]]
@@ -529,6 +537,7 @@ version = "0.2.0"
 dependencies = [
  "orion-contracts",
  "orion-crypto",
+ "orion-pq",
 ]
 
 [[package]]

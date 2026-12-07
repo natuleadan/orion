@@ -11,7 +11,7 @@ fn workspace_root() -> PathBuf {
 fn crate_tier(name: &str) -> Option<u8> {
     match name {
         "orion-contracts" | "orion-crypto" => Some(0),
-        "orion-codec" | "orion-wire" => Some(1),
+        "orion-codec" | "orion-wire" | "orion-pq" => Some(1),
         "orion-auth" | "orion-security" | "orion-resilience" => Some(2),
         "orion-runtime" | "orion-data" | "orion-embedded" => Some(3),
         "orion-transport-rest"
@@ -388,8 +388,8 @@ fn fuzz_targets_and_corpora_are_in_sync() {
     let fuzz_lib = fs::read_to_string(root.join("fuzz/src/lib.rs")).expect("fuzz/src/lib.rs");
     let fuzz_toml = fs::read_to_string(root.join("fuzz/Cargo.toml")).expect("fuzz/Cargo.toml");
     assert!(
-        fuzz_lib.contains("EXPECTED_TARGET_COUNT: usize = 20"),
-        "fuzz/src/lib.rs must declare 20 active targets"
+        fuzz_lib.contains("EXPECTED_TARGET_COUNT: usize = 25"),
+        "fuzz/src/lib.rs must declare 25 active targets"
     );
     let expected = [
         ("fuzz_json_parser", "crates/codec/tests/corpus/json"),
@@ -412,12 +412,17 @@ fn fuzz_targets_and_corpora_are_in_sync() {
         ("fuzz_post_sse", "crates/transport-rest/tests/corpus/post_sse"),
         ("fuzz_presign_url", "crates/transport-rest/tests/corpus/presign"),
         ("fuzz_webhook_verify", "crates/security/tests/corpus/webhook"),
+        ("fuzz_dsa_decode", "crates/pq/tests/corpus/dsa_decode"),
+        ("fuzz_mlkem_decap", "crates/pq/tests/corpus/mlkem_decap"),
+        ("fuzz_xwing_decap", "crates/pq/tests/corpus/xwing_decap"),
+        ("fuzz_slh_verify", "crates/pq/tests/corpus/slh_verify"),
+        ("fuzz_hybrid_hello", "crates/wire/tests/corpus/hybrid_hello"),
     ];
-    assert_eq!(expected.len(), 20, "tripwire must enumerate 20 pairs");
+    assert_eq!(expected.len(), 25, "tripwire must enumerate 25 pairs");
     assert_eq!(
         fuzz_lib.matches("\"fuzz_").count(),
-        20,
-        "ACTIVE_TARGETS must declare 20 unique names"
+        25,
+        "ACTIVE_TARGETS must declare 25 unique names"
     );
     let bin_names: Vec<&str> = fuzz_toml
         .lines()
@@ -428,11 +433,11 @@ fn fuzz_targets_and_corpora_are_in_sync() {
         })
         .filter(|name| name.starts_with("fuzz_"))
         .collect();
-    assert_eq!(bin_names.len(), 20, "fuzz/Cargo.toml must declare 20 bins");
+    assert_eq!(bin_names.len(), 25, "fuzz/Cargo.toml must declare 25 bins");
     let mut unique_bins = bin_names.clone();
     unique_bins.sort_unstable();
     unique_bins.dedup();
-    assert_eq!(unique_bins.len(), 20, "fuzz bin names must be unique");
+    assert_eq!(unique_bins.len(), 25, "fuzz bin names must be unique");
     for (bin, corpus_rel) in expected {
         assert!(fuzz_lib.contains(bin), "fuzz/src/lib.rs missing {bin}");
         assert!(fuzz_toml.contains(bin), "fuzz/Cargo.toml missing {bin}");

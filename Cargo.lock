@@ -399,9 +399,11 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 name = "orion-auth"
 version = "0.2.0"
 dependencies = [
+ "orion-auth",
  "orion-codec",
  "orion-contracts",
  "orion-crypto",
+ "orion-pq",
 ]
 
 [[package]]
@@ -465,6 +467,7 @@ dependencies = [
  "orion-crypto",
  "orion-data",
  "orion-facade",
+ "orion-pq",
  "orion-resilience",
  "orion-runtime",
  "orion-security",
@@ -478,6 +481,15 @@ dependencies = [
 [[package]]
 name = "orion-gen"
 version = "0.2.0"
+
+[[package]]
+name = "orion-pq"
+version = "0.2.0"
+dependencies = [
+ "orion-contracts",
+ "orion-crypto",
+ "orion-pq",
+]
 
 [[package]]
 name = "orion-resilience"
@@ -567,6 +579,7 @@ version = "0.2.0"
 dependencies = [
  "orion-contracts",
  "orion-crypto",
+ "orion-pq",
  "orion-wire",
 ]
 
