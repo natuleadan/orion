@@ -37,6 +37,14 @@ pub enum WireError {
     AntiRollbackRejected,
  /// Truncated frame or TLV field.
     Truncated,
+ /// Server key-confirmation tag did not match the derived secrets.
+    ConfirmationMismatch,
+ /// Traffic key was used past its hard rejection deadline.
+    RejectedAfterTime,
+    /// Session lifetime elapsed; a fresh handshake is required.
+    SessionExpired,
+ /// Operation is not valid in the current session state.
+    InvalidSessionState,
  /// Invalid UTF-8 string in wire payload.
     InvalidUtf8,
  /// TLV nesting depth exceeded.
@@ -65,6 +73,10 @@ impl fmt::Display for WireError {
             Self::ReplayDetected => f.write_str("wire replay detected"),
             Self::AntiRollbackRejected => f.write_str("protocol version rollback rejected"),
             Self::Truncated => f.write_str("truncated wire input"),
+            Self::ConfirmationMismatch => f.write_str("handshake confirmation mismatch"),
+            Self::RejectedAfterTime => f.write_str("traffic key rejected after deadline"),
+            Self::SessionExpired => f.write_str("session expired"),
+            Self::InvalidSessionState => f.write_str("invalid session state"),
             Self::InvalidUtf8 => f.write_str("invalid UTF-8 in wire field"),
             Self::DepthExceeded => f.write_str("TLV nesting depth exceeded"),
             Self::InvalidWireType => f.write_str("invalid TLV wire type"),

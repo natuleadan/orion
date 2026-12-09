@@ -245,7 +245,7 @@ pub(crate) fn hash_sha256(pk_seed: &[u8], n: usize, addr: &Adrs, message: &[u8])
 /// `PRF_msg` for the SHA2 category-1 sets.
 #[must_use]
 pub(crate) fn prf_msg_sha256(sk_prf: &[u8], opt_rand: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut input = [0_u8; 16 + 4096];
+    let mut input = [0_u8; 16 + 8192];
     input[..opt_rand.len()].copy_from_slice(opt_rand);
     input[opt_rand.len()..opt_rand.len() + message.len()].copy_from_slice(message);
     hmac_sha256(sk_prf, &input[..opt_rand.len() + message.len()])
@@ -254,7 +254,7 @@ pub(crate) fn prf_msg_sha256(sk_prf: &[u8], opt_rand: &[u8], message: &[u8]) -> 
 /// `H_msg` for the SHA2 category-1 sets.
 #[must_use]
 pub(crate) fn h_msg_sha256(r: &[u8], pk_seed: &[u8], pk_root: &[u8], message: &[u8], m: usize) -> [u8; 64] {
-    let mut inner = [0_u8; 16 + 16 + 16 + 4096];
+    let mut inner = [0_u8; 16 + 16 + 16 + 8192];
     let mut at = 0;
     for part in [r, pk_seed, pk_root, message] {
         inner[at..at + part.len()].copy_from_slice(part);
@@ -306,7 +306,7 @@ pub(crate) fn hash_sha512(pk_seed: &[u8], n: usize, addr: &Adrs, message: &[u8])
 /// `PRF_msg` for SHA2 security categories 3 and 5.
 #[must_use]
 pub(crate) fn prf_msg_sha512(sk_prf: &[u8], opt_rand: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut input = [0_u8; 32 + 4096];
+    let mut input = [0_u8; 32 + 8192];
     input[..opt_rand.len()].copy_from_slice(opt_rand);
     input[opt_rand.len()..opt_rand.len() + message.len()].copy_from_slice(message);
     let digest = hmac_sha512(sk_prf, &input[..opt_rand.len() + message.len()]);
@@ -318,7 +318,7 @@ pub(crate) fn prf_msg_sha512(sk_prf: &[u8], opt_rand: &[u8], message: &[u8]) -> 
 /// `H_msg` for SHA2 security categories 3 and 5.
 #[must_use]
 pub(crate) fn h_msg_sha512(r: &[u8], pk_seed: &[u8], pk_root: &[u8], message: &[u8], m: usize) -> [u8; 64] {
-    let mut inner = [0_u8; 32 + 32 + 32 + 4096];
+    let mut inner = [0_u8; 32 + 32 + 32 + 8192];
     let mut at = 0;
     for part in [r, pk_seed, pk_root, message] {
         inner[at..at + part.len()].copy_from_slice(part);

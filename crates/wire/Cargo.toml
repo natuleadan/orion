@@ -13,7 +13,7 @@ std = ["alloc", "orion-contracts/std"]
 framing-cobs = []
 framing-crc = []
 hmac = ["dep:orion-crypto", "orion-crypto/alloc"]
-pq = ["dep:orion-pq"]
+pq = ["dep:orion-pq", "dep:orion-crypto", "orion-crypto/alloc", "alloc"]
 
 [dependencies]
 orion-contracts = { path = "../contracts", default-features = false }

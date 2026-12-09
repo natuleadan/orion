@@ -10,7 +10,7 @@ use crate::traits::{EntropySource, PqSignature};
 use crate::zeroize::Zeroing;
 
 /// Maximum message size accepted by the SLH-DSA wrappers.
-pub const MAX_MESSAGE: usize = 4096;
+pub const MAX_MESSAGE: usize = 8192;
 /// Maximum signature buffer across all parameter sets.
 pub const MAX_SIGNATURE: usize = 49_856;
 /// Maximum key buffer across all parameter sets.
@@ -81,6 +81,132 @@ macro_rules! implement_slh {
                 }
                 slh_engine::sign($params, &secret[..Self::SECRET_KEY_LEN], message, &mut signature_out[..Self::SIGNATURE_LEN]);
                 Ok(())
+            }
+
+            /// Signs with an explicit `opt_rand` randomization input.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`PqError::InvalidLength`] on a key, buffer or message
+            /// mismatch.
+            pub fn sign_hedged(
+                secret: &[u8],
+                message: &[u8],
+                opt_rand: &[u8],
+                signature_out: &mut [u8],
+            ) -> Result<(), PqError> {
+                if secret.len() < Self::SECRET_KEY_LEN
+                    || signature_out.len() < Self::SIGNATURE_LEN
+                    || message.len() > MAX_MESSAGE
+                    || opt_rand.len() < $params.n
+                {
+                    return Err(PqError::InvalidLength);
+                }
+                slh_engine::sign_with_opt_rand(
+                    $params,
+                    &secret[..Self::SECRET_KEY_LEN],
+                    message,
+                    &opt_rand[..$params.n],
+                    &mut signature_out[..Self::SIGNATURE_LEN],
+                );
+                Ok(())
+            }
+
+            /// Prefixes a context with its FIPS 205 domain separator.
+            #[cfg(feature = "alloc")]
+            fn prefixed(context: &[u8], message: &[u8]) -> alloc::vec::Vec<u8> {
+                use alloc::vec;
+                let mut out = vec![0_u8, u8::try_from(context.len()).unwrap_or(255)];
+                out.extend_from_slice(context);
+                out.extend_from_slice(message);
+                out
+            }
+
+            /// Signs a message with an explicit FIPS 205 context string.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`PqError::InvalidLength`] when the context exceeds 255
+            /// bytes or a buffer length is wrong.
+            #[cfg(feature = "alloc")]
+            pub fn sign_with_context(
+                secret: &[u8],
+                context: &[u8],
+                message: &[u8],
+                signature_out: &mut [u8],
+            ) -> Result<(), PqError> {
+                if context.len() > 255 {
+                    return Err(PqError::InvalidLength);
+                }
+                let prefixed = Self::prefixed(context, message);
+                Self::sign_deterministic(secret, &prefixed, signature_out)
+            }
+
+            /// Verifies a signature with an explicit FIPS 205 context string.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`PqError::InvalidLength`] when the context exceeds 255
+            /// bytes, or [`PqError::InvalidSignature`] on rejection.
+            #[cfg(feature = "alloc")]
+            pub fn verify_with_context(
+                public: &[u8],
+                context: &[u8],
+                message: &[u8],
+                signature: &[u8],
+            ) -> Result<(), PqError> {
+                if context.len() > 255 {
+                    return Err(PqError::InvalidLength);
+                }
+                let prefixed = Self::prefixed(context, message);
+                Self::verify_signature(public, &prefixed, signature)
+            }
+
+            /// Signs a multipart message, bounded by [`MAX_MESSAGE`].
+            ///
+            /// # Errors
+            ///
+            /// Returns [`PqError::InvalidLength`] when the joined message is
+            /// too long or a buffer length is wrong.
+            #[cfg(feature = "alloc")]
+            pub fn sign_multipart(
+                secret: &[u8],
+                parts: &[&[u8]],
+                signature_out: &mut [u8],
+            ) -> Result<(), PqError> {
+                let message = Self::join(parts)?;
+                Self::sign_deterministic(secret, &message, signature_out)
+            }
+
+            /// Verifies a multipart message, bounded by [`MAX_MESSAGE`].
+            ///
+            /// # Errors
+            ///
+            /// Returns [`PqError::InvalidLength`] when the joined message is
+            /// too long, or [`PqError::InvalidSignature`] on rejection.
+            #[cfg(feature = "alloc")]
+            pub fn verify_multipart(
+                public: &[u8],
+                parts: &[&[u8]],
+                signature: &[u8],
+            ) -> Result<(), PqError> {
+                let message = Self::join(parts)?;
+                Self::verify_signature(public, &message, signature)
+            }
+
+            /// Joins multipart message pieces into one bounded buffer.
+            #[cfg(feature = "alloc")]
+            fn join(parts: &[&[u8]]) -> Result<alloc::vec::Vec<u8>, PqError> {
+                use alloc::vec::Vec;
+                let total: usize = parts.iter().map(|part| part.len()).sum();
+                if total > MAX_MESSAGE {
+                    return Err(PqError::InvalidLength);
+                }
+                let mut out = Vec::with_capacity(total);
+                for part in parts {
+                    out.extend_from_slice(part);
+                }
+                Ok(out)
             }
 
             /// Verifies a signature, failing closed on malformed inputs.
@@ -166,6 +292,7 @@ mod tests {
     use crate::traits::PqSignature;
 
     #[test]
+    #[ignore = "slow: twelve parameter sets roundtrip"]
     fn all_twelve_sets_round_trip() {
         roundtrip::<super::SlhDsaSha2_128s>(1);
         roundtrip::<super::SlhDsaSha2_128f>(2);

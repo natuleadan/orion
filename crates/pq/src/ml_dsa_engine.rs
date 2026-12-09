@@ -21,6 +21,17 @@ fn hash(input: &[u8], out: &mut [u8]) {
     sponge.squeeze(out);
 }
 
+/// Reports whether every coefficient is in range, without short-circuiting.
+fn all_within(polys: &[DsaPoly], bound: i32) -> bool {
+    let mut violations = 0_i32;
+    for poly in polys {
+        for value in poly.as_array() {
+            violations |= ((bound - 1 - centered_abs(*value)) >> 31) & 1;
+        }
+    }
+    violations == 0
+}
+
 /// Computes `mu = H(tr || formatted_message)`.
 fn message_digest(key_hash: &[u8; 64], prefix: Option<(&[u8], &[u8])>, message: &[u8]) -> [u8; 64] {
     let mut sponge = Shake256::new();
@@ -172,6 +183,17 @@ pub(crate) fn sign(
     message: &[u8],
     context: Option<&[u8]>,
 ) -> Option<[u8; MAX_SIG]> {
+    sign_with_rnd(params, secret, message, context, &[0_u8; 32])
+}
+
+/// Signs one message with an explicit hedging seed.
+pub(crate) fn sign_with_rnd(
+    params: DsaParams,
+    secret: &[u8],
+    message: &[u8],
+    context: Option<&[u8]>,
+    randomness: &[u8; 32],
+) -> Option<[u8; MAX_SIG]> {
     let (rho, private_seed, key_hash, first, second, low) = sk_decode(params, secret);
     let rho = Zeroing(rho);
     let private_seed = Zeroing(private_seed);
@@ -191,15 +213,16 @@ pub(crate) fn sign(
     let digest = Zeroing(message_digest(&key_hash, prefix, message));
     let mut private_input = Zeroing([0_u8; 128]);
     private_input[..32].copy_from_slice(&private_seed[..]);
+    private_input[32..64].copy_from_slice(randomness);
     private_input[64..128].copy_from_slice(&digest[..]);
     let mut private_seed_out = Zeroing([0_u8; 64]);
     hash(&private_input[..], &mut private_seed_out[..]);
 
-    let mut counter = 0_u16;
-    while counter < 32 {
+    let mut counter = 0_u32;
+    while counter < (1 << 16) {
         let masks = Zeroing(expand_mask(
             &private_seed_out,
-            counter,
+            u16::try_from(counter).unwrap_or(0),
             params.l,
             params.response_bits(),
             params.gamma1(),
@@ -232,14 +255,10 @@ pub(crate) fn sign(
             difference[index] = commitment[index].sub(&challenge_second[index]);
         }
         let residue = Zeroing(low_vector(&difference, params));
-        let response_ok = (0..params.l).all(|index| {
-            response[index].as_array().iter().all(|v| centered_abs(*v) < params.gamma1() - params.beta())
-        });
-        let residue_ok = (0..params.k).all(|index| {
-            residue[index].as_array().iter().all(|v| centered_abs(*v) < params.gamma2() - params.beta())
-        });
+        let response_ok = all_within(&response[..params.l], params.gamma1() - params.beta());
+        let residue_ok = all_within(&residue[..params.k], params.gamma2() - params.beta());
         if !response_ok || !residue_ok {
-            counter = counter.wrapping_add(u16::try_from(params.l).unwrap_or(0));
+            counter = counter.wrapping_add(u32::from(u16::try_from(params.l).unwrap_or(0)));
             continue;
         }
 
@@ -256,14 +275,14 @@ pub(crate) fn sign(
                 *flag = u8::from(chosen);
                 ones += usize::from(chosen);
             }
-            low_ok &= low.iter().all(|v| centered_abs(*v) < params.gamma2());
+            low_ok &= all_within(core::slice::from_ref(&challenge_low[index]), params.gamma2());
         }
         if low_ok && ones <= params.omega {
             let mut signature = [0_u8; MAX_SIG];
             sig_encode(params, &challenge_hash[..challenge_len], &response, &hint, &mut signature);
             return Some(signature);
         }
-        counter = counter.wrapping_add(u16::try_from(params.l).unwrap_or(0));
+        counter = counter.wrapping_add(u32::from(u16::try_from(params.l).unwrap_or(0)));
     }
     None
 }

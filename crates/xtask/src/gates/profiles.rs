@@ -40,13 +40,27 @@ mod tests {
     use super::run_profiles;
     use crate::policy::CONSUMER_PROFILES;
 
+    const EXPECTED_NAMES: [&str; 8] = [
+        "web-minimal",
+        "standalone-auth",
+        "esp32-baremetal",
+        "full-mux",
+        "esp32-pq",
+        "edge-pq-wire",
+        "web-pq",
+        "server-pq",
+    ];
+
     #[test]
     fn empty_profile_policy_is_a_hard_failure() {
         assert!(!run_profiles(Path::new("."), &[]));
     }
 
     #[test]
-    fn policy_declares_all_four_consumer_profiles() {
-        assert_eq!(CONSUMER_PROFILES.len(), 4);
+    fn policy_declares_eight_named_consumer_profiles() {
+        assert_eq!(CONSUMER_PROFILES.len(), EXPECTED_NAMES.len());
+        for (profile, expected) in CONSUMER_PROFILES.iter().zip(EXPECTED_NAMES.iter()) {
+            assert_eq!(profile.name, *expected, "consumer profile name and order");
+        }
     }
 }

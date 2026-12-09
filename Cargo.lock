@@ -475,6 +475,7 @@ dependencies = [
  "orion-transport-h3",
  "orion-transport-rest",
  "orion-transport-wss",
+ "orion-wire",
  "tokio",
 ]
 

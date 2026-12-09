@@ -12,8 +12,8 @@ pub(crate) struct ConsumerProfile {
     pub(crate) features: &'static [&'static str],
 }
 
-/// The four consumer profiles declared by the analysis.
-pub(crate) const CONSUMER_PROFILES: [ConsumerProfile; 4] = [
+/// The consumer profiles declared by the analysis, including PQ consumers.
+pub(crate) const CONSUMER_PROFILES: [ConsumerProfile; 8] = [
     ConsumerProfile {
         name: "web-minimal",
         package: "orion-facade",
@@ -41,5 +41,25 @@ pub(crate) const CONSUMER_PROFILES: [ConsumerProfile; 4] = [
             "tls",
             "uds",
         ],
+    },
+    ConsumerProfile {
+        name: "esp32-pq",
+        package: "orion-pq",
+        features: &[],
+    },
+    ConsumerProfile {
+        name: "edge-pq-wire",
+        package: "orion-wire",
+        features: &["pq"],
+    },
+    ConsumerProfile {
+        name: "web-pq",
+        package: "orion-pq",
+        features: &["alloc"],
+    },
+    ConsumerProfile {
+        name: "server-pq",
+        package: "orion-pq",
+        features: &["std"],
     },
 ];

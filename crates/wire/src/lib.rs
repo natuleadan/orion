@@ -11,7 +11,19 @@ pub mod codec;
 pub mod envelope;
 pub mod error;
 #[cfg(feature = "pq")]
+pub mod backoff;
+#[cfg(feature = "pq")]
+pub mod confirm;
+#[cfg(feature = "pq")]
+pub mod cookie;
+#[cfg(feature = "pq")]
+pub mod handshake_state;
+#[cfg(feature = "pq")]
 pub mod hybrid;
+#[cfg(feature = "pq")]
+pub mod key_schedule;
+#[cfg(feature = "pq")]
+pub mod session;
 pub mod reassembler;
 pub mod replay;
 
@@ -30,7 +42,23 @@ pub use envelope::{
 };
 pub use error::WireError;
 #[cfg(feature = "pq")]
-pub use hybrid::{ClientHello, ClientState, ServerHello, SessionKeys};
+pub use backoff::RetransmitPolicy;
+#[cfg(feature = "pq")]
+pub use confirm::ClientConfirm;
+#[cfg(feature = "pq")]
+pub use handshake_state::{HandshakePolicy, PolicyFinish, confirm_close};
+#[cfg(feature = "pq")]
+pub use hybrid::{
+    ClientHello, ClientState, ServerHello, SessionKeys, finish, finish_with_policy,
+    finish_with_role, respond, respond_with_policy, respond_with_role, start, start_with_role,
+};
+#[cfg(feature = "pq")]
+pub use key_schedule::{
+    DEFAULT_REKEY_INTERVAL_MS, rekey, rekey_due, rekey_fresh, session_id, transcript_hash,
+    transcript_hash_for, transcript_hash_roles,
+};
+#[cfg(feature = "pq")]
+pub use session::{PqSession, PqSessionConfig, SessionRole, SessionState};
 #[cfg(feature = "alloc")]
 pub use reassembler::{BoundedRingQueue, QueueOverflowPolicy};
 pub use reassembler::{

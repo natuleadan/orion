@@ -209,14 +209,19 @@ fn xmss_pk_from_sig(params: SlhParams, leaf: u32, sig: &[u8], message: &[u8], pk
 }
 
 /// Deterministic key generation (algorithm 18).
-pub(crate) fn keygen(params: SlhParams, sk_seed: &[u8], sk_prf: &[u8], pk_seed: &[u8]) -> ([u8; 128], [u8; 128]) {
+pub(crate) fn keygen(
+    params: SlhParams,
+    sk_seed: &[u8],
+    sk_prf: &[u8],
+    pk_seed: &[u8],
+) -> ([u8; 128], Zeroing<[u8; 128]>) {
     let mut adrs = [0_u8; 32];
     set_layer(&mut adrs, params.d - 1);
     let root = xmss_node(params, sk_seed, 0, params.hp, pk_seed, &mut adrs);
     let mut public = [0_u8; 128];
     public[..params.n].copy_from_slice(&pk_seed[..params.n]);
     public[params.n..2 * params.n].copy_from_slice(&root[..params.n]);
-    let mut secret = [0_u8; 128];
+    let mut secret = Zeroing([0_u8; 128]);
     secret[..params.n].copy_from_slice(&sk_seed[..params.n]);
     secret[params.n..2 * params.n].copy_from_slice(&sk_prf[..params.n]);
     secret[2 * params.n..4 * params.n].copy_from_slice(&public[..2 * params.n]);
@@ -368,7 +373,7 @@ fn ht_verify(
 /// `PRF_msg` for the selected parameter set.
 fn prf_msg(params: SlhParams, sk_prf: &[u8], opt_rand: &[u8], message: &[u8]) -> Hash {
     if params.shake {
-        let mut input = [0_u8; 32 + 32 + 4096];
+        let mut input = [0_u8; 32 + 32 + 8192];
         let mut at = 0;
         input[..params.n].copy_from_slice(&sk_prf[..params.n]);
         at += params.n;
@@ -388,7 +393,7 @@ fn prf_msg(params: SlhParams, sk_prf: &[u8], opt_rand: &[u8], message: &[u8]) ->
 /// Randomized message digest (algorithm 19/20 lines 5-8).
 fn message_digest(params: SlhParams, r: &[u8], pk_seed: &[u8], pk_root: &[u8], message: &[u8]) -> [u8; 64] {
     if params.shake {
-        let mut input = [0_u8; MAX_N + MAX_N + MAX_N + 4096];
+        let mut input = [0_u8; MAX_N + MAX_N + MAX_N + 8192];
         let mut at = 0;
         for part in [&r[..params.n], &pk_seed[..params.n], &pk_root[..params.n], message] {
             input[at..at + part.len()].copy_from_slice(part);
@@ -420,11 +425,22 @@ fn digest_indices(params: SlhParams, digest: &[u8]) -> (usize, u64, u32) {
 
 /// Deterministic SLH-DSA signature (algorithm 19).
 pub(crate) fn sign(params: SlhParams, secret: &[u8], message: &[u8], out: &mut [u8]) {
+    sign_with_opt_rand(params, secret, message, &secret[2 * params.n..3 * params.n], out);
+}
+
+/// SLH-DSA signature with an explicit randomization input (algorithm 19).
+pub(crate) fn sign_with_opt_rand(
+    params: SlhParams,
+    secret: &[u8],
+    message: &[u8],
+    opt_rand: &[u8],
+    out: &mut [u8],
+) {
     let sk_seed = &secret[..params.n];
     let sk_prf = &secret[params.n..2 * params.n];
     let pk_seed = &secret[2 * params.n..3 * params.n];
     let pk_root = &secret[3 * params.n..4 * params.n];
-    let randomizer = prf_msg(params, sk_prf, pk_seed, message);
+    let randomizer = prf_msg(params, sk_prf, opt_rand, message);
     out[..params.n].copy_from_slice(&randomizer[..params.n]);
     let digest = message_digest(params, &randomizer[..params.n], pk_seed, pk_root, message);
     let (m1, tree, leaf) = digest_indices(params, &digest);
@@ -456,4 +472,19 @@ pub(crate) fn verify(params: SlhParams, public: &[u8], message: &[u8], sig: &[u8
     let fors_len = params.fors_bytes();
     let pk_fors = fors_pk_from_sig(params, &sig[params.n..params.n + fors_len], &digest[..m1], pk_seed, &adrs);
     ht_verify(params, &pk_fors[..params.n], &sig[params.n + fors_len..], pk_seed, tree, leaf, pk_root)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn keygen_secret_is_guarded() {
+        let (_public, secret) = super::keygen(
+            crate::slh_params::SHA2_128F,
+            &[1_u8; 16],
+            &[2_u8; 16],
+            &[3_u8; 16],
+        );
+        let guarded: crate::zeroize::Zeroing<[u8; 128]> = secret;
+        assert!(guarded.iter().any(|byte| *byte != 0), "secret material present");
+    }
 }

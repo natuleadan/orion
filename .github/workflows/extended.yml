@@ -1,0 +1,58 @@
+name: extended
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: extended-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Fast push/PR checks only. Timed fuzzing, full coverage, Miri, mutation
+# testing, baseline benchmarks and timing observations live in slow.yml.
+
+jobs:
+  supply-chain:
+    name: fast supply checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install supply tools
+        run: cargo install cargo-deny cargo-audit cargo-vet --locked
+      - name: Check advisories, bans, licenses and product-graph vet scope
+        run: cargo xtask supply
+
+  fuzz-check:
+    name: fuzz compile check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Compile fuzz targets without running them
+        run: cargo +nightly fuzz check
+
+  bench-smoke:
+    name: benchmark smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run one benchmark iteration without a baseline claim
+        run: cargo bench -p orion-pq --bench pq_bench -- --test

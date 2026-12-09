@@ -137,7 +137,7 @@ Requests from any target device or client enter through a transport `controller`
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): Modular architecture, layer constraints, and design invariants.
 - [CONTRIBUTING.md](CONTRIBUTING.md): Issue-first contribution policy, PR workflow, and commit grammar.
-- [SECURITY.md](SECURITY.md): Vulnerability disclosure procedures and supply-chain guarantees.
+- [SECURITY.md](SECURITY.md): Disclosure procedures, supply-chain guarantees, and post-quantum SDK scope and evidence.
 - [AGENTS.md](AGENTS.md): Machine-facing instructions for autonomous engineering.
 
 ## 10. Ecosystem & Community

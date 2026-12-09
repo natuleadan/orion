@@ -16,6 +16,8 @@ pub enum PqError {
     InvalidSignature,
     /// Entropy source could not provide the requested bytes.
     RandomnessExhausted,
+    /// Encoded key contains an out-of-range or inconsistent field.
+    InvalidEncoding,
 }
 
 impl fmt::Display for PqError {
@@ -28,6 +30,7 @@ impl fmt::Display for PqError {
             Self::DecapsulationFailed => formatter.write_str("decapsulation failed"),
             Self::InvalidSignature => formatter.write_str("invalid signature"),
             Self::RandomnessExhausted => formatter.write_str("randomness exhausted"),
+            Self::InvalidEncoding => formatter.write_str("invalid key encoding"),
         }
     }
 }

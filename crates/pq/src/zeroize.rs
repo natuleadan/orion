@@ -9,6 +9,18 @@ use core::hint::black_box;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{Ordering, compiler_fence};
 
+/// Portable zeroization contract for secret material.
+pub trait Zeroize {
+    /// Overwrites all secret bytes through an optimizer barrier.
+    fn zeroize(&mut self);
+}
+
+impl<const N: usize> Zeroize for [u8; N] {
+    fn zeroize(&mut self) {
+        wipe_bytes(self);
+    }
+}
+
 /// Overwrites a byte buffer with zero through an optimizer barrier.
 pub fn wipe_bytes(buf: &mut [u8]) {
     buf.fill(0);

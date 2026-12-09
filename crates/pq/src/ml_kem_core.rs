@@ -6,6 +6,7 @@ use crate::k_pke::{
 };
 use crate::kem::MlKemParams;
 use crate::shake::{Shake256, sha3_256, sha3_512};
+use crate::zeroize::Zeroing;
 
 /// Derives `(rho, sigma)` from the key-generation seed and level rank.
 pub(crate) fn expand_seed<P: MlKemParams>(dkoi: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
@@ -79,28 +80,31 @@ pub(crate) fn encaps_with_hash<P: MlKemParams>(
 /// Generic decapsulation with implicit rejection.
 pub(crate) fn decaps_bytes<P: MlKemParams>(dk: &[u8], ciphertext: &[u8]) -> [u8; 32] {
     let prefix = P::SECRET_PREFIX;
-    let mut secret_hat_encoded = [0_u8; 1536];
+    let mut secret_hat_encoded = Zeroing([0_u8; 1536]);
     secret_hat_encoded[..prefix].copy_from_slice(&dk[..prefix]);
     let at = prefix + P::ENCAPSULATION_KEY_LEN;
     let ek = &dk[prefix..at];
-    let mut hashed_ek = [0_u8; 32];
+    let mut hashed_ek = Zeroing([0_u8; 32]);
     hashed_ek.copy_from_slice(&dk[at..at + 32]);
-    let mut zed = [0_u8; 32];
+    let mut zed = Zeroing([0_u8; 32]);
     zed.copy_from_slice(&dk[at + 32..]);
     let secret_hat = decode_vector(&secret_hat_encoded[..prefix], P::K);
-    let message = decrypt_inner::<P>(&secret_hat, ciphertext);
+    let message = Zeroing(decrypt_inner::<P>(&secret_hat, ciphertext));
     let (ciphertext_bytes, key_bar) = encaps_with_hash::<P>(ek, &message, &hashed_ek);
+    let mut key_bar = Zeroing(key_bar);
     let mut diff = 0_u8;
     for (left, right) in ciphertext.iter().zip(ciphertext_bytes.iter()) {
         diff |= left ^ right;
     }
-    if diff == 0 {
-        return key_bar;
-    }
     let mut sponge = Shake256::new();
-    sponge.absorb(&zed);
+    sponge.absorb(&zed[..]);
     sponge.absorb(ciphertext);
-    let mut secret = [0_u8; 32];
-    sponge.squeeze(&mut secret);
-    secret
+    let mut rejected = Zeroing([0_u8; 32]);
+    sponge.squeeze(&mut rejected[..]);
+    let nonzero = (diff | diff.wrapping_neg()) >> 7;
+    let mask = nonzero.wrapping_sub(1);
+    for slot in 0..32 {
+        key_bar[slot] = (key_bar[slot] & mask) | (rejected[slot] & !mask);
+    }
+    key_bar.0
 }

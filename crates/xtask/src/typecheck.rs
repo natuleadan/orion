@@ -75,9 +75,12 @@ pub(crate) fn run(root: &Path) -> bool {
     if !check_feature_matrix(root) {
         return false;
     }
+    if !check_pq_off_has_no_cost(root) {
+        return false;
+    }
 
     println!(
-        "PASS typecheck ({} no_std crates + 3 cross targets verified)",
+        "PASS typecheck ({} no_std crates + 3 cross targets + PQ matrix verified)",
         no_std_crates.len()
     );
     true
@@ -120,6 +123,36 @@ fn check_feature_matrix(root: &Path) -> bool {
             "wasm32-unknown-unknown",
             WSS_WASM_FEATURES,
         ),
+        (
+            "orion-pq",
+            "wasm32-unknown-unknown",
+            &["--no-default-features", "--features", "alloc"],
+        ),
+        (
+            "orion-pq",
+            "riscv32imc-unknown-none-elf",
+            &["--no-default-features"],
+        ),
+        (
+            "orion-pq",
+            "thumbv7em-none-eabihf",
+            &["--no-default-features", "--features", "alloc"],
+        ),
+        (
+            "orion-wire",
+            "wasm32-unknown-unknown",
+            &["--no-default-features", "--features", "pq"],
+        ),
+        (
+            "orion-wire",
+            "riscv32imc-unknown-none-elf",
+            &["--no-default-features", "--features", "pq"],
+        ),
+        (
+            "orion-wire",
+            "thumbv7em-none-eabihf",
+            &["--no-default-features", "--features", "pq"],
+        ),
     ];
 
     for &(pkg, target, extra) in checks {
@@ -142,6 +175,61 @@ fn check_feature_matrix(root: &Path) -> bool {
             }
         }
     }
+    true
+}
+
+/// Verifies that disabling `pq` removes the PQ crate from the normal dependency graph.
+fn check_pq_off_has_no_cost(root: &Path) -> bool {
+    let graph = |features: &str| {
+        Command::new("cargo")
+            .args([
+                "tree",
+                "-e",
+                "normal",
+                "-p",
+                "orion-wire",
+                "--no-default-features",
+                "--features",
+                features,
+            ])
+            .current_dir(root)
+            .output()
+    };
+    match graph("alloc,hmac") {
+        Ok(res) if res.status.success() => {
+            if String::from_utf8_lossy(&res.stdout).contains("orion-pq") {
+                println!("FAIL typecheck: orion-pq present while pq feature is off");
+                return false;
+            }
+        }
+        Ok(res) => {
+            println!("FAIL typecheck (cargo tree with pq off)");
+            println!("{}", String::from_utf8_lossy(&res.stderr).trim());
+            return false;
+        }
+        Err(err) => {
+            println!("FAIL typecheck (cargo tree with pq off): {err}");
+            return false;
+        }
+    }
+    match graph("alloc,hmac,pq") {
+        Ok(res) if res.status.success() => {
+            if !String::from_utf8_lossy(&res.stdout).contains("orion-pq") {
+                println!("FAIL typecheck: orion-pq missing while pq feature is on");
+                return false;
+            }
+        }
+        Ok(res) => {
+            println!("FAIL typecheck (cargo tree with pq on)");
+            println!("{}", String::from_utf8_lossy(&res.stderr).trim());
+            return false;
+        }
+        Err(err) => {
+            println!("FAIL typecheck (cargo tree with pq on): {err}");
+            return false;
+        }
+    }
+    println!("PASS typecheck (orion-pq absent with pq off, present with pq on)");
     true
 }
 

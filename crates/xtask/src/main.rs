@@ -4,6 +4,7 @@
 #![expect(clippy::print_stderr, reason = "xtask CLI prints diagnostic errors to stderr")]
 
 mod commit;
+mod extended;
 mod gates;
 mod hygiene;
 mod lint_check;
@@ -18,8 +19,14 @@ use notices::NoticesMode;
 use release::ReleaseMode;
 
 use std::env;
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn repo_root() -> PathBuf {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -27,6 +34,56 @@ fn repo_root() -> PathBuf {
         .parent()
         .and_then(|p| p.parent())
         .map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+fn bitacora_stamp() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or_else(|_| "unknown".to_owned(), |elapsed| format!("{}s", elapsed.as_secs()))
+}
+
+fn append_bitacora(path: &Path, line: &str) {
+    let result = OpenOptions::new().create(true).append(true).open(path);
+    if let Ok(mut file) = result {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+fn cmd_slow(root: &Path) -> ExitCode {
+    let log = env::var_os("XTASK_SLOW_LOG")
+        .map_or_else(|| root.join("target/xtask-slow.log"), PathBuf::from);
+    if let Some(parent) = log.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(
+        &log,
+        format!("INICIO {} :: cargo xtask slow\n", bitacora_stamp()),
+    );
+    let done = Arc::new(AtomicBool::new(false));
+    let watch_done = Arc::clone(&done);
+    let watch_log = log.clone();
+    let watcher = thread::spawn(move || {
+        while !watch_done.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_secs(30));
+            if watch_done.load(Ordering::Relaxed) {
+                break;
+            }
+            append_bitacora(
+                &watch_log,
+                &format!("PROGRESO {} :: slow checks still running\n", bitacora_stamp()),
+            );
+        }
+    });
+    let ok = extended::slow(root);
+    done.store(true, Ordering::Relaxed);
+    let _ = watcher.join();
+    let code = i32::from(!ok);
+    append_bitacora(&log, &format!("FIN={code} {}\n", bitacora_stamp()));
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn cmd_validate(root: &Path) -> ExitCode {
@@ -182,6 +239,49 @@ fn main() -> ExitCode {
             }
         }
         Some("commit-check") => commit::run(&root, &args[1..]),
+        Some("slow") => cmd_slow(&root),
+        Some("coverage") => {
+            if extended::coverage(&root) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Some("miri") => {
+            if extended::miri(&root) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Some("supply") => {
+            if extended::supply(&root) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Some("fuzz") => {
+            if extended::fuzz(&root) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Some("mutants") => {
+            if extended::mutants(&root) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Some("bench") => {
+            if extended::bench(&root) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Some("notices") => {
             let mode = if args.iter().any(|a| a == "--check") {
                 NoticesMode::Check
@@ -214,7 +314,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "Usage: cargo xtask <validate|lint-check|profiles|commit-check|notices [--check]|release [--check|--apply|--notes <path>]>"
+                "Usage: cargo xtask <validate|lint-check|profiles|slow|coverage|miri|supply|fuzz|mutants|bench|commit-check|notices [--check]|release [--check|--apply|--notes <path>]>"
             );
             ExitCode::FAILURE
         }

@@ -22,6 +22,9 @@
 
 #![no_std]
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
 #[cfg(feature = "std")]
 extern crate std;
 
@@ -52,7 +55,10 @@ pub mod shake;
 pub mod slh_dsa;
 pub mod slh_engine;
 pub mod slh_params;
+pub mod seed_keys;
+pub mod signature_adapter;
 pub mod traits;
+pub mod typed_keys;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod x25519;
@@ -64,4 +70,4 @@ pub use fuzz_api::dsa_fuzz_parse;
 pub use ml_dsa_extra::{MlDsa44, MlDsa87};
 pub use ml_dsa::MlDsa65;
 pub use x25519::{X25519PublicKey, X25519SecretKey, x25519};
-pub use zeroize::wipe_bytes;
+pub use zeroize::{Zeroize, wipe_bytes};

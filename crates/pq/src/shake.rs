@@ -18,6 +18,15 @@
 //! ```
 
 use core::fmt;
+use core::hint::black_box;
+use core::sync::atomic::{Ordering, compiler_fence};
+#[cfg(test)]
+use core::sync::atomic::AtomicUsize;
+
+use crate::zeroize::wipe_bytes;
+
+#[cfg(test)]
+static WIPE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 /// Keccak-f\[1600\] round constants (FIPS 202 section 3.2).
 const ROUND_CONSTANTS: [u64; 24] = [
@@ -71,12 +80,23 @@ struct Sponge {
     rate: usize,
     /// Next byte to serve while squeezing.
     pos: usize,
+    /// Marks this sponge for the drop-wipe counter in tests.
+    #[cfg(test)]
+    wipe_marker: bool,
 }
 
 impl Sponge {
     /// Creates an empty sponge with the given byte rate.
     fn new(rate: usize) -> Self {
-        Self { lanes: [0_u64; 25], buf: [0_u8; MAX_RATE], used: 0, rate, pos: 0 }
+        Self {
+            lanes: [0_u64; 25],
+            buf: [0_u8; MAX_RATE],
+            used: 0,
+            rate,
+            pos: 0,
+            #[cfg(test)]
+            wipe_marker: false,
+        }
     }
 
     /// Reads lane `lane` byte `offset` as a byte.
@@ -142,6 +162,26 @@ impl Sponge {
             self.pos += 1;
             at += 1;
         }
+    }
+
+    /// Clears lanes and buffered input through optimizer barriers.
+    fn wipe(&mut self) {
+        wipe_bytes(&mut self.buf[..self.rate]);
+        self.lanes.fill(0);
+        let _ = black_box(&self.lanes);
+        compiler_fence(Ordering::SeqCst);
+        self.used = 0;
+        self.pos = 0;
+        #[cfg(test)]
+        if self.wipe_marker {
+            WIPE_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for Sponge {
+    fn drop(&mut self) {
+        self.wipe();
     }
 }
 
@@ -398,5 +438,29 @@ mod tests {
         other.squeeze(&mut streamed256);
         assert_eq!(streamed256, single256, "256 matches");
         assert_ne!(single[..32], streamed256[..32], "domains differ");
+    }
+
+    #[test]
+    fn sponge_state_is_wiped_on_drop() {
+        let before = super::WIPE_CALLS.load(core::sync::atomic::Ordering::SeqCst);
+        {
+            let mut sponge = super::Sponge::new(136);
+            sponge.wipe_marker = true;
+            sponge.absorb(b"secret seed material");
+            let mut out = [0_u8; 32];
+            sponge.finalize(0x1f);
+            sponge.squeeze_into(&mut out);
+        }
+        assert_eq!(
+            super::WIPE_CALLS.load(core::sync::atomic::Ordering::SeqCst),
+            before + 1,
+            "drop clears sponge state"
+        );
+
+        let mut sponge = super::Sponge::new(136);
+        sponge.absorb(b"secret seed material");
+        sponge.wipe();
+        assert!(sponge.lanes.iter().all(|lane| *lane == 0), "lanes cleared");
+        assert!(sponge.buf[..sponge.rate].iter().all(|byte| *byte == 0), "buffer cleared");
     }
 }

@@ -6,6 +6,32 @@
 
 use crate::zeroize::Zeroing;
 
+#[cfg(any(test, feature = "test-util"))]
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// Number of rejected signing attempts observed since the last reset.
+#[cfg(any(test, feature = "test-util"))]
+pub static SIGN_RETRIES: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of attempts the next signing call deliberately rejects.
+#[cfg(any(test, feature = "test-util"))]
+pub static FORCE_REJECT_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Clears the retry counters used by deterministic test instrumentation.
+#[cfg(any(test, feature = "test-util"))]
+pub fn reset_sign_retries() {
+    SIGN_RETRIES.store(0, Ordering::SeqCst);
+    FORCE_REJECT_ATTEMPTS.store(0, Ordering::SeqCst);
+}
+
+/// Returns the number of rejected signing attempts observed.
+#[cfg(any(test, feature = "test-util"))]
+#[must_use]
+pub fn sign_retries() -> usize {
+    SIGN_RETRIES.load(Ordering::SeqCst)
+}
+
+
 use crate::dsa_encode::{
     PK_LEN, SIG_LEN, SK_LEN, pk_decode, pk_encode, sig_decode, sig_encode, sk_decode,
     sk_encode, w1_encode,
@@ -26,8 +52,8 @@ const RESPONSE_BOUND: i32 = GAMMA1 - BETA;
 const LOW_BOUND: i32 = GAMMA2 - BETA;
 /// Loop counter step after each signing attempt (`l`).
 const COUNTER_STEP: u16 = 5;
-/// Maximum rejection-loop iterations before failing closed.
-const MAX_ATTEMPTS: u16 = 32;
+/// Full 16-bit counter space from FIPS 204 algorithm 7.
+const MAX_COUNTER: u32 = 1 << 16;
 
 /// SHAKE256 with arbitrary absorbed input and output lengths.
 fn hash(input: &[u8], out: &mut [u8]) {
@@ -37,7 +63,7 @@ fn hash(input: &[u8], out: &mut [u8]) {
 }
 
 /// Absolute value of the centered representative modulo `q`.
-fn centered_abs(value: i32) -> i32 {
+pub(crate) fn centered_abs(value: i32) -> i32 {
     let plain = value.rem_euclid(Q);
     plain.min(Q - plain)
 }
@@ -121,9 +147,14 @@ fn challenge_product<const N: usize>(challenge_hat: &NttDsaPoly, secrets: &[NttD
 
 /// Reports whether every coefficient is smaller than `bound` in absolute value.
 fn within_bound<const N: usize>(vector: &[DsaPoly; N], bound: i32) -> bool {
-    vector.iter().all(|poly| {
-        poly.as_array().iter().all(|value| centered_abs(*value) < bound)
-    })
+    let mut violations = 0_i32;
+    for poly in vector {
+        for value in poly.as_array() {
+            let delta = bound - 1 - centered_abs(*value);
+            violations |= (delta >> 31) & 1;
+        }
+    }
+    violations == 0
 }
 
 /// Generates a key pair from a 32-byte seed (FIPS 204 algorithm 6).
@@ -256,9 +287,16 @@ fn sign_with_digest(
     let mut private_seed_out = Zeroing([0_u8; 64]);
     hash(&private_input[..], &mut private_seed_out[..]);
 
-    let mut counter = 0_u16;
-    while counter < MAX_ATTEMPTS {
-        let masks = Zeroing(expand_mask(&private_seed_out, counter));
+    let mut counter = 0_u32;
+    while counter < MAX_COUNTER {
+        #[cfg(any(test, feature = "test-util"))]
+        if FORCE_REJECT_ATTEMPTS.load(Ordering::SeqCst) > 0 {
+            FORCE_REJECT_ATTEMPTS.fetch_sub(1, Ordering::SeqCst);
+            SIGN_RETRIES.fetch_add(1, Ordering::SeqCst);
+            counter = counter.wrapping_add(u32::from(COUNTER_STEP));
+            continue;
+        }
+        let masks = Zeroing(expand_mask(&private_seed_out, u16::try_from(counter).unwrap_or(0)));
         let commitment = Zeroing(from_ntt(&matrix_vector(&matrix, &to_ntt(&masks))));
         let (challenge_hash, challenge) = challenge_for(message_digest, &high_vector(&commitment));
         let challenge_hat = challenge.ntt();
@@ -275,7 +313,9 @@ fn sign_with_digest(
         }
         let residue = Zeroing(low_vector(&difference));
         if !within_bound(&response, RESPONSE_BOUND) || !within_bound(&residue, LOW_BOUND) {
-            counter = counter.wrapping_add(COUNTER_STEP);
+            counter = counter.wrapping_add(u32::from(COUNTER_STEP));
+            #[cfg(any(test, feature = "test-util"))]
+            SIGN_RETRIES.fetch_add(1, Ordering::SeqCst);
             continue;
         }
 
@@ -290,7 +330,9 @@ fn sign_with_digest(
         if low_ok && ones <= 55 {
             return Some(sig_encode(&challenge_hash, &response, &hint));
         }
-        counter = counter.wrapping_add(COUNTER_STEP);
+        counter = counter.wrapping_add(u32::from(COUNTER_STEP));
+        #[cfg(any(test, feature = "test-util"))]
+        SIGN_RETRIES.fetch_add(1, Ordering::SeqCst);
     }
     None
 }

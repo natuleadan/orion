@@ -1,0 +1,52 @@
+name: slow
+
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: slow-weekly
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Scheduled evidence only. No workflow_dispatch and no push/PR trigger.
+# The aggregate command writes an INICIO / PROGRESO / FIN=<code> bitacora
+# through cargo xtask slow.
+
+jobs:
+  slow:
+    name: slow evidence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri,rust-src
+      - uses: Swatinem/rust-cache@v2
+      - name: Install slow-check tools
+        run: cargo install cargo-llvm-cov cargo-fuzz cargo-mutants --locked
+      - name: Run coverage, Miri, timed fuzz, mutants, baseline bench and timing observations
+        run: cargo xtask slow
+      - name: Preserve fuzz artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pq-fuzz-artifacts
+          path: target/fuzz-artifacts/**
+          if-no-files-found: ignore
+      - name: Preserve slow bitacora
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slow-bitacora
+          path: target/xtask-slow.log
+          if-no-files-found: ignore

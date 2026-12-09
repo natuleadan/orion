@@ -1,11 +1,12 @@
-//! ML-KEM-768 key encapsulation (FIPS 203, section 8).
+//! ML-KEM key encapsulation (FIPS 203, sections 7.2-8).
 //!
-//! [`MlKem768`] implements key generation, encapsulation, and
-//! decapsulation with implicit rejection over the [`crate::traits`]
-//! plug. Long-lived secrets live in zeroizing buffers; temporary decapsulation
-//! buffers are cleared on drop by the shared guard. Ciphertext comparison is a
-//! single declassification branch over an accumulated mask. The K-PKE
-//! layer underneath lives in the private `k_pke` module.
+//! [`MlKem768`], [`MlKem512`], and [`MlKem1024`] implement key generation,
+//! encapsulation, and decapsulation with implicit rejection over the
+//! [`crate::traits`] plug. Long-lived secrets live in zeroizing buffers;
+//! temporary decapsulation buffers are cleared on drop by the shared guard.
+//! Every level validates `ek` coefficients (section 7.2) and `H(ek)` in `dk`
+//! (section 7.3) before use; typed keys and raw slices share those checks.
+//! The K-PKE layer underneath lives in the private `k_pke` module.
 //!
 //! # Examples
 //!
@@ -29,38 +30,139 @@
 //! assert_eq!(pair.encapsulation.as_slice().len(), 1184, "ek length");
 //! ```
 
-use crate::kem::{MlKem1024, MlKem512, MlKem768 as MlKem768Params, MlKemParams};
+use crate::kem::{
+    MlKem512 as MlKem512Params, MlKem768 as MlKem768Params,
+    MlKem1024 as MlKem1024Params, MlKemParams,
+};
+pub use crate::kem::{MlKem1024, MlKem512};
 use crate::ml_kem_core::{decaps_bytes, encaps_bytes, keygen_bytes};
+use crate::ntt::Q;
+use crate::shake::sha3_256;
 use crate::traits::{EntropySource, PqKem};
 use crate::PqError;
 use orion_crypto::SecretBytes;
 
-/// Encapsulation key length in bytes.
+/// Encapsulation key length in bytes (ML-KEM-768).
 pub const ENCAPSULATION_KEY_LEN: usize = 1184;
-/// Decapsulation key length in bytes.
+/// Decapsulation key length in bytes (ML-KEM-768).
 pub const DECAPSULATION_KEY_LEN: usize = 2400;
-/// Ciphertext length in bytes.
+/// Ciphertext length in bytes (ML-KEM-768).
 pub const CIPHERTEXT_LEN: usize = 1088;
 /// Shared secret length in bytes.
 pub const SHARED_SECRET_LEN: usize = 32;
 
-/// ML-KEM-768 encapsulation (public) key.
-#[derive(Debug, Clone)]
-pub struct EncapsulationKey([u8; ENCAPSULATION_KEY_LEN]);
-
-/// ML-KEM-768 decapsulation (secret) key; zeroized on drop.
-#[derive(Debug)]
-pub struct DecapsulationKey {
-    /// Raw `dk` bytes (`s_hat || ek || H(ek) || z`), erased on drop.
-    bytes: SecretBytes<DECAPSULATION_KEY_LEN>,
+/// Validates the 12-bit coefficients of an `ek` encoding (FIPS 203 §7.2).
+fn check_encapsulation_key<P: MlKemParams>(ek: &[u8]) -> Result<(), PqError> {
+    if ek.len() != P::ENCAPSULATION_KEY_LEN {
+        return Err(PqError::InvalidLength);
+    }
+    let bound = Q.unsigned_abs();
+    let reduced = ek[..P::PUBLIC_PREFIX].chunks_exact(3).all(|chunk| {
+        let first = u16::from(chunk[0]) | ((u16::from(chunk[1]) & 0x0f) << 8);
+        let second = (u16::from(chunk[1]) >> 4) | (u16::from(chunk[2]) << 4);
+        first < bound && second < bound
+    });
+    if reduced {
+        Ok(())
+    } else {
+        Err(PqError::InvalidEncoding)
+    }
 }
+
+/// Validates the embedded `H(ek)` of a `dk` encoding (FIPS 203 §7.3).
+fn check_decapsulation_key<P: MlKemParams>(dk: &[u8]) -> Result<(), PqError> {
+    if dk.len() != P::DECAPSULATION_KEY_LEN {
+        return Err(PqError::InvalidLength);
+    }
+    let prefix = P::SECRET_PREFIX;
+    let at = prefix + P::ENCAPSULATION_KEY_LEN;
+    let expected = sha3_256(&dk[prefix..at]);
+    let mut diff = 0_u8;
+    for (left, right) in expected.iter().zip(dk[at..at + 32].iter()) {
+        diff |= left ^ right;
+    }
+    if diff == 0 {
+        Ok(())
+    } else {
+        Err(PqError::InvalidEncoding)
+    }
+}
+
+/// Defines validated key types for one ML-KEM level.
+macro_rules! define_key_types {
+    ($level:ident, $params:ident, $ek:ident, $dk:ident, $ek_len:expr, $dk_len:expr) => {
+        #[doc = concat!("Validated encapsulation key for [`", stringify!($level), "`] (FIPS 203 §7.2).")]
+        #[derive(Debug, Clone)]
+        pub struct $ek([u8; $ek_len]);
+
+        impl $ek {
+            /// Borrows the raw encoding.
+            #[must_use]
+            pub const fn as_slice(&self) -> &[u8; $ek_len] {
+                &self.0
+            }
+
+            /// Parses an `ek`, rejecting unreduced 12-bit coefficients.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`PqError::InvalidLength`] on a wrong length or
+            /// [`PqError::InvalidEncoding`] when a coefficient exceeds `q`.
+            pub fn from_slice(slice: &[u8]) -> Result<Self, PqError> {
+                check_encapsulation_key::<$params>(slice)?;
+                let mut bytes = [0_u8; $ek_len];
+                bytes.copy_from_slice(slice);
+                Ok(Self(bytes))
+            }
+        }
+
+        #[doc = concat!("Validated decapsulation key for [`", stringify!($level), "`] (FIPS 203 §7.3).")]
+        #[derive(Debug)]
+        pub struct $dk {
+            /// Raw `dk` bytes (`s_hat || ek || H(ek) || z`), erased on drop.
+            bytes: SecretBytes<$dk_len>,
+        }
+
+        impl $dk {
+            /// Parses a `dk`, checking its embedded `H(ek)` in constant time.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`PqError::InvalidLength`] on a wrong length or
+            /// [`PqError::InvalidEncoding`] when `H(ek)` does not match.
+            pub fn try_from_slice(slice: &[u8]) -> Result<Self, PqError> {
+                check_decapsulation_key::<$params>(slice)?;
+                let mut bytes = [0_u8; $dk_len];
+                bytes.copy_from_slice(slice);
+                Ok(Self { bytes: SecretBytes::new(bytes) })
+            }
+
+            /// Copies the raw encoding out (handle with care).
+            #[must_use]
+            pub fn as_slice(&self) -> [u8; $dk_len] {
+                let mut out = [0_u8; $dk_len];
+                self.bytes.copy_into(&mut out);
+                out
+            }
+
+            /// Exposes the secret bytes to one closure for decapsulation.
+            pub(crate) fn with_exposed<R>(&self, read: impl FnOnce(&[u8; $dk_len]) -> R) -> R {
+                self.bytes.with_exposed(read)
+            }
+        }
+    };
+}
+
+define_key_types!(MlKem768, MlKem768Params, EncapsulationKey, DecapsulationKey, ENCAPSULATION_KEY_LEN, DECAPSULATION_KEY_LEN);
+define_key_types!(MlKem512, MlKem512Params, EncapsulationKey512, DecapsulationKey512, 800, 1632);
+define_key_types!(MlKem1024, MlKem1024Params, EncapsulationKey1024, DecapsulationKey1024, 1568, 3168);
 
 /// ML-KEM-768 ciphertext.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ciphertext([u8; CIPHERTEXT_LEN]);
 
 /// ML-KEM-768 shared secret; zeroized on drop.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SharedSecret(SecretBytes<SHARED_SECRET_LEN>);
 
 /// ML-KEM-768 key pair.
@@ -70,28 +172,6 @@ pub struct KeyPair {
     pub encapsulation: EncapsulationKey,
     /// Secret decapsulation key.
     pub decapsulation: DecapsulationKey,
-}
-
-impl EncapsulationKey {
-    /// Borrows the raw encoding.
-    #[must_use]
-    pub const fn as_slice(&self) -> &[u8; ENCAPSULATION_KEY_LEN] {
-        &self.0
-    }
-
-    /// Parses from a byte slice.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PqError::InvalidLength`] when the slice is not 1184 bytes.
-    pub fn from_slice(slice: &[u8]) -> Result<Self, PqError> {
-        if slice.len() != ENCAPSULATION_KEY_LEN {
-            return Err(PqError::InvalidLength);
-        }
-        let mut bytes = [0_u8; ENCAPSULATION_KEY_LEN];
-        bytes.copy_from_slice(slice);
-        Ok(Self(bytes))
-    }
 }
 
 impl Ciphertext {
@@ -120,16 +200,6 @@ impl SharedSecret {
     /// Exposes the secret bytes to a closure.
     pub fn with_exposed<R>(&self, read: impl FnOnce(&[u8; SHARED_SECRET_LEN]) -> R) -> R {
         self.0.with_exposed(read)
-    }
-}
-
-impl DecapsulationKey {
-    /// Copies the raw encoding out (handle with care).
-    #[must_use]
-    pub fn as_slice(&self) -> [u8; DECAPSULATION_KEY_LEN] {
-        let mut out = [0_u8; DECAPSULATION_KEY_LEN];
-        self.bytes.copy_into(&mut out);
-        out
     }
 }
 
@@ -204,8 +274,7 @@ impl MlKem768 {
         encapsulation: &EncapsulationKey,
         message: &[u8; 32],
     ) -> (Ciphertext, SharedSecret) {
-        let ek = &encapsulation.0;
-        let (full, key_bar) = encaps_bytes::<MlKem768Params>(ek, message);
+        let (full, key_bar) = encaps_bytes::<MlKem768Params>(encapsulation.as_slice(), message);
         let mut ciphertext_bytes = [0_u8; CIPHERTEXT_LEN];
         ciphertext_bytes.copy_from_slice(&full[..CIPHERTEXT_LEN]);
         (Ciphertext(ciphertext_bytes), SharedSecret(SecretBytes::new(key_bar)))
@@ -216,8 +285,7 @@ impl MlKem768 {
     /// Always returns a key: mismatched ciphertexts yield the rejection
     /// key instead of failing, so callers learn nothing.
     pub fn decapsulate_ciphertext(decapsulation: &DecapsulationKey, ciphertext: &Ciphertext) -> SharedSecret {
-        let dk = decapsulation.as_slice();
-        let secret = decaps_bytes::<MlKem768Params>(&dk, ciphertext.as_slice());
+        let secret = decapsulation.with_exposed(|dk| decaps_bytes::<MlKem768Params>(dk, ciphertext.as_slice()));
         SharedSecret(SecretBytes::new(secret))
     }
 }
@@ -275,9 +343,7 @@ impl PqKem for MlKem768 {
         {
             return Err(PqError::InvalidLength);
         }
-        let mut decap = [0_u8; DECAPSULATION_KEY_LEN];
-        decap.copy_from_slice(decapsulation_key);
-        let decapsulation = DecapsulationKey { bytes: SecretBytes::new(decap) };
+        let decapsulation = DecapsulationKey::try_from_slice(decapsulation_key)?;
         let ciphertext = Ciphertext::from_slice(ciphertext)?;
         let secret = Self::decapsulate_ciphertext(&decapsulation, &ciphertext);
         secret.with_exposed(|bytes| shared_secret_out.copy_from_slice(bytes));
@@ -286,7 +352,7 @@ impl PqKem for MlKem768 {
 }
 
 macro_rules! implement_level {
-    ($level:ident) => {
+    ($level:ident, $ek:ident, $dk:ident) => {
         impl $level {
             /// Derives a key pair from an explicit 64-byte seed (`d || z`).
             ///
@@ -321,20 +387,21 @@ macro_rules! implement_level {
             ///
             /// # Errors
             ///
-            /// Returns [`PqError::InvalidLength`] when a buffer has the wrong size.
+            /// Returns [`PqError::InvalidLength`] on a length mismatch or
+            /// [`PqError::InvalidEncoding`] on an unreduced `ek` coefficient.
             pub fn encapsulate_deterministic(
                 encapsulation: &[u8],
                 message: &[u8; 32],
                 ciphertext_out: &mut [u8; <$level as MlKemParams>::CIPHERTEXT_LEN],
                 shared_secret_out: &mut [u8; 32],
             ) -> Result<(), PqError> {
-                if encapsulation.len() != <$level as MlKemParams>::ENCAPSULATION_KEY_LEN
-                    || ciphertext_out.len() != <$level as MlKemParams>::CIPHERTEXT_LEN
+                if ciphertext_out.len() != <$level as MlKemParams>::CIPHERTEXT_LEN
                     || shared_secret_out.len() != 32
                 {
                     return Err(PqError::InvalidLength);
                 }
-                let (full, secret) = encaps_bytes::<$level>(encapsulation, message);
+                let encapsulation = $ek::from_slice(encapsulation)?;
+                let (full, secret) = encaps_bytes::<$level>(encapsulation.as_slice(), message);
                 ciphertext_out.copy_from_slice(
                     &full[..<$level as MlKemParams>::CIPHERTEXT_LEN],
                 );
@@ -346,17 +413,17 @@ macro_rules! implement_level {
             ///
             /// # Errors
             ///
-            /// Returns [`PqError::InvalidLength`] when a buffer has the wrong size.
+            /// Returns [`PqError::InvalidLength`] on a length mismatch or
+            /// [`PqError::InvalidEncoding`] when the embedded `H(ek)` is corrupt.
             pub fn decapsulate_ciphertext(
                 decapsulation: &[u8],
                 ciphertext: &[u8],
             ) -> Result<[u8; 32], PqError> {
-                if decapsulation.len() != <$level as MlKemParams>::DECAPSULATION_KEY_LEN
-                    || ciphertext.len() != <$level as MlKemParams>::CIPHERTEXT_LEN
-                {
+                if ciphertext.len() != <$level as MlKemParams>::CIPHERTEXT_LEN {
                     return Err(PqError::InvalidLength);
                 }
-                Ok(decaps_bytes::<$level>(decapsulation, ciphertext))
+                let decapsulation = $dk::try_from_slice(decapsulation)?;
+                Ok(decapsulation.with_exposed(|dk| decaps_bytes::<$level>(dk, ciphertext)))
             }
         }
 
@@ -415,5 +482,5 @@ macro_rules! implement_level {
     };
 }
 
-implement_level!(MlKem512);
-implement_level!(MlKem1024);
+implement_level!(MlKem512, EncapsulationKey512, DecapsulationKey512);
+implement_level!(MlKem1024, EncapsulationKey1024, DecapsulationKey1024);

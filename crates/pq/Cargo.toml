@@ -19,5 +19,9 @@ orion-crypto = { path = "../crypto", default-features = false }
 orion-contracts = { path = "../contracts", features = ["test-util"] }
 orion-pq = { path = ".", features = ["std", "test-util"] }
 
+[[bench]]
+name = "pq_bench"
+harness = false
+
 [lints]
 workspace = true

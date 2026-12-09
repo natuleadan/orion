@@ -65,6 +65,29 @@ macro_rules! implement_ml_dsa_level {
                 Ok(())
             }
 
+            /// Signs through the FIPS 204 internal interface with a hedging seed.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`PqError::InvalidLength`] on a mismatch or
+            /// [`PqError::RandomnessExhausted`] on repeated rejection.
+            pub fn sign_hedged(
+                secret_key: &[u8],
+                message: &[u8],
+                randomness: &[u8; 32],
+                signature_out: &mut [u8],
+            ) -> Result<(), PqError> {
+                if secret_key.len() != Self::SECRET_KEY_LEN
+                    || signature_out.len() != Self::SIGNATURE_LEN
+                {
+                    return Err(PqError::InvalidLength);
+                }
+                let signature = engine::sign_with_rnd($params, secret_key, message, None, randomness)
+                    .ok_or(PqError::RandomnessExhausted)?;
+                signature_out.copy_from_slice(&signature[..Self::SIGNATURE_LEN]);
+                Ok(())
+            }
+
             /// Verifies with the FIPS 204 external interface and a context.
             ///
             /// # Errors

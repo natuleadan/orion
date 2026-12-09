@@ -1,0 +1,6 @@
+# Versioned smoke baseline for the local PQ timing harness.
+# Values are total wall-clock nanoseconds for each operation batch.
+# Metric labels match the METRIC lines printed by pq_bench.rs.
+mlkem768 keygen 247833
+mlkem768 encaps/decaps 1191000
+mldsa65 sign/verify 19174958

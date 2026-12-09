@@ -75,7 +75,7 @@ pub struct DecapsulationKey {
 pub struct Ciphertext([u8; CIPHERTEXT_LEN]);
 
 /// X-Wing shared secret; zeroized on drop.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SharedSecret(SecretBytes<SHARED_SECRET_LEN>);
 
 /// X-Wing key pair.
