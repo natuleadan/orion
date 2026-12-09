@@ -11,6 +11,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orion_contracts::{BoxFuture, CancellationToken, DomainError, ErrorKind};
 
+#[path = "reload/shutdown_signal.rs"]
+mod shutdown_signal;
+
+pub use shutdown_signal::{
+    ShutdownCoordinator, ShutdownSignalSource, drive_shutdown_idempotent, handle_shutdown_signal,
+};
+
 /// Signal that requested a configuration or certificate reload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[expect(clippy::exhaustive_enums, reason = "fixed OS signal classification")]

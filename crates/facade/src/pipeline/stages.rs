@@ -295,23 +295,11 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
         if let Some(ref guard) = self.guard {
             guard.authorize(subject, &req.call().operation)?;
         }
-        if let Some(shared) = self.post_rate.as_mut() {
-            let mut limiter = shared.lock();
-            let scoped;
-            let key = match subject {
-                Some(sub) => {
-                    scoped = RateLimitDimension::Identity.scoped_key(sub);
-                    scoped.as_str()
-                }
-                None => match req.client_ip() {
-                    Some(ip) => {
-                        scoped = RateLimitDimension::Ip.scoped_key(ip);
-                        scoped.as_str()
-                    }
-                    None => "global",
-                },
-            };
-            limiter.check_and_consume(key, now_ms)?;
+        // Anonymous routes have no authenticated subject and omit post-auth quotas.
+        if let Some(shared) = self.post_rate.as_mut()
+            && let Some(key) = post_auth_key(subject)
+        {
+            shared.lock().check_post_auth(key.as_str(), now_ms)?;
         }
         Ok(())
     }
@@ -467,4 +455,20 @@ pub(super) fn csrf_cookie(headers: &BTreeMap<String, String>) -> Option<&str> {
             }
         })
     })
+}
+
+/// Builds the post-auth bucket key, or `None` for anonymous routes.
+fn post_auth_key(subject: Option<&str>) -> Option<String> {
+    subject.map(|sub| RateLimitDimension::Identity.scoped_key(sub))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::post_auth_key;
+
+    #[test]
+    fn anonymous_routes_omit_post_auth_key() {
+        assert!(post_auth_key(None).is_none());
+        assert_eq!(post_auth_key(Some("alice")).as_deref(), Some("identity:alice"));
+    }
 }

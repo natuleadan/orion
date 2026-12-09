@@ -10,6 +10,11 @@ use orion_contracts::{
 use orion_runtime::ModuleGraph;
 
 mod http_headers;
+mod probe_config;
+#[path = "mux_fuzz.rs"]
+mod mux_fuzz;
+
+pub use probe_config::{ProbeConfig, ProbeKind};
 
 /// Sniffing decision returned by [`StreamProtocolAdapter::sniff`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,7 +353,7 @@ impl ProtocolMux {
             .map(|(_, name)| name)
     }
 
- /// Evaluates administrative probes (`/_startup`, `/_live`, `/_ready`, `/_health`).
+ /// Evaluates administrative probes (`/_startup`, `/_live`, `/_ping`, `/_ready`, `/_health`, `/_readiness`).
     pub fn handle_admin_probe(path: &str, ready: ProbeState) -> Option<(u16, &'static str)> {
         Self::handle_admin_probe_private(path, ready, ProbeScope::Public)
     }
@@ -359,21 +364,17 @@ impl ProtocolMux {
         ready: ProbeState,
         scope: ProbeScope,
     ) -> Option<(u16, &'static str)> {
-        if scope == ProbeScope::Admin {
-            match path {
-                "/_version" => return Some((200, env!("CARGO_PKG_VERSION"))),
-                "/grpc.health.v1.Health" => return Some((200, "SERVING")),
-                _ => {}
-            }
-        }
-        match path {
-            "/_startup" | "/_live" => Some((200, "ok")),
-            "/_ready" | "/_health" => Some(match ready {
-                ProbeState::Ready => (200, "ready"),
-                ProbeState::Draining => (503, "draining"),
-            }),
-            _ => None,
-        }
+        Self::handle_admin_probe_configured(path, ready, scope, &ProbeConfig::new())
+    }
+
+    /// Evaluates probes with explicit routing, disable and override configuration.
+    pub fn handle_admin_probe_configured(
+        path: &str,
+        ready: ProbeState,
+        scope: ProbeScope,
+        config: &ProbeConfig,
+    ) -> Option<(u16, &'static str)> {
+        probe_config::eval_probe(path, ready, scope, config)
     }
 
  /// Drains all registered HTTP and stream adapters in reverse registration order.
@@ -398,10 +399,12 @@ pub enum ProbeScope {
 }
 /// Readiness state for admin probe endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(clippy::exhaustive_enums, reason = "binary probe readiness state")]
+#[expect(clippy::exhaustive_enums, reason = "probe readiness state")]
 pub enum ProbeState {
  /// Accepting traffic (`200`).
     Ready,
+ /// Degraded but serving traffic (`207`).
+    Degraded,
  /// Graceful shutdown drain (`503`).
     Draining,
 }
@@ -418,11 +421,7 @@ pub async fn invoke_operation_pipeline(
     call: OperationCall,
 ) -> Result<OperationOutput, DomainError> {
     if ctx.cancellation().is_cancelled() {
-        return Err(DomainError::new(
-            ErrorKind::Unavailable,
-            "OP_CANCELLED",
-            "operation context cancelled before dispatch",
-        ));
+        return Err(DomainError::new(ErrorKind::Unavailable, "OP_CANCELLED", "operation context cancelled before dispatch"));
     }
     invoker.invoke(ctx, call).await
 }
@@ -439,11 +438,7 @@ pub async fn invoke_operation_pipeline(
     call: OperationCall,
 ) -> Result<OperationOutput, DomainError> {
     if ctx.cancellation().is_cancelled() {
-        return Err(DomainError::new(
-            ErrorKind::Unavailable,
-            "OP_CANCELLED",
-            "operation context cancelled before dispatch",
-        ));
+        return Err(DomainError::new(ErrorKind::Unavailable, "OP_CANCELLED", "operation context cancelled before dispatch"));
     }
     let headers = BTreeMap::new();
     let request =
@@ -465,11 +460,7 @@ pub fn adapter_boot_order(
     }
     match graph.boot_order() {
         Ok(order) => Ok(order),
-        Err(_) => Err(DomainError::new(
-            ErrorKind::Internal,
-            "ADAPTER_CYCLE",
-            "adapter dependency cycle rejected",
-        )),
+        Err(_) => Err(DomainError::new(ErrorKind::Internal, "ADAPTER_CYCLE", "adapter dependency cycle rejected")),
     }
 }
 
@@ -488,13 +479,5 @@ pub fn adapter_shutdown_order(
 
 /// Fuzz-target entry helper for `fuzz_mux_preface`.
 pub fn fuzz_parse_mux(data: &[u8]) {
-    let mut sniffer = IncrementalSniffer::new();
-    for b in data.chunks(3) {
-        let _ = sniffer.feed(b);
-    }
-    let _ = sniff_preface(data);
-    let mut rr = RapidResetGuard::new(10, 1_000);
-    for (idx, _) in data.iter().enumerate() {
-        let _ = rr.record_reset(u64::try_from(idx).unwrap_or(0));
-    }
+    mux_fuzz::exercise(data);
 }

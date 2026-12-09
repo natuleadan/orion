@@ -405,6 +405,7 @@ impl App {
                         trusted_proxies: self.trusted_proxies.clone(),
                         #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
                         trusted_proxies: Vec::new(),
+                        ..crate::route_policies::RoutePolicies::default()
                     },
                     self.cancellation.clone(),
                     self.hooks.clone(),
@@ -439,9 +440,8 @@ impl App {
                         #[cfg(feature = "wss")]
                         wss: self.wss.clone(),
                         https_policy: self.https_policy,
-                        // UDS peers authenticate via peer credentials, never via
-                        // forwarded headers: XFF is never trusted here.
-                        trusted_proxies: Vec::new(),
+                        // UDS peers use credentials; XFF is never trusted here.
+                        ..crate::route_policies::RoutePolicies::default()
                     },
                     self.cancellation.clone(),
                     self.uds_peer_policy.clone(),

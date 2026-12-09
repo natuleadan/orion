@@ -8,8 +8,9 @@ use orion_resilience::{
 };
 use orion_security::canonicalize_path;
 use crate::ceiling::MaxResponseBytes;
-use crate::error::RestError;
+use crate::error::{DiagnosticTrace, ProblemContext, RestError};
 use crate::extract::{reject_smuggling, require_host};
+use self::compression::{CompressionInput, compression_allowed, vary_accept_encoding};
 use crate::response::{ChunkSink, ResponseBody, ResponseBudget};
 use crate::redirect::https_redirect_response;
 use crate::router::{
@@ -60,78 +61,15 @@ pub struct PipelinePolicy {
     cache: CachePolicy,
     gzip_threshold: usize,
 }
-impl Default for PipelinePolicy {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-impl PipelinePolicy {
- /// Creates the strict default policy (4 MiB responses, 64 headers / 8 KiB, 60 req/min).
-    pub const fn new() -> Self {
-        Self {
-            max_response_bytes: 4 * 1024 * 1024,
-            response_ceiling: None,
-            max_header_count: 64,
-            max_header_bytes: 8 * 1024,
-            max_uri_bytes: 8 * 1024,
-            max_body_bytes: 1024 * 1024,
-            rate_limit: 60,
-            rate_window_ms: 60_000,
-            redirect: RedirectPolicy::Https,
-            cache: CachePolicy::Public,
-            gzip_threshold: 256,
-        }
-    }
- /// Replaces the response byte ceiling.
-    #[must_use]
-    pub const fn with_max_response_bytes(mut self, max: u64) -> Self {
-        self.max_response_bytes = max;
-        self
-    }
- /// Replaces the response ceiling with a typed strict or unlimited policy.
-    #[must_use]
-    pub const fn with_response_ceiling(mut self, ceiling: MaxResponseBytes) -> Self {
-        self.response_ceiling = Some(ceiling);
-        self
-    }
-    fn response_limit(&self) -> u64 {
-        match self.response_ceiling {
-            Some(ceiling) => ceiling.cap(),
-            None => self.max_response_bytes,
-        }
-    }
- /// Replaces the rate limit and its window.
-    #[must_use]
-    pub const fn with_rate_limit(mut self, limit: u32, window_ms: u64) -> Self {
-        self.rate_limit = limit;
-        self.rate_window_ms = window_ms;
-        self
-    }
- /// Replaces the redirect and cache postures.
-    #[must_use]
-    pub const fn with_posture(mut self, redirect: RedirectPolicy, cache: CachePolicy) -> Self {
-        self.redirect = redirect;
-        self.cache = cache;
-        self
-    }
- /// Replaces the request-target and buffered-body ceilings.
-    #[must_use]
-    pub const fn with_request_limits(mut self, max_uri_bytes: usize, max_body_bytes: u64) -> Self {
-        self.max_uri_bytes = max_uri_bytes;
-        self.max_body_bytes = max_body_bytes;
-        self
-    }
- /// Replaces the minimum body size eligible for `gzip`.
-    #[must_use]
-    pub const fn with_gzip_threshold(mut self, threshold: usize) -> Self {
-        self.gzip_threshold = threshold;
-        self
-    }
- /// Returns the configured rate-limit values for `RateLimit` headers.
-    pub const fn rate_limit_values(&self) -> (u32, u64) {
-        (self.rate_limit, self.rate_window_ms)
-    }
-}
+#[path = "pipeline_policy.rs"]
+mod policy_impl;
+/// Egress compression eligibility helpers.
+#[path = "pipeline_compression.rs"]
+pub mod compression;
+#[cfg(test)]
+#[path = "pipeline_tests.rs"]
+mod tests;
+
 /// Deterministic REST pipeline: guards, rate limit, dispatch, preconditions, and egress policy.
 #[derive(Debug, Clone)]
 pub struct HttpPipeline {
@@ -232,11 +170,11 @@ impl HttpPipeline {
  /// Processes a request and always returns a concrete response, including error statuses.
     pub fn handle(&mut self, request: &HttpRequest) -> HttpResponse {
         let Ok(canonical) = canonicalize_path(request.path()) else {
-            return Self::error_response(&RestError::BadRequest("non-canonical path"));
+            return Self::error_response_for(request, &RestError::BadRequest("non-canonical path"));
         };
         if let Some(ref mut breaker) = self.breaker {
             if breaker.allow(request.now_ms, None).is_err() {
-                return Self::error_response(&RestError::ServiceUnavailable);
+                return Self::error_response_for(request, &RestError::ServiceUnavailable);
             }
         }
         let response = self.handle_inner(request, &canonical);
@@ -253,15 +191,15 @@ impl HttpPipeline {
     fn handle_inner(&mut self, request: &HttpRequest, canonical: &str) -> HttpResponse {
         let host = match self.guards(request) {
             Ok(host) => host,
-            Err(error) => return Self::error_response(&error),
+            Err(error) => return Self::error_response_for(request, &error),
         };
         if !crate::extract::query_is_safe(request.query()) {
-            return Self::error_response(&RestError::BadRequest("invalid query parameter"));
+            return Self::error_response_for(request, &RestError::BadRequest("invalid query parameter"));
         }
         if request.method().is_mutation()
             && let Err(error) = require_content_type(request.header("content-type"), "application/json")
         {
-            return Self::error_response(&error);
+            return Self::error_response_for(request, &error);
         }
         let skip = self
             .skip_paths
@@ -271,7 +209,7 @@ impl HttpPipeline {
             let mut fallback = String::new();
             let key = bucket_key(request.header("host"), &mut fallback);
             if apply_rate_limit(&mut self.limiter, key, request.now_ms).is_err() {
-                return self.rate_limited_response();
+                return self.rate_limited_response_for(request);
             }
         }
         if self.policy.redirect == RedirectPolicy::Https {
@@ -281,20 +219,20 @@ impl HttpPipeline {
             .router
             .match_route(request.method().as_str(), canonical)
         else {
-            return Self::error_response(&RestError::NotFound);
+            return Self::error_response_for(request, &RestError::NotFound);
         };
         let cap = matched.policy.max_bytes.or(Some(self.policy.max_body_bytes));
         if let Some(cap) = cap
             && u64::try_from(request.body().len()).unwrap_or(u64::MAX) > cap
         {
-            return Self::error_response(&RestError::PayloadLimitExceeded);
+            return Self::error_response_for(request, &RestError::PayloadLimitExceeded);
         }
         let _permit = match self.acquire_bulkhead() {
             Ok(permit) => permit,
-            Err(error) => return Self::error_response(&error),
+            Err(error) => return Self::error_response_for(request, &error),
         };
         if let Err(error) = if_match_precondition(request.header("if-match"), &self.etag) {
-            return Self::error_response(&error);
+            return Self::error_response_for(request, &error);
         }
         if etag_matches(request.header("if-none-match"), &self.etag) {
             return self.success_response(request, 304, Vec::new(), ResponseBody::Absent);
@@ -304,7 +242,7 @@ impl HttpPipeline {
             u64::try_from(body.len()).unwrap_or(u64::MAX),
             self.response_limit(),
         ) {
-            return Self::error_response(&error);
+            return Self::error_response_for(request, &error);
         }
         self.success_response(request, 200, body, ResponseBody::Present)
     }
@@ -320,26 +258,26 @@ impl HttpPipeline {
     ) -> HttpResponse {
         let host = match self.guards(request) {
             Ok(host) => host,
-            Err(error) => return Self::error_response(&error),
+            Err(error) => return Self::error_response_for(request, &error),
         };
         if !crate::extract::query_is_safe(request.query()) {
-            return Self::error_response(&RestError::BadRequest("invalid query parameter"));
+            return Self::error_response_for(request, &RestError::BadRequest("invalid query parameter"));
         }
         if request.method().is_mutation()
             && let Err(error) = require_content_type(request.header("content-type"), "application/json")
         {
-            return Self::error_response(&error);
+            return Self::error_response_for(request, &error);
         }
         let mut fallback = String::new();
         let key = bucket_key(request.header("host"), &mut fallback);
         if apply_rate_limit(&mut self.limiter, key, request.now_ms).is_err() {
-            return self.rate_limited_response();
+            return self.rate_limited_response_for(request);
         }
         if self.policy.redirect == RedirectPolicy::Https {
             return Self::redirect_response(host, request);
         }
         if let Err(error) = if_match_precondition(request.header("if-match"), &self.etag) {
-            return Self::error_response(&error);
+            return Self::error_response_for(request, &error);
         }
         if etag_matches(request.header("if-none-match"), &self.etag) {
             return self.success_response(request, 304, Vec::new(), ResponseBody::Absent);
@@ -347,10 +285,10 @@ impl HttpPipeline {
         let mut budget = ResponseBudget::new(self.policy.response_limit());
         for chunk in chunks {
             if let Err(error) = budget.consume(chunk.len()) {
-                return Self::error_response(&error);
+                return Self::error_response_for(request, &error);
             }
             if let Err(error) = sink.write_chunk(&chunk) {
-                return Self::error_response(&error);
+                return Self::error_response_for(request, &error);
             }
         }
         let mut response = self.success_response(request, 200, Vec::new(), ResponseBody::Streamed);
@@ -401,7 +339,7 @@ impl HttpPipeline {
         request: &HttpRequest,
     ) -> Result<(), HttpResponse> {
         if let Err(error) = self.guards(request) {
-            return Err(Self::error_response(&error));
+            return Err(Self::error_response_for(request, &error));
         }
         let mut fallback = String::new();
         let key = bucket_key(request.header("host"), &mut fallback);
@@ -423,10 +361,6 @@ impl HttpPipeline {
         response.push_header("Content-Type", "application/problem+json");
         response
     }
-    #[cfg_attr(
-        not(feature = "compression"),
-        expect(unused_variables, unused_mut, reason = "used by compression branch")
-    )]
     pub(crate) fn success_response(
         &self,
         request: &HttpRequest,
@@ -437,6 +371,14 @@ impl HttpPipeline {
         let mut response = HttpResponse::new(status);
         response.push_header("ETag", &self.etag);
         response.push_header("Content-Type", "application/json");
+        let compression = CompressionInput {
+            status,
+            body_len: body.len(),
+            threshold: self.policy.gzip_threshold,
+            path: request.path(),
+            content_type: "application/json",
+            accept: request.header("accept").unwrap_or(""),
+        };
         let mut vary = String::new();
         if self.cache_policy() == CachePolicy::NoStore {
             response.push_header("Cache-Control", "no-store");
@@ -454,29 +396,55 @@ impl HttpPipeline {
             if request
                 .header("accept-encoding")
                 .is_some_and(|value| value.contains("gzip"))
-                && body.len() >= self.policy.gzip_threshold
-                && !response
-                    .header("content-type")
-                    .is_some_and(|value| value.contains("text/event-stream"))
+                && compression_allowed(&compression)
             {
                 body = orion_codec::gzip_compress(&body);
                 response.push_header("Content-Encoding", "gzip");
-                if !vary.is_empty() {
-                    vary.push_str(", ");
-                }
-                vary.push_str("Accept-Encoding");
             }
             if let Err(error) = check_max_response_bytes(
                 u64::try_from(body.len()).unwrap_or(u64::MAX),
                 self.response_limit(),
             ) {
-                return Self::error_response(&error);
+                return Self::error_response_for(request, &error);
             }
             response.body = body;
+        }
+        if vary_accept_encoding(&compression) {
+            if !vary.is_empty() {
+                vary.push_str(", ");
+            }
+            vary.push_str("Accept-Encoding");
         }
         if !vary.is_empty() {
             response.push_header("Vary", &vary);
         }
+        if body_state != ResponseBody::Streamed {
+            response.push_header("Content-Length", &response.body.len().to_string());
+        }
+        response
+    }
+    pub(crate) fn error_response_for(request: &HttpRequest, error: &RestError) -> HttpResponse {
+        if error.status_code() >= 500 {
+            DiagnosticTrace::capture(error).emit_private();
+        } else {
+            record_http_error();
+        }
+        let context = ProblemContext::from_request(request);
+        let request_id = context.request_id_header();
+        let mut response = HttpResponse::new(error.status_code());
+        response.push_header("Content-Type", "application/problem+json");
+        response.push_header("Cache-Control", "no-store");
+        response.push_header("X-Request-Id", &request_id);
+        response.push_header("X-Request-Timestamp", &context.timestamp_ms().to_string());
+        response.body = error.to_problem_json_with(&context).into_bytes();
+        response
+    }
+    pub(crate) fn rate_limited_response_for(&self, request: &HttpRequest) -> HttpResponse {
+        let mut response = self.rate_limited_response();
+        let context = ProblemContext::from_request(request);
+        response.push_header("X-Request-Id", &context.request_id_header());
+        response.push_header("X-Request-Timestamp", &context.timestamp_ms().to_string());
+        response.body = RestError::RateLimited.to_problem_json_with(&context).into_bytes();
         response
     }
     pub(crate) fn error_response(error: &RestError) -> HttpResponse {

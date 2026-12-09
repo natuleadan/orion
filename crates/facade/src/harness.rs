@@ -10,6 +10,21 @@ use orion_contracts::{
 };
 use tokio::sync::{Barrier, watch};
 use tokio::task::JoinHandle;
+
+#[path = "harness_determinism.rs"]
+mod harness_determinism;
+#[path = "harness_faults.rs"]
+mod harness_faults;
+#[path = "harness_contract.rs"]
+mod harness_contract;
+#[path = "harness_temp.rs"]
+mod harness_temp;
+
+pub use harness_contract::ContractExpectation;
+pub use harness_determinism::{HarnessClock, HarnessEntropy};
+pub use harness_faults::{FaultInjectingPort, HarnessFault};
+pub use harness_temp::TempDir;
+
 const MAX_MESH_EVENTS: usize = 1_024;
 /// Redirect handling mode for [`TestHarness`] in-memory requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -191,6 +206,9 @@ pub struct TestHarness {
     shut_down: Arc<AtomicBool>,
     tasks: Vec<JoinHandle<()>>,
     redirect_policy: HarnessRedirectPolicy,
+    clock: HarnessClock,
+    entropy: HarnessEntropy,
+    fault: HarnessFault,
 }
 impl Default for TestHarness {
     fn default() -> Self {
@@ -208,6 +226,9 @@ impl TestHarness {
             shut_down: Arc::new(AtomicBool::new(false)),
             tasks: Vec::new(),
             redirect_policy: HarnessRedirectPolicy::NoFollow,
+            clock: HarnessClock::new(0),
+            entropy: HarnessEntropy::new(0x9E37_79B9_7F4A_7C15),
+            fault: HarnessFault::None,
         }
     }
  /// Registers an isolated configuration/provider override for this test instance.

@@ -71,6 +71,13 @@ pub trait UnitOfWork: Send + Sync {
     fn as_any_mut(&mut self) -> &mut dyn core::any::Any;
 }
 
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+#[path = "ports_cancel.rs"]
+pub mod cancel;
+
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub use cancel::{revert_on_cancel, CancelGuard, CancelSafeUnitOfWork};
+
 /// Translates external storage or driver error codes into [`DomainError`].
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub trait ErrorTranslator: Send + Sync {
@@ -318,3 +325,4 @@ pub trait JobQueuePort: Send + Sync {
         payload: &'a [u8],
     ) -> BoxFuture<'a, Result<(), DomainError>>;
 }
+

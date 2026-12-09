@@ -67,6 +67,7 @@ fn dispatch_hands_websocket_upgrades_to_the_production_gateway() {
         wss: Some(Arc::clone(&gateway)),
         https_policy: crate::route_policies::HttpsPolicy::Optional,
         trusted_proxies: Vec::new(),
+        ..RoutePolicies::default()
     };
     let addr: SocketAddr = "127.0.0.1:0".parse().expect("addr");
     let runtime = Builder::new_current_thread()

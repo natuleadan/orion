@@ -4,7 +4,21 @@
 //! trace context parsing, and a cooperative single-handler guard.
 
 use crate::context::PortableAtomicU64;
-use crate::metrics::{RedSnapshot, StatusClass};
+use crate::error::DomainError;
+use crate::metrics::{RedSnapshot, StatusClass, StatusClassSnapshot};
+
+#[path = "observe_buckets.rs"]
+mod buckets;
+#[path = "observe_channel.rs"]
+mod channel;
+#[path = "observe_text.rs"]
+mod text;
+
+pub use buckets::{DurationBuckets, MAX_DURATION_BUCKETS};
+pub use channel::{
+    FlushOutcome, PushOutcome, SPAN_CHANNEL_CAPACITY, SPAN_CHANNEL_DROPPED_TOTAL, SpanBatchChannel,
+};
+use text::{hex_byte, valid_tracestate_key, valid_tracestate_value};
 
 /// Number of RED shards bounding contention on hot paths.
 pub const RED_SHARDS: usize = 8;
@@ -20,6 +34,8 @@ pub struct ShardedRedMetrics {
     s5: crate::metrics::RedMetrics,
     s6: crate::metrics::RedMetrics,
     s7: crate::metrics::RedMetrics,
+    buckets: buckets::DurationBuckets,
+    classes: crate::metrics::StatusClassCounts,
 }
 
 impl ShardedRedMetrics {
@@ -35,12 +51,14 @@ impl ShardedRedMetrics {
             s5: crate::metrics::RedMetrics::new(),
             s6: crate::metrics::RedMetrics::new(),
             s7: crate::metrics::RedMetrics::new(),
+            buckets: buckets::DurationBuckets::unbounded(),
+            classes: crate::metrics::StatusClassCounts::new(),
         }
     }
 
     /// Records one observation on `shard` and returns its status class.
     pub fn record_on(&self, shard: usize, status: u16, duration_ms: u64) -> StatusClass {
-        match shard % RED_SHARDS {
+        let class = match shard % RED_SHARDS {
             0 => self.s0.record(status, duration_ms),
             1 => self.s1.record(status, duration_ms),
             2 => self.s2.record(status, duration_ms),
@@ -49,7 +67,20 @@ impl ShardedRedMetrics {
             5 => self.s5.record(status, duration_ms),
             6 => self.s6.record(status, duration_ms),
             _ => self.s7.record(status, duration_ms),
-        }
+        };
+        self.classes.record(class)
+    }
+
+    /// Returns the duration buckets validated at construction.
+    #[must_use]
+    pub const fn buckets(&self) -> &buckets::DurationBuckets {
+        &self.buckets
+    }
+
+    /// Returns the bounded `2xx`/`4xx`/`5xx` class counters.
+    #[must_use]
+    pub fn class_snapshot(&self) -> StatusClassSnapshot {
+        self.classes.snapshot()
     }
 
     /// Returns the summed snapshot across all shards.
@@ -196,22 +227,149 @@ impl TraceContext {
         }
         Some(Self { trace_id, span_id })
     }
-}
 
-fn hex_byte(high: u8, low: u8) -> Option<u8> {
-    let h = hex_val(high)?;
-    let l = hex_val(low)?;
-    Some((h << 4) | l)
-}
-
-fn hex_val(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
+    /// Parses a W3C `tracestate` header carried alongside `traceparent`.
+    #[must_use]
+    pub fn parse_tracestate(header: &str) -> Option<TraceState<'_>> {
+        TraceState::parse(header)
     }
 }
+
+/// Maximum number of members in a W3C `tracestate` header.
+pub const TRACESTATE_MAX_ENTRIES: usize = 32;
+
+/// Maximum byte length of a W3C `tracestate` header.
+pub const TRACESTATE_MAX_LEN: usize = 512;
+
+/// Maximum byte length of a single `tracestate` value.
+pub const TRACESTATE_MAX_VALUE_LEN: usize = 256;
+
+/// Validated, borrowed view of a W3C `tracestate` header.
+///
+/// Parsing keeps the original slice, so no heap allocation or dependency is
+/// needed. Duplicate keys are rejected to keep lookup deterministic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TraceState<'a> {
+    raw: &'a str,
+    count: usize,
+}
+
+impl<'a> TraceState<'a> {
+    /// Validates a `tracestate` header, returning `None` when malformed.
+    ///
+    /// An empty header represents a valid empty state. Keys are case-sensitive.
+    #[must_use]
+    pub fn parse(header: &'a str) -> Option<Self> {
+        if header.len() > TRACESTATE_MAX_LEN {
+            return None;
+        }
+        let mut count = 0_usize;
+        let mut seen = [None; TRACESTATE_MAX_ENTRIES];
+        for member in header.split(',') {
+            let member = member.trim();
+            if member.is_empty() && header.is_empty() {
+                continue;
+            }
+            let (key, value) = member.split_once('=')?;
+            if !valid_tracestate_key(key) || !valid_tracestate_value(value) {
+                return None;
+            }
+            if seen[..count].contains(&Some(key)) || count == TRACESTATE_MAX_ENTRIES {
+                return None;
+            }
+            seen[count] = Some(key);
+            count += 1;
+        }
+        Some(Self { raw: header, count })
+    }
+
+    /// Returns the value for `key`, or `None` when the key is absent.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&'a str> {
+        self.raw
+            .split(',')
+            .filter_map(|member| member.trim().split_once('='))
+            .find(|(candidate, _)| *candidate == key)
+            .map(|(_, value)| value)
+    }
+
+    /// Returns the number of validated members.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Returns whether the state has no members.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Returns the original header text.
+    #[must_use]
+    pub const fn as_str(&self) -> &'a str {
+        self.raw
+    }
+}
+
+/// Outcome reported by a [`SpanExporter`] after a batch is offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ExportOutcome {
+    /// Every span in the batch was accepted.
+    Accepted,
+    /// The sink is busy; the caller may retry the batch.
+    Retryable,
+    /// The sink rejected the batch permanently.
+    Rejected,
+}
+
+/// One finished span handed to a [`SpanExporter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FinishedSpan {
+    /// Identity of the trace the span belongs to.
+    pub context: TraceContext,
+    /// Observed duration in milliseconds.
+    pub duration_ms: u64,
+    /// Terminal HTTP-like status class of the span.
+    pub status: u16,
+}
+
+/// Dependency-free, object-safe sink for finished spans.
+///
+/// Implementations own their transport; the core never links an external trace SDK.
+pub trait SpanExporter {
+    /// Offers a batch of finished spans to the sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DomainError`] when the sink cannot be reached at all.
+    fn export(
+        &self,
+        spans: &[FinishedSpan],
+        state: Option<&TraceState<'_>>,
+    ) -> Result<ExportOutcome, DomainError>;
+
+    /// Flushes spans buffered by the sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DomainError`] when buffered spans cannot be flushed.
+    fn flush(&self) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    /// Releases sink resources; no further exports are expected.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DomainError`] when shutdown cannot complete.
+    fn shutdown(&self) -> Result<(), DomainError> {
+        Ok(())
+    }
+}
+
+const _: Option<&dyn SpanExporter> = None;
 
 /// Cooperative guard ensuring a single handler owns a resource.
 #[derive(Debug)]
@@ -247,5 +405,82 @@ impl SingleHandleGuard {
 impl Default for SingleHandleGuard {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorKind;
+
+    #[test]
+    fn tracestate_round_trips_and_rejects_malformed() {
+        let raw = "congo=t61rcWkgMzE,rojo=00f067aa0ba902b7";
+        let state = TraceState::parse(raw).expect("valid tracestate");
+        assert_eq!(state.len(), 2, "member count");
+        assert_eq!(state.get("congo"), Some("t61rcWkgMzE"), "first value");
+        assert_eq!(state.get("rojo"), Some("00f067aa0ba902b7"), "second value");
+        assert_eq!(state.as_str(), raw, "raw text preserved");
+        assert!(TraceState::parse("").expect("empty state").is_empty(), "empty is valid");
+        assert!(TraceState::parse("congo=a,congo=b").is_none(), "duplicate key");
+        assert!(TraceState::parse("congo=bad,value").is_none(), "missing equals");
+        assert!(TraceState::parse("congo=a=b").is_none(), "extra equals");
+        assert!(TraceState::parse("Congo=a").is_none(), "uppercase key");
+        let value = core::str::from_utf8(&[b'a'; 258]).expect("ascii value");
+        let mut oversized = [0_u8; 264];
+        oversized[..6].copy_from_slice(b"congo=");
+        oversized[6..].copy_from_slice(value.as_bytes());
+        let oversized = core::str::from_utf8(&oversized).expect("ascii header");
+        assert!(TraceState::parse(oversized).is_none(), "value too long");
+        let long = core::str::from_utf8(&[b'x'; TRACESTATE_MAX_LEN + 1]).expect("ascii header");
+        assert!(TraceState::parse(long).is_none(), "header too long");
+    }
+
+    #[test]
+    fn tracestate_is_available_next_to_traceparent() {
+        let parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        assert!(TraceContext::parse_traceparent(parent).is_some(), "parent valid");
+        assert!(TraceContext::parse_tracestate("vendor=value").is_some(), "state valid");
+    }
+
+    #[test]
+    fn span_exporter_stays_object_safe_and_reports_failure() {
+        struct Sink;
+        impl SpanExporter for Sink {
+            fn export(
+                &self,
+                spans: &[FinishedSpan],
+                _state: Option<&TraceState<'_>>,
+            ) -> Result<ExportOutcome, DomainError> {
+                if spans.is_empty() {
+                    return Err(DomainError::new(
+                        ErrorKind::InvalidInput,
+                        "empty_batch",
+                        "no spans",
+                    ));
+                }
+                Ok(ExportOutcome::Accepted)
+            }
+        }
+
+        let exporter: &dyn SpanExporter = &Sink;
+        let context = TraceContext::parse_traceparent(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        )
+        .expect("valid parent");
+        let spans = [FinishedSpan {
+            context,
+            duration_ms: 3,
+            status: 200,
+        }];
+        let state = TraceState::parse("vendor=value");
+        assert_eq!(
+            exporter.export(&spans, state.as_ref()).expect("export"),
+            ExportOutcome::Accepted,
+            "batch accepted"
+        );
+        assert!(exporter.export(&[], None).is_err(), "empty batch rejected");
+        assert!(exporter.flush().is_ok(), "default flush");
+        assert!(exporter.shutdown().is_ok(), "default shutdown");
     }
 }

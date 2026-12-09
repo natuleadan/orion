@@ -3,7 +3,7 @@
 //! Preconditions and egress guards live in `preconditions` and are re-exported
 //! here so existing `router::` paths keep resolving.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use orion_contracts::{Constraint, DecodedStr, MaxBytes, Uuid};
 
@@ -104,6 +104,23 @@ struct RouteEntry<H> {
 #[derive(Debug, Clone, Default)]
 pub struct Router<H> {
     routes: Vec<RouteEntry<H>>,
+}
+
+/// Resolution of a method/path pair before handler dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RouteResolution {
+    /// The requested method matches a route.
+    Matched,
+    /// `HEAD` falls back to an existing `GET` route.
+    HeadFallback,
+    /// The path exists but the requested method is disallowed.
+    MethodNotAllowed {
+        /// Sorted `Allow` header value for this path.
+        allow: String,
+    },
+    /// No route matches the path.
+    NotFound,
 }
 
 impl<H> Router<H> {
@@ -210,6 +227,39 @@ impl<H> Router<H> {
             }
         }
         best.map(|(_, m)| m)
+    }
+
+    /// Resolves a request without running its handler; `OPTIONS` is never a 405.
+    #[must_use]
+    pub fn resolve(&self, method: &str, path: &str) -> RouteResolution {
+        let upper = method.to_ascii_uppercase();
+        if upper != "OPTIONS" && self.match_route(&upper, path).is_some() {
+            return RouteResolution::Matched;
+        }
+        if upper == "HEAD" && self.match_route("GET", path).is_some() {
+            return RouteResolution::HeadFallback;
+        }
+        let allow = self.allow_for(path);
+        if upper != "OPTIONS" && !allow.is_empty() {
+            return RouteResolution::MethodNotAllowed { allow };
+        }
+        RouteResolution::NotFound
+    }
+
+    /// Returns the sorted `Allow` value for `path`, deriving `HEAD` from `GET`.
+    #[must_use]
+    pub fn allow_for(&self, path: &str) -> String {
+        let req = split_path(path);
+        let mut methods = BTreeSet::new();
+        for entry in &self.routes {
+            if entry.method != "OPTIONS" && match_segments(&entry.segments, &req).is_some() {
+                methods.insert(entry.method.as_str());
+            }
+        }
+        if methods.contains("GET") {
+            methods.insert("HEAD");
+        }
+        methods.into_iter().collect::<Vec<_>>().join(", ")
     }
 }
 
@@ -383,47 +433,11 @@ pub fn require_content_type(content_type: Option<&str>, expected_mime: &str) -> 
     }
 }
 
-/// Negotiates `Accept` header with `q=` weights (`q=0` explicitly excluded; `406` if no match).
-///
-/// # Errors
-///
-/// Returns [`RestError::NotAcceptable`] if no offered media type is acceptable.
-pub fn negotiate_accept<'a>(accept: Option<&str>, offered: &[&'a str]) -> Result<&'a str, RestError> {
-    let Some(header) = accept else {
-        return offered.first().copied().ok_or(RestError::NotAcceptable);
-    };
-    let mut best: Option<(u16, &'a str)> = None;
-    for part in header.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-        let mut pieces = part.split(';');
-        let media = pieces.next().unwrap_or("").trim();
-        let mut q_milli = 1_000_u16;
-        for param in pieces {
-            if let Some(q_val) = param.trim().strip_prefix("q=")
-                && let Ok(parsed) = q_val.parse::<f32>()
-            {
-                let clamped = parsed.clamp(0.0, 1.0);
-                #[expect(clippy::as_conversions, reason = "clamped 0.0..=1.0 * 1000 fits in u16")]
-                #[expect(clippy::cast_possible_truncation, reason = "value <= 1000")]
-                #[expect(clippy::cast_sign_loss, reason = "value >= 0.0")]
-                {
-                    q_milli = (clamped * 1000.0) as u16;
-                }
-            }
-        }
-        if q_milli == 0 {
-            continue;
-        }
-        for &cand in offered {
-            if (media == "*/*" || media.eq_ignore_ascii_case(cand))
-                && best.is_none_or(|(bq, _)| q_milli > bq)
-            {
-                best = Some((q_milli, cand));
-            }
-        }
-    }
-    best.map(|(_, m)| m).ok_or(RestError::NotAcceptable)
-}
+/// `Accept` negotiation and bounded range parsing helpers.
+#[path = "router_negotiation.rs"]
+pub mod negotiation;
 
+pub use self::negotiation::{negotiate_accept, parse_ranges_bounded};
 pub use crate::preconditions::{
     apply_rate_limit, build_pagination_link, check_header_block_limits, check_max_response_bytes,
     etag_matches, https_redirect_location, if_match_precondition, if_range_applies,

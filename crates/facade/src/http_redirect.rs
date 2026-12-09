@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 
 use orion_contracts::{DomainError, ErrorKind};
+#[cfg(feature = "rest")]
+use orion_transport_rest::redirect::RedirectTable;
 
 use crate::http_probe::host_is_valid;
 use crate::route_policies::{HttpsPolicy, RoutePolicies};
@@ -36,10 +38,40 @@ pub(crate) fn apply(request: &crate::http_server::HttpRequest, policies: &RouteP
     Some(Ok((status, body, extra)))
 }
 
+/// Converts a validated declarative redirect into the listener reply shape.
+#[cfg(feature = "rest")]
+pub(crate) fn apply_table(path: &str, table: &RedirectTable) -> Option<HttpReply> {
+    let (status, headers, body) = table.response_for(path)?;
+    Some((status, body, headers.into_iter().collect()))
+}
+
 #[cfg(not(feature = "rest"))]
 pub(crate) fn apply(
     _request: &crate::http_server::HttpRequest,
     _policies: &RoutePolicies,
 ) -> Option<Result<HttpReply, DomainError>> {
     None
+}
+
+#[cfg(all(test, feature = "rest"))]
+mod tests {
+    use super::*;
+    use orion_transport_rest::redirect::RedirectStatus;
+
+    #[test]
+    fn declarative_redirect_reply_uses_validated_target() {
+        let mut table = RedirectTable::new();
+        table.insert("/old", RedirectStatus::MovedPermanently, "/new").expect("safe target");
+        let reply = apply_table("/old", &table).expect("redirect reply");
+        assert_eq!(reply.0, 301, "301 status is preserved");
+        assert_eq!(reply.2.get("Location").map(String::as_str), Some("/new"));
+        assert!(apply_table("/unknown", &table).is_none());
+    }
+
+    #[test]
+    fn declarative_redirect_rejects_open_redirect() {
+        let mut table = RedirectTable::new();
+        assert!(table.insert("/old", RedirectStatus::Found, "//evil.example").is_err());
+        assert!(apply_table("/old", &table).is_none(), "unsafe source stays unmapped");
+    }
 }

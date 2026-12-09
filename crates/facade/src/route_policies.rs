@@ -3,6 +3,10 @@
 use std::collections::BTreeMap;
 
 use orion_security::CorsPolicy;
+#[cfg(feature = "rest")]
+use orion_transport_rest::error::TimeoutStatus;
+#[cfg(feature = "rest")]
+use orion_transport_rest::redirect::RedirectTable;
 
 /// HTTPS enforcement policy for the public HTTP listener.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +33,25 @@ pub struct RoutePolicies {
     pub(crate) https_policy: HttpsPolicy,
     /// Trusted proxy CIDRs allowed to set `X-Forwarded-For` (empty = none trusted).
     pub(crate) trusted_proxies: Vec<String>,
+    /// Declarative redirects applied before REST dispatch.
+    #[cfg(feature = "rest")]
+    pub(crate) redirects: RedirectTable,
+}
+
+impl RoutePolicies {
+    /// Creates policies with no auth, WebSocket gateway, or redirects.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the declarative redirect table applied before REST dispatch.
+    #[cfg(feature = "rest")]
+    #[must_use]
+    pub fn with_redirects(mut self, redirects: RedirectTable) -> Self {
+        self.redirects = redirects;
+        self
+    }
 }
 
 /// Whether CSRF double-submit verification applies to a route.
@@ -58,6 +81,9 @@ pub struct RoutePolicy {
     pub max_bytes: Option<u64>,
     /// Per-route upstream timeout in milliseconds (overrides the pipeline default).
     pub timeout_ms: Option<u64>,
+    /// Status emitted when `timeout_ms` elapses (`408` client, `504` upstream).
+    #[cfg(feature = "rest")]
+    pub timeout_status: TimeoutStatus,
     /// Required feature flag; requests 404 when the pipeline lacks it.
     pub flag_gate: Option<String>,
     /// Maximum age in seconds for a dedicated MFA step-up token.
@@ -111,6 +137,21 @@ impl RoutePolicy {
     pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.timeout_ms = Some(timeout_ms);
         self
+    }
+
+    /// Selects whether this route reports a timeout as `408` or `504`.
+    #[cfg(feature = "rest")]
+    #[must_use]
+    pub const fn with_timeout_status(mut self, status: TimeoutStatus) -> Self {
+        self.timeout_status = status;
+        self
+    }
+
+    /// Returns the timeout error selected for this route.
+    #[cfg(feature = "rest")]
+    #[must_use]
+    pub const fn timeout_error(&self) -> orion_transport_rest::RestError {
+        self.timeout_status.to_rest_error()
     }
 
     /// Requires the named feature flag for the route.
@@ -186,5 +227,27 @@ impl RouteTable {
             }
         }
         best
+    }
+}
+
+#[cfg(all(test, feature = "rest"))]
+mod tests {
+    use super::{RoutePolicy, RouteTable, TimeoutStatus};
+
+    #[test]
+    fn per_route_timeout_keeps_408_and_504_distinct() {
+        let request = RoutePolicy::new()
+            .with_timeout_ms(2_000)
+            .with_timeout_status(TimeoutStatus::RequestTimeout);
+        assert_eq!(request.timeout_ms, Some(2_000));
+        assert_eq!(request.timeout_error().status_code(), 408);
+        let gateway = RoutePolicy::new().with_timeout_ms(120_000);
+        assert_eq!(gateway.timeout_status, TimeoutStatus::GatewayTimeout);
+        assert_eq!(gateway.timeout_error().status_code(), 504);
+        let table = RouteTable::new()
+            .group("price", request)
+            .route("/price", "price");
+        let (_, policy) = table.policy_for("/price/current").expect("group");
+        assert_eq!(policy.timeout_error().status_code(), 408);
     }
 }

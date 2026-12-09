@@ -132,7 +132,8 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("orion-tls-ephemeral-{}-{n}", std::process::id()));
+        let stamp = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) { Ok(d) => d.as_nanos(), Err(_) => 0 };
+        let dir = std::env::temp_dir().join(format!("orion-tls-ephemeral-{}-{n}-{stamp}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("ephemeral tls dir");
         let config_path = dir.join("openssl.cnf");
         std::fs::write(

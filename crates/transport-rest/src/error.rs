@@ -2,7 +2,10 @@
 
 use core::fmt;
 
-use orion_contracts::{DomainError, ErrorKind};
+use orion_contracts::error::RequestCorrelation;
+use orion_contracts::{DomainError, ErrorKind, record_http_error};
+
+use crate::http_types::HttpRequest;
 
 /// REST transport and extractor errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +29,10 @@ pub enum RestError {
     RateLimited,
  /// Service temporarily unavailable: breaker open or bulkhead saturated (`503`).
     ServiceUnavailable,
+ /// Incomplete client request hit its read deadline (`408`).
+    RequestTimeout,
+ /// Upstream handler or gateway exceeded its budget (`504`).
+    GatewayTimeout,
  /// Requested API version was retired (`410`).
     Gone,
  /// `If-Match` precondition failed (`412`).
@@ -51,6 +58,8 @@ impl RestError {
             Self::PayloadLimitExceeded => 413,
             Self::RateLimited => 429,
             Self::ServiceUnavailable => 503,
+            Self::RequestTimeout => 408,
+            Self::GatewayTimeout => 504,
             Self::Gone => 410,
             Self::PreconditionFailed => 412,
             Self::RangeNotSatisfiable => 416,
@@ -59,8 +68,7 @@ impl RestError {
         }
     }
 
- /// Renders an RFC 9457 `application/problem+json` body without leaking internal backtraces.
-    pub fn to_problem_json(&self) -> String {
+    fn parts(&self) -> (u16, &str, &str) {
         let status = self.status_code();
         let (title, detail) = match self {
             Self::NotFound => ("Not Found", "route not found"),
@@ -72,6 +80,8 @@ impl RestError {
             Self::PayloadLimitExceeded => ("Payload Too Large", "payload or response exceeds cap"),
             Self::RateLimited => ("Too Many Requests", "rate limit exceeded"),
             Self::ServiceUnavailable => ("Service Unavailable", "service temporarily unavailable"),
+            Self::RequestTimeout => ("Request Timeout", "incomplete request timed out"),
+            Self::GatewayTimeout => ("Gateway Timeout", "upstream response timed out"),
             Self::Gone => ("Gone", "requested api version is retired"),
             Self::PreconditionFailed => ("Precondition Failed", "precondition failed"),
             Self::RangeNotSatisfiable => {
@@ -86,7 +96,186 @@ impl RestError {
                 }
             }
         };
+        (status, title, detail)
+    }
+
+    const fn stable_code(&self) -> &'static str {
+        if self.status_code() >= 500 {
+            return "internal_error";
+        }
+        match self {
+            Self::NotFound => "not_found",
+            Self::BadRequest(_) => "bad_request",
+            Self::UnsupportedMediaType => "unsupported_media_type",
+            Self::NotAcceptable => "not_acceptable",
+            Self::UriTooLong => "uri_too_long",
+            Self::HeadersTooLarge => "headers_too_large",
+            Self::PayloadLimitExceeded => "payload_limit_exceeded",
+            Self::RateLimited => "rate_limited",
+            Self::ServiceUnavailable => "service_unavailable",
+            Self::RequestTimeout => "request_timeout",
+            Self::GatewayTimeout => "gateway_timeout",
+            Self::Gone => "gone",
+            Self::PreconditionFailed => "precondition_failed",
+            Self::RangeNotSatisfiable => "range_not_satisfiable",
+            Self::TlsConfigError => "internal_error",
+            Self::Domain(d) => d.code(),
+        }
+    }
+
+    /// Renders an RFC 9457 `application/problem+json` body without leaking internal backtraces.
+    #[must_use]
+    pub fn to_problem_json(&self) -> String {
+        let (status, title, detail) = self.parts();
         format!(r#"{{"type":"about:blank","title":"{title}","status":{status},"detail":"{detail}"}}"#)
+    }
+
+    /// Renders a correlated RFC 9457 body including `request_id` and `timestamp_ms`.
+    ///
+    /// Server failures always use a fixed code and detail, never caller-supplied text.
+    #[must_use]
+    pub fn to_problem_json_with(&self, context: &ProblemContext) -> String {
+        let (status, title, detail) = self.parts();
+        let code = self.stable_code();
+        let request_id = context.request_id_header();
+        let timestamp_ms = context.timestamp_ms();
+        format!(
+            r#"{{"type":"about:blank","title":"{title}","status":{status},"detail":"{detail}","code":"{code}","request_id":"{request_id}","timestamp_ms":{timestamp_ms}}}"#
+        )
+    }
+}
+
+/// Private diagnostic trace captured only for server failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiagnosticTrace {
+    status: u16,
+    code: &'static str,
+    redacted: bool,
+}
+
+impl DiagnosticTrace {
+    /// Captures a trace containing no message, path, symbol, or backtrace text.
+    #[must_use]
+    pub fn capture(error: &RestError) -> Self {
+        Self {
+            status: error.status_code(),
+            code: error.stable_code(),
+            redacted: error.status_code() >= 500,
+        }
+    }
+
+    /// Returns the captured status code.
+    pub const fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// Returns the stable machine code attached to the trace.
+    pub const fn code(&self) -> &'static str {
+        self.code
+    }
+
+    /// Reports whether the trace is restricted to private logging.
+    pub const fn is_redacted(&self) -> bool {
+        self.redacted
+    }
+
+    /// Renders the log-only trace without any address, path, symbol, or backtrace.
+    #[must_use]
+    pub fn private_render(&self) -> String {
+        format!(
+            "status={};code={};redacted={}",
+            self.status, self.code, self.redacted
+        )
+    }
+
+    /// Records one server-failure diagnostic in the operational error counter.
+    pub fn emit_private(&self) {
+        if self.redacted {
+            record_http_error();
+        }
+    }
+}
+
+/// Correlation metadata for one request and every problem it produces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProblemContext {
+    correlation: RequestCorrelation,
+}
+
+impl ProblemContext {
+    /// Derives a deterministic correlation from request identity and clock reading.
+    #[must_use]
+    pub fn from_request(request: &HttpRequest) -> Self {
+        let mut fingerprint = 0xcbf2_9ce4_8422_2325_u64;
+        for byte in request
+            .method()
+            .as_str()
+            .bytes()
+            .chain(request.path().bytes())
+            .chain(request.query().bytes())
+        {
+            fingerprint ^= u64::from(byte);
+            fingerprint = fingerprint.wrapping_mul(0x0100_0000_01b3);
+        }
+        let headers = u64::try_from(request.headers().len()).unwrap_or(u64::MAX);
+        Self {
+            correlation: RequestCorrelation::derive(fingerprint ^ headers, request.now_ms),
+        }
+    }
+
+    /// Builds a correlation from an explicit fingerprint and clock reading.
+    #[must_use]
+    pub const fn from_seed(seed: u64, now_ms: u64) -> Self {
+        Self {
+            correlation: RequestCorrelation::derive(seed, now_ms),
+        }
+    }
+
+    /// Returns the `X-Request-Id` header value.
+    #[must_use]
+    pub fn request_id_header(&self) -> String {
+        format!("{:016x}", self.correlation.request_id())
+    }
+
+    /// Returns the correlated clock reading in milliseconds.
+    pub const fn timestamp_ms(&self) -> u64 {
+        self.correlation.timestamp_ms()
+    }
+
+    /// Returns the underlying domain correlation.
+    pub const fn correlation(&self) -> RequestCorrelation {
+        self.correlation
+    }
+}
+
+/// Timeout status class selected by a per-route policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum TimeoutStatus {
+    /// The client did not complete the request in time (`408`).
+    RequestTimeout,
+    /// An upstream handler exceeded its budget (`504`).
+    #[default]
+    GatewayTimeout,
+}
+
+impl TimeoutStatus {
+    /// Returns the canonical HTTP status code for the class.
+    #[must_use]
+    pub const fn status_code(self) -> u16 {
+        match self {
+            Self::RequestTimeout => 408,
+            Self::GatewayTimeout => 504,
+        }
+    }
+
+    /// Builds the REST error representing this timeout class.
+    #[must_use]
+    pub const fn to_rest_error(self) -> RestError {
+        match self {
+            Self::RequestTimeout => RestError::RequestTimeout,
+            Self::GatewayTimeout => RestError::GatewayTimeout,
+        }
     }
 }
 
@@ -126,5 +315,81 @@ impl orion_contracts::ErrorTranslator for RestErrorTranslator {
 impl From<DomainError> for RestError {
     fn from(value: DomainError) -> Self {
         Self::Domain(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use orion_contracts::{DomainError, ErrorKind};
+
+    use super::{DiagnosticTrace, ProblemContext, RestError, TimeoutStatus};
+    use crate::http_types::HttpRequest;
+    use crate::method::HttpMethod;
+    use crate::pipeline::{CachePolicy, HttpPipeline, PipelinePolicy, RedirectPolicy};
+
+    #[test]
+    fn route_timeout_status_maps_to_distinct_problem_codes() {
+        let request = TimeoutStatus::RequestTimeout;
+        let gateway = TimeoutStatus::GatewayTimeout;
+        assert_eq!(request.status_code(), 408);
+        assert_eq!(gateway.status_code(), 504);
+        assert_eq!(request.to_rest_error().status_code(), 408);
+        assert_eq!(gateway.to_rest_error().status_code(), 504);
+        let body = request.to_rest_error().to_problem_json();
+        assert!(body.contains("\"status\":408"), "body {body}");
+        assert!(body.contains("Request Timeout"), "body {body}");
+        let body = gateway.to_rest_error().to_problem_json();
+        assert!(body.contains("\"status\":504"), "body {body}");
+        assert!(body.contains("Gateway Timeout"), "body {body}");
+        assert_eq!(TimeoutStatus::default(), gateway);
+        assert_eq!(RestError::GatewayTimeout.status_code(), 504);
+    }
+
+    #[test]
+    fn server_failure_keeps_private_trace_out_of_serialization() {
+        let hostile = "/home/bad/src/orion::handler backtrace at 0xdeadbeef";
+        let error = RestError::Domain(DomainError::with_owned_message(
+            ErrorKind::Internal,
+            "LEAK_CODE",
+            hostile,
+        ));
+        let plain = error.to_problem_json();
+        let context = ProblemContext::from_seed(9, 11);
+        let correlated = error.to_problem_json_with(&context);
+        let trace = DiagnosticTrace::capture(&error);
+        let private = trace.private_render();
+        for rendered in [&plain, &correlated, &private] {
+            for leaked in ["backtrace", "/home/bad", "orion::", "0xdeadbeef", "LEAK_CODE"] {
+                assert!(!rendered.contains(leaked), "leaked {leaked} in {rendered}");
+            }
+        }
+        assert!(trace.is_redacted());
+        assert_eq!(trace.status(), 500);
+        assert_eq!(trace.code(), "internal_error");
+    }
+
+    #[test]
+    fn early_rejection_emits_correlated_request_id_and_timestamp() {
+        let mut pipeline = HttpPipeline::new(
+            PipelinePolicy::new().with_posture(RedirectPolicy::None, CachePolicy::Public),
+        );
+        let request = HttpRequest::new(HttpMethod::Get, "/early", "", &[], b"", 4_321);
+        let response = pipeline.handle(&request);
+        assert_eq!(response.status(), 400, "missing Host rejects before routing");
+        let header = response.header("x-request-id").expect("request id header");
+        assert_eq!(
+            ProblemContext::from_request(&request).request_id_header(),
+            header,
+            "header correlates with the request fingerprint"
+        );
+        assert_eq!(response.header("x-request-timestamp"), Some("4321"));
+        let body = String::from_utf8_lossy(response.body());
+        assert!(body.contains(&format!("\"request_id\":\"{header}\"")));
+        assert!(body.contains("\"timestamp_ms\":4321"), "body {body}");
+        assert_eq!(
+            ProblemContext::from_request(&request),
+            ProblemContext::from_request(&request),
+            "correlation is deterministic"
+        );
     }
 }

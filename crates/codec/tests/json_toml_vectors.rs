@@ -109,6 +109,7 @@ fn toml_env_recursion_plaintext_secrets_sizes_and_openapi_rfc9457() {
         OperationSpec {
             summary: String::from("List items"),
             status_codes: vec![200, 404],
+            ..Default::default()
         },
     );
     doc.add_operation(
@@ -117,6 +118,7 @@ fn toml_env_recursion_plaintext_secrets_sizes_and_openapi_rfc9457() {
         OperationSpec {
             summary: String::from("Create item"),
             status_codes: vec![201, 400],
+            ..Default::default()
         },
     );
     let spec = doc.to_json().expect("openapi json");

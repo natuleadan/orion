@@ -1,6 +1,7 @@
 //! Fuzz-target entry helper and safe key sanitization for REST extractors.
 
 use crate::error::RestError;
+use crate::http_types::HttpRequest;
 use crate::router::{
     DuplicateParamPolicy, check_header_block_limits, etag_matches, negotiate_accept,
     parse_form_urlencoded, parse_query_strict, require_content_type, sanitize_csv_cell,
@@ -70,18 +71,24 @@ pub fn require_host(headers: &[(String, String)]) -> Result<&str, RestError> {
     found.ok_or(RestError::BadRequest("missing Host header"))
 }
 
-/// Returns the first `Cookie` header value for `name`, if present.
+/// Returns the first `Cookie` value for `name` across all `Cookie` headers.
 ///
 /// Cookie pairs are separated by `;`; names and values are trimmed and
-/// compared case-sensitively per RFC 6265. Returns `None` when absent.
+/// compared case-sensitively per RFC 6265. A bare name without `=` is
+/// present with an empty value. Returns `None` when absent.
 ///
 /// # Examples
 ///
 /// ```
 /// use orion_transport_rest::extract::cookie_value;
 ///
-/// let headers = vec![(String::from("cookie"), String::from("sid=abc; theme=dark"))];
+/// let headers = vec![
+///     (String::from("cookie"), String::from("sid=abc; dark")),
+///     (String::from("Cookie"), String::from("theme=deep")),
+/// ];
 /// assert_eq!(cookie_value(&headers, "sid"), Some("abc"));
+/// assert_eq!(cookie_value(&headers, "dark"), Some(""));
+/// assert_eq!(cookie_value(&headers, "theme"), Some("deep"));
 /// assert_eq!(cookie_value(&headers, "missing"), None);
 /// ```
 #[must_use]
@@ -92,12 +99,62 @@ pub fn cookie_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&
                 let mut parts = pair.splitn(2, '=');
                 let key = parts.next().unwrap_or("").trim();
                 if key == name {
-                    return parts.next().map(str::trim);
+                    return Some(parts.next().map_or("", str::trim));
                 }
             }
         }
     }
     None
+}
+
+/// Single-read body view shared by raw and structured extractors.
+///
+/// # Examples
+///
+/// ```
+/// use orion_transport_rest::extract::SharedBody;
+/// use orion_transport_rest::{HttpMethod, HttpRequest};
+///
+/// let request = HttpRequest::new(HttpMethod::Post, "/", "", &[], br#"{"a":1}"#, 0);
+/// let body = SharedBody::from_request(&request);
+/// assert_eq!(body.raw_bytes(), br#"{"a":1}"#);
+/// assert_eq!(body.json_text(), Ok(r#"{"a":1}"#));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedBody {
+    bytes: Vec<u8>,
+}
+
+impl SharedBody {
+    /// Captures the buffered request body once for every extractor.
+    #[must_use]
+    pub fn from_request(request: &HttpRequest) -> Self {
+        Self {
+            bytes: request.body().to_vec(),
+        }
+    }
+
+    /// Borrows the raw bytes without consuming the stored body.
+    #[must_use]
+    pub fn raw_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Borrows the body as a trimmed JSON object without consuming it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::BadRequest`] when the body is not UTF-8 or not a JSON object.
+    pub fn json_text(&self) -> Result<&str, RestError> {
+        let text = core::str::from_utf8(&self.bytes)
+            .map_err(|_err| RestError::BadRequest("invalid json body"))?;
+        let trimmed = text.trim();
+        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            Ok(trimmed)
+        } else {
+            Err(RestError::BadRequest("invalid json body"))
+        }
+    }
 }
 
 /// Rejects HTTP/1.1 request-smuggling patterns (`CL` + `TE: chunked`, divergent `Content-Length`).
@@ -227,5 +284,42 @@ pub fn fuzz_parse_rest(data: &[u8]) {
         let _ = negotiate_accept(Some(s), &["application/json"]);
         #[cfg(feature = "assets")]
         crate::assets::fuzz_parse_assets(data);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SharedBody, cookie_value};
+    use crate::http_types::HttpRequest;
+    use crate::method::HttpMethod;
+
+    #[test]
+    fn cookies_span_headers_and_bare_names() {
+        let headers = vec![
+            (String::from("Cookie"), String::from("sid=abc; dark")),
+            (String::from("cookie"), String::from("theme=deep; flat")),
+        ];
+        assert_eq!(cookie_value(&headers, "sid"), Some("abc"));
+        assert_eq!(cookie_value(&headers, "dark"), Some(""));
+        assert_eq!(cookie_value(&headers, "theme"), Some("deep"));
+        assert_eq!(cookie_value(&headers, "flat"), Some(""));
+        assert_eq!(cookie_value(&headers, "missing"), None);
+    }
+
+    #[test]
+    fn raw_and_json_extractors_share_one_body() {
+        let request = HttpRequest::new(
+            HttpMethod::Post,
+            "/echo",
+            "",
+            &[],
+            br#"{"a":1}"#,
+            0,
+        );
+        let body = SharedBody::from_request(&request);
+        assert_eq!(body.raw_bytes(), br#"{"a":1}"#);
+        assert_eq!(body.json_text().expect("json object"), r#"{"a":1}"#);
+        assert_eq!(body.raw_bytes(), br#"{"a":1}"#, "no double consumption");
+        assert_eq!(body.json_text().expect("still readable"), r#"{"a":1}"#);
     }
 }

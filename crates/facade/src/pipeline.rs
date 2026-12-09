@@ -21,6 +21,9 @@ pub use crate::pipeline_request::PipelineRequest; use crate::transport_quotas::U
 
 /// Stage implementations live in `stages`; this keeps the root under budget.
 mod stages; mod quotas;
+/// Keep-alive buffer reused across sequential requests on one connection.
+#[path = "keepalive.rs"] mod keepalive;
+pub use keepalive::{HttpKeepAliveBuffer, KeepAliveView};
 /// Response policies live beside the stages; same budget rationale.
 mod response_policies;
 /// Authentication hook used by stage 3.
@@ -83,6 +86,7 @@ pub struct Pipeline {
     chain_valid: bool,
     hooks: Vec<Box<dyn StageHook>>,
     stages: Vec<PipelineStage>,
+    keepalive: HttpKeepAliveBuffer,
 }
 impl Default for Pipeline {
     fn default() -> Self {
@@ -109,6 +113,7 @@ impl Default for Pipeline {
             chain_valid: true,
             hooks: Vec::new(),
             stages: Vec::new(),
+            keepalive: HttpKeepAliveBuffer::new(),
         }
     }
 }
@@ -189,11 +194,7 @@ impl Pipeline {
             Some(chain) => run_hooks_before(chain, &self.hooks, stage, ctx, executed)?,
             None => None,
         };
-        Ok(status.map(|status| OperationOutput {
-            status,
-            payload: Vec::new(),
-            metadata: BTreeMap::new(),
-        }))
+        Ok(status.map(|status| OperationOutput { status, payload: Vec::new(), metadata: BTreeMap::new() }))
     }
     fn run_remaining(
         &self,
@@ -204,11 +205,7 @@ impl Pipeline {
             Some(chain) => run_remaining_hooks(chain, &self.hooks, ctx, executed)?,
             None => None,
         };
-        Ok(status.map(|status| OperationOutput {
-            status,
-            payload: Vec::new(),
-            metadata: BTreeMap::new(),
-        }))
+        Ok(status.map(|status| OperationOutput { status, payload: Vec::new(), metadata: BTreeMap::new() }))
     }
     /// Adds a path prefix that bypasses authentication and quota stages.
     #[must_use]
@@ -340,6 +337,15 @@ impl Pipeline {
     pub fn stages(&self) -> &[PipelineStage] {
         &self.stages
     }
+    /// Returns the connection-scoped keep-alive buffer.
+    #[must_use]
+    pub const fn keepalive(&self) -> &HttpKeepAliveBuffer { &self.keepalive }
+    /// Returns the keep-alive buffer for feeding the next request on this connection.
+    #[must_use]
+    pub const fn keepalive_mut(&mut self) -> &mut HttpKeepAliveBuffer { &mut self.keepalive }
+    /// Installs a preconfigured keep-alive buffer on the pipeline.
+    #[must_use]
+    pub fn with_keepalive(mut self, buffer: HttpKeepAliveBuffer) -> Self { self.keepalive = buffer; self }
     /// Runs all seven stages and returns the operation output.
     ///
     /// # Errors
@@ -391,10 +397,7 @@ impl Pipeline {
                 self.authorize_and_quota(&req, subject.as_deref(), now_ms)?;
             }
         }
-        let idem = IdempotencyContext {
-            fingerprint: self.fingerprint(&req),
-            key: self.idem_key(&req, subject.as_deref(), &canonical),
-        };
+        let idem = IdempotencyContext { fingerprint: self.fingerprint(&req), key: self.idem_key(&req, subject.as_deref(), &canonical) };
         if let Some(replayed) =
             self.resilience_stage(&req, &idem, now_ms, &mut executed_hooks)?
         {
@@ -423,14 +426,8 @@ impl Pipeline {
             return Ok(early);
         }
         let mut output = match self.translate(outcome) {
-            Ok(output) => {
-                self.complete_idempotency(&idem.key, &idem.fingerprint, &output, now_ms);
-                output
-            }
-            Err(error) => {
-                self.release_idempotency(&idem.key);
-                return Err(error);
-            }
+            Ok(output) => { self.complete_idempotency(&idem.key, &idem.fingerprint, &output, now_ms); output }
+            Err(error) => { self.release_idempotency(&idem.key); return Err(error); }
         };
         Self::attach_response_policies(&req, rv, &mut output)?; self.check_uniform_egress(output.payload.len())?;
         self.check_parity()?;

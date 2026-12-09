@@ -158,6 +158,77 @@ impl Default for RedMetrics {
     }
 }
 
+/// Cardinality cap for status-class counters: `2xx`, `4xx`, and `5xx` only.
+pub const MAX_STATUS_CLASSES: usize = 3;
+
+/// Immutable view of the bounded status-class counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct StatusClassSnapshot {
+    /// Successful (`2xx`) observations.
+    pub success: u64,
+    /// Client-error (`4xx`) observations.
+    pub client_error: u64,
+    /// Server-error (`5xx`) observations.
+    pub server_error: u64,
+}
+
+/// Fixed-cardinality counters for `2xx`, `4xx`, and `5xx` observations.
+#[derive(Debug)]
+pub struct StatusClassCounts {
+    success: PortableAtomicU64,
+    client_error: PortableAtomicU64,
+    server_error: PortableAtomicU64,
+}
+
+impl StatusClassCounts {
+    /// Creates three zeroed class counters.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            success: PortableAtomicU64::new(0),
+            client_error: PortableAtomicU64::new(0),
+            server_error: PortableAtomicU64::new(0),
+        }
+    }
+
+    /// Records one class and returns it unchanged.
+    ///
+    /// [`StatusClass::Other`] is deliberately ignored so no unbounded label
+    /// can enter the counter set.
+    pub fn record(&self, class: StatusClass) -> StatusClass {
+        match class {
+            StatusClass::Success => {
+                self.success.fetch_add(1);
+            }
+            StatusClass::ClientError => {
+                self.client_error.fetch_add(1);
+            }
+            StatusClass::ServerError => {
+                self.server_error.fetch_add(1);
+            }
+            StatusClass::Other => {}
+        }
+        class
+    }
+
+    /// Returns an immutable snapshot of the three bounded counters.
+    #[must_use]
+    pub fn snapshot(&self) -> StatusClassSnapshot {
+        StatusClassSnapshot {
+            success: self.success.load(),
+            client_error: self.client_error.load(),
+            server_error: self.server_error.load(),
+        }
+    }
+}
+
+impl Default for StatusClassCounts {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 static RED: RedMetrics = RedMetrics::new();
 
 /// Records one process-wide RED observation.
@@ -204,8 +275,8 @@ impl AccessLogMode {
 #[cfg(test)]
 mod tests {
     use super::{
-        AccessLogMode, HTTP_ENDPOINT_STATUS_TOTAL, HTTP_ERRORS_TOTAL, HttpErrorCounter, RedMetrics,
-        StatusClass,
+        AccessLogMode, HTTP_ENDPOINT_STATUS_TOTAL, HTTP_ERRORS_TOTAL, HttpErrorCounter,
+        MAX_STATUS_CLASSES, RedMetrics, StatusClass, StatusClassCounts, StatusClassSnapshot,
     };
 
     #[test]
@@ -239,6 +310,25 @@ mod tests {
                 errors: 1,
                 duration_ms: 18,
             }
+        );
+    }
+
+    #[test]
+    fn status_class_counts_are_bounded_and_ignore_other() {
+        let counts = StatusClassCounts::new();
+        assert_eq!(MAX_STATUS_CLASSES, 3, "cardinality cap");
+        assert_eq!(counts.record(StatusClass::from_status(204)), StatusClass::Success);
+        assert_eq!(counts.record(StatusClass::from_status(404)), StatusClass::ClientError);
+        assert_eq!(counts.record(StatusClass::from_status(503)), StatusClass::ServerError);
+        assert_eq!(counts.record(StatusClass::from_status(302)), StatusClass::Other);
+        assert_eq!(
+            counts.snapshot(),
+            StatusClassSnapshot {
+                success: 1,
+                client_error: 1,
+                server_error: 1,
+            },
+            "only three bounded labels exist"
         );
     }
 

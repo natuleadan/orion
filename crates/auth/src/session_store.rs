@@ -5,9 +5,22 @@
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
+use alloc::vec::Vec;
+use orion_contracts::MonotonicClockPort;
 use orion_crypto::ct_eq;
 
 use crate::error::AccessFailure;
+
+#[path = "session_store_serialized.rs"]
+mod serialized;
+pub use serialized::SerializedSessionError;
+
+#[cfg(test)]
+#[path = "session_store_tests.rs"]
+mod store_tests;
+
+/// Milliseconds in one second, for exact monotonic deadlines.
+const MILLIS_PER_SEC: u64 = 1_000;
 
 /// Session record stored in [`VolatileSessionStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +37,91 @@ impl SessionRecord {
  /// Estimates the stored footprint: subject bytes plus two timestamps.
     pub fn stored_bytes(&self) -> usize {
         self.subject.len().saturating_add(16)
+    }
+
+ /// Encodes this record for a byte-KV connection adapter.
+ ///
+ /// Layout: `u32` little-endian subject length, subject bytes, then
+ /// `abs_expires_at` and `idle_expires_at` as `u64` little-endian.
+ /// The format has no version byte: a future layout change
+ /// invalidates live KV sessions at deploy (fail-closed), so
+ /// compositions should namespace keys by format version.
+ ///
+ /// The concrete KV-backed `SessionVaultPort` is consumer composition:
+ /// the port is synchronous (`&mut self`) while KV connections are
+ /// async, and this crate has no executor to block on. The consumer
+ /// recipe over the connection port is: namespaced/versioned key,
+ /// store TTL `min(abs, idle).saturating_sub(now) * 1000`,
+ /// `remove` = KV delete, and decode `InvalidInput` treated as
+ /// revoked/miss. Touch/rotate and LRU lifecycle stay on the
+ /// concrete in-memory store — the `SessionVaultPort` trait exposes
+ /// only `save`/`remove` — so a KV composition reimplements that
+ /// lifecycle deliberately. An async-native session port was
+ /// rejected because a single generic session port is sufficient
+ /// and parallel sync/async ports would split the contract.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::InvalidInput`] when the subject cannot be
+ /// length-prefixed in a `u32`.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_auth::SessionRecord;
+ ///
+ /// let record = SessionRecord {
+ ///     subject: String::from("alice"),
+ ///     abs_expires_at: 1_700_000_000,
+ ///     idle_expires_at: 1_699_000_000,
+ /// };
+ /// let bytes = record.encode_kv().expect("encodes");
+ /// assert_eq!(SessionRecord::decode_kv(&bytes).expect("decodes"), record);
+ /// ```
+    pub fn encode_kv(&self) -> Result<Vec<u8>, AccessFailure> {
+        let subject_len = u32::try_from(self.subject.len())
+            .map_err(|_overflow| AccessFailure::InvalidInput)?;
+        let mut out = Vec::with_capacity(4 + self.subject.len() + 16);
+        out.extend_from_slice(&subject_len.to_le_bytes());
+        out.extend_from_slice(self.subject.as_bytes());
+        out.extend_from_slice(&self.abs_expires_at.to_le_bytes());
+        out.extend_from_slice(&self.idle_expires_at.to_le_bytes());
+        Ok(out)
+    }
+
+ /// Decodes a record produced by [`Self::encode_kv`].
+ ///
+ /// Exact-size decoding: truncated input, trailing bytes, and
+ /// non-UTF-8 subjects are all [`AccessFailure::InvalidInput`].
+ ///
+ /// # Errors
+ ///
+ /// Returns [`AccessFailure::InvalidInput`] for any malformed input.
+    pub fn decode_kv(bytes: &[u8]) -> Result<Self, AccessFailure> {
+        if bytes.len() < 20 {
+            return Err(AccessFailure::InvalidInput);
+        }
+        let subject_len = usize::try_from(u32::from_le_bytes(
+            bytes[0..4].try_into().map_err(|_infallible| AccessFailure::InvalidInput)?,
+        ))
+        .map_err(|_overflow| AccessFailure::InvalidInput)?;
+        if bytes.len() != 4usize.saturating_add(subject_len).saturating_add(16) {
+            return Err(AccessFailure::InvalidInput);
+        }
+        let subject_bytes = &bytes[4..4 + subject_len];
+        let subject = alloc::string::String::from_utf8(subject_bytes.to_vec())
+            .map_err(|_utf8| AccessFailure::InvalidInput)?;
+        let abs_expires_at = u64::from_le_bytes(
+            bytes[4 + subject_len..12 + subject_len]
+                .try_into()
+                .map_err(|_infallible| AccessFailure::InvalidInput)?,
+        );
+        let idle_expires_at = u64::from_le_bytes(
+            bytes[12 + subject_len..20 + subject_len]
+                .try_into()
+                .map_err(|_infallible| AccessFailure::InvalidInput)?,
+        );
+        Ok(Self { subject, abs_expires_at, idle_expires_at })
     }
 }
 /// Storage port for sessions, including upsert and destructive read.
@@ -45,6 +143,7 @@ pub struct VolatileSessionStore {
     max_per_subject: usize,
     max_entries: usize,
     max_record_bytes: usize,
+    max_serialized_bytes: usize,
     clock: Option<fn() -> u64>,
     sessions: BTreeMap<String, SessionRecord>,
     by_subject: BTreeMap<String, VecDeque<String>>,
@@ -59,6 +158,7 @@ impl VolatileSessionStore {
             max_per_subject: 0,
             max_entries: 0,
             max_record_bytes: 0,
+            max_serialized_bytes: 0,
             clock: None,
             sessions: BTreeMap::new(),
             by_subject: BTreeMap::new(),
@@ -81,6 +181,12 @@ impl VolatileSessionStore {
  #[must_use]
     pub const fn with_max_record_bytes(mut self, max: usize) -> Self {
         self.max_record_bytes = max;
+        self
+    }
+  /// Caps the serialized snapshot size (`0` = unbounded).
+  #[must_use]
+    pub const fn with_max_serialized_bytes(mut self, max: usize) -> Self {
+        self.max_serialized_bytes = max;
         self
     }
  /// Injects the millisecond clock used by the `*_now` helpers.
@@ -161,20 +267,15 @@ impl VolatileSessionStore {
             queue.remove(position);
         }
         queue.push_back(String::from(session_id));
-        if self.max_per_subject > 0 && queue.len() > self.max_per_subject {
-            if let Some(evicted) = queue.pop_front() {
-                self.sessions.remove(&evicted);
-                self.drop_from_order(&evicted);
-            }
+        if self.max_per_subject > 0 && queue.len() > self.max_per_subject && let Some(evicted) = queue.pop_front() {
+            self.sessions.remove(&evicted);
+            self.drop_from_order(&evicted);
         }
         if let Some(position) = self.order.iter().position(|id| id == session_id) {
             self.order.remove(position);
         }
         self.order.push_back(String::from(session_id));
-        while self.max_entries > 0 && self.sessions.len() > self.max_entries {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
+        while self.max_entries > 0 && self.sessions.len() > self.max_entries && let Some(oldest) = self.order.pop_front() {
             if let Some(rec) = self.sessions.remove(&oldest) {
                 self.unregister(&oldest, &rec.subject);
             }
@@ -186,20 +287,20 @@ impl VolatileSessionStore {
         }
     }
     fn promote(&mut self, session_id: &str, subject: &str) {
-        if let Some(queue) = self.by_subject.get_mut(subject) {
-            if let Some(position) = queue.iter().position(|id| id == session_id) {
-                let id = queue.remove(position).expect("position exists");
-                queue.push_back(id);
-            }
+        if let Some(queue) = self.by_subject.get_mut(subject)
+            && let Some(position) = queue.iter().position(|id| id == session_id)
+        {
+            let id = queue.remove(position).expect("position exists");
+            queue.push_back(id);
         }
         self.drop_from_order(session_id);
         self.order.push_back(String::from(session_id));
     }
     fn unregister(&mut self, session_id: &str, subject: &str) {
-        if let Some(queue) = self.by_subject.get_mut(subject) {
-            if let Some(position) = queue.iter().position(|id| id == session_id) {
-                queue.remove(position);
-            }
+        if let Some(queue) = self.by_subject.get_mut(subject)
+            && let Some(position) = queue.iter().position(|id| id == session_id)
+        {
+            queue.remove(position);
         }
         self.drop_from_order(session_id);
     }
@@ -250,6 +351,45 @@ impl VolatileSessionStore {
         if let Some(rec) = self.sessions.remove(session_id) {
             self.unregister(session_id, &rec.subject);
         }
+    }
+  /// Serializes a live session under the byte budget and exact clock deadline.
+  ///
+  /// Only `session_id` is encoded: an identifier rotated away by [`Self::rotate`]
+  /// is never restored or emitted. The clock's millisecond reading is compared
+  /// directly, without truncating seconds.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SerializedSessionError::UnknownSession`] when `session_id` is absent,
+  /// [`SerializedSessionError::Expired`] at or past the exact deadline, and
+  /// [`SerializedSessionError::TooLarge`] when the snapshot exceeds the budget.
+    pub fn serialized_session(
+        &self,
+        session_id: &str,
+        clock: &dyn MonotonicClockPort,
+    ) -> Result<Vec<u8>, SerializedSessionError> {
+        let rec = self
+            .sessions
+            .get(session_id)
+            .ok_or(SerializedSessionError::UnknownSession)?;
+        let now_ms = clock.now_ms();
+        let expires_at_ms = rec
+            .abs_expires_at
+            .min(rec.idle_expires_at)
+            .saturating_mul(MILLIS_PER_SEC);
+        if now_ms >= expires_at_ms {
+            return Err(SerializedSessionError::Expired {
+                now_ms,
+                expires_at_ms,
+            });
+        }
+        serialized::encode_snapshot(
+            session_id,
+            &rec.subject,
+            rec.abs_expires_at.saturating_mul(MILLIS_PER_SEC),
+            rec.idle_expires_at.saturating_mul(MILLIS_PER_SEC),
+            self.max_serialized_bytes,
+        )
     }
 }
 impl SessionVaultPort for VolatileSessionStore {

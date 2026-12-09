@@ -2,7 +2,7 @@
 
 use orion_contracts::{SecurityAuditEvent, SecurityAuditKind};
 use orion_crypto::{CryptoError, DigestChain, sha256};
-use orion_security::format_structured_log;
+use orion_security::escape_log_value;
 
 use crate::RuntimeError;
 use crate::events::TopicBus;
@@ -50,20 +50,22 @@ impl SecurityAuditLog {
         if let Some(blocker) = bus.publish_blocker(AUDIT_TOPIC) {
             return Err(blocker);
         }
-        let line = format_structured_log(&[
+        let ts = format!(
+            "{}.{:09}",
+            event.timestamp.seconds(),
+            event.timestamp.nanos()
+        );
+        let cid = format!("{:?}", event.correlation_id.get());
+        let subject = hex(&event.subject_digest);
+        let reason = reason_code(event.reason_code);
+        let detail_hash = neutral(detail);
+        let line = format_audit_line(&[
             ("event", kind_code(event.kind)),
-            (
-                "ts",
-                &format!(
-                    "{}.{:09}",
-                    event.timestamp.seconds(),
-                    event.timestamp.nanos()
-                ),
-            ),
-            ("cid", &format!("{:?}", event.correlation_id.get())),
-            ("subject", &hex(&event.subject_digest)),
-            ("reason", &reason_code(event.reason_code)),
-            ("detail", &neutral(detail)),
+            ("ts", &ts),
+            ("cid", &cid),
+            ("subject", &subject),
+            ("reason", &reason),
+            ("detail", &detail_hash),
         ]);
         bus.publish(AUDIT_TOPIC, line.as_bytes())?;
         let mut staged = self.chain;
@@ -117,11 +119,25 @@ impl SecurityAuditLog {
     }
 }
 
+/// Joins pre-neutralized fields with values escaped but not redacted.
+fn format_audit_line(fields: &[(&str, &str)]) -> String {
+    let mut line = String::new();
+    for (index, (key, value)) in fields.iter().enumerate() {
+        if index > 0 {
+            line.push(' ');
+        }
+        line.push_str(key);
+        line.push('=');
+        line.push_str(&escape_log_value(value));
+    }
+    line
+}
+
 fn kind_code(kind: SecurityAuditKind) -> &'static str {
     match kind {
         SecurityAuditKind::AuthSuccess => "auth_success",
         SecurityAuditKind::AuthFailure => "auth_failure",
-        SecurityAuditKind::GuardDenied => "guard_denied",
+        SecurityAuditKind::AccessRefused => "access_refused",
         SecurityAuditKind::SessionRevoked => "session_revoked",
         SecurityAuditKind::RateLimitExceeded => "rate_limit_exceeded",
         SecurityAuditKind::SsrfBlocked => "ssrf_blocked",

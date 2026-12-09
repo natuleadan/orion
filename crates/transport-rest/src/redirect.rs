@@ -1,6 +1,19 @@
-//! Canonical HTTP-to-HTTPS redirect response shared by every transport layer.
+//! Canonical redirect responses and safe declarative redirect destinations.
 
-use crate::router::https_redirect_location;
+use std::collections::BTreeMap;
+
+use orion_security::HeaderSanitize;
+
+use crate::error::RestError;
+use crate::extract::query_is_safe;
+use crate::http_types::{HttpRequest, HttpResponse};
+use crate::method::HttpMethod;
+use crate::pipeline::{HttpPipeline, PipelinePolicy};
+use crate::router::{
+    RouteMatch, RoutePolicy, RouteResolution, Router, https_redirect_location,
+};
+
+const METHOD_NOT_ALLOWED_BODY: &str = r#"{"type":"about:blank","title":"Method Not Allowed","status":405,"detail":"method not allowed"}"#;
 
 /// Builds the canonical HTTP-to-HTTPS redirect once for every transport layer.
 #[must_use]
@@ -22,3 +35,353 @@ pub fn https_redirect_response(
         Vec::new(),
     )
 }
+
+/// Handles a request through [`HttpPipeline::handle`] with `HEAD`→`GET` fallback.
+///
+/// A disallowed method yields `405` with a deterministic `Allow` header.
+/// `OPTIONS` is passed through so facade CORS preflight stays authoritative.
+#[must_use]
+pub fn handle_with_method_fallback(
+    pipeline: &mut HttpPipeline,
+    request: &HttpRequest,
+    router: &Router<Vec<u8>>,
+) -> HttpResponse {
+    match router.resolve(request.method().as_str(), request.path()) {
+        RouteResolution::HeadFallback => {
+            let get = HttpRequest::new(
+                HttpMethod::Get,
+                request.path(),
+                request.query(),
+                request.headers(),
+                request.body(),
+                request.now_ms,
+            );
+            let mut response = pipeline.handle(&get);
+            response.body = Vec::new();
+            response
+        }
+        RouteResolution::MethodNotAllowed { allow } => {
+            let mut response = HttpResponse::new(405);
+            response.push_header("Allow", &allow);
+            response.push_header("Content-Type", "application/problem+json");
+            response.push_header("Cache-Control", "no-store");
+            response.body = METHOD_NOT_ALLOWED_BODY.as_bytes().to_vec();
+            response
+        }
+        RouteResolution::Matched | RouteResolution::NotFound => pipeline.handle(request),
+    }
+}
+
+/// Returns `true` when `method` is safe to follow with a declarative redirect.
+#[must_use]
+pub fn redirect_method_allowed(method: &str) -> bool {
+    matches!(method, "GET" | "HEAD")
+}
+
+fn host_without_port(value: &str) -> String {
+    let lower = value.to_ascii_lowercase();
+    match lower.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => String::from(host),
+        _ => lower,
+    }
+}
+
+/// Resolves a safe `Back()` target from a `Referer`, accepting same-origin only.
+///
+/// Missing, control-bearing, userinfo, or cross-origin referrers yield [`None`],
+/// so callers fall back to a fixed destination instead of an open redirect.
+#[must_use]
+pub fn back_target_from_referer(referer: Option<&str>, host: &str) -> Option<String> {
+    let raw = referer?;
+    if raw.is_empty() || raw.bytes().any(|byte| byte.is_ascii_control()) {
+        return None;
+    }
+    let (scheme, rest) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let (authority, path_and_query) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let expected = host_without_port(host.trim());
+    if expected.is_empty() || host_without_port(authority) != expected {
+        return None;
+    }
+    let target = format!("/{path_and_query}");
+    if target.starts_with("//") || target.contains('#') {
+        return None;
+    }
+    let query = target.split_once('?').map_or("", |(_, query)| query);
+    if !query_is_safe(query) {
+        return None;
+    }
+    Some(target)
+}
+
+/// An [`HttpPipeline`] paired with the router used for method resolution.
+///
+/// # Examples
+///
+/// ```
+/// use orion_transport_rest::{CachePolicy, HttpMethod, HttpRequest, PipelinePolicy, RedirectPolicy};
+/// use orion_transport_rest::redirect::MethodAwarePipeline;
+///
+/// let mut app = MethodAwarePipeline::new(
+///     PipelinePolicy::new().with_posture(RedirectPolicy::None, CachePolicy::Public),
+/// );
+/// app.add_route("GET", "/health", b"ok".to_vec());
+/// let head = HttpRequest::new(
+///     HttpMethod::Head,
+///     "/health",
+///     "",
+///     &[(String::from("host"), String::from("api.example.test"))],
+///     b"",
+///     0,
+/// );
+/// let response = app.handle(&head);
+/// assert_eq!(response.status(), 200);
+/// assert_eq!(response.body().len(), 0);
+/// ```
+#[derive(Debug, Clone)]
+pub struct MethodAwarePipeline {
+    pipeline: HttpPipeline,
+    router: Router<Vec<u8>>,
+}
+
+impl MethodAwarePipeline {
+    /// Creates a pipeline and resolver sharing one strict guard policy.
+    #[must_use]
+    pub fn new(policy: PipelinePolicy) -> Self {
+        Self {
+            pipeline: HttpPipeline::new(policy),
+            router: Router::new(),
+        }
+    }
+
+    /// Registers a route on both the pipeline and the method resolver.
+    pub fn add_route(&mut self, method: &str, pattern: &str, body: Vec<u8>) {
+        self.pipeline.add_route(method, pattern, body.clone());
+        self.router.add_route(method, pattern, body);
+    }
+
+    /// Dispatches with `HEAD`→`GET` fallback and `405 Allow` support.
+    #[must_use]
+    pub fn handle(&mut self, request: &HttpRequest) -> HttpResponse {
+        handle_with_method_fallback(&mut self.pipeline, request, &self.router)
+    }
+}
+
+/// Status of a declarative redirect rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RedirectStatus {
+    /// `301 Moved Permanently`.
+    MovedPermanently,
+    /// `302 Found`.
+    Found,
+    /// `308 Permanent Redirect`.
+    PermanentRedirect,
+}
+
+impl RedirectStatus {
+    /// Returns the numeric HTTP status code.
+    #[must_use]
+    pub const fn code(self) -> u16 {
+        match self {
+            Self::MovedPermanently => 301,
+            Self::Found => 302,
+            Self::PermanentRedirect => 308,
+        }
+    }
+}
+
+/// A validated redirect destination and its status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedirectRule {
+    status: RedirectStatus,
+    target: String,
+}
+
+impl RedirectRule {
+    /// Returns the configured redirect status.
+    #[must_use]
+    pub const fn status(&self) -> RedirectStatus {
+        self.status
+    }
+
+    /// Returns the validated `Location` target.
+    #[must_use]
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+}
+
+/// Declarative redirects keyed by canonical source path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RedirectTable {
+    rules: BTreeMap<String, RedirectRule>,
+}
+
+impl RedirectTable {
+    /// Creates an empty redirect table.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            rules: BTreeMap::new(),
+        }
+    }
+
+    /// Registers a validated redirect from `source` to `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::BadRequest`] on an unsafe source, an open-redirect
+    /// target, an insecure query, a fragment, or a duplicate source.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_transport_rest::redirect::{RedirectStatus, RedirectTable};
+    /// let mut table = RedirectTable::new();
+    /// table.insert("/old", RedirectStatus::MovedPermanently, "/new?next=1")?;
+    /// assert_eq!(
+    ///     table.rule_for("/old").map(|rule| rule.target()),
+    ///     Some("/new?next=1")
+    /// );
+    /// # Ok::<(), orion_transport_rest::RestError>(())
+    /// ```
+    pub fn insert(
+        &mut self,
+        source: &str,
+        status: RedirectStatus,
+        target: &str,
+    ) -> Result<(), RestError> {
+        if !source.starts_with('/')
+            || source.contains('?')
+            || source.contains('#')
+            || source.chars().any(char::is_control)
+        {
+            return Err(RestError::BadRequest("unsafe redirect source"));
+        }
+        let (_, query) = target.split_once('?').unwrap_or((target, ""));
+        if !query.is_empty() && !query_is_safe(query) {
+            return Err(RestError::BadRequest("unsafe redirect query"));
+        }
+        let checked = HeaderSanitize::validate_location(target)
+            .map_err(|_e| RestError::BadRequest("unsafe redirect target"))?;
+        if checked.contains('@') || checked.contains('#') {
+            return Err(RestError::BadRequest("unsafe redirect target"));
+        }
+        if self.rules.contains_key(source) {
+            return Err(RestError::BadRequest("duplicate redirect source"));
+        }
+        let _previous = self.rules.insert(
+            String::from(source),
+            RedirectRule {
+                status,
+                target: String::from(checked),
+            },
+        );
+        Ok(())
+    }
+
+    /// Returns the rule registered for `path`, if any.
+    #[must_use]
+    pub fn rule_for(&self, path: &str) -> Option<&RedirectRule> {
+        self.rules.get(path)
+    }
+
+    /// Builds a redirect reply for `path` only when `method` may follow it.
+    #[must_use]
+    #[expect(clippy::type_complexity, reason = "same reply shape as response_for")]
+    pub fn response_for_method(
+        &self,
+        path: &str,
+        method: &str,
+    ) -> Option<(u16, Vec<(String, String)>, Vec<u8>)> {
+        if !redirect_method_allowed(method) {
+            return None;
+        }
+        self.response_for(path)
+    }
+
+    /// Builds a `(status, headers, body)` redirect reply for `path`.
+    #[must_use]
+    #[expect(clippy::type_complexity, reason = "same reply shape as https_redirect_response")]
+    pub fn response_for(&self, path: &str) -> Option<(u16, Vec<(String, String)>, Vec<u8>)> {
+        let rule = self.rules.get(path)?;
+        Some((
+            rule.status.code(),
+            vec![
+                (String::from("Location"), rule.target.clone()),
+                (String::from("Cache-Control"), String::from("no-store")),
+            ],
+            Vec::new(),
+        ))
+    }
+}
+
+/// Collapses duplicate and trailing slashes so SPA fallbacks cannot loop.
+#[must_use]
+pub fn normalize_spa_path(path: &str) -> String {
+    let segments: Vec<&str> = path.split('/').filter(|segment| !segment.is_empty()).collect();
+    if segments.is_empty() {
+        return String::from("/");
+    }
+    format!("/{}", segments.join("/"))
+}
+
+/// Reports whether a canonical path belongs to the API namespace.
+#[must_use]
+pub fn is_api_path(path: &str) -> bool {
+    let trimmed = path.trim_start_matches('/');
+    trimmed == "api" || trimmed.starts_with("api/")
+}
+
+/// Selects an API route before the SPA fallback, withholding fallback on API misses.
+///
+/// # Examples
+///
+/// ```
+/// use orion_transport_rest::redirect::api_first_match;
+/// use orion_transport_rest::router::{RoutePolicy, Router};
+///
+/// let mut router = Router::new();
+/// router.add_route("GET", "/api/health", "api");
+/// let fallback = "spa";
+/// let policy = RoutePolicy::new();
+/// assert_eq!(
+///     api_first_match(&router, "GET", "/api/health", &fallback, &policy).map(|m| *m.handler),
+///     Some("api")
+/// );
+/// assert!(api_first_match(&router, "GET", "/api/missing", &fallback, &policy).is_none());
+/// assert_eq!(
+///     api_first_match(&router, "GET", "/dashboard/", &fallback, &policy).map(|m| *m.handler),
+///     Some("spa")
+/// );
+/// ```
+pub fn api_first_match<'a, H>(
+    router: &'a Router<H>,
+    method: &str,
+    path: &str,
+    fallback: &'a H,
+    fallback_policy: &'a RoutePolicy,
+) -> Option<RouteMatch<'a, H>> {
+    let canonical = normalize_spa_path(path);
+    if let Some(matched) = router.match_route(method, &canonical) {
+        return Some(matched);
+    }
+    if is_api_path(&canonical) {
+        return None;
+    }
+    Some(RouteMatch {
+        handler: fallback,
+        params: BTreeMap::new(),
+        policy: fallback_policy,
+    })
+}
+
+#[cfg(test)]
+#[path = "redirect_tests.rs"]
+mod tests;

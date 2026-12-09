@@ -8,6 +8,11 @@ use crate::chacha20_poly1305::{xchacha20_poly1305_open_in_place, xchacha20_poly1
 use crate::ct::{SecretBytes, zeroize_slice};
 use crate::error::CryptoError;
 
+#[path = "key_management.rs"]
+pub mod key_management;
+
+pub use key_management::{DekInput, KeyManagementPort, StaticKeyManagement};
+
 /// Envelope wire format version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -103,6 +108,17 @@ impl AeadCipher {
         self.active_key_id
     }
 
+    /// Builds a cipher bound to the active wrapping key of `provider`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError::KeyMismatch`] if that key cannot be resolved.
+    pub fn from_port(provider: &impl KeyManagementPort) -> Result<Self, CryptoError> {
+        let key_id = provider.active_key_id();
+        let key = provider.resolve_kek(key_id)?.clone();
+        Ok(Self::new(key_id, key))
+    }
+
     /// Encrypts `plaintext` using version `0x01` (`XChaCha20-Poly1305`).
     ///
     /// # Errors
@@ -180,6 +196,32 @@ impl AeadCipher {
         Ok(out)
     }
 
+    /// Seals a `0x02` envelope with a data key supplied by `provider`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError::KeyMismatch`] when the provider and cipher disagree
+    /// on the active key id, or any error from [`KeyManagementPort::derive_dek`].
+    pub fn seal_v2_with_port(
+        &self,
+        provider: &impl KeyManagementPort,
+        input: DekInput<'_>,
+        wrap_nonce: &[u8; NONCE_LEN],
+        payload_nonce: &[u8; NONCE_LEN],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let provider_id = provider.active_key_id();
+        if provider_id != self.active_key_id {
+            return Err(CryptoError::KeyMismatch {
+                expected: self.active_key_id,
+                actual: provider_id,
+            });
+        }
+        let dek = provider.derive_dek(input)?;
+        self.seal_v2(&dek, wrap_nonce, payload_nonce, aad, plaintext)
+    }
+
     /// Decrypts a versioned `0x01` or `0x02` envelope and verifies authenticity.
     ///
     /// # Errors
@@ -210,11 +252,7 @@ impl AeadCipher {
     /// Returns [`CryptoError::InvalidCiphertext`] or [`CryptoError::UnsupportedVersion`]
     /// if the envelope header cannot be parsed.
     pub fn needs_reencrypt(&self, envelope: &[u8]) -> Result<bool, CryptoError> {
-        if envelope.len() < 5 {
-            return Err(CryptoError::InvalidCiphertext);
-        }
-        let version = EnvelopeVersion::from_byte(envelope[0])?;
-        let key_id = u32::from_be_bytes([envelope[1], envelope[2], envelope[3], envelope[4]]);
+        let (version, key_id) = key_management::parse_envelope_header(envelope)?;
         Ok(key_id != self.active_key_id || version != EnvelopeVersion::V2)
     }
 

@@ -14,6 +14,8 @@ use orion_wire::{
 
 use crate::GrpcStatus;
 
+mod reject;
+pub use reject::GatewayRejectCode;
 /// Maximum metadata headers forwarded across the gateway boundary.
 pub const MAX_GATEWAY_HEADERS: usize = 16;
 /// Maximum combined byte size of forwarded gateway headers.
@@ -83,7 +85,7 @@ impl GatewayMux {
                 self.in_flight.remove(&evict_id);
                 self.pending_order.retain(|id| *id != evict_id);
             } else {
-                return Err(GrpcStatus::ResourceExhausted);
+                return Err(GatewayRejectCode::G11.status());
             }
         }
         self.in_flight.insert(correlation_id, priority);
@@ -137,7 +139,7 @@ impl CreditFlowController {
  /// Returns [`GrpcStatus::ResourceExhausted`] if `count > available_credits`.
     pub const fn consume(&mut self, count: u32) -> Result<(), GrpcStatus> {
         if count > self.available_credits {
-            return Err(GrpcStatus::ResourceExhausted);
+            return Err(GatewayRejectCode::G12.status());
         }
         self.available_credits -= count;
         Ok(())
@@ -397,7 +399,7 @@ impl WireGateway {
                 if let Some(tok) = cancel_token {
                     tok.cancel();
                 }
-                return Err(GrpcStatus::Cancelled);
+                return Err(GatewayRejectCode::G09.status());
             }
             if env.is_stale_with_clock(clock, sent_ms) {
                 return Err(GrpcStatus::DeadlineExceeded);
@@ -406,10 +408,10 @@ impl WireGateway {
             let op = self
                 .routes
                 .get(&(env.service_id, env.method_id))
-                .ok_or(GrpcStatus::InvalidArgument)?;
+                .ok_or(GatewayRejectCode::G07.status())?;
 
             if env.payload.len() > crate::DEFAULT_MAX_GRPC_MESSAGE_BYTES {
-                return Err(GrpcStatus::ResourceExhausted);
+                return Err(GatewayRejectCode::G14.status());
             }
 
             let grpc_timeout = if env.deadline_ms > 0 {
@@ -478,14 +480,12 @@ impl WireGateway {
             cobs_out.truncate(cobs_len + 1);
             Ok(Some(cobs_out))
         })();
-
         self.mux.complete(correlation_id);
         if credit_taken && let Some(credits) = &mut self.credits {
             credits.refill(1);
         }
         outcome
     }
-
 }
 
 struct FixedElapsedClock {

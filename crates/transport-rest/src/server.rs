@@ -11,6 +11,11 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use orion_contracts::ErrorKind;
 use crate::error::RestError;
 
+#[path = "upload.rs"]
+pub mod upload;
+
+pub use upload::{SpoolError, BodyStorageMode, SpoolStorage, UploadSpool};
+
 /// Minimal zero-copy full body implementing `http_body::Body`.
 #[derive(Debug, Clone, Default)]
 pub struct FullBody {
@@ -226,6 +231,108 @@ impl WriteChunkTimeout {
     }
 }
 
+/// Read phase guarded against slow-read abuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReadPhase {
+    /// Incomplete request headers.
+    Header,
+    /// Incomplete request body.
+    Body,
+}
+
+/// Socket admission pressure reported by the connection gate.
+///
+/// The guard never takes or releases admission slots itself; the caller keeps
+/// its existing admission guard and reports pressure from that same gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum AdmissionPressure {
+    /// A socket slot is available for the stalled reader.
+    #[default]
+    Available,
+    /// The socket budget is saturated and must be shed.
+    Saturated,
+}
+
+/// Fail-closed outcome of a read-phase deadline check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReadDeadlineOutcome {
+    /// The phase is still within budget.
+    Continue,
+    /// Drop the incomplete request as a client timeout (`408`).
+    AbortRequestTimeout,
+    /// Shed the connection because admission is saturated (`503`).
+    AbortServiceUnavailable,
+}
+
+/// Configurable header and body read ceilings for Slowloris defense.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadPhaseTimeout {
+    /// Header read ceiling in milliseconds (`0` disables).
+    pub read_header_timeout_ms: u64,
+    /// Body read ceiling in milliseconds (`0` disables).
+    pub read_body_timeout_ms: u64,
+}
+
+impl ReadPhaseTimeout {
+    /// Creates a guard from independent header and body ceilings.
+    #[must_use]
+    pub const fn new(read_header_timeout_ms: u64, read_body_timeout_ms: u64) -> Self {
+        Self {
+            read_header_timeout_ms,
+            read_body_timeout_ms,
+        }
+    }
+
+    /// Returns the ceiling configured for `phase`.
+    #[must_use]
+    pub const fn ceiling_ms(&self, phase: ReadPhase) -> u64 {
+        match phase {
+            ReadPhase::Header => self.read_header_timeout_ms,
+            ReadPhase::Body => self.read_body_timeout_ms,
+        }
+    }
+
+    /// Evaluates `elapsed_ms` against the ceiling and admission pressure.
+    ///
+    /// A disabled ceiling never aborts. Reaching the ceiling aborts the
+    /// stalled request as `408`, or sheds it as `503` when the socket budget
+    /// is saturated, so a slow reader cannot retain an admission slot.
+    #[must_use]
+    pub const fn evaluate(
+        &self,
+        phase: ReadPhase,
+        elapsed_ms: u64,
+        pressure: AdmissionPressure,
+    ) -> ReadDeadlineOutcome {
+        let ceiling = self.ceiling_ms(phase);
+        if ceiling == 0 || elapsed_ms < ceiling {
+            return ReadDeadlineOutcome::Continue;
+        }
+        match pressure {
+            AdmissionPressure::Available => ReadDeadlineOutcome::AbortRequestTimeout,
+            AdmissionPressure::Saturated => ReadDeadlineOutcome::AbortServiceUnavailable,
+        }
+    }
+
+    /// Maps a timed-out phase to the REST error the caller must emit.
+    #[must_use]
+    pub const fn abort_error(
+        &self,
+        phase: ReadPhase,
+        elapsed_ms: u64,
+        pressure: AdmissionPressure,
+    ) -> Option<RestError> {
+        match self.evaluate(phase, elapsed_ms, pressure) {
+            ReadDeadlineOutcome::Continue => None,
+            ReadDeadlineOutcome::AbortRequestTimeout => Some(RestError::RequestTimeout),
+            ReadDeadlineOutcome::AbortServiceUnavailable => Some(RestError::ServiceUnavailable),
+        }
+    }
+}
+
 /// Validates and builds an internal TLS acceptor under `feature = "tls"`.
 ///
 /// A `Tls13` minimum pins the acceptor to TLS 1.3; the default keeps rustls
@@ -314,45 +421,11 @@ mod tests {
         );
     }
 
-    fn ephemeral_server_identity() -> (Vec<u8>, Vec<u8>) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("orion-tls-ephemeral-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("ephemeral tls dir");
-        let config_path = dir.join("openssl.cnf");
-        std::fs::write(
-            &config_path,
-            "[req]\ndistinguished_name = dn\nx509_extensions = v3_ext\nprompt = no\n[dn]\nCN = localhost\n[v3_ext]\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always\nbasicConstraints = CA:true\nkeyUsage = digitalSignature, keyEncipherment\nsubjectAltName = DNS:localhost, IP:127.0.0.1\n",
-        )
-        .expect("openssl config");
-        let key_path = dir.join("key.pem");
-        let cert_path = dir.join("cert.pem");
-        let output = std::process::Command::new("openssl")
-            .args([
-                "req", "-x509", "-newkey", "rsa:2048",
-                "-keyout", key_path.to_str().expect("key path utf8"),
-                "-out", cert_path.to_str().expect("cert path utf8"),
-                "-days", "1", "-nodes", "-config", config_path.to_str().expect("config path utf8"),
-            ])
-            .output()
-            .expect("openssl must be available for ephemeral test identity");
-        assert!(
-            output.status.success(),
-            "openssl identity generation failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let cert = std::fs::read(&cert_path).expect("ephemeral cert");
-        let key = std::fs::read(&key_path).expect("ephemeral key");
-        let _ = std::fs::remove_dir_all(&dir);
-        (cert, key)
-    }
-
     #[test]
     fn strict_minimum_builds_acceptor() {
         use super::{ServerTlsConfig, build_tls_acceptor};
 
-        let (cert, key) = ephemeral_server_identity();
+        let (cert, key) = crate::test_support::ephemeral_server_identity();
         let strict = ServerTlsConfig {
             cert_chain_pem: cert,
             private_key_pem: key,
@@ -362,6 +435,50 @@ mod tests {
         assert!(
             build_tls_acceptor(&strict).is_ok(),
             "TLS 1.3-only acceptor must build"
+        );
+    }
+}
+
+#[cfg(test)]
+mod read_timeout_tests {
+    use super::{AdmissionPressure, ReadDeadlineOutcome, ReadPhase, ReadPhaseTimeout};
+    use crate::error::RestError;
+
+    #[test]
+    fn slowloris_guard_fails_closed_per_phase_and_admission() {
+        let guard = ReadPhaseTimeout::new(1_000, 5_000);
+        assert_eq!(guard.ceiling_ms(ReadPhase::Header), 1_000);
+        assert_eq!(guard.ceiling_ms(ReadPhase::Body), 5_000);
+        assert_eq!(
+            guard.evaluate(ReadPhase::Header, 999, AdmissionPressure::Saturated),
+            ReadDeadlineOutcome::Continue,
+            "within ceiling keeps reading"
+        );
+        assert_eq!(
+            guard.abort_error(ReadPhase::Header, 1_000, AdmissionPressure::Available),
+            Some(RestError::RequestTimeout),
+            "slow header with free slot is a client timeout"
+        );
+        assert_eq!(
+            guard.abort_error(ReadPhase::Body, 5_500, AdmissionPressure::Saturated),
+            Some(RestError::ServiceUnavailable),
+            "slow body under pressure is shed"
+        );
+        assert_eq!(
+            guard.abort_error(ReadPhase::Body, 5_500, AdmissionPressure::Available),
+            Some(RestError::RequestTimeout),
+            "same slow body without pressure is a client timeout"
+        );
+        assert_eq!(
+            guard.evaluate(ReadPhase::Body, 5_000, AdmissionPressure::Available),
+            ReadDeadlineOutcome::AbortRequestTimeout,
+            "exact ceiling aborts"
+        );
+        let disabled = ReadPhaseTimeout::new(0, 0);
+        assert_eq!(
+            disabled.abort_error(ReadPhase::Header, u64::MAX, AdmissionPressure::Saturated),
+            None,
+            "disabled ceiling never aborts"
         );
     }
 }

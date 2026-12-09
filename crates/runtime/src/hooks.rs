@@ -5,6 +5,14 @@ use std::sync::Arc;
 use crate::error::RuntimeError;
 use crate::lifecycle::{LifecycleHook, OrionPlugin, ExtensionFault};
 
+#[path = "hooks/dynamic.rs"]
+mod dynamic;
+#[path = "hooks/isolation.rs"]
+mod isolation;
+
+pub use dynamic::DynamicModuleLoader;
+pub use isolation::{HookFailure, HookFault, IsolationReport};
+
 type Observer = Arc<dyn Fn(LifecycleHook) + Send + Sync>;
 
 /// Ordered hook sequence used during application startup.

@@ -267,7 +267,6 @@ pub(crate) mod http_dispatch;
 pub(crate) mod http_targets;
 #[cfg(all(feature = "resilience", feature = "rest"))]
 pub(crate) mod http_redirect;
-#[cfg(feature = "resilience")]
 pub mod http_probe;
 #[cfg(feature = "resilience")]
 pub mod http_server;
@@ -322,6 +321,8 @@ pub mod shared;
 pub mod test_client;
 pub mod udp;
 pub mod webhook_ingress;
+#[cfg(feature = "resilience")]
+pub mod webhook_dispatch;
 #[cfg(any(feature = "wss", feature = "grpc"))]
 pub mod wire_session;
 #[cfg(feature = "wss")]
@@ -346,6 +347,10 @@ pub use auth_audit::record_auth_failure;
 pub use dns_guard::validate_resolved;
 pub use header_sanitize::sanitize_inbound_headers;
 pub use webhook_ingress::{VerifiedWebhook, verify_ingress, verify_webhook_http};
+#[cfg(feature = "resilience")]
+pub use webhook_dispatch::{
+    Backoff, DispatchOutcome, RetryClass, WebhookDispatcher, classify_status,
+};
 pub use peer_auth::UdsPeerPolicy;
 #[cfg(feature = "wss")]
 pub use wss_gateway::{WssGateway, WssUpgrade};

@@ -225,9 +225,13 @@ impl<L1: CacheStore, L2: CacheStore> std::fmt::Debug for TieredCache<L1, L2> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum CacheSource {
+/// Identifies which cache tier supplied a raw envelope during validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CacheSource {
+    /// The in-process first-level tier.
     L1,
+    /// The external second-level tier.
     L2,
 }
 
@@ -413,7 +417,12 @@ impl<L1: CacheStore, L2: CacheStore> TieredCache<L1, L2> {
         self.l1.set(key, value, ttl_ms).await
     }
 
-    async fn decode_envelope(&self, key: &str, raw: &[u8], source: CacheSource) -> CacheRead {
+    /// Decodes a raw envelope from the given tier, evicting corrupt entries.
+    ///
+    /// Returns [`CacheRead::Miss`] for short envelopes, schema mismatch or a
+    /// failed underlying store; no caller-visible error is produced.
+    #[must_use]
+    pub async fn decode_envelope(&self, key: &str, raw: &[u8], source: CacheSource) -> CacheRead {
         if raw.len() < 5 {
             self.evict_corrupt(key, source).await;
             return CacheRead::Miss;

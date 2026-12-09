@@ -7,10 +7,16 @@ use crate::error::RestError;
 pub struct MultipartLimits {
  /// Maximum number of parts.
     pub max_parts: usize,
- /// Maximum bytes per part.
+ /// Maximum bytes per part across both fields and files.
     pub max_part_bytes: usize,
  /// Maximum total body bytes.
     pub max_total_bytes: usize,
+ /// Maximum bytes in one field without a filename.
+    pub max_field_size: usize,
+ /// Maximum bytes in one file part with a filename.
+    pub max_file_size: usize,
+ /// Maximum number of file parts in one body.
+    pub max_files: usize,
 }
 
 impl Default for MultipartLimits {
@@ -19,6 +25,9 @@ impl Default for MultipartLimits {
             max_parts: 16,
             max_part_bytes: 1_048_576,
             max_total_bytes: 8 * 1_048_576,
+            max_field_size: 65_536,
+            max_file_size: 1_048_576,
+            max_files: 8,
         }
     }
 }
@@ -58,6 +67,7 @@ pub fn parse_multipart(
     let closing = format!("{delimiter}--");
     let segments = split_bytes(body, delimiter.as_bytes());
     let mut parts = Vec::new();
+    let mut files = 0_usize;
     for segment in segments {
         if segment.starts_with(closing.as_bytes()) || segment.is_empty() {
             continue;
@@ -73,9 +83,6 @@ pub fn parse_multipart(
             .map_err(|_err| RestError::BadRequest("invalid multipart header"))?;
         let raw_value = &segment[split + 4..];
         let value = raw_value.strip_suffix(b"\r\n").unwrap_or(raw_value);
-        if value.len() > limits.max_part_bytes {
-            return Err(RestError::PayloadLimitExceeded);
-        }
         let mut name = None;
         let mut filename = None;
         let mut part_type = None;
@@ -98,6 +105,19 @@ pub fn parse_multipart(
         let Some(name) = name else {
             return Err(RestError::BadRequest("multipart part has no name"));
         };
+        let is_file = filename.is_some();
+        let over_limit = value.len() > limits.max_part_bytes
+            || (is_file && value.len() > limits.max_file_size)
+            || (!is_file && value.len() > limits.max_field_size);
+        if over_limit {
+            return Err(RestError::PayloadLimitExceeded);
+        }
+        if is_file {
+            files += 1;
+            if files > limits.max_files {
+                return Err(RestError::PayloadLimitExceeded);
+            }
+        }
         if parts.len() >= limits.max_parts {
             return Err(RestError::PayloadLimitExceeded);
         }
@@ -227,5 +247,47 @@ mod tests {
         let err = parse_multipart(&body(), "multipart/form-data; boundary=b", limits)
             .expect_err("rejected");
         assert_eq!(err, RestError::PayloadLimitExceeded);
+    }
+
+    fn file_body() -> Vec<u8> {
+        b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n\r\n12345\r\n--b--\r\n".to_vec()
+    }
+
+    #[test]
+    fn enforces_independent_field_file_and_count_limits() {
+        let content_type = "multipart/form-data; boundary=b";
+        let limits = MultipartLimits {
+            max_field_size: 4,
+            ..MultipartLimits::default()
+        };
+        assert_eq!(
+            parse_multipart(&body(), content_type, limits).expect_err("field rejected"),
+            RestError::PayloadLimitExceeded
+        );
+        let limits = MultipartLimits {
+            max_file_size: 4,
+            ..MultipartLimits::default()
+        };
+        assert_eq!(
+            parse_multipart(&file_body(), content_type, limits).expect_err("file rejected"),
+            RestError::PayloadLimitExceeded
+        );
+        let limits = MultipartLimits {
+            max_files: 0,
+            ..MultipartLimits::default()
+        };
+        assert_eq!(
+            parse_multipart(&file_body(), content_type, limits).expect_err("count rejected"),
+            RestError::PayloadLimitExceeded
+        );
+        let limits = MultipartLimits {
+            max_field_size: 1,
+            max_file_size: 5,
+            max_files: 1,
+            ..MultipartLimits::default()
+        };
+        let parts = parse_multipart(&file_body(), content_type, limits).expect("file allowed");
+        assert_eq!(parts[0].filename.as_deref(), Some("a.bin"));
+        assert_eq!(parts[0].bytes, b"12345");
     }
 }

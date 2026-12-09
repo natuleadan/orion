@@ -1,5 +1,10 @@
 //! Ordered `AuthRouter` with API keys, tickets, cookies, and bulk revocation.
 
+#[path = "tenant.rs"]
+pub mod tenant;
+
+pub use tenant::{TenantGuard, TenantId, TENANT_HEADER};
+
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -76,6 +81,7 @@ pub struct AuthRouter {
     one_time: Option<InMemoryRevocationList>,
     cookie_aead: Option<CookieAead>,
     expected_peer: Option<PeerCredentials>,
+    tenant_guard: TenantGuard,
 }
 
 impl AuthRouter {
@@ -91,6 +97,7 @@ impl AuthRouter {
             one_time: None,
             cookie_aead: None,
             expected_peer: None,
+            tenant_guard: TenantGuard::default(),
         }
     }
 
@@ -424,12 +431,7 @@ impl AuthRouter {
         Err(AccessFailure::Unauthorized)
     }
 
-    fn verify_non_revoked(
-        &self,
-        issuer: &TokenIssuer,
-        jwt: &str,
-        now_unix: u64,
-    ) -> Result<TokenClaims, AccessFailure> {
+    fn verify_non_revoked(&self, issuer: &TokenIssuer, jwt: &str, now_unix: u64) -> Result<TokenClaims, AccessFailure> {
         let claims = issuer.verify(jwt, "access", now_unix)?;
         if let Some(&min_iat) = self.tokens_valid_after.get(&claims.sub)
             && claims.iat < min_iat
@@ -443,12 +445,7 @@ impl AuthRouter {
     ///
     /// Tickets above [`MAX_TICKET_LIFETIME_SECS`] are rejected even when
     /// correctly signed; bulk revocation applies as for access tokens.
-    fn verify_ticket(
-        &self,
-        issuer: &TokenIssuer,
-        ticket: &str,
-        now_unix: u64,
-    ) -> Option<TokenClaims> {
+    fn verify_ticket(&self, issuer: &TokenIssuer, ticket: &str, now_unix: u64) -> Option<TokenClaims> {
         let claims = issuer.verify(ticket, "ticket", now_unix).ok()?;
         if claims.exp.saturating_sub(claims.iat) > MAX_TICKET_LIFETIME_SECS {
             return None;

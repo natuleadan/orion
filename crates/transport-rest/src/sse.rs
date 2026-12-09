@@ -7,6 +7,13 @@ use orion_contracts::{CancellationToken, DomainError};
 
 use crate::error::RestError;
 
+#[path = "sse_replay.rs"]
+pub mod replay;
+
+pub use replay::{
+    LastEventId, ReplayChannel, ReplayConnectionState, ReplayError, ReplayWindow, SseReplayGuard,
+};
+
 /// One server-sent event with canonical wire framing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseEvent {
@@ -225,6 +232,24 @@ pub fn parse_post_sse(
         json: String::from_utf8(body.to_vec()).map_err(|_err| RestError::BadRequest("invalid utf-8"))?,
         last_event_id: last_event_id.map(String::from),
     })
+}
+
+/// Extracts a `POST-SSE` body only after its replay cursor passes the guard.
+///
+/// # Errors
+///
+/// Returns [`RestError`] when the cursor is malformed, belongs to another
+/// tenant, or falls outside the retained window, or when the body extractor
+/// rejects the media type or size.
+pub fn parse_post_sse_with_replay(
+    body: &[u8],
+    content_type: &str,
+    last_event_id: Option<&str>,
+    max_bytes: usize,
+    guard: &SseReplayGuard,
+) -> Result<PostSseBody, RestError> {
+    guard.validate(last_event_id)?;
+    parse_post_sse(body, content_type, last_event_id, max_bytes)
 }
 
 /// Deterministic fuzz entry for the `POST-SSE` extractor and emitter.

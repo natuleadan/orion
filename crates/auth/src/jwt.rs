@@ -1,6 +1,6 @@
 //! Strict `#![no_std]` JWT (`HS256`/`HS384`/`HS512`) issuer/verifier rejecting unsafe headers and confusion.
 
-fn reject_unsafe_header(hdr: &BTreeMap<String, JsonValue>) -> Result<(), AccessFailure> {
+pub(crate) fn reject_unsafe_header(hdr: &BTreeMap<String, JsonValue>) -> Result<(), AccessFailure> {
     if hdr.contains_key("jku")
         || hdr.contains_key("x5u")
         || hdr.contains_key("jwk")
@@ -15,7 +15,7 @@ fn reject_unsafe_header(hdr: &BTreeMap<String, JsonValue>) -> Result<(), AccessF
 ///
 /// Key IDs travel inside the unverified header, so hostile characters (path
 /// separators, whitespace, control bytes) are rejected before any comparison.
-const fn is_valid_kid(kid: &str) -> bool {
+pub(crate) const fn is_valid_kid(kid: &str) -> bool {
     let bytes = kid.as_bytes();
     if bytes.is_empty() {
         return false;
@@ -43,6 +43,109 @@ use crate::error::AccessFailure;
 use crate::jwt_replay::{JwtReplay, replay_jwt};
 
 pub use crate::jwt_claims::TokenClaims;
+
+// Strict JOSE header policy shared by HMAC and asymmetric verification so the
+// two paths cannot drift apart. Returns `(alg, kid)` from the unverified header.
+pub(crate) fn parse_and_validate_header(
+    hdr_b64: &str,
+    allowed_algs: &[&str],
+) -> Result<(String, String), AccessFailure> {
+    let hdr_bytes = b64url_decode(hdr_b64)?;
+    let hdr_str = core::str::from_utf8(&hdr_bytes).map_err(|_e| AccessFailure::InvalidToken)?;
+    let JsonValue::Object(hdr) = parse_json(hdr_str).map_err(|_e| AccessFailure::InvalidToken)? else {
+        return Err(AccessFailure::InvalidToken);
+    };
+    reject_unsafe_header(&hdr)?;
+    let Some(JsonValue::String(alg)) = hdr.get("alg") else {
+        return Err(AccessFailure::TokenAlgorithmRejected);
+    };
+    if !allowed_algs.contains(&alg.as_str()) {
+        return Err(AccessFailure::TokenAlgorithmRejected);
+    }
+    match hdr.get("kid") {
+        Some(JsonValue::String(kid)) if is_valid_kid(kid) => Ok((alg.clone(), kid.clone())),
+        _ => Err(AccessFailure::SignatureMismatch),
+    }
+}
+
+// Claim validation after signature verification, shared by both verifier paths.
+pub(crate) fn validate_claims_json(
+    pay_str: &str,
+    expected_purpose: &str,
+    now_secs: u64,
+    expected_issuer: Option<&str>,
+    expected_audience: Option<&str>,
+) -> Result<TokenClaims, AccessFailure> {
+    let JsonValue::Object(pay) = parse_json(pay_str).map_err(|_e| AccessFailure::InvalidToken)? else {
+        return Err(AccessFailure::InvalidToken);
+    };
+    let sub = match pay.get("sub") {
+        Some(JsonValue::String(s)) if !s.is_empty() => s.clone(),
+        _ => return Err(AccessFailure::InvalidToken),
+    };
+    let purpose = match pay.get("purpose") {
+        Some(JsonValue::String(p)) => p.clone(),
+        _ => return Err(AccessFailure::InvalidToken),
+    };
+    if purpose != expected_purpose {
+        return Err(AccessFailure::Forbidden);
+    }
+    let exp = extract_u64(&pay, "exp")?;
+    if now_secs >= exp {
+        return Err(AccessFailure::TokenExpired);
+    }
+    let iat = extract_u64(&pay, "iat").unwrap_or(0);
+    let auth_time = extract_u64(&pay, "auth_time").unwrap_or(iat);
+
+    let iss = match pay.get("iss") {
+        Some(JsonValue::String(value)) => Some(value.clone()),
+        None => None,
+        _ => return Err(AccessFailure::InvalidToken),
+    };
+    let aud = match pay.get("aud") {
+        Some(JsonValue::String(value)) => Some(value.clone()),
+        None => None,
+        _ => return Err(AccessFailure::InvalidToken),
+    };
+    let nbf = match pay.get("nbf") {
+        Some(value) => Some(as_u64(value)?),
+        None => None,
+    };
+    if nbf.is_some_and(|not_before| not_before > now_secs) {
+        return Err(AccessFailure::InvalidToken);
+    }
+    if expected_issuer.is_some_and(|expected| iss.as_deref() != Some(expected)) {
+        return Err(AccessFailure::InvalidToken);
+    }
+    if expected_audience.is_some_and(|expected| aud.as_deref() != Some(expected)) {
+        return Err(AccessFailure::InvalidToken);
+    }
+
+    Ok(TokenClaims {
+        sub,
+        purpose,
+        iat,
+        exp,
+        auth_time,
+        iss,
+        aud,
+        nbf,
+    })
+}
+
+pub(crate) fn extract_u64(map: &BTreeMap<String, JsonValue>, key: &str) -> Result<u64, AccessFailure> {
+    match map.get(key) {
+        Some(JsonValue::Integer(n)) => u64::try_from(*n).map_err(|_e| AccessFailure::InvalidToken),
+        _ => Err(AccessFailure::InvalidToken),
+    }
+}
+
+pub(crate) fn as_u64(value: &JsonValue) -> Result<u64, AccessFailure> {
+    match value {
+        JsonValue::Integer(n) => u64::try_from(*n).map_err(|_e| AccessFailure::InvalidToken),
+        _ => Err(AccessFailure::InvalidToken),
+    }
+}
 
 /// Computes the HMAC tag for `alg` (`HS256`/`HS384`/`HS512`).
 ///
@@ -158,7 +261,6 @@ impl TokenIssuer {
         hdr.insert(String::from("typ"), JsonValue::String(String::from("JWT")));
         hdr.insert(String::from("kid"), JsonValue::String(self.key_id.clone()));
         let hdr_json = to_json_string(&JsonValue::Object(hdr)).map_err(|_e| AccessFailure::InvalidToken)?;
-
         let mut pay = BTreeMap::new();
         pay.insert(String::from("sub"), JsonValue::String(claims.sub.clone()));
         pay.insert(String::from("purpose"), JsonValue::String(claims.purpose.clone()));
@@ -187,7 +289,6 @@ impl TokenIssuer {
             );
         }
         let pay_json = to_json_string(&JsonValue::Object(pay)).map_err(|_e| AccessFailure::InvalidToken)?;
-
         let mut signing_input = b64url_encode(hdr_json.as_bytes());
         signing_input.push('.');
         signing_input.push_str(&b64url_encode(pay_json.as_bytes()));
@@ -196,7 +297,6 @@ impl TokenIssuer {
         signing_input.push_str(&b64url_encode(&sig));
         Ok(signing_input)
     }
-
  /// Verifies a JWT strictly: rejects `alg::none`, `jku`/`x5u`, `kid` mismatch,
  /// wrong `purpose`, and expired tokens.
  ///
@@ -259,98 +359,27 @@ impl TokenIssuer {
         if parts.next().is_some() {
             return Err(AccessFailure::InvalidToken);
         }
-
-        let hdr_bytes = b64url_decode(hdr_b64)?;
-        let hdr_str = core::str::from_utf8(&hdr_bytes).map_err(|_e| AccessFailure::InvalidToken)?;
-        let JsonValue::Object(hdr) = parse_json(hdr_str).map_err(|_e| AccessFailure::InvalidToken)? else {
-            return Err(AccessFailure::InvalidToken);
-        };
-        reject_unsafe_header(&hdr)?;
-        match hdr.get("alg") {
-            Some(JsonValue::String(alg)) if alg == expected_alg => {}
-            _ => return Err(AccessFailure::TokenAlgorithmRejected),
+        let (_alg, kid) = parse_and_validate_header(hdr_b64, &[expected_alg])?;
+        if kid != self.key_id {
+            return Err(AccessFailure::SignatureMismatch);
         }
-        match hdr.get("kid") {
-            Some(JsonValue::String(kid)) if is_valid_kid(kid) && kid == &self.key_id => {}
-            _ => return Err(AccessFailure::SignatureMismatch),
-        }
-
         let sig_bytes = b64url_decode(sig_b64)?;
         let signing_input = alloc::format!("{hdr_b64}.{pay_b64}");
         let expected_sig = mac_for_alg(&self.secret, expected_alg, signing_input.as_bytes());
         if sig_bytes.len() != expected_sig.len() || !ct_eq(&sig_bytes, &expected_sig) {
             return Err(AccessFailure::SignatureMismatch);
         }
-
         let pay_bytes = b64url_decode(pay_b64)?;
         let pay_str = core::str::from_utf8(&pay_bytes).map_err(|_e| AccessFailure::InvalidToken)?;
-        let JsonValue::Object(pay) = parse_json(pay_str).map_err(|_e| AccessFailure::InvalidToken)? else {
-            return Err(AccessFailure::InvalidToken);
-        };
-
-        let sub = match pay.get("sub") {
-            Some(JsonValue::String(s)) if !s.is_empty() => s.clone(),
-            _ => return Err(AccessFailure::InvalidToken),
-        };
-        let purpose = match pay.get("purpose") {
-            Some(JsonValue::String(p)) => p.clone(),
-            _ => return Err(AccessFailure::InvalidToken),
-        };
-        if purpose != expected_purpose {
-            return Err(AccessFailure::Forbidden);
-        }
-        let exp = extract_u64(&pay, "exp")?;
-        if now_secs >= exp {
-            return Err(AccessFailure::TokenExpired);
-        }
-        let iat = extract_u64(&pay, "iat").unwrap_or(0);
-        let auth_time = extract_u64(&pay, "auth_time").unwrap_or(iat);
-
-        let iss = match pay.get("iss") {
-            Some(JsonValue::String(value)) => Some(value.clone()),
-            None => None,
-            _ => return Err(AccessFailure::InvalidToken),
-        };
-        let aud = match pay.get("aud") {
-            Some(JsonValue::String(value)) => Some(value.clone()),
-            None => None,
-            _ => return Err(AccessFailure::InvalidToken),
-        };
-        let nbf = match pay.get("nbf") {
-            Some(value) => Some(as_u64(value)?),
-            None => None,
-        };
-        if nbf.is_some_and(|not_before| not_before > now_secs) {
-            return Err(AccessFailure::InvalidToken);
-        }
-        if self
-            .expected_issuer
-            .as_deref()
-            .is_some_and(|expected| iss.as_deref() != Some(expected))
-        {
-            return Err(AccessFailure::InvalidToken);
-        }
-        if self
-            .expected_audience
-            .as_deref()
-            .is_some_and(|expected| aud.as_deref() != Some(expected))
-        {
-            return Err(AccessFailure::InvalidToken);
-        }
-
-        Ok(TokenClaims {
-            sub,
-            purpose,
-            iat,
-            exp,
-            auth_time,
-            iss,
-            aud,
-            nbf,
-        })
+        validate_claims_json(
+            pay_str,
+            expected_purpose,
+            now_secs,
+            self.expected_issuer.as_deref(),
+            self.expected_audience.as_deref(),
+        )
     }
 }
-
 /// Checks whether `claims.auth_time` satisfies a `RequireRecentAuth` window.
 ///
 /// # Errors
@@ -366,7 +395,6 @@ pub const fn require_recent_auth(
     }
     Ok(())
 }
-
 /// Requires a fresh multi-factor step-up: `purpose` must be `"mfa"` and `auth_time` recent.
 ///
 /// Sensitive flows call this after [`require_recent_auth`] passed for a login
@@ -386,21 +414,6 @@ pub fn require_mfa_verified(
     }
     require_recent_auth(claims, now_secs, max_age_secs)
 }
-
-fn extract_u64(map: &BTreeMap<String, JsonValue>, key: &str) -> Result<u64, AccessFailure> {
-    match map.get(key) {
-        Some(JsonValue::Integer(n)) => u64::try_from(*n).map_err(|_e| AccessFailure::InvalidToken),
-        _ => Err(AccessFailure::InvalidToken),
-    }
-}
-
-fn as_u64(value: &JsonValue) -> Result<u64, AccessFailure> {
-    match value {
-        JsonValue::Integer(n) => u64::try_from(*n).map_err(|_e| AccessFailure::InvalidToken),
-        _ => Err(AccessFailure::InvalidToken),
-    }
-}
-
 /// Encodes `input` as unpadded Base64url.
 pub fn b64url_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -429,7 +442,6 @@ pub fn b64url_encode(input: &[u8]) -> String {
     }
     out
 }
-
 /// Decodes unpadded Base64url, rejecting non-canonical trailing bits.
 ///
 /// # Errors
@@ -465,7 +477,6 @@ pub fn b64url_decode(input: &str) -> Result<Vec<u8>, AccessFailure> {
     }
     Ok(out)
 }
-
 const fn decode_b64_char(b: u8) -> Result<u8, AccessFailure> {
     match b {
         b'A'..=b'Z' => Ok(b - b'A'),
@@ -476,7 +487,6 @@ const fn decode_b64_char(b: u8) -> Result<u8, AccessFailure> {
         _ => Err(AccessFailure::InvalidToken),
     }
 }
-
 /// Fuzz-target entry helper for `fuzz_jwt_verify`.
 ///
 /// Returns the observable replay outcome so frozen seeds can assert behavior.

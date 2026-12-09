@@ -282,3 +282,38 @@ impl SecurityHeadersPolicy {
         warnings
     }
 }
+
+/// Returns boot-time warnings when the optional docs UI lacks CORS or CSP.
+///
+/// The composition root must surface these before serving documentation.
+#[must_use]
+pub fn docs_security_warnings(allowed_origins: &[String], csp: Option<&str>) -> Vec<&'static str> {
+    let mut warnings = Vec::new();
+    if allowed_origins.is_empty() {
+        warnings.push("docs UI has no CORS origins: browser asset fetches will fail");
+    }
+    if csp.is_none_or(|value| value.trim().is_empty()) {
+        warnings.push("docs UI has no CSP: configure the Docs profile");
+    }
+    warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docs_ui_warns_when_cors_or_csp_is_missing() {
+        let csp = "default-src 'self'";
+        let configured = docs_security_warnings(&alloc::vec![String::from("https://docs.example.test")], Some(csp));
+        assert!(configured.is_empty(), "configured docs UI stays silent");
+        let no_origins = docs_security_warnings(&[], Some(csp));
+        assert_eq!(no_origins.len(), 1, "missing CORS warns once");
+        assert!(no_origins[0].contains("CORS"));
+        let no_csp = docs_security_warnings(&alloc::vec![String::from("https://docs.example.test")], None);
+        assert_eq!(no_csp.len(), 1, "missing CSP warns once");
+        assert!(no_csp[0].contains("CSP"));
+        let both = docs_security_warnings(&[], Some("  "));
+        assert_eq!(both.len(), 2, "blank CSP counts as missing");
+    }
+}

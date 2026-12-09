@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use orion_contracts::{DomainError, ErrorKind};
+use orion_contracts::{CallContext, DomainError, ErrorKind, ProjectionRole};
 
 use crate::cursor::{CursorRequest, verify_cursor};
 use crate::query::{CrudOperation, CrudPolicy, QuerySpec};
@@ -100,6 +100,61 @@ pub fn purge_by_id<T>(rows: &mut Vec<(u64, T)>, id: u64) -> bool {
     true
 }
 
+/// Audit token recorded after an administrator physically purges a row.
+pub const PURGE_AUDIT_ADMIN: &str = "physical_purge:admin";
+
+/// Physically removes the row with `id` only when the caller is an administrator.
+///
+/// Non-admin callers receive a `Forbidden` error and the rows stay untouched.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] with kind `Forbidden` for non-admin callers, or
+/// `NotFound` when no row with `id` exists.
+///
+/// # Examples
+///
+/// ```
+/// use orion_contracts::{
+///     CallContext, CancellationToken, CorrelationId, ProjectionRole, ReadConsistency, TenantScope,
+///     Uuid,
+/// };
+/// use orion_data::access::purge_by_id_admin;
+///
+/// let ctx = CallContext::new(
+///     TenantScope::Global,
+///     CorrelationId::new(Uuid::from_bytes([1; 16])),
+///     CancellationToken::new(),
+///     ReadConsistency::Primary,
+///     ProjectionRole::Admin,
+/// );
+/// let mut rows = vec![(1_u64, "a"), (2, "b")];
+/// assert_eq!(purge_by_id_admin(&ctx, &mut rows, 1)?, "physical_purge:admin");
+/// assert_eq!(rows, vec![(2, "b")]);
+/// # Ok::<(), orion_contracts::DomainError>(())
+/// ```
+pub fn purge_by_id_admin<T>(
+    ctx: &CallContext,
+    rows: &mut Vec<(u64, T)>,
+    id: u64,
+) -> Result<&'static str, DomainError> {
+    if ctx.role() != ProjectionRole::Admin {
+        return Err(DomainError::new(
+            ErrorKind::Forbidden,
+            "ORION_DATA_PURGE_FORBIDDEN",
+            "physical purge requires admin role",
+        ));
+    }
+    if !purge_by_id(rows, id) {
+        return Err(DomainError::new(
+            ErrorKind::NotFound,
+            "ORION_DATA_NOT_FOUND",
+            "no matching row to purge",
+        ));
+    }
+    Ok(PURGE_AUDIT_ADMIN)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{sign_cursor, verify_cursor};
@@ -149,5 +204,38 @@ mod tests {
         assert!(purge_by_id(&mut rows, 2));
         assert_eq!(rows, vec![(1, "a"), (3, "c")]);
         assert!(!purge_by_id(&mut rows, 9));
+    }
+
+    #[test]
+    fn physical_purge_is_restricted_to_admin() {
+        use orion_contracts::{
+            CancellationToken, CorrelationId, ReadConsistency, TenantScope, Uuid,
+        };
+
+        let context = |role| {
+            CallContext::new(
+                TenantScope::Global,
+                CorrelationId::new(Uuid::from_bytes([1; 16])),
+                CancellationToken::new(),
+                ReadConsistency::Primary,
+                role,
+            )
+        };
+        let mut rows = vec![(1_u64, "a"), (2, "b")];
+        let denied = purge_by_id_admin(&context(ProjectionRole::Operator), &mut rows, 1)
+            .expect_err("operator cannot physically purge");
+        assert_eq!(denied.kind(), ErrorKind::Forbidden);
+        assert_eq!(denied.code(), "ORION_DATA_PURGE_FORBIDDEN");
+        assert_eq!(rows.len(), 2, "denied purge leaves rows intact");
+        let audit = purge_by_id_admin(&context(ProjectionRole::Admin), &mut rows, 1)
+            .expect("admin purge");
+        assert_eq!(audit, PURGE_AUDIT_ADMIN);
+        assert_eq!(rows, vec![(2, "b")]);
+        assert_eq!(
+            purge_by_id_admin(&context(ProjectionRole::Admin), &mut rows, 9)
+                .expect_err("missing row")
+                .kind(),
+            ErrorKind::NotFound
+        );
     }
 }

@@ -3,10 +3,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod quantum;
 pub mod session;
 
 use core::fmt;
 
+pub use quantum::{
+    DeterministicQuantum, Operation, QuantumError, QuantumPort, QuantumRequest, QuantumResult,
+    PAYLOAD_LEN,
+};
 pub use session::EmbeddedSession;
 
 use orion_contracts::{MonotonicClockPort, Priority, ProtocolVersion};
@@ -297,7 +302,7 @@ impl<const CAP: usize> EmbeddedNode<CAP> {
             }
             queue.pop();
         }
-        // Without `alloc`, mirror Envelope::is_stale (envelope.rs:262-267) directly.
+        // Without `alloc`, check the same freshness bound inline.
         #[cfg(not(feature = "alloc"))]
         if deadline_ms != 0 && now_ms.saturating_sub(sent_ms) >= deadline_ms {
             return Err(WireError::ReplayDetected);

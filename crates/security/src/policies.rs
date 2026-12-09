@@ -317,6 +317,34 @@ impl CspBuilder {
     }
 }
 
+/// CSP deployment profile: strict for APIs, permissive for the docs UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum CspProfile {
+    /// Strict API profile with no inline scripts, styles, or plugins.
+    #[default]
+    Api,
+    /// Docs UI profile allowing inline styles and data images for renderers.
+    Docs,
+}
+
+impl CspProfile {
+    /// Builds the serialized `Content-Security-Policy` value for this profile.
+    #[must_use]
+    pub fn build(self) -> String {
+        let mut builder = CspBuilder::strict();
+        if self == Self::Docs {
+            builder
+                .directives
+                .push(String::from("style-src 'self' 'unsafe-inline'"));
+            builder
+                .directives
+                .push(String::from("img-src 'self' data:"));
+        }
+        builder.build()
+    }
+}
+
 /// `Referrer-Policy` header values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
@@ -407,5 +435,21 @@ impl HstsOptions {
             value.push_str("; preload");
         }
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csp_profiles_separate_api_from_docs() {
+        let api = CspProfile::Api.build();
+        let docs = CspProfile::Docs.build();
+        assert!(api.contains("default-src 'self'"), "API stays strict");
+        assert!(!api.contains("unsafe-inline"), "API forbids inline styles");
+        assert!(docs.contains("unsafe-inline"), "docs renderer needs inline styles");
+        assert!(docs.contains("img-src 'self' data:"), "docs allows inline images");
+        assert_eq!(CspProfile::default(), CspProfile::Api);
     }
 }

@@ -13,7 +13,6 @@ use crate::http_server::HttpRequest;
 use crate::mux::HttpAdapterResponse;
 
 const SUPPORTED: [ApiVersion; 2] = [ApiVersion::new(2), ApiVersion::new(3)];
-const SIGNING_SECRET: &[u8] = b"orion-local-signing-key";
 
 /// Authenticates before dispatching formats when an `AuthRouter` is supplied.
 #[cfg(feature = "auth")]
@@ -141,6 +140,17 @@ fn dispatch_version(request: &HttpRequest) -> Option<Result<HttpAdapterResponse,
 }
 
 fn dispatch_asset(request: &HttpRequest) -> Option<Result<HttpAdapterResponse, DomainError>> {
+    let secret = std::env::var("ORION_ASSET_SIGNING_SECRET")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(String::into_bytes);
+    dispatch_asset_with_secret(request, secret.as_deref())
+}
+
+fn dispatch_asset_with_secret(
+    request: &HttpRequest,
+    secret: Option<&[u8]>,
+) -> Option<Result<HttpAdapterResponse, DomainError>> {
     if !request.path.starts_with("/assets/") {
         return None;
     }
@@ -173,7 +183,14 @@ fn dispatch_asset(request: &HttpRequest) -> Option<Result<HttpAdapterResponse, D
         .split('?')
         .next()
         .unwrap_or("");
-    if let Err(err) = verify_asset_signature(key, expires, &signature, SIGNING_SECRET, now_ms()) {
+    let Some(secret) = secret else {
+        return Some(Ok(HttpAdapterResponse {
+            status: 401,
+            body: b"{\"error\":\"unauthorized\"}".to_vec(),
+            headers: BTreeMap::new(),
+        }));
+    };
+    if let Err(err) = verify_asset_signature(key, expires, &signature, secret, now_ms()) {
         return Some(Ok(HttpAdapterResponse {
             status: err.status_code(),
             body: err.to_problem_json().into_bytes(),
@@ -215,6 +232,8 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_SIGNING_SECRET: &[u8] = b"orion-test-signing-key";
 
     fn request(method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> HttpRequest {
         HttpRequest {
@@ -284,11 +303,15 @@ mod tests {
     #[test]
     fn unsigned_asset_is_rejected() {
         let malformed = request("GET", "/assets/report.pdf?expires=1&sig=bad", &[], b"");
-        let response = dispatch_formats(&malformed).expect("owned").expect("ok");
+        let response = dispatch_asset_with_secret(&malformed, Some(TEST_SIGNING_SECRET))
+            .expect("owned")
+            .expect("ok");
         assert_eq!(response.status, 400);
 
         let missing = request("GET", "/assets/report.pdf", &[], b"");
-        let response = dispatch_formats(&missing).expect("owned").expect("ok");
+        let response = dispatch_asset_with_secret(&missing, Some(TEST_SIGNING_SECRET))
+            .expect("owned")
+            .expect("ok");
         assert_eq!(response.status, 404);
     }
 
@@ -297,7 +320,7 @@ mod tests {
         let signed = orion_transport_rest::presign_asset_url(
             "report.pdf",
             "https://cdn.example.com",
-            SIGNING_SECRET,
+            TEST_SIGNING_SECRET,
             1,
             1_000,
         )
@@ -309,8 +332,33 @@ mod tests {
             &[],
             b"",
         );
-        let response = dispatch_formats(&req).expect("owned").expect("ok");
+        let response = dispatch_asset_with_secret(&req, Some(TEST_SIGNING_SECRET))
+            .expect("owned")
+            .expect("ok");
         assert_eq!(response.status, 404);
+    }
+
+    #[test]
+    fn asset_without_configured_secret_fails_closed() {
+        let signed = orion_transport_rest::presign_asset_url(
+            "report.pdf",
+            "https://cdn.example.com",
+            TEST_SIGNING_SECRET,
+            999_999_999,
+            1_000,
+        )
+        .expect("signed");
+        let query = signed.url.split('?').nth(1).expect("query");
+        let req = request(
+            "GET",
+            &format!("/assets/report.pdf?{query}"),
+            &[],
+            b"",
+        );
+        let response = dispatch_asset_with_secret(&req, None)
+            .expect("owned")
+            .expect("ok");
+        assert_eq!(response.status, 401);
     }
 
     #[cfg(feature = "auth")]

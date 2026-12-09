@@ -26,6 +26,14 @@ pub enum RuntimeError {
     InvalidStage,
  /// Short-circuit status outside the valid HTTP response range.
     InvalidPipelineStatus,
+    /// Exact chain of a port missing during isolated module boot.
+    MissingPortChain(String),
+    /// Exact chain of a port provided by more than one module.
+    DuplicatePortChain(String),
+    /// Exact singleton-to-request-scope capture chain.
+    SingletonCaptureTrace(String),
+    /// Exact dependency cycle chain from boot-order analysis.
+    DiCycleTrace(String),
 }
 
 impl fmt::Display for RuntimeError {
@@ -40,6 +48,12 @@ impl fmt::Display for RuntimeError {
             Self::ShutdownTriggered => f.write_str("runtime shutdown already triggered"),
             Self::InvalidStage => f.write_str("pipeline stage not found"),
             Self::InvalidPipelineStatus => f.write_str("invalid pipeline status"),
+            Self::MissingPortChain(chain) => write!(f, "missing port chain: {chain}"),
+            Self::DuplicatePortChain(chain) => write!(f, "duplicate port chain: {chain}"),
+            Self::SingletonCaptureTrace(chain) => {
+                write!(f, "singleton request-scope capture: {chain}")
+            }
+            Self::DiCycleTrace(chain) => write!(f, "dependency cycle: {chain}"),
         }
     }
 }
@@ -75,6 +89,18 @@ impl From<RuntimeError> for DomainError {
             }
             RuntimeError::InvalidPipelineStatus => {
                 (ErrorKind::InvalidInput, "PIPELINE_INVALID_STATUS", "invalid pipeline status")
+            }
+            RuntimeError::MissingPortChain(_) => {
+                (ErrorKind::NotFound, "RT_MISSING_PORT", "missing port chain")
+            }
+            RuntimeError::DuplicatePortChain(_) => {
+                (ErrorKind::Conflict, "RT_DUPLICATE_PORT", "duplicate port chain")
+            }
+            RuntimeError::SingletonCaptureTrace(_) => {
+                (ErrorKind::Internal, "RT_SCOPE_TRACE", "singleton captured request scope")
+            }
+            RuntimeError::DiCycleTrace(_) => {
+                (ErrorKind::Internal, "RT_DI_CYCLE_TRACE", "dependency cycle detected")
             }
         };
         Self::new(kind, code, msg)

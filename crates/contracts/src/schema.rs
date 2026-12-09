@@ -171,6 +171,31 @@ pub trait DescribeSchema {
 }
 
 /// Declares a DTO struct together with its static [`SchemaDescriptor`].
+///
+/// Each field accepts optional `alias` and `default_value` entries used by
+/// compatibility gates when a v1 wire name or a v1 fallback must be preserved.
+///
+/// # Examples
+///
+/// ```
+/// use orion_contracts::{define_dto, DescribeSchema, Presence, PrimitiveKind, SchemaNode, Sensitivity};
+///
+/// static COUNT: SchemaNode = SchemaNode::Primitive(PrimitiveKind::U64);
+/// define_dto! {
+///     pub struct CountDto {
+///         pub count: u64 => {
+///             schema: &COUNT,
+///             presence: Presence::Required,
+///             sensitivity: Sensitivity::Normal,
+///             constraints: &[],
+///             alias: "legacy_count",
+///             default_value: "0",
+///         },
+///     }
+/// }
+/// assert_eq!(CountDto::schema().fields[0].alias, Some("legacy_count"));
+/// assert_eq!(CountDto::schema().fields[0].default_value, Some("0"));
+/// ```
 #[macro_export]
 macro_rules! define_dto {
     (
@@ -182,7 +207,10 @@ macro_rules! define_dto {
                     schema: $fschema:expr,
                     presence: $fpresence:expr,
                     sensitivity: $fsensitivity:expr,
-                    constraints: $fconstraints:expr $(,)?
+                    constraints: $fconstraints:expr
+                    $(, alias: $falias:expr)?
+                    $(, default_value: $fdefault:expr)?
+                    $(,)?
                 }
             ),* $(,)?
         }
@@ -206,12 +234,12 @@ macro_rules! define_dto {
                     $(
                         $crate::schema::FieldDescriptor {
                             name: stringify!($field),
-                            alias: None,
+                            alias: $crate::__define_dto_opt!($($falias)?),
                             schema: $fschema,
                             presence: $fpresence,
                             sensitivity: $fsensitivity,
                             constraints: $fconstraints,
-                            default_value: None,
+                            default_value: $crate::__define_dto_opt!($($fdefault)?),
                             min_role: $crate::context::ProjectionRole::Public,
                         },
                     )*
@@ -225,4 +253,12 @@ macro_rules! define_dto {
             }
         }
     };
+}
+
+/// Internal option wrapper used by [`define_dto!`] for optional field entries.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __define_dto_opt {
+    () => { None };
+    ($value:expr) => { Some($value) };
 }

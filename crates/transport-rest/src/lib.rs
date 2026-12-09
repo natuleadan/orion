@@ -26,6 +26,8 @@ pub mod range;
 pub mod response;
 pub mod router;
 pub mod server;
+#[cfg(test)]
+pub(crate) mod test_support;
 #[cfg(feature = "tls")]
 pub mod tls_reload;
 pub mod versioning;

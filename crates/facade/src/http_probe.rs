@@ -14,6 +14,19 @@ pub(crate) fn probe_state(cancellation: &CancellationToken) -> ProbeState {
     }
 }
 
+/// Maps a `readiness_report` status onto a mux [`ProbeState`]; unknown codes fail closed.
+///
+/// `200` maps to [`ProbeState::Ready`], `207` to [`ProbeState::Degraded`],
+/// and any other status to [`ProbeState::Draining`].
+#[must_use]
+pub const fn probe_state_from_status(status: u16) -> ProbeState {
+    match status {
+        200 => ProbeState::Ready,
+        207 => ProbeState::Degraded,
+        _ => ProbeState::Draining,
+    }
+}
+
 /// Rejects a `Host` that cannot safely produce an HTTPS redirect target.
 pub(crate) fn host_is_valid(host: &str) -> bool {
     !host.is_empty()
@@ -164,5 +177,189 @@ mod tests {
         assert!(!host_is_valid(""));
         assert!(!host_is_valid("invalid/redirect"));
         assert!(!host_is_valid("evil\u{202e}.test"));
+    }
+
+    #[tokio::test]
+    async fn probe_routes_reflect_readiness_report_and_hide_version() {
+        use crate::mux::{ProbeScope, ProtocolMux};
+        use orion_contracts::PoolHealthState;
+
+        let healthy = StubHealth { state: PoolHealthState::Healthy, fail: false, hang: false };
+        let degraded = StubHealth { state: PoolHealthState::Degraded, fail: false, hang: false };
+        let failed = StubHealth { state: PoolHealthState::Healthy, fail: true, hang: false };
+        let ok = readiness_report(&[("pool", &healthy)], 50).await.0;
+        let partial = readiness_report(&[("pool", &degraded)], 50).await.0;
+        let down = readiness_report(&[("pool", &failed)], 50).await.0;
+        assert_eq!((ok, partial, down), (200, 207, 503), "readiness status classes");
+
+        for (path, status, body) in [
+            ("/_ready", ok, "ready"),
+            ("/_health", partial, "degraded"),
+            ("/_readiness", ok, "ready"),
+            ("/_readiness", partial, "degraded"),
+            ("/_readiness", down, "draining"),
+        ] {
+            let state = probe_state_from_status(status);
+            assert_eq!(
+                ProtocolMux::handle_admin_probe(path, state),
+                Some((status, body)),
+                "readiness path {path} with status {status}"
+            );
+        }
+        for (path, body) in [("/_ping", "pong"), ("/_startup", "ok"), ("/_live", "ok")] {
+            assert_eq!(
+                ProtocolMux::handle_admin_probe(path, ProbeState::Draining),
+                Some((200, body)),
+                "liveness path {path}"
+            );
+        }
+        assert_eq!(
+            ProtocolMux::handle_admin_probe_private("/_version", ProbeState::Ready, ProbeScope::Public),
+            None,
+            "version hidden on public listener"
+        );
+        assert_eq!(
+            ProtocolMux::handle_admin_probe_private("/_version", ProbeState::Ready, ProbeScope::Admin),
+            Some((200, env!("CARGO_PKG_VERSION"))),
+            "version visible on admin listener"
+        );
+    }
+
+    #[test]
+    fn liveness_stays_independent_of_readiness() {
+        use crate::mux::{ProbeConfig, ProbeScope, ProtocolMux};
+
+        let canonical = ProbeConfig::new();
+        for state in [ProbeState::Ready, ProbeState::Draining] {
+            for path in ["/_startup", "/_live"] {
+                assert_eq!(
+                    ProtocolMux::handle_admin_probe_configured(
+                        path,
+                        state,
+                        ProbeScope::Public,
+                        &canonical
+                    ),
+                    Some((200, "ok")),
+                    "liveness {path} stays independent of readiness {state:?}"
+                );
+            }
+        }
+        assert_eq!(
+            ProtocolMux::handle_admin_probe_configured(
+                "/_ready",
+                ProbeState::Ready,
+                ProbeScope::Public,
+                &canonical
+            ),
+            Some((200, "ready"))
+        );
+        assert_eq!(
+            ProtocolMux::handle_admin_probe_configured(
+                "/_ready",
+                ProbeState::Draining,
+                ProbeScope::Public,
+                &canonical
+            ),
+            Some((503, "draining")),
+            "readiness follows shutdown state"
+        );
+    }
+
+    #[test]
+    fn disabled_probes_fall_through_to_404() {
+        use crate::mux::{ProbeConfig, ProbeKind, ProbeScope, ProtocolMux};
+
+        let disabled = ProbeConfig::new()
+            .with(ProbeKind::Startup, None)
+            .with(ProbeKind::Live, None);
+        for path in ["/_startup", "/_live"] {
+            assert_eq!(
+                ProtocolMux::handle_admin_probe_configured(
+                    path,
+                    ProbeState::Ready,
+                    ProbeScope::Public,
+                    &disabled
+                ),
+                None,
+                "disabled probe {path} falls through to 404"
+            );
+        }
+    }
+
+    #[test]
+    fn overridden_routes_answer_and_old_paths_are_gone() {
+        use crate::mux::{ProbeConfig, ProbeKind, ProbeScope, ProtocolMux};
+
+        let renamed = ProbeConfig::new()
+            .with(ProbeKind::Startup, Some("/__boot"))
+            .with(ProbeKind::Live, Some("/__alive"))
+            .with(ProbeKind::Ready, Some("/__up"));
+        assert_eq!(
+            ProtocolMux::handle_admin_probe_configured(
+                "/__boot",
+                ProbeState::Draining,
+                ProbeScope::Public,
+                &renamed
+            ),
+            Some((200, "ok")),
+            "overridden startup route answers"
+        );
+        assert_eq!(
+            ProtocolMux::handle_admin_probe_configured(
+                "/__alive",
+                ProbeState::Draining,
+                ProbeScope::Public,
+                &renamed
+            ),
+            Some((200, "ok")),
+            "overridden liveness route answers"
+        );
+        assert_eq!(
+            ProtocolMux::handle_admin_probe_configured(
+                "/__up",
+                ProbeState::Degraded,
+                ProbeScope::Public,
+                &renamed
+            ),
+            Some((207, "degraded")),
+            "overridden readiness route answers"
+        );
+        assert_eq!(
+            ProtocolMux::handle_admin_probe_configured(
+                "/_startup",
+                ProbeState::Ready,
+                ProbeScope::Public,
+                &renamed
+            ),
+            None,
+            "old startup route is gone after override"
+        );
+    }
+
+    #[test]
+    fn version_stays_admin_only_under_override() {
+        use crate::mux::{ProbeConfig, ProbeKind, ProbeScope, ProtocolMux};
+
+        let hijack = ProbeConfig::new().with(ProbeKind::Live, Some("/_version"));
+        assert_eq!(
+            ProtocolMux::handle_admin_probe_configured(
+                "/_version",
+                ProbeState::Ready,
+                ProbeScope::Public,
+                &hijack
+            ),
+            None,
+            "version stays hidden on public listener under override"
+        );
+        assert_eq!(
+            ProtocolMux::handle_admin_probe_configured(
+                "/_version",
+                ProbeState::Ready,
+                ProbeScope::Admin,
+                &hijack
+            ),
+            Some((200, env!("CARGO_PKG_VERSION"))),
+            "version stays visible on admin listener"
+        );
     }
 }

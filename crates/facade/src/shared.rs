@@ -85,6 +85,47 @@ impl<T> std::ops::DerefMut for SharedGuard<'_, T> {
     }
 }
 
+/// Reference to an external key-value store shared across replicas.
+///
+/// The facade never opens a network connection; consumers map this reference
+/// to their own store when wiring the bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KvRef {
+    name: String,
+}
+
+impl KvRef {
+    /// Binds a reference by its consumer-defined name.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self { name: name.into() }
+    }
+
+    /// Returns the consumer-defined reference name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Notice emitted when policy guards fall back to replica-local state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DegradeNotice {
+    /// No external KV reference is bound, so counters stay local per replica.
+    LocalOnly,
+}
+
+impl core::fmt::Display for DegradeNotice {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::LocalOnly => formatter.write_str(
+                "external kv reference missing; policy counters are local to this replica",
+            ),
+        }
+    }
+}
+
 /// Listener-wide policy guards shared by every per-request pipeline.
 ///
 /// All fields start empty (`None` = keep the pipeline's own guard), so a
@@ -97,6 +138,7 @@ pub struct SharedGuards {
     breaker: Option<Arc<Mutex<TripGate>>>,
     bulkhead: Option<Arc<Mutex<Bulkhead>>>,
     bruteforce: Option<Arc<Mutex<BruteForceProtector>>>,
+    kv_ref: Option<KvRef>,
 }
 
 impl SharedGuards {
@@ -140,6 +182,31 @@ impl SharedGuards {
     pub fn with_brute_force(mut self, protector: BruteForceProtector) -> Self {
         self.bruteforce = Some(Arc::new(Mutex::new(protector)));
         self
+    }
+    /// Binds an external KV reference shared by all guards in this bundle.
+    #[must_use]
+    pub fn with_kv_ref(mut self, kv: KvRef) -> Self {
+        self.kv_ref = Some(kv);
+        self
+    }
+    /// Returns the bound external KV reference, if any.
+    #[must_use]
+    pub fn kv_ref(&self) -> Option<&KvRef> {
+        self.kv_ref.as_ref()
+    }
+    /// Returns a notice when configured guards lack an external KV reference.
+    ///
+    /// Guards stay usable but their counters are local to one replica until a
+    /// reference is bound with [`Self::with_kv_ref`].
+    #[must_use]
+    pub fn degradation_notice(&self) -> Option<DegradeNotice> {
+        let has_guards = self.pre_rate.is_some()
+            || self.post_rate.is_some()
+            || self.idempotency.is_some()
+            || self.breaker.is_some()
+            || self.bulkhead.is_some()
+            || self.bruteforce.is_some();
+        (has_guards && self.kv_ref.is_none()).then_some(DegradeNotice::LocalOnly)
     }
     /// Returns the shared pre-authentication quota, if configured.
     #[must_use]
@@ -194,5 +261,42 @@ impl SharedGuards {
             ("bulkhead", self.bulkhead.is_some()),
             ("bruteforce", self.bruteforce.is_some()),
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DegradeNotice, KvRef, SharedGuards};
+    use orion_resilience::RateLimiter;
+
+    #[test]
+    fn missing_kv_degrades_locally_with_notice() {
+        let local = SharedGuards::new().with_pre_rate_limiter(RateLimiter::new(2, 60_000));
+        assert_eq!(local.degradation_notice(), Some(DegradeNotice::LocalOnly));
+        assert!(
+            local.pre_rate_limiter().is_some(),
+            "local guard stays usable without kv"
+        );
+        assert_eq!(
+            local.degradation_notice().map(|notice| notice.to_string()),
+            Some(
+                "external kv reference missing; policy counters are local to this replica"
+                    .to_owned()
+            ),
+            "notice text is observable"
+        );
+
+        let shared = SharedGuards::new()
+            .with_pre_rate_limiter(RateLimiter::new(2, 60_000))
+            .with_kv_ref(KvRef::new("shared-cache"));
+        assert_eq!(shared.degradation_notice(), None, "bound kv removes the notice");
+        assert_eq!(shared.kv_ref().map(KvRef::name), Some("shared-cache"));
+
+        let empty = SharedGuards::new();
+        assert_eq!(
+            empty.degradation_notice(),
+            None,
+            "empty bundle needs no notice"
+        );
     }
 }

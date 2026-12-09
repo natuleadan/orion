@@ -3,7 +3,7 @@
 use orion_contracts::CancellationToken;
 
 use crate::builder::AppBuilder;
-use crate::reload::{SignalReceiver, drive_shutdown};
+use crate::reload::{ShutdownCoordinator, SignalReceiver, drive_shutdown_idempotent};
 
 impl AppBuilder {
     /// Sets the unified drain timeout used by every listener.
@@ -14,10 +14,11 @@ impl AppBuilder {
     }
 }
 
-/// Spawns a task that cancels `token` on `SIGTERM` or `Ctrl-C`.
+/// Spawns a task that drains once on `SIGTERM` or `Ctrl-C`, ignoring duplicates.
 pub(crate) fn spawn_shutdown(token: CancellationToken) {
+    let coordinator = ShutdownCoordinator::new(token);
     tokio::spawn(async move {
         let mut source = SignalReceiver::new();
-        drive_shutdown(&mut source, move || token.cancel()).await;
+        drive_shutdown_idempotent(&mut source, &coordinator).await;
     });
 }

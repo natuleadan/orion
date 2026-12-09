@@ -10,11 +10,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use orion_codec::json::{
     JsonLimits, JsonValue, parse_json_with_limits, reject_unknown_fields, to_json_string,
 };
-use orion_contracts::{DomainError, ErrorKind, UnknownFieldsPolicy};
+use orion_contracts::{DomainError, ErrorKind, SchemaDescriptor, UnknownFieldsPolicy};
 use orion_security::AllowedHosts;
 
 use crate::mcp::{JsonRpcErrorCode, McpOriginGuard, ToolAccess, ToolCallKind, ToolPolicy};
 use crate::mux::{HttpAdapterResponse, HttpProtocolAdapter, MatchPriority};
+
+#[path = "mcp_schema.rs"]
+pub mod schema;
 
 /// Serialized MCP result together with an optional session header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +67,7 @@ pub struct McpAdapter {
     handler: Option<Box<dyn ToolHandler>>,
     session: Option<String>,
     limits: JsonLimits,
+    schemas: BTreeMap<String, &'static SchemaDescriptor>,
     sequence: AtomicU64,
 }
 
@@ -77,6 +81,7 @@ impl McpAdapter {
             handler: None,
             session: None,
             limits: JsonLimits::default(),
+            schemas: BTreeMap::new(),
             sequence: AtomicU64::new(0),
         }
     }
@@ -113,6 +118,24 @@ impl McpAdapter {
     #[must_use]
     pub const fn with_limits(mut self, limits: JsonLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+ /// Sets the maximum accepted raw request body in bytes.
+    #[must_use]
+    pub const fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.limits.max_bytes = max_bytes;
+        self
+    }
+
+ /// Binds a static argument schema to a registered tool.
+    #[must_use]
+    pub fn with_schema(
+        mut self,
+        name: impl Into<String>,
+        descriptor: &'static SchemaDescriptor,
+    ) -> Self {
+        self.schemas.insert(name.into(), descriptor);
         self
     }
 
@@ -291,6 +314,10 @@ impl McpAdapter {
             .check(role, kind, payload_len)
             .map_err(|_err| (JsonRpcErrorCode::InvalidParams, "tool policy rejected"))?;
         let arguments = obj.get("arguments").unwrap_or(&JsonValue::Null);
+        if let Some(descriptor) = self.schemas.get(name) {
+            schema::validate_arguments(descriptor, arguments)
+                .map_err(|_violation| (JsonRpcErrorCode::InvalidParams, "schema violation"))?;
+        }
         let handler = self.handler.as_ref().ok_or((JsonRpcErrorCode::InternalError, "no tool handler"))?;
         let value = handler.call(name, arguments).map_err(|_err| (JsonRpcErrorCode::InternalError, "tool failed"))?;
         let text = to_json_string(&value).unwrap_or_default();

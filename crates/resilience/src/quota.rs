@@ -2,10 +2,16 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use orion_contracts::EntropySource;
 
 use crate::error::ResilienceError;
+
+#[path = "quota_sliding.rs"]
+mod sliding;
+
+pub use sliding::SlidingWindowLimiter;
 
 /// Dynamic per-second bandwidth quota (`u64` bytes/sec) preventing egress/ingress saturation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,11 +24,7 @@ pub struct BandwidthQuota {
 impl BandwidthQuota {
  /// Creates a [`BandwidthQuota`] with an initial dynamic cap in bytes/sec.
     pub const fn new(bytes_per_sec: u64) -> Self {
-        Self {
-            bytes_per_sec,
-            window_start_ms: 0,
-            used_in_window: 0,
-        }
+        Self { bytes_per_sec, window_start_ms: 0, used_in_window: 0 }
     }
 
  /// Dynamically updates the throughput limit (e.g. from `100 KiB/s` to `1 GiB/s`).
@@ -118,10 +120,7 @@ pub struct StreamMemoryBudget {
 impl StreamMemoryBudget {
  /// Creates a [`StreamMemoryBudget`] with a strict `max_bytes` ceiling.
     pub const fn new(max_bytes: u64) -> Self {
-        Self {
-            max_bytes,
-            in_use: 0,
-        }
+        Self { max_bytes, in_use: 0 }
     }
 
  /// Reserves `bytes` from the stream RAM budget.
@@ -176,12 +175,40 @@ impl StreamBackpressure {
     }
 }
 
+/// Dynamic cap function evaluated against a limiter key.
+#[derive(Debug, Clone, Copy)]
+pub struct QuotaCeilingResolver(fn(&str) -> u32);
+impl QuotaCeilingResolver {
+    /// Wraps `evaluate` as a reloadable dynamic cap.
+    pub const fn new(evaluate: fn(&str) -> u32) -> Self { Self(evaluate) }
+    /// Evaluates the cap for `key`.
+    pub fn evaluate(self, key: &str) -> u32 { (self.0)(key) }
+}
+/// Ordered role rules; the first role matching a key wins.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PerRoleLimits(Vec<(String, u32)>);
+impl PerRoleLimits {
+    /// Creates an empty rule set.
+    #[must_use]
+    pub fn new() -> Self { Self::default() }
+    /// Appends a rule; earlier rules take precedence.
+    #[must_use]
+    pub fn with_role(mut self, role: &str, limit: u32) -> Self { self.0.push((String::from(role), limit)); self }
+    /// Returns the first rule whose role equals or prefixes `key`.
+    #[must_use]
+    pub fn limit_for(&self, key: &str) -> Option<u32> {
+        self.0.iter().find(|(role, _)| key == role || key.starts_with(role.as_str())).map(|(_, limit)| *limit)
+    }
+}
+
 /// Fixed-window in-memory rate limiter.
 #[derive(Debug, Clone)]
 pub struct RateLimiter {
     limit: u32,
     window_ms: u64,
     buckets: BTreeMap<String, (u64, u32)>,
+    ceiling_resolver: Option<QuotaCeilingResolver>,
+    role_limits: Option<PerRoleLimits>,
 }
 
 impl RateLimiter {
@@ -191,7 +218,31 @@ impl RateLimiter {
             limit,
             window_ms,
             buckets: BTreeMap::new(),
+            ceiling_resolver: None,
+            role_limits: None,
         }
+    }
+
+    /// Attaches a dynamic cap evaluated per bucket key.
+    #[must_use]
+    pub fn with_ceiling_resolver(mut self, ceiling_resolver: QuotaCeilingResolver) -> Self { self.ceiling_resolver = Some(ceiling_resolver); self }
+    /// Attaches ordered role rules; first match wins.
+    #[must_use]
+    pub fn with_role_limits(mut self, limits: PerRoleLimits) -> Self { self.role_limits = Some(limits); self }
+
+    /// Consumes one post-auth permit under the first matching role or dynamic cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResilienceError::RateLimited`] when the effective cap is exhausted.
+    pub fn check_post_auth(&mut self, key: &str, now_ms: u64) -> Result<u32, ResilienceError> {
+        let limit = self.role_limits.as_ref().and_then(|rules| rules.limit_for(key))
+            .or_else(|| self.ceiling_resolver.map(|cap| cap.evaluate(key))).unwrap_or(self.limit);
+        let entry = self.buckets.entry(String::from(key)).or_insert((now_ms, 0));
+        if now_ms.saturating_sub(entry.0) >= self.window_ms { *entry = (now_ms, 0); }
+        if entry.1 >= limit { return Err(ResilienceError::RateLimited); }
+        entry.1 += 1;
+        Ok(limit - entry.1)
     }
 
  /// Checks and consumes one permit for `key` at `now_ms`.
@@ -421,5 +472,26 @@ impl ReconnectStateMachine {
         let span = quarter.saturating_mul(2).saturating_add(1);
         let jitter = u64::from_le_bytes(buf) % span;
         Some(base.saturating_sub(quarter).saturating_add(jitter))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{QuotaCeilingResolver, PerRoleLimits, RateLimiter};
+    #[test]
+    fn first_match_and_dynamic_cap_are_observable() {
+        let rules = PerRoleLimits::new()
+            .with_role("identity:svc-", 3)
+            .with_role("identity:", 1);
+        let mut limiter = RateLimiter::new(2, 1_000)
+            .with_role_limits(rules)
+            .with_ceiling_resolver(QuotaCeilingResolver::new(|key| if key == "apikey:vip" { 9 } else { 1 }));
+        assert_eq!(limiter.check_post_auth("identity:svc-a", 0), Ok(2));
+        assert_eq!(limiter.check_post_auth("identity:svc-a", 0), Ok(1));
+        assert_eq!(limiter.check_post_auth("identity:svc-a", 0), Ok(0));
+        assert!(limiter.check_post_auth("identity:svc-a", 0).is_err());
+        assert_eq!(limiter.check_post_auth("identity:user", 0), Ok(0));
+        assert_eq!(limiter.check_post_auth("apikey:vip", 0), Ok(8));
+        assert_eq!(limiter.check_post_auth("apikey:vip", 0), Ok(7));
     }
 }

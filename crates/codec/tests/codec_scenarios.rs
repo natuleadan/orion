@@ -75,6 +75,7 @@ fn safe_str_html_escape_and_openapi_schema_projection() {
         OperationSpec {
             summary: String::from("Create account"),
             status_codes: vec![201, 422],
+            ..Default::default()
         },
     );
     let rendered = doc.to_json().expect("openapi json");

@@ -5,6 +5,8 @@
 //! sanitization, isolated dispatch and response error bodies.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "rest")]
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,6 +15,15 @@ use orion_contracts::{
     OperationInvoker, ProjectionRole, ReadConsistency, TenantScope, Uuid,
 };
 use orion_security::{HeaderSanitize, ProxyTrust, TrustedCidrs};
+#[cfg(feature = "rest")]
+use orion_transport_rest::redirect::MethodAwarePipeline;
+#[cfg(feature = "rest")]
+use orion_transport_rest::router::RouteResolution;
+#[cfg(feature = "rest")]
+use orion_transport_rest::{
+    CachePolicy, HttpMethod as RestHttpMethod, HttpRequest as RestHttpRequest, PipelinePolicy,
+    RedirectPolicy, Router,
+};
 use tokio::io::AsyncWriteExt;
 
 use crate::header_sanitize::sanitize_inbound_headers;
@@ -213,6 +224,93 @@ pub(crate) async fn handle_connection<S>(
     drop(socket_guard);
 }
 
+#[cfg(feature = "rest")]
+type HttpReply = (u16, Vec<u8>, BTreeMap<String, String>);
+
+/// Maps a wire method token onto the closed REST pipeline method set.
+#[cfg(feature = "rest")]
+fn rest_method(method: &str) -> Option<RestHttpMethod> {
+    match method {
+        "GET" => Some(RestHttpMethod::Get),
+        "HEAD" => Some(RestHttpMethod::Head),
+        "POST" => Some(RestHttpMethod::Post),
+        "PUT" => Some(RestHttpMethod::Put),
+        "PATCH" => Some(RestHttpMethod::Patch),
+        "DELETE" => Some(RestHttpMethod::Delete),
+        _ => None,
+    }
+}
+
+/// Resolves method-awareness for adapter-declared routes before fallback dispatch.
+///
+/// `HEAD` falls back to the registered `GET` route with an empty body; a path
+/// served only by other methods yields `405` with the canonical `Allow` value.
+#[cfg(feature = "rest")]
+fn method_aware_dispatch(
+    mux: &ProtocolMux,
+    request: &crate::http_server::HttpRequest,
+    invoker: &dyn OperationInvoker,
+) -> Result<Option<HttpReply>, DomainError> {
+    if mux.route_http(&request.method, &request.path, None).is_some() {
+        return Ok(None);
+    }
+    let Some(rest_method) = rest_method(&request.method) else {
+        return Ok(None);
+    };
+    let mut app = MethodAwarePipeline::new(
+        PipelinePolicy::new().with_posture(RedirectPolicy::None, CachePolicy::Public),
+    );
+    let mut router = Router::<Vec<u8>>::new();
+    let mut seen = BTreeSet::new();
+    for (method, pattern) in mux.routes_metadata() {
+        if !seen.insert((method, pattern)) {
+            continue;
+        }
+        app.add_route(method, pattern, Vec::new());
+        router.add_route(method, pattern, Vec::new());
+    }
+    match router.resolve(&request.method, &request.path) {
+        RouteResolution::HeadFallback => {
+            if let Some(reply) = mux.dispatch_http_with(
+                "GET",
+                &request.path,
+                &request.body,
+                &request.headers,
+                invoker,
+            ) {
+                let reply = reply?;
+                return Ok(Some((reply.status, Vec::new(), reply.headers)));
+            }
+        }
+        RouteResolution::MethodNotAllowed { .. } => {
+            let query = request.path.split_once('?').map_or("", |(_, query)| query);
+            let headers: Vec<(String, String)> = request
+                .headers
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+            let rest = RestHttpRequest::new(
+                rest_method,
+                &request.path,
+                query,
+                &headers,
+                &request.body,
+                0,
+            );
+            let response = app.handle(&rest);
+            let mut extra = BTreeMap::new();
+            for name in ["Allow", "Content-Type", "Cache-Control"] {
+                if let Some(value) = response.header(name) {
+                    extra.insert(String::from(name), String::from(value));
+                }
+            }
+            return Ok(Some((response.status(), response.body().to_vec(), extra)));
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
 pub(crate) async fn dispatch(
     mux: &ProtocolMux,
     invoker: &dyn OperationInvoker,
@@ -235,6 +333,10 @@ pub(crate) async fn dispatch(
     #[cfg(feature = "rest")]
     if let Some(reply) = crate::http_redirect::apply(request, policies) {
         return reply;
+    }
+    #[cfg(feature = "rest")]
+    if let Some(reply) = crate::http_redirect::apply_table(&request.path, &policies.redirects) {
+        return Ok(reply);
     }
     if let Some((status, text)) = ProtocolMux::handle_admin_probe(&request.path, probe_state(cancellation)) {
         return Ok((status, text.as_bytes().to_vec(), BTreeMap::new()));
@@ -271,6 +373,10 @@ pub(crate) async fn dispatch(
     if let Some(response) = dispatched {
         let response = response?;
         return Ok((response.status, response.body, response.headers));
+    }
+    #[cfg(feature = "rest")]
+    if let Some(reply) = method_aware_dispatch(mux, request, invoker)? {
+        return Ok(reply);
     }
     if let Some(response) = mux.dispatch_http_with(
         &request.method,

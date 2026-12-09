@@ -7,8 +7,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[path = "client_trace.rs"]
+mod client_trace;
+
+pub use client_trace::{OutboundBreaker, OutboundBreakerState};
+
 use orion_codec::GzipStreamDecoder;
-use orion_contracts::{BoxFuture, DomainError, ErrorKind};
+use orion_contracts::{DomainError, ErrorKind};
 #[cfg(all(unix, feature = "uds"))]
 use orion_contracts::PeerCredentials;
 use orion_security::{HeaderSanitize, SecurityError, SsrfPolicy};
@@ -42,6 +47,7 @@ pub struct OutboundHttpClient {
     tls: ClientTlsConfig,
     allow_unix_sockets: bool,
     audit: Arc<AuditBridge>,
+    breaker: Arc<std::sync::Mutex<client_trace::OutboundBreaker>>,
 }
 
 impl OutboundHttpClient {
@@ -52,6 +58,7 @@ impl OutboundHttpClient {
             tls,
             allow_unix_sockets: false,
             audit: Arc::new(AuditBridge::new()),
+            breaker: Arc::new(std::sync::Mutex::new(client_trace::OutboundBreaker::default())),
         }
     }
 
@@ -345,7 +352,11 @@ impl OutboundHttpClient {
     }
 
 
-    fn fetch_blocking(target: &ClientTarget, payload: &[u8]) -> Result<Vec<u8>, DomainError> {
+    fn fetch_blocking(
+        target: &ClientTarget,
+        payload: &[u8],
+        headers: &BTreeMap<String, String>,
+    ) -> Result<Vec<u8>, DomainError> {
         let _ = payload;
         let ClientTarget::Url(url) = target else {
             return Err(Self::error(
@@ -371,9 +382,16 @@ impl OutboundHttpClient {
         })?;
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
-        let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nAccept: */*\r\n\r\n"
+        let mut request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nAccept: */*\r\n"
         );
+        for (name, value) in headers {
+            request.push_str(name);
+            request.push_str(": ");
+            request.push_str(value);
+            request.push_str("\r\n");
+        }
+        request.push_str("\r\n");
         stream.write_all(request.as_bytes()).map_err(|_io| {
             Self::error(ErrorKind::Unavailable, "FACADE_WRITE_FAILED", "outbound request failed")
         })?;
@@ -402,41 +420,6 @@ impl OutboundHttpClient {
         DomainError::new(kind, code, message)
     }
 }
-
-impl orion_contracts::OutboundHttpPort for OutboundHttpClient {
-    fn send<'a>(
-        &'a self,
-        _ctx: &'a orion_contracts::CallContext,
-        call: orion_contracts::OperationCall,
-    ) -> BoxFuture<'a, Result<orion_contracts::OperationOutput, DomainError>> {
-        Box::pin(async move {
-            let target = ClientTarget::Url(call.operation.clone());
-            self.validate_target(&target)?;
-            if let Some(pins) = &self.tls.spki_pins
-                && let Some(presented) = call.metadata.get("spki-pin")
-            {
-                pins.verify_fingerprint(presented)?;
-            }
-            let body = tokio::task::spawn_blocking(move || {
-                Self::fetch_blocking(&target, &call.payload)
-            })
-            .await
-            .map_err(|_io| {
-                DomainError::new(
-                    ErrorKind::Unavailable,
-                    "FACADE_HTTP_JOIN",
-                    "outbound worker failed",
-                )
-            })??;
-            Ok(orion_contracts::OperationOutput {
-                status: 200,
-                payload: body,
-                metadata: BTreeMap::new(),
-            })
-        })
-    }
-}
-
 
 /// Safe Unix Domain Socket peer credential extractor (`SO_PEERCRED` / `LOCAL_PEERCRED`).
 ///
