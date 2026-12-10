@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use orion_contracts::{BoxFuture, CancellationToken, DomainError, ErrorKind, HealthProbe, PoolHealth};
 use orion_facade::{ProviderVitals, TestHarness, readiness_report, AppBuilder, FlagGateGuard, HarnessResponse, ProbeScope, ProbeState, ProtocolMux, ReloadOutcome, StartMode, parse_operational_config, RouteGuard, Reloadable, invalid_reload, OperationalConfig, ReloadSignal};
-use orion_runtime::LifecycleHook;
+use orion_runtime::LifecycleEvent;
 use orion_facade::http_probe::probe_state_from_status;
 use orion_facade::reload::{ShutdownCoordinator, ShutdownSignalSource, drive_shutdown_idempotent, handle_shutdown_signal};
 
@@ -36,7 +36,9 @@ fn parallel_readiness_reports_503_on_failure() {
 
 #[test]
 fn admin_and_public_probe_scopes() {
-    assert_eq!(ProtocolMux::handle_admin_probe_private("/_version", ProbeState::Ready, ProbeScope::Admin), Some((200, env!("CARGO_PKG_VERSION"))));
+    assert_eq!(ProtocolMux::handle_admin_probe_private("/_version", ProbeState::Ready, ProbeScope::Admin), None, "no version metadata injected by default");
+    let configured = orion_facade::mux::ProbeConfig::new().with_version_metadata("9.9.9-test");
+    assert_eq!(ProtocolMux::handle_admin_probe_configured("/_version", ProbeState::Ready, ProbeScope::Admin, &configured), Some((200, "9.9.9-test")), "injected version metadata visible on admin listener");
     assert_eq!(ProtocolMux::handle_admin_probe_private("/_version", ProbeState::Ready, ProbeScope::Public), None);
     assert_eq!(ProtocolMux::handle_admin_probe("/_ready", ProbeState::Draining), Some((503, "draining")));
     let app = AppBuilder::new().with_mode(StartMode::Embedded).build().expect("embedded"); assert!(app.bind().is_none()); }
@@ -83,9 +85,9 @@ fn probe_states_separate_startup_live_and_ready() {
         assert_eq!(h.drain(10).await.expect("clean drain"), 1, "tracked task joined");
     }); }
 
-#[test] fn duplicate_signals_emit_before_shutdown_once_and_flip_readiness() {
+#[test] fn duplicate_signals_emit_pre_shutdown_once_and_flip_readiness() {
     let token = CancellationToken::new(); let emitted = Arc::new(AtomicUsize::new(0)); let c = Arc::clone(&emitted);
-    let coordinator = ShutdownCoordinator::new(token.clone()).with_observer(move |h| { assert_eq!(h, LifecycleHook::BeforeShutdown, "only pre-shutdown emitted"); c.fetch_add(1, Ordering::SeqCst); });
+    let coordinator = ShutdownCoordinator::new(token.clone()).with_observer(move |h| { assert_eq!(h, LifecycleEvent::PreShutdown, "only pre-shutdown emitted"); c.fetch_add(1, Ordering::SeqCst); });
     let mut source = SignalBurst(vec![Some(ReloadSignal::Terminate), Some(ReloadSignal::Interrupt), None]); block_on(drive_shutdown_idempotent(&mut source, &coordinator));
     assert_eq!(emitted.load(Ordering::SeqCst), 1, "duplicate signals coalesced"); assert!(coordinator.before_emitted() && token.is_cancelled(), "drain requested once");
     assert_eq!(ProtocolMux::handle_admin_probe("/_ready", coordinator.ready_state()), Some((503, "draining")), "readiness flips before drain");

@@ -114,6 +114,21 @@ pub async fn serve_admin(
     cancellation: CancellationToken,
     metrics: Option<Arc<crate::admission::ProviderVitals>>,
 ) -> Result<(), DomainError> {
+    serve_admin_with_config(addr, cancellation, metrics, None).await
+}
+
+/// Serves admin probes with an explicit probe configuration.
+///
+/// # Errors
+/// Returns [`DomainError`] on bind or accept failure.
+pub async fn serve_admin_with_config(
+    addr: SocketAddr,
+    cancellation: CancellationToken,
+    metrics: Option<Arc<crate::admission::ProviderVitals>>,
+    config: Option<&crate::mux::ProbeConfig>,
+) -> Result<(), DomainError> {
+    let default_config = crate::mux::ProbeConfig::new();
+    let config = config.unwrap_or(&default_config);
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|_err| internal("admin bind failed"))?;
@@ -123,18 +138,34 @@ pub async fn serve_admin(
                 let (mut stream, _) = accepted.map_err(|_err| internal("admin accept failed"))?;
                 match read_request(&mut stream).await {
                     Ok(request) => {
-                        let response = match metrics.as_ref() {
-                            Some(health) if request.path == "/_metrics" => metrics_body(health).await,
-                            _ => ProtocolMux::handle_admin_probe_private(
-                                &request.path,
-                                probe_state(&cancellation),
-                                crate::mux::ProbeScope::Admin,
-                            )
-                                .map_or((404, b"{\"error\":\"not found\"}".to_vec()), |(status, text)| {
-                                    (status, text.as_bytes().to_vec())
-                                }),
+                        let response = if request.path == "/metrics" && request.method == "GET" {
+                            crate::http_metrics::prometheus_body()
+                        } else if request.path == "/metrics" {
+                            (405, b"{\"error\":\"method not allowed\"}".to_vec())
+                        } else {
+                            match metrics.as_ref() {
+                                Some(health) if request.path == "/_metrics" => metrics_body(health).await,
+                                _ => ProtocolMux::handle_admin_probe_configured(
+                                    &request.path,
+                                    probe_state(&cancellation),
+                                    crate::mux::ProbeScope::Admin,
+                                    config,
+                                )
+                                    .map_or((404, b"{\"error\":\"not found\"}".to_vec()), |(status, text)| {
+                                        (status, text.as_bytes().to_vec())
+                                    }),
+                            }
                         };
-                        let _ = write_response(&mut stream, response.0, &response.1, &BTreeMap::new()).await;
+                        let mut extra = BTreeMap::new();
+                        if request.path == "/metrics" && request.method == "GET" {
+                            extra.insert(
+                                String::from("content-type"),
+                                String::from("text/plain; version=0.0.4; charset=utf-8"),
+                            );
+                        } else if request.path == "/metrics" {
+                            extra.insert(String::from("allow"), String::from("GET"));
+                        }
+                        let _ = write_response(&mut stream, response.0, &response.1, &extra).await;
                     }
                     Err(err) => {
                         let body = error_body(&err);
@@ -297,7 +328,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::Read;
     use std::net::{TcpListener, TcpStream};
-    use super::write_response;
+    use super::{serve_admin, write_response};
     #[test]
     fn write_response_sanitizes_names_values_and_content_type() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
@@ -337,6 +368,60 @@ mod tests {
         assert!(head.contains("content-type: application/jsonX: y\r\ncontent-length: 4"));
         assert!(head.contains("\r\nstrict-transport-security: max-age=31536000; includeSubDomains\r\n"));
         assert_eq!(head.matches("\r\n").count(), 7);
+    }
+
+    #[test]
+    fn metrics_route_serves_prometheus_text_for_get_only() {
+        use std::io::Write as _;
+
+        fn raw_request(addr: std::net::SocketAddr, request: &str) -> String {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut stream = loop {
+                match TcpStream::connect(addr) {
+                    Ok(stream) => break stream,
+                    Err(error) if std::time::Instant::now() < deadline => {
+                        let _ = error;
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("connect admin listener: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .expect("read timeout");
+            stream.write_all(request.as_bytes()).expect("write request");
+            let mut out = Vec::new();
+            stream.read_to_end(&mut out).expect("read response");
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe listener");
+        let addr = probe.local_addr().expect("probe addr");
+        drop(probe);
+        let cancellation = orion_contracts::CancellationToken::new();
+        let server_token = cancellation.clone();
+        let server = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("server runtime");
+            runtime.block_on(serve_admin(addr, server_token, None))
+        });
+
+        let get = raw_request(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert!(get.starts_with("HTTP/1.1 200"), "GET /metrics status: {get}");
+        assert!(
+            get.contains("content-type: text/plain; version=0.0.4; charset=utf-8"),
+            "GET /metrics content-type: {get}"
+        );
+        assert!(get.contains("# TYPE orion_http_requests_total counter"), "GET /metrics body: {get}");
+
+        let post = raw_request(addr, "POST /metrics HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        assert!(post.starts_with("HTTP/1.1 405"), "POST /metrics status: {post}");
+
+        cancellation.cancel();
+        let joined = server.join().expect("server thread");
+        assert!(joined.is_ok(), "admin server stops on cancellation: {joined:?}");
     }
 
 }

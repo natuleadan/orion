@@ -263,11 +263,11 @@ fn job_delete_reports_pending_terminal_and_missing() {
     let failed = GuardOutcome::from_result(Err::<(), _>(DomainError::new(ErrorKind::Internal, "X", "x"))); assert!(matches!(failed, GuardOutcome::Fail(ErrorKind::Internal)), "other error maps to Fail");
     let chain = orion_facade::ErrorRecoveryChain::new().with_group(403).with_default(500); assert_eq!(chain.resolve(404), 403, "group filter wins");
     let mut mux = ProtocolMux::new(); mux.register_http(Box::new(ForbiddenAdapter)); let mut hooks = HookRegistry::new(); let seen = Arc::new(Mutex::new(Vec::new())); let s = Arc::clone(&seen);
-    hooks.subscribe("guard", LifecycleHook::OnGuardDenied, move |_| { s.lock().expect("hook lock").push(LifecycleHook::OnGuardDenied); });
+    hooks.subscribe("guard", LifecycleHook::OnGuardDenied { guard: String::new() }, move |hook| { s.lock().expect("hook lock").push(hook); });
     let request = HttpRequest { method: String::from("GET"), path: String::from("/denied"), headers: BTreeMap::new(), body: Vec::new(), is_http2: false };
     let addr: SocketAddr = "127.0.0.1:0".parse().expect("address");
-    let result = block_on(dispatch_with_hooks(&mux, &Echo, &Pipeline::new, &request, addr, &RoutePolicies::default(), &CancellationToken::new(), Some(&hooks))); assert!(result.is_err(), "guard denial propagates");
-    assert!(seen.lock().expect("hook lock").contains(&LifecycleHook::OnGuardDenied), "denial hook fired"); }
+    let result = block_on(dispatch_with_hooks(&mux, &Echo, &Pipeline::new, &request, addr, &RoutePolicies::default(), &CancellationToken::new(), Some(std::sync::Arc::new(hooks)))); assert!(result.is_err(), "guard denial propagates");
+    assert!(seen.lock().expect("hook lock").iter().any(|hook| matches!(hook, LifecycleHook::OnGuardDenied { guard } if guard == "<dispatch>")), "denial hook fired with dispatch identity"); }
 
 #[test] fn event_bus_isolates_faults_into_a_bounded_dlq() {
     let mut bus = TopicBus::new(2); bus.subscribe("slow", "orders", 1, SlowConsumerPolicy::DropOldest); bus.publish("orders", b"one").expect("first"); bus.publish("orders", b"two").expect("second");
@@ -322,6 +322,6 @@ fn job_delete_reports_pending_terminal_and_missing() {
 
 #[test] fn fifteen_hook_registry_emits_in_order() {
  let seen = Arc::new(Mutex::new(Vec::new())); let mut hooks = HookRegistry::new(); let s = Arc::clone(&seen); hooks.subscribe("a", LifecycleHook::OnModuleInit, move |_| { s.lock().expect("seen").push("a"); });
- let s = Arc::clone(&seen); hooks.subscribe("b", LifecycleHook::OnModuleInit, move |_| { s.lock().expect("seen").push("b"); }); assert_eq!(hooks.emit(LifecycleHook::OnModuleInit), vec!["a", "b"], "subscribers emitted in order");
+ let s = Arc::clone(&seen); hooks.subscribe("b", LifecycleHook::OnModuleInit, move |_| { s.lock().expect("seen").push("b"); }); assert_eq!(hooks.emit(&LifecycleHook::OnModuleInit), vec!["a", "b"], "subscribers emitted in order");
  assert_eq!(seen.lock().expect("seen").as_slice(), &["a", "b"], "observers ran in order");
 }

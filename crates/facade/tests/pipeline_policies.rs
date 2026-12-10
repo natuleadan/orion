@@ -7,7 +7,7 @@ use orion_contracts::{
     OperationCall, OperationInvoker, OperationOutput, ProjectionRole, ReadConsistency, TenantScope,
     Uuid,
 };
-use orion_facade::{AuthHook, Pipeline, PipelineRequest, RoutePolicy, RouteTable};
+use orion_facade::{AuthHook, RouteGuard, Pipeline, PipelineRequest, RoutePolicy, RouteTable};
 use orion_facade::shared::SharedGuards;
 use orion_resilience::{BruteForceProtector, TripGate, LoadShedder, RateLimiter};
 use orion_security::{CorsPolicy, CredentialsMode};
@@ -360,3 +360,110 @@ fn shared_breaker_tripped_by_one_pipeline_blocks_the_next() {
         assert_eq!(echo.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     });
 }
+
+#[test]
+fn named_route_guards_run_after_global_and_fail_closed() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum GateMode {
+        Allow,
+        Deny,
+    }
+
+    #[derive(Debug)]
+    struct Gate {
+        code: &'static str,
+        deny: bool,
+        calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    }
+    impl RouteGuard for Gate {
+        fn authorize(
+            &self,
+            _subject: Option<&str>,
+            _permission: &str,
+        ) -> Result<(), DomainError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.deny {
+                Err(DomainError::new(ErrorKind::Forbidden, self.code, "gate denied"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn counted(
+        code: &'static str,
+        mode: GateMode,
+    ) -> (Gate, std::sync::Arc<std::sync::atomic::AtomicU32>) {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        (
+            Gate { code, deny: mode == GateMode::Deny, calls: std::sync::Arc::clone(&calls) },
+            calls,
+        )
+    }
+
+    run(async {
+        let empty = BTreeMap::new();
+        let ctx = context();
+        let echo = EchoInvoker;
+        let table = RouteTable::new()
+            .group("admin", RoutePolicy::new().with_guards(&["owner-only"]))
+            .route("/orders", "admin");
+
+        // Denying named guard: kind/code preserved, identity in message.
+        let (owner_gate, owner_calls) = counted("OWNER_DENY", GateMode::Deny);
+        let mut denied = Pipeline::new()
+            .with_route_table(table.clone())
+            .with_named_guard("owner-only", std::sync::Arc::new(owner_gate));
+        let call = mk_call("orders.create", b"{}");
+        let err = denied
+            .invoke(PipelineRequest::new(&ctx, &call, &echo, &empty, "POST", "/orders"))
+            .await
+            .expect_err("named guard denies");
+        assert_eq!(err.kind(), ErrorKind::Forbidden);
+        assert_eq!(err.code(), "OWNER_DENY");
+        assert!(err.message().contains("owner-only"), "guard identity preserved: {}", err.message());
+        assert_eq!(owner_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Allowing named guard passes through to the handler.
+        let (allow_gate, _) = counted("OWNER_DENY", GateMode::Allow);
+        let mut allowed = Pipeline::new()
+            .with_route_table(table.clone())
+            .with_named_guard("owner-only", std::sync::Arc::new(allow_gate));
+        let call2 = mk_call("orders.create", b"{}");
+        allowed
+            .invoke(PipelineRequest::new(&ctx, &call2, &echo, &empty, "POST", "/orders"))
+            .await
+            .expect("allowing named guard passes");
+
+        // Unregistered named guard fails closed before the handler.
+        let mut unregistered = Pipeline::new().with_route_table(table.clone());
+        let call3 = mk_call("orders.create", b"{}");
+        let err3 = unregistered
+            .invoke(PipelineRequest::new(&ctx, &call3, &echo, &empty, "POST", "/orders"))
+            .await
+            .expect_err("unregistered guard fails closed");
+        assert_eq!(err3.kind(), ErrorKind::Internal);
+        assert_eq!(err3.code(), "GUARD_NOT_REGISTERED");
+        assert!(
+            err3.message().contains("owner-only"),
+            "missing guard name carried in the message: {}",
+            err3.message()
+        );
+
+        // Global guard runs first; a global denial never reaches named guards.
+        let (global_gate, _) = counted("GLOBAL_DENY", GateMode::Deny);
+        let (named_gate, named_calls) = counted("OWNER_DENY", GateMode::Allow);
+        let mut layered = Pipeline::new()
+            .with_route_table(table)
+            .with_guard(Box::new(global_gate))
+            .with_named_guard("owner-only", std::sync::Arc::new(named_gate));
+        let call4 = mk_call("orders.create", b"{}");
+        let err4 = layered
+            .invoke(PipelineRequest::new(&ctx, &call4, &echo, &empty, "POST", "/orders"))
+            .await
+            .expect_err("global guard denies first");
+        assert_eq!(err4.code(), "GLOBAL_DENY");
+        assert_eq!(named_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "named guard not consulted");
+    });
+}
+

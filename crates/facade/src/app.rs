@@ -1,0 +1,209 @@
+//! Runnable application assembled by [`crate::AppBuilder`](crate::builder::AppBuilder).
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use orion_contracts::{
+    CallContext, CancellationToken, CorrelationId, DomainError, OperationCall, OperationInvoker,
+    ProjectionRole, ReadConsistency, TenantScope, Uuid,
+};
+
+use crate::builder::{missing, unsupported};
+use crate::http_server::serve_http_with_drain_ms;
+use crate::mux::ProtocolMux;
+use crate::pipeline::{Pipeline, PipelineRequest};
+use crate::route_policies::HttpsPolicy;
+use crate::server_config::{BindAddress, StartMode};
+
+impl std::fmt::Debug for App {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("App");
+        debug.field("mode", &self.mode);
+        #[cfg(feature = "auth")]
+        debug.field("auth", &self.auth.is_some());
+        #[cfg(feature = "wss")]
+        debug.field("wss", &self.wss.is_some());
+        debug
+            .field("bind", &self.bind)
+            .field("invoker", &self.invoker.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Runnable application assembled by [`crate::AppBuilder`].
+pub struct App {
+    pub(crate) mode: StartMode,
+    pub(crate) bind: Option<BindAddress>,
+    pub(crate) admin_bind: Option<SocketAddr>,
+    pub(crate) probe_config: Option<crate::mux::ProbeConfig>,
+    pub(crate) admission: Option<crate::admission::ConnectionAdmission>,
+    #[cfg(feature = "auth")]
+    pub(crate) auth: Option<Arc<orion_auth::AuthRouter>>,
+    #[cfg(feature = "wss")]
+    pub(crate) wss: Option<Arc<crate::wss_gateway::WssGateway>>,
+    pub(crate) https_policy: HttpsPolicy,
+    pub(crate) metrics: Option<Arc<crate::admission::ProviderVitals>>,
+    pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>,
+    pub(crate) mux: Arc<ProtocolMux>,
+    pub(crate) invoker: Option<Arc<dyn OperationInvoker>>,
+    pub(crate) factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
+    pub(crate) cancellation: CancellationToken,
+    pub(crate) shutdown_drain_ms: u64,
+    pub(crate) hooks: Option<Arc<orion_runtime::HookRegistry>>,
+    pub(crate) uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
+    #[cfg(all(feature = "resilience", feature = "toml-config"))]
+    pub(crate) reload: Option<crate::app_reload::ReloadConfig>,
+    /// Trusted proxy CIDRs allowed to set `X-Forwarded-For` (from operational config).
+    pub(crate) trusted_proxies: Vec<String>,
+}
+
+impl App {
+    /// Returns the selected start mode.
+    pub const fn mode(&self) -> StartMode {
+        self.mode
+    }
+
+    /// Returns a handle to the shared cancellation token.
+    pub fn cancellation(&self) -> CancellationToken {
+        self.cancellation.clone()
+    }
+
+    /// Returns the selected listener address.
+    pub const fn bind(&self) -> Option<&BindAddress> {
+        self.bind.as_ref()
+    }
+
+    /// Runs the selected start mode until cancellation.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] when the listener or worker fails.
+    pub async fn run(&self) -> Result<(), DomainError> {
+        if let Some(hooks) = &self.hooks {
+            hooks.startup();
+        }
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        let reload_task = crate::app_reload::spawn(self.reload.as_ref(), &self.cancellation)
+            .unwrap_or_default();
+        #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
+        let reload_task: crate::app_reload::ReloadTask = Vec::new();
+        crate::app_signal::spawn_shutdown(self.cancellation.clone());
+        let result = match self.mode {
+            StartMode::Embedded => Ok(()),
+            StartMode::WorkOnly => self.run_work().await,
+            StartMode::Serve => self.run_serve().await,
+            StartMode::ServeAndWork | StartMode::All => {
+                tokio::select! {
+                    result = self.run_serve() => result,
+                    result = self.run_work() => result,
+                }
+            }
+        };
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        crate::app_reload::abort(reload_task);
+        #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
+        let _ = reload_task;
+        if let Some(hooks) = &self.hooks {
+            hooks.shutdown();
+        }
+        result
+    }
+
+    async fn run_serve(&self) -> Result<(), DomainError> {
+        let Some(bind) = self.bind.as_ref() else {
+            return Err(missing("listener address"));
+        };
+        match bind {
+            BindAddress::Tcp(addr) => {
+                let http = serve_http_with_drain_ms(
+                    *addr,
+                    Arc::clone(&self.mux),
+                    Arc::clone(self.invoker.as_ref().ok_or_else(|| missing("operation invoker"))?),
+                    Arc::clone(&self.factory),
+                    self.admission.clone(),
+                    crate::route_policies::RoutePolicies {
+                        #[cfg(feature = "auth")]
+                        auth: self.auth.clone(),
+                        #[cfg(feature = "wss")]
+                        wss: self.wss.clone(),
+                        https_policy: self.https_policy,
+                        access_log: self.access_log.clone(),
+                        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+                        trusted_proxies: self.trusted_proxies.clone(),
+                        #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
+                        trusted_proxies: Vec::new(),
+                        ..crate::route_policies::RoutePolicies::default()
+                    },
+                    self.cancellation.clone(),
+                    self.hooks.clone(),
+                    self.shutdown_drain_ms,
+                );
+                match self.admin_bind {
+                    Some(admin) => {
+                        tokio::select! {
+                            result = http => result,
+                            result = crate::http_server::serve_admin_with_config(
+                                admin,
+                                self.cancellation.clone(),
+                                self.metrics.clone(),
+                                self.probe_config.as_ref(),
+                            ) => result,
+                        }
+                    }
+                    None => http.await,
+                }
+            }
+            BindAddress::Udp(_) => Err(unsupported("udp listener")),
+            #[cfg(all(feature = "uds", unix))]
+            BindAddress::Unix(path) => {
+                crate::uds_server::serve_http_unix_with_drain_ms(
+                    path.clone(),
+                    Arc::clone(&self.mux),
+                    Arc::clone(self.invoker.as_ref().ok_or_else(|| missing("operation invoker"))?),
+                    Arc::clone(&self.factory),
+                    self.admission.clone(),
+                    crate::route_policies::RoutePolicies {
+                        #[cfg(feature = "auth")]
+                        auth: self.auth.clone(),
+                        #[cfg(feature = "wss")]
+                        wss: self.wss.clone(),
+                        https_policy: self.https_policy,
+                        access_log: self.access_log.clone(),
+                        // UDS peers use credentials; XFF is never trusted here.
+                        ..crate::route_policies::RoutePolicies::default()
+                    },
+                    self.cancellation.clone(),
+                    self.uds_peer_policy.clone(),
+                    self.hooks.clone(),
+                    self.shutdown_drain_ms,
+                )
+                .await
+            }
+            #[cfg(all(unix, not(feature = "uds")))]
+            BindAddress::Unix(_) => Err(unsupported("uds feature disabled")),
+        }
+    }
+
+    async fn run_work(&self) -> Result<(), DomainError> {
+        let invoker = Arc::clone(self.invoker.as_ref().ok_or_else(|| missing("operation invoker"))?);
+        let cancellation = self.cancellation.clone();
+        while !cancellation.is_cancelled() {
+            let ctx = CallContext::new(
+                TenantScope::Global,
+                CorrelationId::new(Uuid::from_bytes([0; 16])),
+                cancellation.clone(),
+                ReadConsistency::Primary,
+                ProjectionRole::Public,
+            );
+            let call = OperationCall {
+                operation: String::from("work.tick"),
+                payload: Vec::new(),
+                metadata: std::collections::BTreeMap::new(),
+            };
+            let headers = std::collections::BTreeMap::new();
+            let request = PipelineRequest::new(&ctx, &call, invoker.as_ref(), &headers, "WORK", "/work");
+            let _ = (self.factory)().invoke(request).await?;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+}

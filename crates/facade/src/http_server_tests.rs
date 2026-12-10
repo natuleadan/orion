@@ -399,3 +399,4 @@ fn panicking_handler_yields_500_and_server_survives() {
         );
     });
 }
+

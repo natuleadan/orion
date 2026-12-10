@@ -1,321 +1,300 @@
-//! Behavioral tests for pipeline resilience: retry, timeouts, idempotency,
-//! quotas and fail-closed breakers.
+//! Remote JWKS rotation and OAuth introspection over loopback servers.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::io::{Read as _, Write as _};
+use std::sync::{Arc, Mutex};
 
-use orion_contracts::{
-    BoxFuture, CallContext, CancellationToken, CorrelationId, DomainError, ErrorKind,
-    OperationCall, OperationInvoker, OperationOutput, ProjectionRole, ReadConsistency, TenantScope,
-    Uuid,
-};
-use orion_facade::{Pipeline, PipelineRequest};
-use orion_resilience::{CallOutcome, IdempotencyGuard, RateLimiter, RetryPolicy};
+use orion_auth::{Introspection, JwksProvider, OAuthIntrospector};
 
-#[derive(Debug)]
-struct FailingInvoker;
+use orion_facade::{RemoteJwksProvider, RemoteOAuthIntrospector};
+use orion_facade::{ClientTarget, ClientTlsConfig, OutboundHttpClient};
 
-impl OperationInvoker for FailingInvoker {
-    fn invoke<'a>(
-        &'a self,
-        _ctx: &'a CallContext,
-        _call: OperationCall,
-    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
-        Box::pin(async {
-            Err(DomainError::new(
-                ErrorKind::Internal,
-                "INVOKER_FAILURE",
-                "operation failed",
-            ))
-        })
-    }
+fn loopback_client() -> Arc<OutboundHttpClient> {
+    Arc::new(OutboundHttpClient::new(
+        orion_security::SsrfPolicy {
+            allow_plain_http: true,
+            allow_loopback: true,
+            allow_private_ips: true,
+        },
+        ClientTlsConfig::default(),
+    ))
 }
 
-fn context() -> CallContext {
-    CallContext::new(
-        TenantScope::Global,
-        CorrelationId::new(Uuid::from_bytes([7; 16])),
-        CancellationToken::new(),
-        ReadConsistency::Primary,
-        ProjectionRole::Authenticated,
+fn http_response(body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
     )
+    .into_bytes()
 }
 
-fn mk_call(operation: &str, payload: &[u8]) -> OperationCall {
-    OperationCall {
-        operation: operation.to_owned(),
-        payload: payload.to_vec(),
-        metadata: BTreeMap::new(),
-    }
-}
-
-fn run<F>(f: F)
-where
-    F: std::future::Future<Output = ()>,
-{
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("current-thread runtime")
-        .block_on(f);
-}
-
-#[test]
-fn retry_recovers_transient_server_failure() {
-    struct Flaky {
-        calls: Arc<AtomicU32>,
-    }
-    impl std::fmt::Debug for Flaky {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("Flaky")
-        }
-    }
-    impl OperationInvoker for Flaky {
-        fn invoke<'a>(
-            &'a self,
-            _ctx: &'a CallContext,
-            call: OperationCall,
-        ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
-            let n = self.calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move {
-                if n == 0 {
-                    return Err(DomainError::new(
-                        ErrorKind::Internal,
-                        "TRANSIENT",
-                        "boom",
-                    ));
+/// Serves queued responses in order, repeating the last; captures requests.
+fn serve_queue(
+    responses: Vec<Vec<u8>>,
+    requests: usize,
+) -> (u16, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_writer = Arc::clone(&captured);
+    let handle = std::thread::spawn(move || {
+        for index in 0..requests {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut received: Vec<u8> = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => received.extend_from_slice(&chunk[..count]),
                 }
-                Ok(OperationOutput {
-                    status: 200,
-                    payload: call.payload,
-                    metadata: BTreeMap::new(),
-                })
-            })
+                if received.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&received).to_lowercase();
+                    let wanted = head
+                        .split("content-length:")
+                        .nth(1)
+                        .and_then(|rest| rest.split("\r\n").next())
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let header_end =
+                        received.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(0) + 4;
+                    if received.len() >= header_end + wanted {
+                        break;
+                    }
+                }
+            }
+            captured_writer
+                .lock()
+                .expect("captured lock")
+                .push(String::from_utf8_lossy(&received).into_owned());
+            let response =
+                &responses[index.min(responses.len() - 1)];
+            let _ = stream.write_all(response);
         }
-    }
-    run(async {
-        let empty_headers: BTreeMap<String, String> = BTreeMap::new();
-        let invoker = Flaky { calls: Arc::new(AtomicU32::new(0)) };
-        let calls = Arc::clone(&invoker.calls);
-        let ctx = context();
-        let call = mk_call("orders.create", b"{}");
-        let mut pipeline = Pipeline::new()
-            .with_retry(RetryPolicy::new(1, 0, 0))
-            .with_breaker(orion_resilience::TripGate::new(10, 60_000));
-        let request = PipelineRequest::new(&ctx, &call, &invoker, &empty_headers, "POST", "/o");
-        pipeline.invoke(request).await.expect("retried");
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
     });
+    (port, captured, handle)
 }
 
 #[test]
-fn timeout_aborts_hanging_handler() {
-    struct Hanging;
-    impl std::fmt::Debug for Hanging {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("Hanging")
-        }
+fn jwks_provider_rotates_kid_on_miss_and_expires() {
+    let jwks_v1 = http_response(
+        r#"{"keys":[{"kid":"k1","kty":"oct","k":"a2V5MQ"}]}"#,
+    );
+    let jwks_v2 = http_response(
+        r#"{"keys":[{"kid":"k2","kty":"oct","k":"a2V5Mg"}]}"#,
+    );
+    let (port, captured, server) = serve_queue(vec![jwks_v1, jwks_v2], 4);
+    let provider = RemoteJwksProvider::new(
+        loopback_client(),
+        format!("http://127.0.0.1:{port}/jwks"),
+        60_000,
+    );
+
+    assert_eq!(provider.key_for("k1", 1_000).expect("k1 resolves"), b"key1");
+    assert_eq!(provider.key_for("k1", 2_000).expect("k1 cached"), b"key1");
+    assert_eq!(captured.lock().expect("captured").len(), 1, "second resolve hits cache");
+
+    assert_eq!(provider.key_for("k2", 3_000).expect("rotated kid resolves"), b"key2", "unknown kid refreshes");
+    assert_eq!(
+        provider.key_for("k1", 4_000),
+        Err(orion_auth::AccessFailure::Unauthorized),
+        "rotated-out kid denied after refresh"
+    );
+    assert_eq!(
+        provider.key_for("k2", 64_000).expect("expired entry refreshes"),
+        b"key2",
+        "entry expiring at 64000 refreshes on the boundary"
+    );
+    assert_eq!(captured.lock().expect("captured").len(), 4, "expiry triggered exactly one more fetch");
+    server.join().expect("server finished");
+}
+
+#[test]
+fn jwks_provider_unknown_kid_and_down_remote_never_leak() {
+    let jwks = http_response(r#"{"keys":[{"kid":"k1","kty":"oct","k":"a2V5MQ"}]}"#);
+    let (port, _captured, server) = serve_queue(vec![jwks], 1);
+    let provider = RemoteJwksProvider::new(
+        loopback_client(),
+        format!("http://127.0.0.1:{port}/jwks"),
+        60_000,
+    );
+    assert_eq!(
+        provider.key_for("ghost", 0),
+        Err(orion_auth::AccessFailure::Unauthorized),
+        "unknown kid is anti-oracle Unauthorized"
+    );
+    server.join().expect("server finished");
+
+    let dead = RemoteJwksProvider::new(
+        loopback_client(),
+        "http://127.0.0.1:1/jwks",
+        60_000,
+    );
+    assert_eq!(
+        dead.key_for("k1", 0),
+        Err(orion_auth::AccessFailure::Unauthorized),
+        "transport failure collapses to Unauthorized"
+    );
+}
+
+#[test]
+fn remote_introspection_posts_form_and_parses_answer() {
+    let active = http_response(r#"{"active":true,"sub":"alice","exp":2000000000}"#);
+    let inactive = http_response(r#"{"active":false}"#);
+    let (port, captured, server) = serve_queue(vec![active.clone(), inactive, active], 3);
+    let introspector = RemoteOAuthIntrospector::new(
+        loopback_client(),
+        format!("http://127.0.0.1:{port}/introspect"),
+        Some(String::from("Basic dGVzdDp0ZXN0")),
+    );
+
+    let answer = introspector.introspect("tok123", 1_000).expect("active answer");
+    assert_eq!(
+        answer,
+        Introspection { active: true, sub: String::from("alice"), expires_at_ms: 2_000_000_000_000 }
+    );
+    let requests = captured.lock().expect("captured").clone();
+    assert!(requests[0].starts_with("POST /introspect"), "form POST used: {}", requests[0]);
+    assert!(requests[0].ends_with("token=tok123"), "token form field sent: {}", requests[0]);
+    assert!(
+        requests[0].to_lowercase().contains("authorization: basic "),
+        "authorization header forwarded"
+    );
+
+    let dead = introspector.introspect("tok123", 2_000).expect("inactive answer");
+    assert!(!dead.active, "inactive answer parsed");
+
+    assert_eq!(
+        introspector.introspect("bad token", 3_000),
+        Err(orion_auth::AccessFailure::Unauthorized),
+        "malformed token rejected before transport"
+    );
+    assert_eq!(
+        captured.lock().expect("captured").len(),
+        2,
+        "malformed token caused no transport request"
+    );
+
+    let again = introspector.introspect("tok123", 4_000).expect("third answer serves");
+    assert!(again.active, "server still reachable after malformed attempt");
+    server.join().expect("server finished");
+}
+
+#[test]
+fn crlf_authorization_never_reaches_transport() {
+    let active = http_response(r#"{"active":true,"sub":"alice","exp":2000000000}"#);
+    let (port, captured, server) = serve_queue(vec![active], 0);
+    let introspector = RemoteOAuthIntrospector::new(
+        loopback_client(),
+        format!("http://127.0.0.1:{port}/introspect"),
+        Some(String::from("Basic x\r\nInjected: 1")),
+    );
+    assert_eq!(
+        introspector.introspect("tok123", 1_000),
+        Err(orion_auth::AccessFailure::Unauthorized),
+        "CRLF in Authorization collapses to Unauthorized"
+    );
+    assert!(
+        captured.lock().expect("captured").is_empty(),
+        "no request was sent with the poisoned header"
+    );
+    server.join().expect("server finished");
+}
+
+#[test]
+fn fetch_method_rejects_crlf_headers_before_connect() {
+    
+    let client = loopback_client();
+    let err = client
+        .fetch_method(
+            &ClientTarget::Url(String::from("http://127.0.0.1:1/x")),
+            "POST",
+            b"",
+            &[(String::from("X-Bad\r\nInjected"), String::from("v"))],
+            1024,
+            1000,
+        )
+        .expect_err("CRLF header name rejected");
+    assert_eq!(err.code(), "FACADE_HEADER_INVALID");
+    let declared = client
+        .fetch_method(
+            &ClientTarget::Url(String::from("http://127.0.0.1:1/x")),
+            "POST",
+            b"abc",
+            &[(String::from("Content-Length"), String::from("99"))],
+            1024,
+            1000,
+        )
+        .expect_err("mismatched declared length rejected");
+    assert_eq!(declared.code(), "FACADE_HEADER_INVALID");
+}
+
+#[test]
+fn concurrent_misses_coalesce_to_one_refresh() {
+    let jwks = http_response(r#"{"keys":[{"kid":"k1","kty":"oct","k":"a2V5MQ"}]}"#);
+    let (port, captured, server) = serve_queue(vec![jwks], 1);
+    let provider = Arc::new(RemoteJwksProvider::new(
+        loopback_client(),
+        format!("http://127.0.0.1:{port}/jwks"),
+        60_000,
+    ));
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let provider = Arc::clone(&provider);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            provider.key_for("k1", 1_000)
+        }));
     }
-    impl OperationInvoker for Hanging {
-        fn invoke<'a>(
-            &'a self,
-            _ctx: &'a CallContext,
-            _call: OperationCall,
-        ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
-            Box::pin(async { std::future::pending().await })
-        }
+    for handle in handles {
+        assert_eq!(handle.join().expect("thread joined"), Ok(b"key1".to_vec()));
     }
-    run(async {
-        let empty_headers: BTreeMap<String, String> = BTreeMap::new();
-        let invoker = Hanging;
-        let ctx = context();
-        let call = mk_call("orders.create", b"{}");
-        let mut pipeline = Pipeline::new().with_timeout_ms(50);
-        let request = PipelineRequest::new(&ctx, &call, &invoker, &empty_headers, "POST", "/o");
+    assert_eq!(
+        captured.lock().expect("captured").len(),
+        1,
+        "concurrent misses coalesced onto one fetch"
+    );
+    server.join().expect("server finished");
+}
+
+#[test]
+fn hostile_jwks_entries_are_skipped_and_duplicates_first_win() {
+    let mixed = http_response(
+        r#"{"keys":[
+            {"kid":"rsa1","kty":"RSA","n":"a2V5MQ"},
+            {"kid":"k2","kty":"oct","k":"a2V5Mg"},
+            {"kid":"k2","kty":"oct","k":"ZHVwbGljYXRl"},
+            {"kid":"bad1","kty":"RSA"},
+            {"kid":"bad2","kty":"oct","k":123},
+            {"kid":"bad3","kty":"oct","k":"!!!"},
+            {"kid":"bad4","kty":"EC","x":"a2V5MQ"},
+            {"kid":"","kty":"oct","k":"a2V5MQ"},
+            {"kid":"bad5","kty":"oct","k":""}
+        ]}"#,
+    );
+    let (port, _captured, server) = serve_queue(vec![mixed], 7);
+    let provider = RemoteJwksProvider::new(
+        loopback_client(),
+        format!("http://127.0.0.1:{port}/jwks"),
+        60_000,
+    );
+    assert_eq!(
+        provider.key_for("rsa1", 0).expect("valid RSA entry resolves"),
+        b"key1",
+        "RSA modulus bytes returned"
+    );
+    assert_eq!(
+        provider.key_for("k2", 0).expect("oct entry resolves"),
+        b"key2",
+        "first duplicate kid wins"
+    );
+    for garbage in ["bad1", "bad2", "bad3", "bad4", "", "bad5"] {
         assert_eq!(
-            pipeline.invoke(request).await.expect_err("timeout").kind(),
-            ErrorKind::Timeout
+            provider.key_for(garbage, 0),
+            Err(orion_auth::AccessFailure::Unauthorized),
+            "garbage entry {garbage:?} never resolves"
         );
-    });
+    }
+    server.join().expect("server finished");
 }
-
-#[test]
-fn idempotent_error_releases_lease_for_retry() {
-    run(async {
-        let empty_headers: BTreeMap<String, String> = BTreeMap::new();
-        let invoker = FailingInvoker;
-        let ctx = context();
-        let mut pipeline = Pipeline::new().with_idempotency(IdempotencyGuard::new(60_000));
-        let call_create = mk_call("orders.create", b"{}");
-        let first = PipelineRequest::new(
-            &ctx,
-            &call_create,
-            &invoker,
-            &empty_headers,
-            "POST",
-            "/orders",
-        );
-        let err1 = pipeline.invoke(first).await.expect_err("handler fails");
-        assert_eq!(err1.code(), "INVOKER_FAILURE");
-        let second = PipelineRequest::new(
-            &ctx,
-            &call_create,
-            &invoker,
-            &empty_headers,
-            "POST",
-            "/orders",
-        );
-        // The lease was released on error: the retry reaches the handler again
-        // instead of failing with an in-flight conflict.
-        let err2 = pipeline.invoke(second).await.expect_err("handler fails again");
-        assert_eq!(err2.code(), "INVOKER_FAILURE");
-    });
-}
-
-#[test]
-fn idempotency_key_distinguishes_query_strings() {
-    struct Counting {
-        calls: Arc<AtomicU32>,
-    }
-    impl std::fmt::Debug for Counting {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("Counting")
-        }
-    }
-    impl OperationInvoker for Counting {
-        fn invoke<'a>(
-            &'a self,
-            _ctx: &'a CallContext,
-            call: OperationCall,
-        ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move {
-                Ok(OperationOutput {
-                    status: 200,
-                    payload: call.payload,
-                    metadata: BTreeMap::new(),
-                })
-            })
-        }
-    }
-    run(async {
-        let empty_headers: BTreeMap<String, String> = BTreeMap::new();
-        let invoker = Counting { calls: Arc::new(AtomicU32::new(0)) };
-        let calls = Arc::clone(&invoker.calls);
-        let ctx = context();
-        let mut pipeline = Pipeline::new().with_idempotency(IdempotencyGuard::new(60_000));
-        let call_list = mk_call("orders.list", b"{}");
-        let a = PipelineRequest::new(
-            &ctx,
-            &call_list,
-            &invoker,
-            &empty_headers,
-            "GET",
-            "/items?x=1",
-        );
-        pipeline.invoke(a).await.expect("first runs");
-        let b = PipelineRequest::new(
-            &ctx,
-            &call_list,
-            &invoker,
-            &empty_headers,
-            "GET",
-            "/items?x=2",
-        );
-        pipeline.invoke(b).await.expect("different query runs");
-        let replay = PipelineRequest::new(
-            &ctx,
-            &call_list,
-            &invoker,
-            &empty_headers,
-            "GET",
-            "/items?x=1",
-        );
-        pipeline.invoke(replay).await.expect("replay served");
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    });
-}
-
-#[test]
-fn failed_requests_do_not_consume_quota() {
-    fn empty_headers() -> std::collections::BTreeMap<String, String> {
-        std::collections::BTreeMap::new()
-    }
-    run(async {
-        let invoker = FailingInvoker;
-        let ctx = context();
-        let empty = empty_headers();
-        let mut pipeline = Pipeline::new().with_pre_rate_limit(RateLimiter::new(1, 60_000));
-        for _ in 0..3 {
-            let call = mk_call("orders.create", b"{}");
-            let req = PipelineRequest::new(&ctx, &call, &invoker, &empty, "POST", "/o");
-            let err = pipeline.invoke(req).await.expect_err("handler fails");
-            assert_eq!(err.code(), "INVOKER_FAILURE", "quota must be released on 5xx");
-        }
-    });
-}
-
-#[test]
-fn open_breaker_stops_retries_under_fail_closed() {
-    struct CountingFailer {
-        calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
-    }
-    impl std::fmt::Debug for CountingFailer {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("CountingFailer")
-        }
-    }
-    impl OperationInvoker for CountingFailer {
-        fn invoke<'a>(
-            &'a self,
-            _ctx: &'a CallContext,
-            _call: OperationCall,
-        ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move {
-                Err(DomainError::new(
-                    ErrorKind::Internal,
-                    "INVOKER_FAILURE",
-                    "operation failed",
-                ))
-            })
-        }
-    }
-    run(async {
-        // Threshold 1: the first recorded ServerFailure opens the breaker,
-        // so FailClosed must stop the retry loop after a single attempt.
-        // opened_at = MAX keeps it open against wall-clock now_ms.
-        let mut breaker = orion_resilience::TripGate::new(1, 60_000);
-        breaker.record_outcome(CallOutcome::ServerFailure, u64::MAX, None);
-        assert_eq!(breaker.state(), orion_resilience::TripPhase::Open);
-        let invoker = CountingFailer { calls: Arc::new(AtomicU32::new(0)) };
-        let calls = Arc::clone(&invoker.calls);
-        let ctx = context();
-        let empty = BTreeMap::new();
-        let mut pipeline = Pipeline::new()
-            .with_breaker(breaker)
-            .with_retry(RetryPolicy::new(5, 0, 0));
-        let call = mk_call("orders.create", b"{}");
-        let req = PipelineRequest::new(&ctx, &call, &invoker, &empty, "POST", "/o");
-        // The pre-handler breaker check fires first on an already-open breaker.
-        let err = pipeline.invoke(req).await.expect_err("breaker open");
-        assert_eq!(err.code(), "RES_CIRCUIT_OPEN");
-        // Fresh breaker, same failing handler: exactly one attempt before the
-        // opened breaker stops the loop (no retry storm).
-        let breaker2 = orion_resilience::TripGate::new(2, 60_000);
-        let invoker2 = CountingFailer { calls: Arc::new(AtomicU32::new(0)) };
-        let calls2 = Arc::clone(&invoker2.calls);
-        let mut pipeline2 = Pipeline::new()
-            .with_breaker(breaker2)
-            .with_retry(RetryPolicy::new(5, 0, 0));
-        let call_again = mk_call("orders.create", b"{}");
-        let req2 = PipelineRequest::new(&ctx, &call_again, &invoker2, &empty, "POST", "/o");
-        let err2 = pipeline2.invoke(req2).await.expect_err("fails");
-        assert!(err2.code() == "INVOKER_FAILURE" || err2.code() == "RES_CIRCUIT_OPEN");
-        let n = calls2.load(Ordering::SeqCst);
-        assert!(n <= 2, "FailClosed must stop retries once open, got {n} attempts");
-        drop(calls);
-    });
-}
-

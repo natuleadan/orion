@@ -1,6 +1,15 @@
-//! Administrative health probe rendering for the HTTP server.
+//! Administrative health probe and Prometheus exposition rendering for the HTTP server.
 
 use orion_contracts::{HealthProbe, PoolHealthState};
+
+/// Renders the process-wide RED counters in Prometheus text format,
+/// including the bounded status-class family.
+pub(crate) fn prometheus_body() -> (u16, Vec<u8>) {
+    let snapshot = orion_contracts::red_snapshot();
+    let classes = orion_contracts::status_class_snapshot();
+    let text = orion_contracts::render_prometheus_text_with_status_classes(&snapshot, &classes);
+    (200, text.into_bytes())
+}
 
 pub(crate) async fn metrics_body(health: &crate::admission::ProviderVitals) -> (u16, Vec<u8>) {
     match health.health().await {

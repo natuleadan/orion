@@ -220,8 +220,29 @@ mod tests {
         );
         assert_eq!(
             ProtocolMux::handle_admin_probe_private("/_version", ProbeState::Ready, ProbeScope::Admin),
-            Some((200, env!("CARGO_PKG_VERSION"))),
-            "version visible on admin listener"
+            None,
+            "no version metadata injected by default"
+        );
+        let configured = crate::mux::ProbeConfig::new().with_version_metadata("9.9.9-test");
+        assert_eq!(
+            ProtocolMux::handle_admin_probe_configured(
+                "/_version",
+                ProbeState::Ready,
+                ProbeScope::Admin,
+                &configured,
+            ),
+            Some((200, "9.9.9-test")),
+            "injected version metadata visible on admin listener"
+        );
+        assert_eq!(
+            ProtocolMux::handle_admin_probe_configured(
+                "/_version",
+                ProbeState::Ready,
+                ProbeScope::Public,
+                &configured,
+            ),
+            None,
+            "injected version metadata stays hidden on the public listener"
         );
     }
 
@@ -340,7 +361,9 @@ mod tests {
     fn version_stays_admin_only_under_override() {
         use crate::mux::{ProbeConfig, ProbeKind, ProbeScope, ProtocolMux};
 
-        let hijack = ProbeConfig::new().with(ProbeKind::Live, Some("/_version"));
+        let hijack = ProbeConfig::new()
+            .with(ProbeKind::Live, Some("/_version"))
+            .with_version_metadata("2.0.0-override");
         assert_eq!(
             ProtocolMux::handle_admin_probe_configured(
                 "/_version",
@@ -358,8 +381,8 @@ mod tests {
                 ProbeScope::Admin,
                 &hijack
             ),
-            Some((200, env!("CARGO_PKG_VERSION"))),
-            "version stays visible on admin listener"
+            Some((200, "2.0.0-override")),
+            "injected version stays visible only on the admin listener"
         );
     }
 }

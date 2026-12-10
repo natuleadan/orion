@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use orion_contracts::{DomainError, ErrorKind, OperationOutput, TenantScope};
 use orion_crypto::sha256;
-use orion_resilience::{BulkheadPermit, CallOutcome, RateLimitDimension};
+use orion_resilience::{BulkheadPermit, CallOutcome, FailurePolicy, RateLimitDimension, decide};
 use orion_runtime::PipelineStage;
 use orion_security::{
     AuthTransport, CsrfBody, CsrfRoute, HeaderSanitize, canonicalize_path, verify_csrf_request,
@@ -291,10 +291,15 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
         req: &PipelineRequest<'_>,
         subject: Option<&str>,
         now_ms: u64,
+        route: Option<(&str, &RoutePolicy)>,
     ) -> Result<(), DomainError> {
-        if let Some(ref guard) = self.guard {
-            guard.authorize(subject, &req.call().operation)?;
+        if let Some(ref guard) = self.guard
+            && let Err(error) = guard.authorize_ctx(req.ctx(), subject, &req.call().operation)
+        {
+            self.emit_guard_denied("<global>");
+            return Err(error);
         }
+        self.check_named_guards(req.ctx(), route, subject, &req.call().operation)?;
         // Anonymous routes have no authenticated subject and omit post-auth quotas.
         if let Some(shared) = self.post_rate.as_mut()
             && let Some(key) = post_auth_key(subject)
@@ -373,12 +378,27 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
             None => Ok(None),
         }
     }
-    pub(super)fn check_breaker(&mut self, now_ms: u64) -> Result<(), DomainError> {
+    pub(super)fn check_breaker(
+        &mut self,
+        now_ms: u64,
+        failure_policy: FailurePolicy,
+    ) -> Result<(), DomainError> {
         match self.breaker.as_mut() {
-            Some(shared) => shared
-                .lock()
-                .allow(now_ms, None)
-                .map_err(DomainError::from),
+            Some(shared) => {
+                let mut breaker = shared.lock();
+                match breaker.allow(now_ms, None) {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        // FailOpen proceeds to the handler despite the open
+                        // circuit; FailClosed fast-fails with the rejection.
+                        if decide(breaker.state(), failure_policy).is_ok() {
+                            Ok(())
+                        } else {
+                            Err(DomainError::from(error))
+                        }
+                    }
+                }
+            }
             None => Ok(()),
         }
     }

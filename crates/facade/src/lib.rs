@@ -231,6 +231,8 @@ pub mod bidi_session;
 #[cfg(feature = "resilience")]
 pub mod builder;
 pub mod client;
+pub(crate) mod client_fetch;
+pub mod request_descriptor;
 pub mod dns_guard;
 pub mod header_sanitize;
 #[cfg(feature = "toml-config")]
@@ -309,9 +311,20 @@ mod http_server_tests;
 #[cfg(feature = "resilience")]
 pub mod pipeline_hooks;
 #[cfg(feature = "resilience")]
+pub mod interceptor;
+pub mod job_routes;
+#[cfg(feature = "resilience")]
+pub mod body_encryption;
+#[cfg(feature = "resilience")]
+pub mod response_cache;
+#[cfg(feature = "openapi")]
+pub mod openapi_adapter;
+#[cfg(feature = "resilience")]
 pub mod pipeline_request;
 #[cfg(all(feature = "resilience", feature = "auth"))]
 pub mod pipeline_auth;
+#[cfg(feature = "auth")]
+pub mod remote_auth;
 pub mod outbound;
 pub mod deterministic;
 pub mod reload;
@@ -330,6 +343,11 @@ pub mod wss_gateway;
 #[cfg(all(test, feature = "wss"))]
 mod wss_upgrade_tests;
 #[cfg(feature = "resilience")]
+pub(crate) mod app;
+#[cfg(feature = "resilience")]
+pub(crate) mod access_log;
+#[cfg(all(test, feature = "resilience"))]
+mod access_log_tests;
 mod http_metrics;
 pub mod route_policies;
 pub use route_policies::HttpsPolicy;
@@ -339,7 +357,9 @@ pub use admission::{
 };
 pub use bidi_session::{BidiCarrier, BidiSession};
 #[cfg(feature = "resilience")]
-pub use builder::{App, AppBuilder};
+pub use app::App;
+#[cfg(feature = "resilience")]
+pub use builder::AppBuilder;
 pub use server_config::{BindAddress, StartMode};
 pub use audit_bridge::AuditBridge;
 #[cfg(feature = "auth")]
@@ -359,6 +379,7 @@ pub use client::extract_unix_peer_credentials;
 #[cfg(feature = "outbound-sse")]
 pub use outbound::SseClient;
 pub use client::{ClientTarget, ClientTlsConfig, OutboundHttpClient};
+pub use request_descriptor::{OutboundVerb, RequestDescriptor};
 pub use outbound::PinConfig;
 #[cfg(feature = "rest-formats")]
 pub use formats::dispatch_formats;
@@ -368,7 +389,10 @@ pub use config_reload::{
     parse_operational_config, run_config_reload_loop,
 };
 #[cfg(feature = "toml-config")]
-pub use config_resolve::parse_operational_config_with;
+pub use config_resolve::{
+    parse_operational_config_json_with, parse_operational_config_json_with_prefixes,
+    parse_operational_config_with, parse_operational_config_with_prefixes,
+};
 #[cfg(feature = "http3")]
 pub use h3_adapter::H3ProtocolAdapter;
 #[cfg(feature = "wire-gateway")]
@@ -424,8 +448,19 @@ pub use tls_wiring::{PemReloadSource, TlsReloadBridge, run_tls_reload_loop};
 pub use orion_transport_rest::{ServerTlsConfig, TlsMinVersion};
 #[cfg(all(feature = "resilience", feature = "auth"))]
 pub use pipeline_auth::{RoleRouteGuard, RouterAuthHook};
+#[cfg(feature = "auth")]
+pub use remote_auth::{RemoteJwksProvider, RemoteOAuthIntrospector};
 #[cfg(feature = "resilience")]
 pub use pipeline::{AuthHook, RouteGuard, Pipeline};
+#[cfg(feature = "resilience")]
+pub use interceptor::{InvocationInterceptor, ErrorRecoverer, InterceptDecision};
+pub use job_routes::JobRoutes;
+#[cfg(feature = "resilience")]
+pub use body_encryption::{BodyEncryption, SealingErrorRecoverer};
+#[cfg(feature = "resilience")]
+pub use response_cache::ResponseCache;
+#[cfg(feature = "openapi")]
+pub use openapi_adapter::{NEUTRAL_UI_HTML, OpenApiAdapter, OPENAPI_JSON_PATH, OPENAPI_UI_PATH};
 #[cfg(feature = "resilience")]
 pub use pipeline_hooks::StageHook;
 #[cfg(feature = "resilience")]

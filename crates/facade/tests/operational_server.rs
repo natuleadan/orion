@@ -71,10 +71,22 @@ impl HttpProtocolAdapter for InvokerProbe {
 }
 
 #[test]
-fn admin_probes_are_private_and_versioned() {
+fn admin_probes_are_private_and_version_requires_injection() {
     assert_eq!(
         ProtocolMux::handle_admin_probe_private("/_version", orion_facade::ProbeState::Ready, orion_facade::ProbeScope::Admin),
-        Some((200, env!("CARGO_PKG_VERSION")))
+        None,
+        "no version metadata injected by default"
+    );
+    let configured = orion_facade::mux::ProbeConfig::new().with_version_metadata("9.9.9-test");
+    assert_eq!(
+        ProtocolMux::handle_admin_probe_configured(
+            "/_version",
+            orion_facade::ProbeState::Ready,
+            orion_facade::ProbeScope::Admin,
+            &configured
+        ),
+        Some((200, "9.9.9-test")),
+        "injected version metadata visible on admin listener"
     );
     assert_eq!(
         ProtocolMux::handle_admin_probe_private(

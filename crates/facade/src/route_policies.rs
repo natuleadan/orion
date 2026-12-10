@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use orion_contracts::SchemaDescriptor;
 use orion_security::CorsPolicy;
 #[cfg(feature = "rest")]
 use orion_transport_rest::error::TimeoutStatus;
@@ -33,6 +34,9 @@ pub struct RoutePolicies {
     pub(crate) https_policy: HttpsPolicy,
     /// Trusted proxy CIDRs allowed to set `X-Forwarded-For` (empty = none trusted).
     pub(crate) trusted_proxies: Vec<String>,
+    /// Access-log runtime emitted after dispatched responses.
+    #[cfg(feature = "resilience")]
+    pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>,
     /// Declarative redirects applied before REST dispatch.
     #[cfg(feature = "rest")]
     pub(crate) redirects: RedirectTable,
@@ -81,11 +85,25 @@ pub struct RoutePolicy {
     pub max_bytes: Option<u64>,
     /// Per-route upstream timeout in milliseconds (overrides the pipeline default).
     pub timeout_ms: Option<u64>,
+    /// Per-route breaker failure policy (overrides the pipeline default).
+    #[cfg(feature = "resilience")]
+    pub failure_policy: Option<orion_resilience::FailurePolicy>,
     /// Status emitted when `timeout_ms` elapses (`408` client, `504` upstream).
     #[cfg(feature = "rest")]
     pub timeout_status: TimeoutStatus,
     /// Required feature flag; requests 404 when the pipeline lacks it.
     pub flag_gate: Option<String>,
+    /// Named guards resolved by the pipeline guard registry, in order.
+    pub guards: &'static [&'static str],
+    /// Schema validating the JSON request body before handler invocation.
+    pub body_schema: Option<&'static SchemaDescriptor>,
+    /// Schema projecting the JSON response on egress for the call role.
+    ///
+    /// When declared, dispatched/replayed/early-returned outputs are
+    /// field-filtered by role before they leave the pipeline;
+    /// undeclared or under-privileged fields never cross. Payloads
+    /// that are not valid JSON fail closed.
+    pub output_schema: Option<&'static SchemaDescriptor>,
     /// Maximum age in seconds for a dedicated MFA step-up token.
     pub mfa_step_up_max_age_secs: Option<u64>,
 }
@@ -152,6 +170,39 @@ impl RoutePolicy {
     #[must_use]
     pub const fn timeout_error(&self) -> orion_transport_rest::RestError {
         self.timeout_status.to_rest_error()
+    }
+
+    /// Sets the breaker failure policy for this route.
+    #[cfg(feature = "resilience")]
+    #[must_use]
+    pub fn with_failure_policy(mut self, policy: orion_resilience::FailurePolicy) -> Self {
+        self.failure_policy = Some(policy);
+        self
+    }
+
+    /// Sets the JSON body schema validated before the handler runs.
+    #[must_use]
+    pub const fn with_body_schema(mut self, schema: &'static SchemaDescriptor) -> Self {
+        self.body_schema = Some(schema);
+        self
+    }
+
+    /// Projects the JSON response through `schema` on egress.
+    #[must_use]
+    pub const fn with_output_schema(mut self, schema: &'static SchemaDescriptor) -> Self {
+        self.output_schema = Some(schema);
+        self
+    }
+
+    /// Sets the named guards required by this route, in order.
+    ///
+    /// Guards declared on a group policy are inherited by every route
+    /// bound to that group; there is no separate route-over-group
+    /// composition.
+    #[must_use]
+    pub const fn with_guards(mut self, guards: &'static [&'static str]) -> Self {
+        self.guards = guards;
+        self
     }
 
     /// Requires the named feature flag for the route.

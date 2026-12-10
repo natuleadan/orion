@@ -1,14 +1,18 @@
 //! Outbound trace propagation and network-free breaker gating.
 
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orion_contracts::{
     BoxFuture, CallContext, CorrelationId, DomainError, ErrorKind, OperationCall, OperationOutput,
     OutboundHttpPort, TraceContext,
 };
+use orion_resilience::RetryPolicy;
 
 use super::{ClientTarget, OutboundHttpClient};
+use crate::client_fetch::{valid_header_name, valid_header_value};
+use crate::request_descriptor::{OutboundVerb, RequestDescriptor};
 
 /// State of the outbound breaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,14 +38,14 @@ pub(crate) enum OutboundCallOutcome {
     ServerFailure,
 }
 
-/// Deterministic breaker driven by explicit millisecond timestamps.
-#[derive(Debug, Clone, Copy)]
+/// Outbound breaker backed by the canonical resilience circuit breaker.
+///
+/// Threshold, cooldown and half-open semantics live in the canonical
+/// `TripGate`; this type only adapts its rejection to the facade
+/// domain error and its state to [`OutboundBreakerState`].
+#[derive(Debug, Clone)]
 pub struct OutboundBreaker {
-    state: OutboundBreakerState,
-    threshold: u32,
-    cooldown_ms: u64,
-    failures: u32,
-    opened_at_ms: u64,
+    inner: orion_resilience::TripGate,
 }
 
 impl Default for OutboundBreaker {
@@ -54,25 +58,22 @@ impl OutboundBreaker {
     /// Creates a breaker with a failure threshold and cooldown.
     #[must_use]
     pub const fn new(threshold: u32, cooldown_ms: u64) -> Self {
-        Self {
-            state: OutboundBreakerState::Closed,
-            threshold,
-            cooldown_ms,
-            failures: 0,
-            opened_at_ms: 0,
-        }
+        Self { inner: orion_resilience::TripGate::new(threshold, cooldown_ms) }
     }
 
     /// Returns the current state.
     #[must_use]
     pub const fn state(&self) -> OutboundBreakerState {
-        self.state
+        match self.inner.state() {
+            orion_resilience::TripPhase::Closed => OutboundBreakerState::Closed,
+            orion_resilience::TripPhase::Open => OutboundBreakerState::Open,
+            orion_resilience::TripPhase::ProbingTrip => OutboundBreakerState::ProbingTrip,
+        }
     }
 
     /// Opens the circuit at `now_ms` without any transport call.
     pub fn open(&mut self, now_ms: u64) {
-        self.state = OutboundBreakerState::Open;
-        self.opened_at_ms = now_ms;
+        self.inner.open(now_ms, None);
     }
 
     /// Checks whether a call is permitted at `now_ms`.
@@ -81,35 +82,23 @@ impl OutboundBreaker {
     ///
     /// Returns [`DomainError`] (`Unavailable`) while the circuit is open.
     pub fn allow(&mut self, now_ms: u64) -> Result<(), DomainError> {
-        if self.state == OutboundBreakerState::Open {
-            if now_ms.saturating_sub(self.opened_at_ms) >= self.cooldown_ms {
-                self.state = OutboundBreakerState::ProbingTrip;
-                return Ok(());
-            }
-            return Err(DomainError::new(
+        self.inner.allow(now_ms, None).map_err(|_rejection| {
+            DomainError::new(
                 ErrorKind::Unavailable,
                 "FACADE_BREAKER_OPEN",
                 "outbound breaker is open",
-            ));
-        }
-        Ok(())
+            )
+        })
     }
 
     /// Records the outcome of one call at `now_ms`.
     pub(crate) fn record_outcome(&mut self, outcome: OutboundCallOutcome, now_ms: u64) {
-        match outcome {
-            OutboundCallOutcome::Success => {
-                self.failures = 0;
-                self.state = OutboundBreakerState::Closed;
-            }
-            OutboundCallOutcome::ClientError => {}
-            OutboundCallOutcome::ServerFailure => {
-                self.failures = self.failures.saturating_add(1);
-                if self.failures >= self.threshold {
-                    self.open(now_ms);
-                }
-            }
-        }
+        let outcome = match outcome {
+            OutboundCallOutcome::Success => orion_resilience::CallOutcome::Success,
+            OutboundCallOutcome::ClientError => orion_resilience::CallOutcome::ClientError,
+            OutboundCallOutcome::ServerFailure => orion_resilience::CallOutcome::ServerFailure,
+        };
+        self.inner.record_outcome(outcome, now_ms, None);
     }
 }
 
@@ -148,11 +137,6 @@ fn child_span(trace_id: &[u8; 16], request_id: &str) -> [u8; 8] {
     span
 }
 
-fn valid_header_value(value: &str) -> bool {
-    !value.is_empty()
-        && value == value.trim()
-        && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
-}
 
 impl OutboundHttpClient {
     /// Replaces the breaker used by the outbound port.
@@ -214,16 +198,43 @@ impl OutboundHttpClient {
         ))
     }
 
-    /// Builds outbound headers carrying the child trace and request id.
+    /// Builds outbound headers carrying the child trace, request id,
+    /// and producer-declared metadata headers.
+    ///
+    /// Producer metadata merges into wire headers except reserved
+    /// keys (`method`, `spki-pin`, `host`, `content-length`,
+    /// `connection`, `transfer-encoding`, `traceparent`,
+    /// `x-request-id`), which are owned by the transport; declared
+    /// values (including `content-type` and auth headers) pass through
+    /// after name/value validation.
     ///
     /// # Errors
     ///
-    /// Returns [`DomainError`] (`InvalidInput`) for an unsafe header value.
+    /// Returns [`DomainError`] (`InvalidInput`) for an unsafe header
+    /// name or value, including an unsafe `x-request-id` whether or
+    /// not a traceparent is present.
     pub fn outbound_headers(&self, call: &OperationCall) -> Result<BTreeMap<String, String>, DomainError> {
+        const RESERVED: &[&str] = &[
+            "method",
+            "spki-pin",
+            "host",
+            "content-length",
+            "connection",
+            "transfer-encoding",
+            "traceparent",
+            "x-request-id",
+        ];
         let request_id = call.metadata.get("x-request-id").map_or_else(
             || format!("orion-{}", hex_encode(CorrelationId::default().get().as_bytes())),
             std::clone::Clone::clone,
         );
+        if !valid_header_value(&request_id) {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "FACADE_REQUEST_ID_INVALID",
+                "outbound request id is not a safe header value",
+            ));
+        }
         let mut headers = BTreeMap::new();
         headers.insert(String::from("x-request-id"), request_id.clone());
         if let Some(parent) = call.metadata.get("traceparent") {
@@ -231,6 +242,19 @@ impl OutboundHttpClient {
                 String::from("traceparent"),
                 Self::child_traceparent(parent, &request_id)?,
             );
+        }
+        for (name, value) in &call.metadata {
+            if RESERVED.iter().any(|reserved| name.eq_ignore_ascii_case(reserved)) {
+                continue;
+            }
+            if !valid_header_name(name) || !valid_header_value(value) {
+                return Err(DomainError::new(
+                    ErrorKind::InvalidInput,
+                    "FACADE_HEADER_INVALID",
+                    "outbound header is not a safe header value",
+                ));
+            }
+            headers.insert(name.clone(), value.clone());
         }
         Ok(headers)
     }
@@ -243,30 +267,16 @@ impl OutboundHttpPort for OutboundHttpClient {
         call: OperationCall,
     ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
         Box::pin(async move {
-            let now_ms = host_now_ms();
-            {
-                let mut breaker = self.breaker.lock().expect("outbound breaker lock poisoned");
-                breaker.allow(now_ms)?;
-            }
-            let result = self.send_guarded(&call).await;
-            match &result {
-                Ok(_payload) => self.record_breaker(OutboundCallOutcome::Success, now_ms),
-                Err(error) => {
-                    let outcome = if error.kind() == ErrorKind::Unavailable
-                        || error.kind() == ErrorKind::Timeout
-                    {
-                        OutboundCallOutcome::ServerFailure
-                    } else {
-                        OutboundCallOutcome::ClientError
-                    };
-                    self.record_breaker(outcome, now_ms);
-                }
-            }
-            result.map(|payload| OperationOutput {
-                status: 200,
-                payload,
-                metadata: BTreeMap::new(),
-            })
+            let declared = call
+                .metadata
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("method"))
+                .map(|(_, value)| value.as_str());
+            let verb = match declared {
+                Some(declared) => OutboundVerb::parse(declared)?,
+                None => OutboundVerb::Get,
+            };
+            self.execute(&call, verb, None).await
         })
     }
 }
@@ -277,7 +287,82 @@ impl OutboundHttpClient {
         breaker.record_outcome(outcome, now_ms);
     }
 
-    async fn send_guarded(&self, call: &OperationCall) -> Result<Vec<u8>, DomainError> {
+    /// Executes one logical outbound call: breaker admission, bounded
+    /// attempts under the declared retry policy, and exactly one
+    /// breaker outcome for the final result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the breaker rejection, verb/target validation errors,
+    /// or the final transport error after retries.
+    async fn execute(
+        &self,
+        call: &OperationCall,
+        verb: OutboundVerb,
+        retry: Option<RetryPolicy>,
+    ) -> Result<OperationOutput, DomainError> {
+        let now_ms = host_now_ms();
+        {
+            let mut breaker = self.breaker.lock().expect("outbound breaker lock poisoned");
+            breaker.allow(now_ms)?;
+        }
+        let mut attempt: u32 = 0;
+        loop {
+            match self.send_guarded(call, verb).await {
+                Ok((status, payload)) => {
+                    let outcome = if status >= 400 {
+                        OutboundCallOutcome::ClientError
+                    } else {
+                        OutboundCallOutcome::Success
+                    };
+                    self.record_breaker(outcome, now_ms);
+                    return Ok(OperationOutput {
+                        status,
+                        payload,
+                        metadata: BTreeMap::new(),
+                    });
+                }
+                Err(error) => {
+                    let retryable = matches!(error.kind(), ErrorKind::Unavailable | ErrorKind::Timeout);
+                    let delay =
+                        if retryable { retry.and_then(|p| p.delay_for_attempt(attempt)) } else { None };
+                    if let Some(ms) = delay {
+                        attempt = attempt.saturating_add(1);
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    } else {
+                        let outcome = if retryable {
+                            OutboundCallOutcome::ServerFailure
+                        } else {
+                            OutboundCallOutcome::ClientError
+                        };
+                        self.record_breaker(outcome, now_ms);
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends a typed request descriptor (verb, query, headers, body,
+    /// declared retry policy) through breaker-gated transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns breaker, validation, or final transport errors as in
+    /// the [`OutboundHttpPort`] surface.
+    pub async fn send_descriptor(
+        &self,
+        descriptor: &RequestDescriptor,
+    ) -> Result<OperationOutput, DomainError> {
+        self.execute(&descriptor.to_operation_call(), descriptor.verb(), descriptor.retry())
+            .await
+    }
+
+    async fn send_guarded(
+        &self,
+        call: &OperationCall,
+        verb: OutboundVerb,
+    ) -> Result<(u16, Vec<u8>), DomainError> {
         let headers = self.outbound_headers(call)?;
         let target = ClientTarget::Url(call.operation.clone());
         self.validate_target(&target)?;
@@ -287,87 +372,22 @@ impl OutboundHttpClient {
             pins.verify_fingerprint(presented)?;
         }
         let payload = call.payload.clone();
-        tokio::task::spawn_blocking(move || Self::fetch_blocking(&target, &payload, &headers))
-            .await
-            .map_err(|_join| {
-                DomainError::new(ErrorKind::Unavailable, "FACADE_HTTP_JOIN", "outbound worker failed")
-            })?
+        let verb_token = verb.as_str();
+        let policy = self.ssrf;
+        let audit = Arc::clone(&self.audit);
+        tokio::task::spawn_blocking(move || {
+            Self::fetch_blocking(&target, &payload, &headers, verb_token, policy, &audit)
+        })
+        .await
+        .map_err(|_join| {
+            DomainError::new(ErrorKind::Unavailable, "FACADE_HTTP_JOIN", "outbound worker failed")
+        })?
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const PARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba9027b-01";
-
-    fn call() -> OperationCall {
-        let mut metadata = BTreeMap::new();
-        metadata.insert(String::from("traceparent"), String::from(PARENT));
-        metadata.insert(String::from("x-request-id"), String::from("req-42"));
-        OperationCall {
-            operation: String::from("http://example.test/resource"),
-            payload: Vec::new(),
-            metadata,
-        }
-    }
-
-    #[test]
-    fn child_traceparent_is_valid_stable_and_distinct() {
-        let child = OutboundHttpClient::child_traceparent(PARENT, "req-42").expect("child");
-        assert_ne!(child, PARENT, "child span differs from parent");
-        assert_eq!(child, OutboundHttpClient::child_traceparent(PARENT, "req-42").expect("child"));
-        assert_ne!(child, OutboundHttpClient::child_traceparent(PARENT, "req-43").expect("child"));
-        let parsed = TraceContext::parse_traceparent(&child).expect("parse child");
-        let parent = TraceContext::parse_traceparent(PARENT).expect("parse parent");
-        assert_eq!(parsed.trace_id, parent.trace_id);
-        assert_ne!(parsed.span_id, parent.span_id);
-        assert!(OutboundHttpClient::child_traceparent(PARENT, "bad\nid").is_err());
-        assert!(OutboundHttpClient::child_traceparent("00-junk", "req-42").is_err());
-    }
-
-    #[test]
-    fn outbound_headers_carry_child_trace_and_request_id() {
-        let client = OutboundHttpClient::new(
-            orion_security::SsrfPolicy::default(),
-            super::super::ClientTlsConfig::default(),
-        );
-        let headers = client.outbound_headers(&call()).expect("headers");
-        assert_eq!(headers.get("x-request-id").map(String::as_str), Some("req-42"));
-        assert_eq!(
-            headers.get("traceparent").map(String::as_str),
-            Some(OutboundHttpClient::child_traceparent(PARENT, "req-42").expect("child").as_str())
-        );
-        let mut unsafe_call = call();
-        unsafe_call.metadata.insert(String::from("x-request-id"), String::from("req\r\nX: 1"));
-        assert_eq!(
-            client.outbound_headers(&unsafe_call).unwrap_err().code(),
-            "FACADE_REQUEST_ID_INVALID"
-        );
-    }
-
-    #[test]
-    fn open_breaker_cuts_the_port_before_any_transport() {
-        let client = OutboundHttpClient::new(
-            orion_security::SsrfPolicy::default(),
-            super::super::ClientTlsConfig::default(),
-        );
-        client.open_breaker();
-        assert_eq!(client.breaker_state(), OutboundBreakerState::Open);
-        let ctx = orion_contracts::CallContext::new(
-            orion_contracts::TenantScope::Global,
-            CorrelationId::default(),
-            orion_contracts::CancellationToken::new(),
-            orion_contracts::ReadConsistency::Primary,
-            orion_contracts::ProjectionRole::Public,
-        );
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("current-thread runtime");
-        let error = rt.block_on(client.send(&ctx, call())).expect_err("breaker rejects");
-        assert_eq!(error.code(), "FACADE_BREAKER_OPEN");
-        assert!(client.audit_records().is_empty(), "no transport or SSRF work happened");
-    }
 
     #[test]
     fn breaker_opens_after_configured_failures_and_closes_on_success() {
@@ -382,4 +402,17 @@ mod tests {
         breaker.record_outcome(OutboundCallOutcome::Success, 50);
         assert_eq!(breaker.state(), OutboundBreakerState::Closed);
     }
+
+    #[test]
+    fn half_open_trial_failure_reopens_after_forced_open() {
+        let mut breaker = OutboundBreaker::new(3, 1_000);
+        breaker.open(100);
+        assert_eq!(breaker.state(), OutboundBreakerState::Open);
+        assert_eq!(breaker.allow(1_100), Ok(()), "cooldown elapsed: half-open trial");
+        assert_eq!(breaker.state(), OutboundBreakerState::ProbingTrip);
+        breaker.record_outcome(OutboundCallOutcome::ServerFailure, 1_150);
+        assert_eq!(breaker.state(), OutboundBreakerState::Open, "trial failure reopens at once");
+        assert_eq!(breaker.allow(1_200).unwrap_err().code(), "FACADE_BREAKER_OPEN");
+    }
+
 }

@@ -85,6 +85,36 @@ impl OperationalConfig {
         &self.trusted_proxies
     }
 
+    /// Renders the seven effective (already validated) field values as
+    /// one JSON object for the admin `/_config` surface. Never reads the
+    /// process environment.
+    #[must_use]
+    pub fn render_effective_json(&self) -> String {
+        fn quoted_list(values: &[String]) -> String {
+            let mut out = String::from("[");
+            for (index, value) in values.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                out.push_str(&orion_security::escape_json_string(value));
+                out.push('"');
+            }
+            out.push(']');
+            out
+        }
+        format!(
+            "{{\"max_connections\":{},\"max_concurrent_requests\":{},\"rate_limit_per_minute\":{},\"disabled_features\":{},\"cors_origins\":{},\"trusted_proxies\":{},\"log_level\":\"{}\"}}",
+            self.max_connections,
+            self.max_concurrent_requests,
+            self.rate_limit_per_minute,
+            quoted_list(&self.disabled_features),
+            quoted_list(&self.cors_origins),
+            quoted_list(&self.trusted_proxies),
+            orion_security::escape_json_string(&self.log_level),
+        )
+    }
+
     /// Returns the log level.
     #[must_use]
     pub fn log_level(&self) -> &str {
@@ -172,24 +202,79 @@ impl ReloadSource<OperationalConfig> for FileConfigSource {
     }
 }
 
+type ConfigObserver = std::sync::Arc<dyn Fn(&OperationalConfig) + Send + Sync>;
+
 /// Feature gate that switches guarded operations to `403` in live config.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FlagGateGuard {
     config: Reloadable<OperationalConfig>,
+    allowed_features: Option<std::collections::BTreeSet<String>>,
+    rejected_reloads: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    subscribers: std::sync::Arc<std::sync::Mutex<Vec<ConfigObserver>>>,
+}
+
+impl std::fmt::Debug for FlagGateGuard {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FlagGateGuard")
+            .field("config", &self.config)
+            .field("allowed_features", &self.allowed_features)
+            .field("rejected_reloads", &self.rejected_reloads)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FlagGateGuard {
-    /// Creates a gate from an initial configuration.
+    /// Creates a gate from an initial configuration (open unless listed in `disabled_features`).
     pub fn new(initial: OperationalConfig) -> Self {
         Self {
             config: Reloadable::new(initial, 0),
+            allowed_features: None,
+            rejected_reloads: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            subscribers: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Creates a fail-closed allowlist gate: unknown features remain disabled even if absent from `disabled_features`.
+    pub fn allowlist<I, S>(initial: OperationalConfig, allowed: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            config: Reloadable::new(initial, 0),
+            allowed_features: Some(allowed.into_iter().map(Into::into).collect()),
+            rejected_reloads: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            subscribers: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Registers a subscriber notified whenever a replacement configuration is applied.
+    pub fn subscribe(&self, observer: impl Fn(&OperationalConfig) + Send + Sync + 'static) {
+        if let Ok(mut list) = self.subscribers.lock() {
+            list.push(std::sync::Arc::new(observer));
         }
     }
 
     /// Returns whether `feature` is currently enabled.
     pub fn is_enabled(&self, feature: &str) -> bool {
+        if let Some(ref allowed) = self.allowed_features
+            && !allowed.contains(feature)
+        {
+            return false;
+        }
         self.config
             .with(|config| !config.disabled_features.iter().any(|f| f == feature))
+    }
+
+    /// Returns how many invalid reload candidates were rejected while keeping the live config intact.
+    #[must_use]
+    pub fn rejected_reloads(&self) -> u64 {
+        self.rejected_reloads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_rejection(&self) {
+        self.rejected_reloads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Validates and publishes a replacement configuration.
@@ -198,7 +283,19 @@ impl FlagGateGuard {
     ///
     /// Returns [`DomainError`] if the replacement is rejected.
     pub fn reload(&self, candidate: OperationalConfig) -> Result<ReloadOutcome, DomainError> {
-        self.config.apply(|_| Ok(candidate))
+        let applied = candidate.clone();
+        let outcome = self.config.apply(|_| Ok(candidate))?;
+        if outcome == ReloadOutcome::Applied {
+            let listeners = self
+                .subscribers
+                .lock()
+                .map(|list| list.clone())
+                .unwrap_or_default();
+            for listener in listeners {
+                listener(&applied);
+            }
+        }
+        Ok(outcome)
     }
 
     /// Returns the live configuration snapshot.
@@ -224,7 +321,9 @@ pub async fn run_config_reload_loop(
             signal = signals.recv() => {
                 match signal {
                     crate::reload::ReloadSignal::Hangup => {
-                        apply_config_candidate(&mut source, gate)?;
+                        if apply_config_candidate(&mut source, gate).is_err() {
+                            gate.record_rejection();
+                        }
                     }
                     _ => return Ok(()),
                 }
@@ -355,5 +454,31 @@ mod tests {
         assert_eq!(denied.kind().http_status(), 403);
         assert_eq!(denied.code(), "FEATURE_DISABLED");
         assert!(gate.authorize(None, "stable").is_ok());
+    }
+
+    #[test]
+    fn allowlist_gate_fails_closed_on_unknown_feature_names() {
+        let gate = FlagGateGuard::allowlist(parse_operational_config(VALID).expect("valid"), ["stable"]);
+        assert!(gate.is_enabled("stable"));
+        assert!(!gate.is_enabled("stabble"), "typo in feature name stays disabled");
+        assert!(!gate.is_enabled("beta"));
+    }
+
+    #[test]
+    fn invalid_candidate_leaves_live_gate_intact_and_counts_rejection() {
+        let path = std::env::temp_dir().join(format!("orion-bad-reload-{}.toml", std::process::id()));
+        std::fs::write(&path, VALID).expect("write initial");
+        let gate = FlagGateGuard::new(parse_operational_config(VALID).expect("valid"));
+        std::fs::write(&path, "max_connections = 0\n").expect("write invalid");
+        let mut source = FileConfigSource::new(&path);
+        assert!(apply_config_candidate(&mut source, &gate).is_err());
+        gate.record_rejection();
+        assert_eq!(gate.rejected_reloads(), 1);
+        assert!(gate.is_enabled("stable"));
+        assert!(!gate.is_enabled("beta"));
+        std::fs::write(&path, "max_connections = 16\ndisabled_features = []\n").expect("write recovery");
+        assert_eq!(apply_config_candidate(&mut source, &gate).expect("recover"), ReloadOutcome::Applied);
+        assert!(gate.is_enabled("beta"));
+        let _ = std::fs::remove_file(&path);
     }
 }

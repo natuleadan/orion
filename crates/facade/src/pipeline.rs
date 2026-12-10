@@ -5,13 +5,14 @@
 //! and post-auth quotas, extractors with a raw-body digest, resilience plus
 //! application dispatch, and error translation with safe output.
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use self::stages::{cancelled, denied, now_millis};
 use orion_contracts::{CallContext, DomainError, ErrorKind, OperationOutput};
 use orion_resilience::{
-    TripPhase, BruteForceProtector, Bulkhead, TripGate, FailurePolicy, IdempotencyGuard,
-    LoadShedder, RateLimiter, RetryPolicy, decide,
+    BruteForceProtector, Bulkhead, TripGate, FailurePolicy, IdempotencyGuard, LoadShedder,
+    RateLimiter, RetryPolicy,
 };
-use orion_runtime::{PipelineStage, StageChain};
+use orion_runtime::{HookRegistry, PipelineStage, StageChain};
 use orion_security::AllowedHosts;
 use crate::pipeline_edge::validate_edge as validate_edge_request;
 use crate::pipeline_hooks::{StageHook, run_hooks_before, run_remaining_hooks};
@@ -21,6 +22,11 @@ pub use crate::pipeline_request::PipelineRequest; use crate::transport_quotas::U
 
 /// Stage implementations live in `stages`; this keeps the root under budget.
 mod stages; mod quotas;
+/// Handler invocation with retries lives in `invoke`; same budget rationale.
+mod invoke;
+/// Named route guards live in `guards`; same budget rationale.
+mod guards;
+pub use guards::RouteGuard;
 /// Keep-alive buffer reused across sequential requests on one connection.
 #[path = "keepalive.rs"] mod keepalive;
 pub use keepalive::{HttpKeepAliveBuffer, KeepAliveView};
@@ -53,15 +59,6 @@ pub trait AuthHook: Send + Sync {
         Err(DomainError::new(ErrorKind::Forbidden, "AUTH_MFA_UNSUPPORTED", "step-up unavailable"))
     }
 }
-/// Authorization hook used by stage 4.
-pub trait RouteGuard: Send + Sync {
-    /// Checks `permission` for an optional authenticated subject.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] (`Forbidden`) when the subject lacks permission.
-    fn authorize(&self, subject: Option<&str>, permission: &str) -> Result<(), DomainError>;
-}
 /// Seven-stage pipeline composed from Sans-IO policies and the operation port.
 pub struct Pipeline {
     allowed_hosts: Option<AllowedHosts>,
@@ -72,6 +69,8 @@ pub struct Pipeline {
     post_rate: Option<Shared<RateLimiter>>,
     auth: Option<Box<dyn AuthHook>>,
     guard: Option<Box<dyn RouteGuard>>,
+    named_guards: BTreeMap<String, Arc<dyn RouteGuard>>,
+    exception_filters: Vec<Arc<dyn crate::interceptor::ErrorRecoverer>>,
     idempotency: Option<Shared<IdempotencyGuard>>,
     breaker: Option<Shared<TripGate>>,
     bulkhead: Option<Shared<Bulkhead>>,
@@ -85,6 +84,9 @@ pub struct Pipeline {
     chain: Option<StageChain>,
     chain_valid: bool,
     hooks: Vec<Box<dyn StageHook>>,
+    lifecycle_hooks: Option<std::sync::Arc<HookRegistry>>,
+    guard_denied_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    interceptors: Vec<Arc<dyn crate::interceptor::InvocationInterceptor>>,
     stages: Vec<PipelineStage>,
     keepalive: HttpKeepAliveBuffer,
 }
@@ -99,6 +101,8 @@ impl Default for Pipeline {
             post_rate: None,
             auth: None,
             guard: None,
+            named_guards: BTreeMap::new(),
+            exception_filters: Vec::new(),
             idempotency: None,
             breaker: None,
             bulkhead: None,
@@ -112,6 +116,9 @@ impl Default for Pipeline {
             chain: None,
             chain_valid: true,
             hooks: Vec::new(),
+            lifecycle_hooks: None,
+            guard_denied_flag: None,
+            interceptors: Vec::new(),
             stages: Vec::new(),
             keepalive: HttpKeepAliveBuffer::new(),
         }
@@ -179,6 +186,14 @@ impl Pipeline {
         self.hooks.push(hook);
         self
     }
+    /// Registers one onion call interceptor around handler invocation.
+    /// Pre-handler failures become outcomes flowing through `after`
+    /// phases and egress hooks like handler errors.
+    #[must_use]
+    pub fn with_interceptor(mut self, interceptor: Arc<dyn crate::interceptor::InvocationInterceptor>) -> Self {
+        self.interceptors.push(interceptor);
+        self
+    }
     fn allows(&self, stage: &str) -> bool {
         self.chain
             .as_ref()
@@ -240,10 +255,13 @@ impl Pipeline {
         self.auth = Some(auth);
         self
     }
-    /// Sets the authorization hook for stage 4.
+    /// Registers one exception filter (outermost error recovery).
     #[must_use]
-    pub fn with_guard(mut self, guard: Box<dyn RouteGuard>) -> Self {
-        self.guard = Some(guard);
+    pub fn with_exception_filter(
+        mut self,
+        filter: Arc<dyn crate::interceptor::ErrorRecoverer>,
+    ) -> Self {
+        self.exception_filters.push(filter);
         self
     }
     /// Sets the idempotency guard for stages 5 and 6.
@@ -394,104 +412,55 @@ impl Pipeline {
             early!("guard", self, req, executed_hooks);
             self.stages.push(PipelineStage::AccessGate);
             if !skip {
-                self.authorize_and_quota(&req, subject.as_deref(), now_ms)?;
+                self.authorize_and_quota(&req, subject.as_deref(), now_ms, rv)?;
             }
         }
+        // Validation precedes the idempotency claim and short-circuit hooks.
+        Self::validate_route_body(&req, rv)?;
         let idem = IdempotencyContext { fingerprint: self.fingerprint(&req), key: self.idem_key(&req, subject.as_deref(), &canonical) };
         if let Some(replayed) =
             self.resilience_stage(&req, &idem, now_ms, &mut executed_hooks)?
         {
             self.release_uniform_ingress(req.call().payload.len());
-            return Ok(replayed);
+            return self.finish_early(&req, rv, replayed, now_ms);
         }
         if !self.allows("handler") {
             return Err(denied(ErrorKind::Unavailable));
         }
         early!("handler", self, req, executed_hooks);
-        let permit = self.acquire_concurrency()?;
-        self.check_breaker(now_ms)?;
-        self.stages.push(PipelineStage::Handler); self.charge_uniform_ingress(req.call().payload.len(), now_ms)?;
+        let failure_policy =
+            rv.and_then(|(_, policy)| policy.failure_policy).unwrap_or(self.failure_policy);
         let timeout = rv
             .and_then(|(_, policy)| policy.timeout_ms)
             .or(self.timeout_ms);
         let outcome = self
-            .invoke_with_resilience(&req, subject.as_deref(), now_ms, timeout)
+            .run_intercepted_handler(&req, subject.as_deref(), now_ms, timeout, failure_policy)
             .await;
-        drop(permit); self.release_uniform_ingress(req.call().payload.len());
+        // Filters see only the translated (redacted) error.
+        let mut outcome = self.translate(outcome);
+        self.apply_exception_filters(&req, &mut outcome).await;
+        // Resolve the idempotency lease against the post-interceptor
+        // outcome before any egress early return can abandon it.
+        match &outcome {
+            Ok(o) => self.complete_idempotency(&idem.key, &idem.fingerprint, o, now_ms), Err(_) => self.release_idempotency(&idem.key),
+        }
         if self.allows("egress") {
-            early!("egress", self, req, executed_hooks);
+            if let Some(output) = self.run_stage_hooks("egress", req.ctx(), &mut executed_hooks)? {
+                return self.finish_early(&req, rv, output, now_ms);
+            }
             self.stages.push(PipelineStage::Egress);
         }
         if let Some(early) = self.run_remaining(req.ctx(), &mut executed_hooks)? {
-            return Ok(early);
+            return self.finish_early(&req, rv, early, now_ms);
         }
-        let mut output = match self.translate(outcome) {
-            Ok(output) => { self.complete_idempotency(&idem.key, &idem.fingerprint, &output, now_ms); output }
-            Err(error) => { self.release_idempotency(&idem.key); return Err(error); }
+        // RED recording covers dispatched outcomes and replays; pre-outcome rejections are not recorded.
+        let output = match self.translate(outcome) {
+            Ok(output) => output,
+            Err(error) => {
+                self.record_red_outcome(error.kind().http_status(), now_ms);
+                return Err(error);
+            }
         };
-        Self::attach_response_policies(&req, rv, &mut output)?; self.check_uniform_egress(output.payload.len())?;
-        self.check_parity()?;
-        Ok(output)
-    }
-    /// Invokes the handler with per-route timeout and bounded retries.
-    ///
-    /// Each attempt is recorded in the breaker; retries stop early when the
-    /// failure policy rejects an open breaker, and the per-attempt backoff
-    /// comes from [`RetryPolicy::delay_for_attempt`].
-    async fn invoke_with_resilience(
-        &mut self,
-        req: &PipelineRequest<'_>,
-        subject: Option<&str>,
-        now_ms: u64,
-        timeout_ms: Option<u64>,
-    ) -> Result<OperationOutput, DomainError> {
-        let mut attempt: u32 = 0;
-        loop {
-            let call = req.call().clone();
-            let invocation = req.invoker().invoke(req.ctx(), call);
-            let responded = match timeout_ms {
-                Some(ms) => match tokio::time::timeout(
-                    std::time::Duration::from_millis(ms),
-                    invocation,
-                )
-                .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(_) => Err(DomainError::new(
-                        ErrorKind::Timeout,
-                        "PIPELINE_UPSTREAM_TIMEOUT",
-                        "upstream response timeout",
-                    )),
-                },
-                None => invocation.await,
-            };
-            self.record_breaker(&responded, now_ms);
-            let server_failure =
-                matches!(&responded, Err(error) if error.kind().http_status() >= 500);
-            if server_failure {
-                self.release_quotas(req, subject);
-            }
-            if !server_failure {
-                break responded;
-            }
-            let state = self
-                .breaker
-                .as_mut()
-                .map_or(TripPhase::Closed, |shared| shared.lock().state());
-            if decide(state, self.failure_policy).is_err() {
-                break responded;
-            }
-            match self
-                .retry
-                .as_ref()
-                .and_then(|policy| policy.delay_for_attempt(attempt))
-            {
-                Some(delay_ms) => {
-                    attempt = attempt.saturating_add(1);
-                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                }
-                None => break responded,
-            }
-        }
+        self.finish_output(&req, rv, output, now_ms)
     }
 }

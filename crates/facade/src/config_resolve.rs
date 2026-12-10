@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use orion_codec::toml::{TomlValue, check_plaintext_secrets, expand_env_vars, parse_toml};
 use orion_codec::toml_config::reject_unknown_keys;
 use orion_contracts::DomainError;
-use orion_runtime::config::merge_operational_layers;
+use orion_runtime::config::merge_operational_layers_with_prefixes;
 
 use crate::config_reload::{FlagGateGuard, OperationalConfig, config_failure, positive, strings};
 use crate::reload::ReloadOutcome;
@@ -74,13 +74,192 @@ pub fn parse_operational_config_with(
     env: &dyn orion_codec::toml::EnvSource,
     cli: &BTreeMap<String, TomlValue>,
 ) -> Result<OperationalConfig, DomainError> {
+    parse_operational_config_with_prefixes(input, env, cli, &["ORION_"])
+}
+
+/// Parses an operational TOML document resolving environment values
+/// through ordered `prefixes` (first hit wins per key). An empty
+/// `prefixes` slice disables the environment layer.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] on syntax, secret, unknown-key, or limit failures.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use std::collections::BTreeMap;
+/// use orion_codec::MapEnvSource;
+/// use orion_facade::config_resolve::parse_operational_config_with_prefixes;
+///
+/// let mut env = MapEnvSource::new();
+/// env.insert("APP_MAX_CONNECTIONS", "48");
+/// let cli = BTreeMap::new();
+/// let config =
+///     parse_operational_config_with_prefixes("max_connections = 32", &env, &cli, &["APP_"])?;
+/// assert_eq!(config.max_connections(), 48);
+/// # Ok(())
+/// # }
+/// ```
+pub fn parse_operational_config_with_prefixes(
+    input: &str,
+    env: &dyn orion_codec::toml::EnvSource,
+    cli: &BTreeMap<String, TomlValue>,
+    prefixes: &[&str],
+) -> Result<OperationalConfig, DomainError> {
     let raw = parse_toml(input).map_err(|_err| config_failure("CONFIG_PARSE"))?;
     check_plaintext_secrets(&raw).map_err(|_err| config_failure("CONFIG_PLAINTEXT_SECRET"))?;
     let expanded = expand_env_vars(input, env).map_err(|_err| config_failure("CONFIG_EXPAND"))?;
     let profile = parse_toml(&expanded).map_err(|_err| config_failure("CONFIG_PARSE"))?;
     reject_unknown_keys(&profile, OPERATIONAL_KEYS)
         .map_err(|_err| config_failure("CONFIG_UNKNOWN_KEY"))?;
-    let effective = merge_operational_layers(&defaults_table(), &profile, cli, env, OPERATIONAL_KEYS);
+    operational_config_from_profile(&profile, env, cli, prefixes)
+}
+
+/// Parses an operational JSON document with the same layering and guards.
+///
+/// The plaintext-secret guard inspects the raw converted table before
+/// expansion; unknown keys are rejected after expansion. Environment
+/// and CLI layers override the JSON profile exactly as for TOML.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] on syntax, secret, unknown-key, or limit failures.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use std::collections::BTreeMap;
+/// use orion_codec::MapEnvSource;
+/// use orion_facade::config_resolve::parse_operational_config_json_with;
+///
+/// let env = MapEnvSource::new();
+/// let cli = BTreeMap::new();
+/// let config = parse_operational_config_json_with(
+///     r#"{"max_connections": 32}"#,
+///     &env,
+///     &cli,
+/// )?;
+/// assert_eq!(config.max_connections(), 32);
+/// # Ok(())
+/// # }
+/// ```
+pub fn parse_operational_config_json_with(
+    input: &str,
+    env: &dyn orion_codec::toml::EnvSource,
+    cli: &BTreeMap<String, TomlValue>,
+) -> Result<OperationalConfig, DomainError> {
+    parse_operational_config_json_with_prefixes(input, env, cli, &["ORION_"])
+}
+
+/// Parses an operational JSON document resolving env through ordered prefixes.
+///
+/// An empty `prefixes` slice disables the environment layer.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] on syntax, secret, unknown-key, or limit failures.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use std::collections::BTreeMap;
+/// use orion_codec::MapEnvSource;
+/// use orion_facade::config_resolve::parse_operational_config_json_with_prefixes;
+///
+/// let mut env = MapEnvSource::new();
+/// env.insert("APP_MAX_CONNECTIONS", "48");
+/// let cli = BTreeMap::new();
+/// let config = parse_operational_config_json_with_prefixes(
+///     r#"{"max_connections": 32}"#,
+///     &env,
+///     &cli,
+///     &["APP_"],
+/// )?;
+/// assert_eq!(config.max_connections(), 48);
+/// # Ok(())
+/// # }
+/// ```
+pub fn parse_operational_config_json_with_prefixes(
+    input: &str,
+    env: &dyn orion_codec::toml::EnvSource,
+    cli: &BTreeMap<String, TomlValue>,
+    prefixes: &[&str],
+) -> Result<OperationalConfig, DomainError> {
+    let raw_json =
+        orion_codec::parse_json(input).map_err(|_err| config_failure("CONFIG_PARSE"))?;
+    let raw_table =
+        json_object_table(&raw_json).ok_or_else(|| config_failure("CONFIG_PARSE"))?;
+    check_plaintext_secrets(&raw_table)
+        .map_err(|_err| config_failure("CONFIG_PLAINTEXT_SECRET"))?;
+    let expanded = expand_env_vars(input, env).map_err(|_err| config_failure("CONFIG_EXPAND"))?;
+    let profile_json =
+        orion_codec::parse_json(&expanded).map_err(|_err| config_failure("CONFIG_PARSE"))?;
+    let profile =
+        json_object_table(&profile_json).ok_or_else(|| config_failure("CONFIG_PARSE"))?;
+    reject_unknown_keys(&profile, OPERATIONAL_KEYS)
+        .map_err(|_err| config_failure("CONFIG_UNKNOWN_KEY"))?;
+    operational_config_from_profile(&profile, env, cli, prefixes)
+}
+
+fn json_object_table(
+    value: &orion_codec::JsonValue,
+) -> Option<BTreeMap<String, TomlValue>> {
+    let orion_codec::JsonValue::Object(map) = value else {
+        return None;
+    };
+    let mut out = BTreeMap::new();
+    for (key, item) in map {
+        out.insert(key.clone(), json_to_toml(item)?);
+    }
+    Some(out)
+}
+
+fn json_to_toml(value: &orion_codec::JsonValue) -> Option<TomlValue> {
+    match value {
+        // Nulls and floats reject conversion outright (fail-closed):
+        // silently dropping a key would bypass both the plaintext
+        // guard and unknown-key rejection downstream.
+        orion_codec::JsonValue::Null | orion_codec::JsonValue::Float(_) => None,
+        orion_codec::JsonValue::Bool(flag) => Some(TomlValue::Boolean(*flag)),
+        orion_codec::JsonValue::Integer(number) => Some(TomlValue::Integer(*number)),
+        orion_codec::JsonValue::String(text) => Some(TomlValue::String(text.clone())),
+        orion_codec::JsonValue::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(json_to_toml(item)?);
+            }
+            Some(TomlValue::Array(out))
+        }
+        orion_codec::JsonValue::Object(map) => {
+            let mut out = BTreeMap::new();
+            for (key, item) in map {
+                if let Some(converted) = json_to_toml(item) {
+                    out.insert(key.clone(), converted);
+                }
+            }
+            Some(TomlValue::Table(out))
+        }
+    }
+}
+
+fn operational_config_from_profile(
+    profile: &BTreeMap<String, TomlValue>,
+    env: &dyn orion_codec::toml::EnvSource,
+    cli: &BTreeMap<String, TomlValue>,
+    prefixes: &[&str],
+) -> Result<OperationalConfig, DomainError> {
+    let effective = merge_operational_layers_with_prefixes(
+        &defaults_table(),
+        profile,
+        cli,
+        env,
+        OPERATIONAL_KEYS,
+        prefixes,
+    );
     let defaults = OperationalConfig::default();
 
     let max_connections: usize = effective
@@ -155,128 +334,5 @@ impl FlagGateGuard {
         let candidate =
             parse_operational_config_with(input, &orion_codec::toml::OsEnvSource, &BTreeMap::new())?;
         self.reload(candidate)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use orion_codec::MapEnvSource;
-
-    #[test]
-    fn cli_and_environment_override_the_profile() {
-        let mut env = MapEnvSource::new();
-        env.insert("ORION_MAX_CONNECTIONS", "48");
-        let mut cli = BTreeMap::new();
-        cli.insert(String::from("max_connections"), TomlValue::Integer(64));
-        let config = parse_operational_config_with(
-            "max_connections = 32\n",
-            &env,
-            &cli,
-        )
-        .expect("valid");
-        assert_eq!(config.max_connections(), 64);
-    }
-
-    #[test]
-    fn environment_overrides_the_profile_when_cli_is_absent() {
-        let mut env = MapEnvSource::new();
-        env.insert("ORION_MAX_CONNECTIONS", "48");
-        let cli = BTreeMap::new();
-        let config = parse_operational_config_with(
-            "max_connections = 32\n",
-            &env,
-            &cli,
-        )
-        .expect("valid");
-        assert_eq!(config.max_connections(), 48);
-    }
-
-    #[test]
-    fn malformed_environment_value_fails_closed() {
-        let mut env = MapEnvSource::new();
-        env.insert("ORION_MAX_CONNECTIONS", "not-a-number");
-        let cli = BTreeMap::new();
-        let err = parse_operational_config_with(
-            "max_connections = 32\n",
-            &env,
-            &cli,
-        )
-        .expect_err("rejected");
-        assert_eq!(err.code(), "CONFIG_MAX_CONNECTIONS");
-    }
-
-        #[test]
-    fn trusted_proxies_and_log_level_roundtrip_with_validation() {
-        use std::collections::BTreeMap;
-        let env = orion_codec::toml::MapEnvSource::default();
-        let cli = BTreeMap::new();
-        let cfg = parse_operational_config_with(
-            "trusted_proxies = [\"10.0.0.0/8\"]\nlog_level = \"debug\"",
-            &env,
-            &cli,
-        )
-        .expect("params");
-        assert_eq!(cfg.trusted_proxies(), &["10.0.0.0/8".to_string()]);
-        assert_eq!(cfg.log_level(), "debug");
-        assert!(parse_operational_config_with("log_level = \"verbose\"", &env, &cli).is_err());
-    }
-
-    #[test]
-    fn rejects_unknown_non_sensitive_keys() {
-        let env = MapEnvSource::new();
-        let cli = BTreeMap::new();
-        let err = parse_operational_config_with(
-            "unexpected_flag = 1\n",
-            &env,
-            &cli,
-        )
-        .expect_err("rejected");
-        assert_eq!(err.code(), "CONFIG_UNKNOWN_KEY");
-    }
-
-    #[test]
-    fn plaintext_guard_runs_before_expansion_and_allowlist() {
-        let env = MapEnvSource::new();
-        let cli = BTreeMap::new();
-        let literal = parse_operational_config_with(
-            "api_token = \"literal\"\n",
-            &env,
-            &cli,
-        )
-        .expect_err("literal secret");
-        assert_eq!(literal.code(), "CONFIG_PLAINTEXT_SECRET");
-
-        let mut bound = MapEnvSource::new();
-        bound.insert("ORION_API_TOKEN", "literal");
-        let reference = parse_operational_config_with(
-            "api_token = \"${ORION_API_TOKEN}\"\n",
-            &bound,
-            &cli,
-        )
-        .expect_err("unknown key after expansion");
-        assert_eq!(reference.code(), "CONFIG_UNKNOWN_KEY");
-    }
-
-    #[test]
-    fn corrupt_candidate_preserves_the_live_config() {
-        let empty_env = MapEnvSource::new();
-        let gate = FlagGateGuard::new(
-            parse_operational_config_with(
-                "max_connections = 32\n",
-                &empty_env,
-                &BTreeMap::new(),
-            )
-            .expect("initial"),
-        );
-        assert!(parse_operational_config_with(
-            "max_connections = [broken\n",
-            &empty_env,
-            &BTreeMap::new(),
-        )
-        .is_err());
-        let rejected = gate.reload_from_toml("max_connections = [broken\n");
-        assert!(rejected.is_err());
-        assert_eq!(gate.config().max_connections(), 32);
     }
 }

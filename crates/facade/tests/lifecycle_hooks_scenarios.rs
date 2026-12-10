@@ -29,7 +29,7 @@ impl OperationInvoker for EchoInvoker {
     }
 }
 
-fn recording_registry() -> (HookRegistry, Arc<Mutex<Vec<LifecycleHook>>>) {
+fn recording_registry() -> (Arc<HookRegistry>, Arc<Mutex<Vec<LifecycleHook>>>) {
     let mut registry = HookRegistry::new();
     let seen = Arc::new(Mutex::new(Vec::new()));
     for hook in ALL_HOOKS {
@@ -38,7 +38,7 @@ fn recording_registry() -> (HookRegistry, Arc<Mutex<Vec<LifecycleHook>>>) {
             seen.lock().expect("hook mutex").push(fired);
         });
     }
-    (registry, seen)
+    (Arc::new(registry), seen)
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -78,7 +78,7 @@ fn serve_emits_nine_hooks_even_when_the_bind_fails() {
         .with_mode(StartMode::Serve)
         .with_bind(BindAddress::Udp("127.0.0.1:0".parse().expect("addr")))
         .with_invoker(Arc::new(EchoInvoker))
-        .with_hooks(Arc::new(hooks))
+        .with_hooks(hooks)
         .build()
         .expect("build");
     let err = runtime().block_on(app.run()).expect_err("unsupported bind");
@@ -88,7 +88,7 @@ fn serve_emits_nine_hooks_even_when_the_bind_fails() {
     let expected: Vec<LifecycleHook> = STARTUP_HOOKS
         .iter()
         .chain(SHUTDOWN_HOOKS.iter())
-        .copied()
+        .cloned()
         .collect();
     assert_eq!(*seen.lock().expect("hook mutex"), expected);
 }
@@ -103,7 +103,7 @@ fn all_mode_with_precancelled_token_emits_the_same_nine_hooks() {
         .with_bind(BindAddress::Udp("127.0.0.1:0".parse().expect("addr")))
         .with_invoker(Arc::new(EchoInvoker))
         .with_cancellation(cancellation)
-        .with_hooks(Arc::new(hooks))
+        .with_hooks(hooks)
         .build()
         .expect("build");
     let _ = runtime().block_on(app.run());
@@ -111,7 +111,7 @@ fn all_mode_with_precancelled_token_emits_the_same_nine_hooks() {
     let expected: Vec<LifecycleHook> = STARTUP_HOOKS
         .iter()
         .chain(SHUTDOWN_HOOKS.iter())
-        .copied()
+        .cloned()
         .collect();
     assert_eq!(*seen.lock().expect("hook mutex"), expected);
 }
@@ -141,7 +141,7 @@ async fn request_hooks_fire_on_success_and_error_paths() {
         addr,
         &RoutePolicies::default(),
         &CancellationToken::new(),
-        Some(&hooks),
+        Some(std::sync::Arc::clone(&hooks)),
     )
     .await
     .expect("ready probe");
@@ -159,7 +159,7 @@ async fn request_hooks_fire_on_success_and_error_paths() {
         addr,
         &RoutePolicies::default(),
         &CancellationToken::new(),
-        Some(&hooks),
+        Some(std::sync::Arc::clone(&hooks)),
     )
     .await;
     assert!(error.is_err(), "rapid reset must fail the dispatch");
@@ -205,7 +205,7 @@ async fn production_listener_emits_request_hooks() {
         .with_bind(orion_facade::BindAddress::Tcp(addr))
         .with_invoker(Arc::new(EchoInvoker))
         .with_https_redirect()
-        .with_hooks(Arc::new(hooks))
+        .with_hooks(hooks)
         .with_cancellation(cancellation.clone())
         .build()
         .expect("build");

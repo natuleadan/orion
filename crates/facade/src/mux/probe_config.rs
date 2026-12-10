@@ -33,6 +33,7 @@ pub struct ProbeConfig {
     ready: Option<String>,
     health: Option<String>,
     readiness: Option<String>,
+    version: Option<&'static str>,
 }
 
 impl Default for ProbeConfig {
@@ -44,6 +45,7 @@ impl Default for ProbeConfig {
             ready: Some("/_ready".to_owned()),
             health: Some("/_health".to_owned()),
             readiness: Some("/_readiness".to_owned()),
+            version: None,
         }
     }
 }
@@ -75,6 +77,24 @@ impl ProbeConfig {
         self
     }
 
+    /// Injects the metadata served at `/_version` (admin listener only).
+    ///
+    /// Without injected metadata the route does not answer: the core
+    /// never invents build identity from its own compile-time values.
+    /// Consumers pass a static such as `env!("CARGO_PKG_VERSION")` from
+    /// their own crate or a build-stamped literal.
+    #[must_use]
+    pub const fn with_version_metadata(mut self, version: &'static str) -> Self {
+        self.version = Some(version);
+        self
+    }
+
+    /// Returns the injected version metadata, when configured.
+    #[must_use]
+    pub const fn version_metadata(&self) -> Option<&'static str> {
+        self.version
+    }
+
     fn matches(&self, kind: ProbeKind, path: &str) -> bool {
         let slot = match kind {
             ProbeKind::Startup => &self.startup,
@@ -98,7 +118,10 @@ pub(crate) fn eval_probe(
     // Reserved endpoints stay admin-only even when a probe overrides their path.
     match path {
         "/_version" => {
-            return (scope == ProbeScope::Admin).then_some((200, env!("CARGO_PKG_VERSION")));
+            return match (scope, config.version) {
+                (ProbeScope::Admin, Some(version)) => Some((200, version)),
+                _ => None,
+            };
         }
         "/grpc.health.v1.Health" => {
             return (scope == ProbeScope::Admin).then_some((200, "SERVING"));

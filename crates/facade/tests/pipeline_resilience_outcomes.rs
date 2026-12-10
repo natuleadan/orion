@@ -1,0 +1,263 @@
+//! Behavioral tests for pipeline resilience: retry, timeouts, idempotency,
+//! quotas and fail-closed breakers.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use orion_contracts::{
+    BoxFuture, CallContext, CancellationToken, CorrelationId, DomainError, ErrorKind,
+    OperationCall, OperationInvoker, OperationOutput, ProjectionRole, ReadConsistency, TenantScope,
+    Uuid, red_snapshot,
+};
+use orion_facade::route_policies::{RoutePolicy, RouteTable};
+use orion_facade::shared::SharedGuards;
+use orion_facade::{Pipeline, PipelineRequest};
+use orion_resilience::{CallOutcome, FailurePolicy, IdempotencyGuard, RetryPolicy};
+
+#[derive(Debug)]
+struct FailingInvoker;
+
+impl OperationInvoker for FailingInvoker {
+    fn invoke<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _call: OperationCall,
+    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+        Box::pin(async {
+            Err(DomainError::new(
+                ErrorKind::Internal,
+                "INVOKER_FAILURE",
+                "operation failed",
+            ))
+        })
+    }
+}
+
+fn context() -> CallContext {
+    CallContext::new(
+        TenantScope::Global,
+        CorrelationId::new(Uuid::from_bytes([7; 16])),
+        CancellationToken::new(),
+        ReadConsistency::Primary,
+        ProjectionRole::Authenticated,
+    )
+}
+
+fn mk_call(operation: &str, payload: &[u8]) -> OperationCall {
+    OperationCall {
+        operation: operation.to_owned(),
+        payload: payload.to_vec(),
+        metadata: BTreeMap::new(),
+    }
+}
+
+fn run<F>(f: F)
+where
+    F: std::future::Future<Output = ()>,
+{
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current-thread runtime")
+        .block_on(f);
+}
+
+
+// Continued resilience battery: per-route failure policy and RED outcome recording.
+struct Echo;
+impl std::fmt::Debug for Echo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Echo")
+    }
+}
+impl OperationInvoker for Echo {
+    fn invoke<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        call: OperationCall,
+    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+        Box::pin(async move {
+            Ok(OperationOutput { status: 200, payload: call.payload, metadata: BTreeMap::new() })
+        })
+    }
+}
+
+
+struct NotFoundFail;
+impl std::fmt::Debug for NotFoundFail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NotFoundFail")
+    }
+}
+impl OperationInvoker for NotFoundFail {
+    fn invoke<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _call: OperationCall,
+    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+        Box::pin(async move {
+            Err(DomainError::new(ErrorKind::NotFound, "NOT_FOUND", "gone"))
+        })
+    }
+}
+
+struct CountingEcho {
+    calls: Arc<AtomicU32>,
+}
+impl std::fmt::Debug for CountingEcho {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CountingEcho")
+    }
+}
+impl OperationInvoker for CountingEcho {
+    fn invoke<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        call: OperationCall,
+    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            Ok(OperationOutput {
+                status: 200,
+                payload: call.payload,
+                metadata: BTreeMap::new(),
+            })
+        })
+    }
+}
+
+#[test]
+fn route_failure_policy_overrides_pipeline_default() {
+    struct CountingFailer {
+        calls: Arc<AtomicU32>,
+    }
+    impl std::fmt::Debug for CountingFailer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("CountingFailer")
+        }
+    }
+    impl OperationInvoker for CountingFailer {
+        fn invoke<'a>(
+            &'a self,
+            _ctx: &'a CallContext,
+            _call: OperationCall,
+        ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Err(DomainError::new(ErrorKind::Internal, "INVOKER_FAILURE", "operation failed"))
+            })
+        }
+    }
+    run(async {
+        // Breaker pre-opened at u64::MAX so wall-clock now_ms never reaches
+        // the cooldown expiry during the test.
+        let mut breaker = orion_resilience::TripGate::new(1, 60_000);
+        breaker.record_outcome(CallOutcome::ServerFailure, u64::MAX, None);
+        let bundle = SharedGuards::new().with_breaker(breaker);
+        let table = RouteTable::new()
+            .group("open", RoutePolicy::new().with_failure_policy(FailurePolicy::FailOpen))
+            .route("/open", "open")
+            .group("closed", RoutePolicy::new())
+            .route("/closed", "closed");
+        let invoker = CountingFailer { calls: Arc::new(AtomicU32::new(0)) };
+        let calls = Arc::clone(&invoker.calls);
+        let ctx = context();
+        let empty = BTreeMap::new();
+
+        // FailOpen route: handler runs despite the open breaker, with retries.
+        let mut open_pipeline = Pipeline::new()
+            .with_route_table(table.clone())
+            .with_retry(RetryPolicy::new(2, 0, 0))
+            .with_shared_bundle(&bundle);
+        let open_call = mk_call("orders.create", b"{}");
+        let open_req = PipelineRequest::new(&ctx, &open_call, &invoker, &empty, "GET", "/open");
+        let open_err = open_pipeline.invoke(open_req).await.expect_err("handler fails");
+        assert_eq!(open_err.code(), "INVOKER_FAILURE", "FailOpen route reaches the handler");
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "initial attempt plus 2 retries");
+
+        // Route without its own policy inherits the pipeline FailClosed.
+        let mut closed_pipeline = Pipeline::new().with_route_table(table).with_shared_bundle(&bundle);
+        let closed_call = mk_call("orders.create", b"{}");
+        let closed_req =
+            PipelineRequest::new(&ctx, &closed_call, &invoker, &empty, "GET", "/closed");
+        let closed_err = closed_pipeline.invoke(closed_req).await.expect_err("breaker open");
+        assert_eq!(closed_err.code(), "RES_CIRCUIT_OPEN");
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "FailClosed route never reaches handler");
+    });
+}
+
+#[test]
+fn pipeline_records_dispatched_outcomes_in_red_counters() {
+    run(async {
+        let empty = BTreeMap::new();
+        let ctx = context();
+
+        let before = red_snapshot();
+        let mut pipeline = Pipeline::new();
+        let call = mk_call("orders.create", b"{}");
+        pipeline
+            .invoke(PipelineRequest::new(&ctx, &call, &Echo, &empty, "POST", "/o"))
+            .await
+            .expect("echo dispatched");
+        let after = red_snapshot();
+        assert!(
+            after.requests > before.requests,
+            "successful dispatch recorded in RED counters ({} -> {})",
+            before.requests,
+            after.requests
+        );
+
+        let failing = FailingInvoker;
+        let mut failing_pipeline = Pipeline::new();
+        let call2 = mk_call("orders.create", b"{}");
+        failing_pipeline
+            .invoke(PipelineRequest::new(&ctx, &call2, &failing, &empty, "POST", "/o"))
+            .await
+            .expect_err("handler fails");
+        let after_err = red_snapshot();
+        assert!(
+            after_err.errors > after.errors,
+            "server-error dispatch recorded in RED counters ({} -> {})",
+            after.errors,
+            after_err.errors
+        );
+
+        // 4xx outcomes increment requests and the client-error class,
+        // never the server-error counter for that dispatch.
+        let classes_before = orion_contracts::status_class_snapshot();
+        let mut not_found_pipeline = Pipeline::new();
+        let call3 = mk_call("orders.create", b"{}");
+        not_found_pipeline
+            .invoke(PipelineRequest::new(&ctx, &call3, &NotFoundFail, &empty, "POST", "/o"))
+            .await
+            .expect_err("not found");
+        let classes_after = orion_contracts::status_class_snapshot();
+        assert!(
+            classes_after.client_error > classes_before.client_error,
+            "4xx dispatch recorded in the client-error class ({} -> {})",
+            classes_before.client_error,
+            classes_after.client_error
+        );
+
+        // Idempotent replays are recorded too: two invokes, one handler run.
+        let counting = CountingEcho { calls: Arc::new(AtomicU32::new(0)) };
+        let counting_calls = Arc::clone(&counting.calls);
+        let mut idem_pipeline =
+            Pipeline::new().with_idempotency(IdempotencyGuard::new(60_000));
+        let replay_before = red_snapshot().requests;
+        for _ in 0..2 {
+            let call4 = mk_call("orders.create", b"{}");
+            idem_pipeline
+                .invoke(PipelineRequest::new(&ctx, &call4, &counting, &empty, "POST", "/orders"))
+                .await
+                .expect("dispatched or replayed");
+        }
+        assert_eq!(counting_calls.load(Ordering::SeqCst), 1, "second serve is a replay");
+        assert!(
+            red_snapshot().requests >= replay_before + 2,
+            "dispatch and its replay are both recorded"
+        );
+    });
+}
+

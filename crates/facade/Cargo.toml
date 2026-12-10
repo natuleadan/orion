@@ -8,7 +8,7 @@ description = "Ergonomic facade, ProtocolMux, SSRF-guarded outbound clients, UDS
 
 [features]
 default = []
-resilience = ["dep:orion-resilience"]
+resilience = []
 rest = ["dep:orion-transport-rest"]
 rest-formats = ["resilience", "rest", "orion-transport-rest?/sse", "orion-transport-rest?/multipart", "orion-transport-rest?/crypto"]
 tls = ["orion-transport-rest?/tls", "orion-transport-grpc?/tls"]
@@ -19,12 +19,13 @@ udp = []
 mcp = []
 uds = []
 outbound-http = ["dep:hyper"]
-outbound-sse = ["orion-codec/sse-decode", "dep:orion-resilience"]
+outbound-sse = ["orion-codec/sse-decode"]
 outbound-wss = ["dep:orion-transport-wss", "orion-transport-wss?/outbound-wss"]
 outbound-grpc = ["dep:orion-transport-grpc", "orion-transport-grpc?/outbound-grpc"]
 http3 = ["dep:orion-transport-h3"]
 data = ["dep:orion-data", "orion-data/crypto", "orion-data/std"]
 toml-config = ["orion-codec/toml", "orion-runtime/toml-config"]
+openapi = ["orion-codec/openapi"]
 crypto = []
 auth = ["dep:orion-auth", "orion-auth/std"]
 pq = ["dep:orion-pq", "dep:orion-wire", "orion-wire/alloc", "orion-wire/pq", "orion-auth?/pq"]
@@ -32,7 +33,7 @@ test-util = ["orion-contracts/test-util"]
 
 [dependencies]
 orion-contracts = { path = "../contracts", features = ["std"] }
-orion-runtime = { path = "../runtime", features = ["work", "events"] }
+orion-runtime = { path = "../runtime", features = ["work", "events", "cache"] }
 orion-crypto = { path = "../crypto", features = ["std"] }
 orion-pq = { path = "../pq", default-features = false, optional = true }
 orion-wire = { path = "../wire", default-features = false, optional = true }
@@ -40,7 +41,7 @@ orion-auth = { path = "../auth", features = ["std"], optional = true }
 orion-data = { path = "../data", optional = true }
 orion-codec = { path = "../codec", features = ["std", "json", "compression"] }
 orion-security = { path = "../security", features = ["std"] }
-orion-resilience = { path = "../resilience", optional = true, features = ["std"] }
+orion-resilience = { path = "../resilience", features = ["std"] }
 orion-transport-rest = { path = "../transport-rest", optional = true }
 orion-transport-wss = { path = "../transport-wss", optional = true }
 orion-transport-grpc = { path = "../transport-grpc", optional = true }
@@ -55,7 +56,7 @@ orion-codec = { path = "../codec", features = ["std", "json", "compression", "op
 orion-runtime = { path = "../runtime", features = ["work", "events", "cache"] }
 orion-transport-rest = { path = "../transport-rest", features = ["assets"] }
 orion-wire = { path = "../wire" }
-orion-facade = { path = ".", features = ["rest", "wss", "grpc", "http3", "wire-gateway", "udp", "mcp", "uds", "outbound-http", "outbound-sse", "outbound-wss", "outbound-grpc", "data", "crypto", "auth", "resilience", "tls", "toml-config", "rest-formats", "test-util"] }
+orion-facade = { path = ".", features = ["rest", "wss", "grpc", "http3", "wire-gateway", "udp", "mcp", "uds", "outbound-http", "outbound-sse", "outbound-wss", "outbound-grpc", "data", "crypto", "auth", "resilience", "tls", "toml-config", "openapi", "rest-formats", "test-util"] }
 
 [lints]
 workspace = true

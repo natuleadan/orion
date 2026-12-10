@@ -1,0 +1,305 @@
+//! Handler invocation with timeout, bounded retries and breaker accounting.
+
+use orion_contracts::{DomainError, ErrorKind, OperationOutput};
+use orion_resilience::{TripPhase, FailurePolicy, decide};
+use orion_runtime::PipelineStage;
+
+use crate::route_policies::RoutePolicy;
+
+use super::{Pipeline, PipelineRequest};
+
+impl Pipeline {
+    /// Validates the JSON body against the route body schema, when declared.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `422` failed validation (or body-not-JSON) before any
+    /// interceptor or handler runs.
+    pub(super) fn validate_route_body(
+        req: &PipelineRequest<'_>,
+        route: Option<(&str, &RoutePolicy)>,
+    ) -> Result<(), DomainError> {
+        let Some((_, policy)) = route else {
+            return Ok(());
+        };
+        let Some(schema) = policy.body_schema else {
+            return Ok(());
+        };
+        let text = core::str::from_utf8(&req.call().payload).map_err(|_err| {
+            DomainError::new(
+                ErrorKind::InvalidInput,
+                "VALIDATION_BODY_JSON",
+                "request body is not utf-8",
+            )
+        })?;
+        let json = orion_codec::parse_json(text).map_err(|_err| {
+            DomainError::new(
+                ErrorKind::InvalidInput,
+                "VALIDATION_BODY_JSON",
+                "request body is not valid JSON",
+            )
+        })?;
+        orion_codec::validate::validate_json(&json, schema)
+    }
+
+    /// Projects a successful output through the route output schema,
+    /// when declared, for the call's projection role.
+    ///
+    /// Empty payloads pass through untouched; a declared schema with
+    /// a non-JSON or unrenderable payload fails closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EGRESS_PROJECTION_FAILED` when the payload is not
+    /// valid JSON for the declared schema or cannot be re-rendered.
+    pub(super) fn project_route_output(
+        req: &PipelineRequest<'_>,
+        route: Option<(&str, &RoutePolicy)>,
+        mut output: OperationOutput,
+    ) -> Result<OperationOutput, DomainError> {
+        let Some((_, policy)) = route else {
+            return Ok(output);
+        };
+        let Some(schema) = policy.output_schema else {
+            return Ok(output);
+        };
+        if output.payload.is_empty() {
+            return Ok(output);
+        }
+        let failed = || {
+            DomainError::new(
+                ErrorKind::Internal,
+                "EGRESS_PROJECTION_FAILED",
+                "response payload does not match the declared output schema",
+            )
+        };
+        let text =
+            core::str::from_utf8(&output.payload).map_err(|_err| failed())?;
+        let json = orion_codec::parse_json(text).map_err(|_err| failed())?;
+        let projected = orion_codec::project_for_context(&json, schema, req.ctx());
+        output.payload = orion_codec::to_json_string(&projected)
+            .map_err(|_err| failed())?
+            .into_bytes();
+        Ok(output)
+    }
+
+    /// Records one dispatched outcome in the process-wide RED counters.
+    #[expect(clippy::unused_self, reason = "kept as instance stage for composition")]
+    pub(super) fn record_red_outcome(&self, status: u16, now_ms: u64) {
+        let _ = orion_contracts::record_red(status, super::stages::now_millis().saturating_sub(now_ms));
+    }
+
+    /// Projects an early-returned output (replay, egress hook
+    /// short-circuit, remaining hooks) and records its RED outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EGRESS_PROJECTION_FAILED` when projection fails.
+    pub(super) fn finish_early(
+        &mut self,
+        req: &PipelineRequest<'_>,
+        route: Option<(&str, &RoutePolicy)>,
+        output: OperationOutput,
+        now_ms: u64,
+    ) -> Result<OperationOutput, DomainError> {
+        match Self::project_route_output(req, route, output) {
+            Ok(projected) => {
+                self.record_red_outcome(projected.status, now_ms);
+                Ok(projected)
+            }
+            Err(error) => {
+                self.record_red_outcome(error.kind().http_status(), now_ms);
+                Err(error)
+            }
+        }
+    }
+
+    /// Attaches response policies, checks egress ceilings, and records
+    /// the served outcome exactly once — including post-outcome
+    /// failures from those checks, which return as errors.
+    pub(super) fn finish_output(
+        &mut self,
+        req: &PipelineRequest<'_>,
+        route: Option<(&str, &RoutePolicy)>,
+        output: OperationOutput,
+        now_ms: u64,
+    ) -> Result<OperationOutput, DomainError> {
+        let tail = (|| -> Result<OperationOutput, DomainError> {
+            let mut output = Self::project_route_output(req, route, output)?;
+            Self::attach_response_policies(req, route, &mut output)?;
+            self.check_uniform_egress(output.payload.len())?;
+            self.check_parity()?;
+            Ok(output)
+        })();
+        match tail {
+            Ok(finished) => {
+                self.record_red_outcome(finished.status, now_ms);
+                Ok(finished)
+            }
+            Err(error) => {
+                self.record_red_outcome(error.kind().http_status(), now_ms);
+                Err(error)
+            }
+        }
+    }
+
+    /// Offers an error outcome to the registered exception filters;
+    /// the first recovery wins and replaces the outcome.
+    pub(super) async fn apply_exception_filters(
+        &self,
+        req: &PipelineRequest<'_>,
+        outcome: &mut Result<OperationOutput, DomainError>,
+    ) {
+        if let Err(error) = outcome {
+            let mut recovered = None;
+            for filter in &self.exception_filters {
+                if req.ctx().cancellation().is_cancelled() {
+                    break;
+                }
+                recovered = filter.filter_with_headers(req.ctx(), req.headers(), error).await;
+                if recovered.is_some() {
+                    break;
+                }
+            }
+            if let Some(output) = recovered {
+                *outcome = Ok(output);
+            }
+        }
+    }
+
+    /// Runs interceptor befores, the handler core, and interceptor afters.
+    ///
+    /// Short-circuits and `before` failures skip permit, breaker, and
+    /// uniform charge; the permit is dropped and ingress released
+    /// before `after` phases run.
+    pub(super) async fn run_intercepted_handler(
+        &mut self,
+        req: &PipelineRequest<'_>,
+        subject: Option<&str>,
+        now_ms: u64,
+        timeout_ms: Option<u64>,
+        failure_policy: FailurePolicy,
+    ) -> Result<OperationOutput, DomainError> {
+        let before = crate::interceptor::run_before_chain(
+            &self.interceptors,
+            req.ctx(),
+            req.call(),
+            req.headers(),
+        )
+        .await;
+        let mut charged = false;
+        let mut outcome = if let Some(failure) = before.failure {
+            Err(failure)
+        } else if let Some(output) = before.short_circuit {
+            Ok(output)
+        } else {
+            match self.acquire_concurrency() {
+                Err(error) => Err(error),
+                Ok(permit) => {
+                    let core = if let Err(error) = self.check_breaker(now_ms, failure_policy) {
+                        Err(error)
+                    } else {
+                        self.stages.push(PipelineStage::Handler);
+                        if let Err(error) =
+                            self.charge_uniform_ingress(req.call().payload.len(), now_ms)
+                        {
+                            Err(error)
+                        } else {
+                            charged = true;
+                            self.invoke_with_resilience(
+                                req,
+                                subject,
+                                now_ms,
+                                timeout_ms,
+                                failure_policy,
+                            )
+                            .await
+                        }
+                    };
+                    drop(permit);
+                    core
+                }
+            }
+        };
+        if charged {
+            self.release_uniform_ingress(req.call().payload.len());
+        }
+        crate::interceptor::run_after_chain(
+            &self.interceptors,
+            before.entered,
+            req.ctx(),
+            req.call(),
+            req.headers(),
+            &mut outcome,
+        )
+        .await;
+        outcome
+    }
+
+    /// Invokes the handler with per-route timeout and bounded retries.
+    ///
+    /// Only the final outcome is recorded in the breaker, once per logical
+    /// call, so retries alone never trip it; retries stop early when the
+    /// effective failure policy rejects an open breaker, and the
+    /// per-attempt backoff comes from [`orion_resilience::RetryPolicy::delay_for_attempt`].
+    pub(super) async fn invoke_with_resilience(
+        &mut self,
+        req: &PipelineRequest<'_>,
+        subject: Option<&str>,
+        now_ms: u64,
+        timeout_ms: Option<u64>,
+        failure_policy: FailurePolicy,
+    ) -> Result<OperationOutput, DomainError> {
+        let mut attempt: u32 = 0;
+        let outcome = loop {
+            let call = req.call().clone();
+            let invocation = req.invoker().invoke(req.ctx(), call);
+            let responded = match timeout_ms {
+                Some(ms) => match tokio::time::timeout(
+                    std::time::Duration::from_millis(ms),
+                    invocation,
+                )
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(DomainError::new(
+                        ErrorKind::Timeout,
+                        "PIPELINE_UPSTREAM_TIMEOUT",
+                        "upstream response timeout",
+                    )),
+                },
+                None => invocation.await,
+            };
+            let server_failure =
+                matches!(&responded, Err(error) if error.kind().http_status() >= 500);
+            if !server_failure {
+                break responded;
+            }
+            let state = self
+                .breaker
+                .as_mut()
+                .map_or(TripPhase::Closed, |shared| shared.lock().state());
+            if decide(state, failure_policy).is_err() {
+                break responded;
+            }
+            match self
+                .retry
+                .as_ref()
+                .and_then(|policy| policy.delay_for_attempt(attempt))
+            {
+                Some(delay_ms) => {
+                    attempt = attempt.saturating_add(1);
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+                None => break responded,
+            }
+        };
+        // Per-logical-call accounting: breaker and quota release see the
+        // final outcome once, so retries alone never trip the breaker.
+        if matches!(&outcome, Err(error) if error.kind().http_status() >= 500) {
+            self.release_quotas(req, subject);
+        }
+        self.record_breaker(&outcome, now_ms);
+        outcome
+    }
+}

@@ -118,7 +118,7 @@ async fn dispatch_isolated(
             peer,
             &policies,
             &cancellation,
-            hooks.as_deref(),
+            hooks.clone(),
         )
         .await
     })
@@ -193,36 +193,78 @@ pub(crate) async fn handle_connection<S>(
         let _ = write_response(&mut stream, error.kind().http_status(), &body, &BTreeMap::new()).await;
         return;
     }
-    let response = dispatch_isolated(
-        ConnectionTargets {
-            mux,
-            invoker,
-            factory,
-            admission,
-            policies,
-            cancellation,
-            hooks,
-        },
+    finish_connection(
+        &mut stream,
+        ConnectionTargets { mux, invoker, factory, admission, policies, cancellation, hooks },
         request,
         peer,
     )
     .await;
+    drop(request_guard);
+    drop(socket_guard);
+}
+
+async fn finish_connection<S>(
+    stream: &mut S,
+    targets: ConnectionTargets,
+    request: HttpRequest,
+    peer: SocketAddr,
+) where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    let started = std::time::Instant::now();
+    let access_log = targets.policies.access_log.clone();
+    let log_capture = access_log.as_ref().map(|_| {
+        (
+            request.method.clone(),
+            request.path.clone(),
+            request
+                .headers
+                .get("x-request-id")
+                .map(|value| value.split_whitespace().next().unwrap_or_default().to_owned())
+                .unwrap_or_default(),
+        )
+    });
+    let response = dispatch_isolated(targets, request, peer).await;
+    let status = match &response {
+        Ok((status, _, _)) => *status,
+        Err(error) => error.kind().http_status(),
+    };
     match response {
         Ok((status, body, extra)) => {
             if extra.contains_key("upgrade") && body.starts_with(b"HTTP/1.1 ") {
                 let _ = stream.write_all(&body).await;
+                if let (Some(runtime), Some((log_method, log_path, log_request_id))) =
+                    (&access_log, &log_capture)
+                {
+                    runtime.maybe_emit(
+                        log_method,
+                        log_path,
+                        status,
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        log_request_id,
+                    );
+                }
                 return;
             }
-            let _ = write_response(&mut stream, status, &body, &extra).await;
+            let _ = write_response(stream, status, &body, &extra).await;
         }
         Err(err) => {
             let body = error_body(&err);
-            let _ = write_response(&mut stream, err.kind().http_status(), &body, &BTreeMap::new()).await;
+            let _ = write_response(stream, err.kind().http_status(), &body, &BTreeMap::new()).await;
         }
     }
-    drop(request_guard);
-    drop(socket_guard);
+    if let (Some(runtime), Some((log_method, log_path, log_request_id))) = (&access_log, &log_capture) {
+        runtime.maybe_emit(
+            log_method,
+            log_path,
+            status,
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            log_request_id,
+        );
+    }
 }
+
 
 #[cfg(feature = "rest")]
 type HttpReply = (u16, Vec<u8>, BTreeMap<String, String>);

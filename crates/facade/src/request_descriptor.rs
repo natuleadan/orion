@@ -1,0 +1,299 @@
+//! Typed outbound request descriptor for the HTTP client.
+//!
+//! A descriptor declares verb, target, query, headers, and body up
+//! front and serializes deterministically into an
+//! [`OperationCall`]: the operation
+//! carries the full URL (query appended, percent-encoded), the
+//! payload carries the JSON or form body bytes, and metadata carries
+//! the verb (`method`), the declared headers, and the content type.
+//! Undeclared verbs cannot be sent: [`OutboundVerb::parse`] rejects
+//! anything outside the enum.
+
+use std::collections::BTreeMap;
+
+use orion_contracts::{DomainError, ErrorKind, OperationCall};
+use orion_resilience::RetryPolicy;
+
+/// Declared outbound HTTP verb.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum OutboundVerb {
+    /// Safe retrieval.
+    Get,
+    /// Creation with a body.
+    Post,
+    /// Replacement with a body.
+    Put,
+    /// Removal (body optional).
+    Delete,
+}
+
+impl OutboundVerb {
+    /// Returns the canonical uppercase verb token.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Delete => "DELETE",
+        }
+    }
+
+    /// Parses a verb token case-insensitively.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] for any token outside the
+    /// declared verb set.
+    pub fn parse(value: &str) -> Result<Self, DomainError> {
+        const UNKNOWN: DomainError =
+            DomainError::new(ErrorKind::InvalidInput, "FACADE_UNKNOWN_METHOD", "undeclared outbound verb");
+        if value.eq_ignore_ascii_case("GET") {
+            Ok(Self::Get)
+        } else if value.eq_ignore_ascii_case("POST") {
+            Ok(Self::Post)
+        } else if value.eq_ignore_ascii_case("PUT") {
+            Ok(Self::Put)
+        } else if value.eq_ignore_ascii_case("DELETE") {
+            Ok(Self::Delete)
+        } else {
+            Err(UNKNOWN)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DescriptorBody {
+    None,
+    Json(String),
+    Form(Vec<(String, String)>),
+}
+
+/// Typed outbound request: verb, URL, query, headers, body, retry policy.
+///
+/// # Examples
+///
+/// ```
+/// use orion_facade::request_descriptor::{OutboundVerb, RequestDescriptor};
+/// use orion_resilience::RetryPolicy;
+///
+/// let descriptor = RequestDescriptor::new(OutboundVerb::Post, "https://api.example.test/orders")
+///     .query_param("dry_run", "true")
+///     .header("x-trace", "on")
+///     .json_body(r#"{"item":1}"#)
+///     .with_retry(RetryPolicy::new(2, 10, 100));
+/// let call = descriptor.to_operation_call();
+/// assert_eq!(call.operation, "https://api.example.test/orders?dry_run=true");
+/// assert_eq!(call.payload, br#"{"item":1}"#);
+/// assert_eq!(call.metadata.get("method").map(String::as_str), Some("POST"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestDescriptor {
+    verb: OutboundVerb,
+    url: String,
+    query: Vec<(String, String)>,
+    headers: Vec<(String, String)>,
+    body: DescriptorBody,
+    retry: Option<RetryPolicy>,
+}
+
+impl RequestDescriptor {
+    /// Creates an empty descriptor for `verb` against `url`.
+    #[must_use]
+    pub fn new(verb: OutboundVerb, url: impl Into<String>) -> Self {
+        Self {
+            verb,
+            url: url.into(),
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: DescriptorBody::None,
+            retry: None,
+        }
+    }
+
+    /// Appends one query pair (serialized in declaration order).
+    #[must_use]
+    pub fn query_param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.query.push((key.into(), value.into()));
+        self
+    }
+
+    /// Appends one request header.
+    #[must_use]
+    pub fn header(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((key.into(), value.into()));
+        self
+    }
+
+    /// Sets a pre-rendered JSON body (`application/json` unless the
+    /// caller declared its own content type header). Bodies are sent
+    /// for any verb when declared, including `GET` (many servers
+    /// ignore them).
+    #[must_use]
+    pub fn json_body(mut self, json: impl Into<String>) -> Self {
+        self.body = DescriptorBody::Json(json.into());
+        self
+    }
+
+    /// Sets a form body (serialized `application/x-www-form-urlencoded`).
+    #[must_use]
+    pub fn form_body(mut self, pairs: Vec<(String, String)>) -> Self {
+        self.body = DescriptorBody::Form(pairs);
+        self
+    }
+
+    /// Declares the per-call retry policy for transport failures.
+    #[must_use]
+    pub const fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = Some(retry);
+        self
+    }
+
+    /// Returns the declared verb.
+    #[must_use]
+    pub const fn verb(&self) -> OutboundVerb {
+        self.verb
+    }
+
+    /// Returns the declared retry policy, if any.
+    #[must_use]
+    pub const fn retry(&self) -> Option<RetryPolicy> {
+        self.retry
+    }
+
+    /// Serializes the descriptor into a transport-neutral call.
+    #[must_use]
+    pub fn to_operation_call(&self) -> OperationCall {
+        let (base, fragment) = match self.url.split_once('#') {
+            Some((head, tail)) => (head.to_string(), format!("#{tail}")),
+            None => (self.url.clone(), String::new()),
+        };
+        let mut operation = base;
+        if !self.query.is_empty() {
+            let separator = if operation.contains('?') { '&' } else { '?' };
+            operation.push(separator);
+            let encoded: Vec<String> = self
+                .query
+                .iter()
+                .map(|(key, value)| format!("{}={}", percent_encode(key), percent_encode(value)))
+                .collect();
+            operation.push_str(&encoded.join("&"));
+        }
+        operation.push_str(&fragment);
+        let mut metadata: BTreeMap<String, String> = BTreeMap::new();
+        for (key, value) in &self.headers {
+            metadata.insert(key.clone(), value.clone());
+        }
+        metadata.insert(String::from("method"), String::from(self.verb.as_str()));
+        let payload = match &self.body {
+            DescriptorBody::None => Vec::new(),
+            DescriptorBody::Json(text) => {
+                insert_content_type(&mut metadata, "application/json");
+                text.as_bytes().to_vec()
+            }
+            DescriptorBody::Form(pairs) => {
+                insert_content_type(&mut metadata, "application/x-www-form-urlencoded");
+                pairs
+                    .iter()
+                    .map(|(key, value)| format!("{}={}", percent_encode(key), percent_encode(value)))
+                    .collect::<Vec<_>>()
+                    .join("&")
+                    .into_bytes()
+            }
+        };
+        OperationCall { operation, payload, metadata }
+    }
+}
+
+fn insert_content_type(metadata: &mut BTreeMap<String, String>, value: &'static str) {
+    let declared = metadata.keys().any(|key| key.eq_ignore_ascii_case("content-type"));
+    if !declared {
+        metadata.insert(String::from("content-type"), String::from(value));
+    }
+}
+
+pub(crate) fn percent_encode(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        let unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        if unreserved {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use orion_resilience::RetryPolicy;
+
+    use super::{OutboundVerb, RequestDescriptor};
+
+    #[test]
+    fn descriptor_serializes_query_form_and_headers() {
+        let descriptor = RequestDescriptor::new(OutboundVerb::Post, "https://api.example.test/orders")
+            .query_param("q", "a b&c")
+            .header("x-trace", "on")
+            .form_body(vec![
+                (String::from("item"), String::from("1")),
+                (String::from("note"), String::from("x y")),
+            ])
+            .with_retry(RetryPolicy::new(2, 10, 100));
+        let call = descriptor.to_operation_call();
+        assert_eq!(
+            call.operation,
+            "https://api.example.test/orders?q=a%20b%26c",
+            "query pairs percent-encoded in declaration order"
+        );
+        assert_eq!(call.payload, b"item=1&note=x%20y");
+        assert_eq!(call.metadata.get("method").map(String::as_str), Some("POST"));
+        assert_eq!(call.metadata.get("x-trace").map(String::as_str), Some("on"));
+        assert_eq!(
+            call.metadata.get("content-type").map(String::as_str),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert_eq!(descriptor.retry(), Some(RetryPolicy::new(2, 10, 100)));
+    }
+
+    #[test]
+    fn json_body_and_existing_query_separator() {
+        let descriptor = RequestDescriptor::new(
+            OutboundVerb::Get,
+            "https://api.example.test/search?lang=en",
+        )
+        .query_param("page", "2")
+        .json_body("{}");
+        let call = descriptor.to_operation_call();
+        assert_eq!(call.operation, "https://api.example.test/search?lang=en&page=2");
+        assert_eq!(call.metadata.get("content-type").map(String::as_str), Some("application/json"));
+    }
+
+    #[test]
+    fn query_is_inserted_before_fragment() {
+        let descriptor = RequestDescriptor::new(
+            OutboundVerb::Get,
+            "https://api.example.test/items#section-2",
+        )
+        .query_param("page", "2");
+        assert_eq!(
+            descriptor.to_operation_call().operation,
+            "https://api.example.test/items?page=2#section-2"
+        );
+    }
+
+    #[test]
+    fn undeclared_verbs_reject() {
+        assert_eq!(OutboundVerb::parse("post"), Ok(OutboundVerb::Post));
+        assert_eq!(OutboundVerb::parse("DELETE"), Ok(OutboundVerb::Delete));
+        let err = OutboundVerb::parse("FETCH").expect_err("undeclared verb");
+        assert_eq!(err.code(), "FACADE_UNKNOWN_METHOD");
+        assert!(OutboundVerb::parse("").is_err(), "empty verb rejected");
+    }
+}

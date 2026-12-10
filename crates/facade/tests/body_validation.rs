@@ -1,0 +1,175 @@
+//! Route body-schema validation through the pipeline.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use orion_contracts::{
+    BoxFuture, CallContext, CancellationToken, CorrelationId, DomainError, OperationCall,
+    OperationInvoker, OperationOutput, ProjectionRole, ReadConsistency, TenantScope, Uuid,
+};
+use orion_facade::{Pipeline, PipelineRequest, RoutePolicy, RouteTable};
+
+fn context() -> CallContext {
+    CallContext::new(
+        TenantScope::Global,
+        CorrelationId::new(Uuid::from_bytes([7; 16])),
+        CancellationToken::new(),
+        ReadConsistency::Primary,
+        ProjectionRole::Authenticated,
+    )
+}
+
+fn mk_call(operation: &str, payload: &[u8]) -> OperationCall {
+    OperationCall {
+        operation: operation.to_owned(),
+        payload: payload.to_vec(),
+        metadata: BTreeMap::new(),
+    }
+}
+
+fn run<F>(f: F)
+where
+    F: std::future::Future<Output = ()>,
+{
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(f);
+}
+
+struct Counting {
+    calls: Arc<AtomicU32>,
+}
+impl std::fmt::Debug for Counting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Counting")
+    }
+}
+impl OperationInvoker for Counting {
+    fn invoke<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        call: OperationCall,
+    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            Ok(OperationOutput { status: 200, payload: call.payload, metadata: BTreeMap::new() })
+        })
+    }
+}
+
+#[test]
+fn route_body_schema_rejects_before_handler_and_passes_valid() {
+    use orion_contracts::{
+        Constraint, FieldDescriptor, Presence, PrimitiveKind, ProjectionRole, SchemaDescriptor,
+        SchemaNode, Sensitivity, UnknownFieldsPolicy,
+    };
+
+    static STR: SchemaNode = SchemaNode::Primitive(PrimitiveKind::Str);
+    static FIELDS: &[FieldDescriptor] = &[FieldDescriptor {
+        name: "name",
+        alias: None,
+        schema: &STR,
+        presence: Presence::Required,
+        sensitivity: Sensitivity::Normal,
+        constraints: &[Constraint::NonBlank],
+        default_value: None,
+        min_role: ProjectionRole::Public,
+    }];
+    static BODY_SCHEMA: SchemaDescriptor = SchemaDescriptor {
+        name: "CreateOrder",
+        unknown_fields: UnknownFieldsPolicy::Reject,
+        fields: FIELDS,
+    };
+
+
+    run(async {
+        let empty = BTreeMap::new();
+        let ctx = context();
+        let invoker = Counting { calls: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)) };
+        let calls = std::sync::Arc::clone(&invoker.calls);
+        let table = RouteTable::new()
+            .group("orders", RoutePolicy::new().with_body_schema(&BODY_SCHEMA))
+            .route("/orders", "orders");
+        let mut pipeline = Pipeline::new().with_route_table(table);
+
+        let blank = mk_call("orders.create", br#"{"name":" "}"#);
+        let err = pipeline
+            .invoke(PipelineRequest::new(&ctx, &blank, &invoker, &empty, "POST", "/orders"))
+            .await
+            .expect_err("blank name violates NonBlank");
+        assert_eq!(err.code(), "CONSTRAINT_NON_BLANK");
+        assert_eq!(err.kind().http_status(), 422);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "handler never runs");
+
+        let valid = mk_call("orders.create", br#"{"name":"amy"}"#);
+        pipeline
+            .invoke(PipelineRequest::new(&ctx, &valid, &invoker, &empty, "POST", "/orders"))
+            .await
+            .expect("valid body reaches the handler");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn invalid_body_never_claims_the_idempotency_lease() {
+    use orion_contracts::{
+        Constraint, FieldDescriptor, Presence, PrimitiveKind, ProjectionRole, SchemaDescriptor,
+        SchemaNode, Sensitivity, UnknownFieldsPolicy,
+    };
+    use orion_facade::PipelineRequest as Req;
+    use orion_resilience::IdempotencyGuard;
+
+    static STR: SchemaNode = SchemaNode::Primitive(PrimitiveKind::Str);
+    static FIELDS: &[FieldDescriptor] = &[FieldDescriptor {
+        name: "name",
+        alias: None,
+        schema: &STR,
+        presence: Presence::Required,
+        sensitivity: Sensitivity::Normal,
+        constraints: &[Constraint::NonBlank],
+        default_value: None,
+        min_role: ProjectionRole::Public,
+    }];
+    static SCHEMA: SchemaDescriptor = SchemaDescriptor {
+        name: "CreateOrder",
+        unknown_fields: UnknownFieldsPolicy::Reject,
+        fields: FIELDS,
+    };
+
+    run(async {
+        let empty = BTreeMap::new();
+        let ctx = context();
+        let invoker = Counting { calls: Arc::new(AtomicU32::new(0)) };
+        let calls = Arc::clone(&invoker.calls);
+        let table = RouteTable::new()
+            .group("orders", RoutePolicy::new().with_body_schema(&SCHEMA))
+            .route("/orders", "orders");
+        let mut pipeline = Pipeline::new()
+            .with_route_table(table)
+            .with_idempotency(IdempotencyGuard::new(60_000));
+
+        for attempt in 0..2 {
+            let invalid = mk_call("orders.create", br#"{"name":" "}"#);
+            let err = pipeline
+                .invoke(Req::new(&ctx, &invalid, &invoker, &empty, "POST", "/orders"))
+                .await
+                .expect_err("invalid body rejected");
+            assert_eq!(
+                err.code(),
+                "CONSTRAINT_NON_BLANK",
+                "attempt {attempt} still validates (lease not poisoned)"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "handler never ran for invalid bodies");
+
+        let valid = mk_call("orders.create", br#"{"name":"amy"}"#);
+        pipeline
+            .invoke(Req::new(&ctx, &valid, &invoker, &empty, "POST", "/orders"))
+            .await
+            .expect("valid body reaches the handler after invalid attempts");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    });
+}
