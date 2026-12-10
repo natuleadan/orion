@@ -64,15 +64,53 @@ pub fn resolve_operational_value(
     env: &dyn EnvSource,
     cli: &BTreeMap<String, TomlValue>,
 ) -> Option<TomlValue> {
+    resolve_operational_value_with_prefixes(key, profile, env, cli, &["ORION_"])
+}
+
+/// Resolves one key through CLI, ordered environment prefixes, and profile.
+///
+/// Prefixes are tried in declaration order; the first environment hit
+/// wins. Each prefix is concatenated verbatim with the uppercase key
+/// (for example `ORION_` or `APP_`). An empty `prefixes` slice
+/// disables the environment layer entirely.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::BTreeMap;
+/// use orion_codec::{
+///     MapEnvSource, TomlValue, toml_config::resolve_operational_value_with_prefixes,
+/// };
+///
+/// let mut env = MapEnvSource::new();
+/// env.insert("APP_MAX_CONNECTIONS", "48");
+/// let value = resolve_operational_value_with_prefixes(
+///     "max_connections",
+///     &BTreeMap::new(),
+///     &env,
+///     &BTreeMap::new(),
+///     &["APP_"],
+/// );
+/// assert_eq!(value, Some(TomlValue::Integer(48)));
+/// ```
+pub fn resolve_operational_value_with_prefixes(
+    key: &str,
+    profile: &BTreeMap<String, TomlValue>,
+    env: &dyn EnvSource,
+    cli: &BTreeMap<String, TomlValue>,
+    prefixes: &[&str],
+) -> Option<TomlValue> {
     if let Some(value) = cli.get(key) {
         return Some(value.clone());
     }
-    let env_key = format!("ORION_{}", key.to_ascii_uppercase());
-    if let Some(raw) = env.get(&env_key) {
-        return Some(match parse_toml_value(&raw) {
-            Ok(value) => value,
-            Err(_) => TomlValue::String(raw),
-        });
+    for prefix in prefixes {
+        let env_key = format!("{prefix}{}", key.to_ascii_uppercase());
+        if let Some(raw) = env.get(&env_key) {
+            return Some(match parse_toml_value(&raw) {
+                Ok(value) => value,
+                Err(_) => TomlValue::String(raw),
+            });
+        }
     }
     profile.get(key).cloned()
 }

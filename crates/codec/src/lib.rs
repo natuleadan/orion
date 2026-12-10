@@ -13,9 +13,13 @@ pub mod error;
 #[cfg(feature = "json")]
 pub mod json;
 #[cfg(feature = "json")]
+pub mod validate;
+#[cfg(feature = "json")]
 pub mod safe;
 #[cfg(feature = "openapi")]
 pub mod openapi;
+#[cfg(feature = "json")]
+pub mod projection;
 #[cfg(feature = "sse-decode")]
 pub mod sse;
 #[cfg(feature = "toml")]
@@ -35,8 +39,14 @@ pub use json::{
 };
 #[cfg(feature = "json")]
 pub use safe::{SafeStr, escape_html};
+#[cfg(feature = "json")]
+pub use validate::{validate_json, validate_str_map};
 #[cfg(feature = "openapi")]
 pub use openapi::{OpenApiDocument, OperationSpec, project_param_kind};
+#[cfg(all(feature = "json", feature = "alloc", target_has_atomic = "ptr"))]
+pub use projection::project_for_context;
+#[cfg(feature = "json")]
+pub use projection::project_for_role;
 #[cfg(feature = "sse-decode")]
 pub use sse::{SseEvent, SseFrameDecoder, fuzz_parse_sse};
 #[cfg(feature = "toml")]

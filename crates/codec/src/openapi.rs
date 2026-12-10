@@ -327,6 +327,7 @@ fn project_node(node: &SchemaNode) -> BTreeMap<String, JsonValue> {
 pub const fn project_param_kind(kind: ParamKind) -> &'static str {
     match kind {
         ParamKind::ParseInt | ParamKind::DefaultValue => "integer",
+        ParamKind::ParseFloat => "number",
         ParamKind::ParseBool => "boolean",
         _ => "string",
     }
