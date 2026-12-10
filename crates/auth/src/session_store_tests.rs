@@ -4,7 +4,10 @@ use core::cell::Cell;
 
 use orion_contracts::MonotonicClockPort;
 
-use super::{VolatileSessionStore, SerializedSessionError};
+use alloc::string::String;
+
+use super::{VolatileSessionStore, SerializedSessionError, SessionRecord};
+use crate::error::AccessFailure;
 
 /// Deterministic millisecond clock for boundary assertions.
 #[derive(Debug)]
@@ -97,4 +100,33 @@ fn expires_at_exact_clock_boundary() {
             expires_at_ms: expiry_ms,
         })
     );
+}
+
+#[test]
+fn session_record_kv_codec_roundtrips_and_rejects_malformed() {
+    let record = SessionRecord {
+        subject: String::from("carol"),
+        abs_expires_at: 4_000_000_000,
+        idle_expires_at: 3_999_999_999,
+    };
+    let bytes = record.encode_kv().expect("encodes");
+    assert_eq!(bytes.len(), 4 + 5 + 16);
+    assert_eq!(SessionRecord::decode_kv(&bytes).expect("decodes"), record);
+
+    // Truncated, trailing-garbage, and empty inputs reject.
+    assert_eq!(SessionRecord::decode_kv(&bytes[..10]), Err(AccessFailure::InvalidInput));
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert_eq!(SessionRecord::decode_kv(&trailing), Err(AccessFailure::InvalidInput));
+    assert_eq!(SessionRecord::decode_kv(&[]), Err(AccessFailure::InvalidInput));
+
+    // Non-UTF-8 subject rejects.
+    let mut bad_utf8 = bytes;
+    bad_utf8[4] = 0xff;
+    assert_eq!(SessionRecord::decode_kv(&bad_utf8), Err(AccessFailure::InvalidInput));
+
+    // Empty subject roundtrips faithfully (store policy judges it).
+    let empty = SessionRecord { subject: String::new(), abs_expires_at: 1, idle_expires_at: 2 };
+    let encoded = empty.encode_kv().expect("encodes empty subject");
+    assert_eq!(SessionRecord::decode_kv(&encoded).expect("decodes"), empty);
 }

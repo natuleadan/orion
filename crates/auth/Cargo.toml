@@ -11,12 +11,14 @@ default = ["alloc"]
 alloc = ["orion-contracts/alloc", "orion-crypto/alloc", "orion-codec/alloc"]
 std = ["alloc", "orion-contracts/std", "orion-crypto/std", "orion-codec/std"]
 pq = ["dep:orion-pq"]
+argon2 = ["dep:argon2"]
 
 [dependencies]
 orion-contracts = { path = "../contracts", default-features = false }
 orion-crypto = { path = "../crypto", default-features = false }
 orion-codec = { path = "../codec", default-features = false, features = ["json"] }
 orion-pq = { path = "../pq", default-features = false, optional = true }
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "password-hash"], optional = true }
 
 [lints]
 workspace = true

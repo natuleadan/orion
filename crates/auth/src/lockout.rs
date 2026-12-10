@@ -1,17 +1,22 @@
-//! Per-subject MFA lockout with sliding failure windows.
+//! Per-subject lockout with anchored failure windows.
 //!
-//! Counts consecutive failures inside `window_ms`; at `max_attempts` the
-//! subject locks for `lock_ms`. Any success clears the record.
+//! Counts consecutive failures inside a window anchored at the first
+//! failure; at `max_attempts` the subject locks for `lock_ms`. Any
+//! success clears the record. The same
+//! tracker serves MFA steps ([`MfaLockout`]) and login attempts
+//! ([`LoginLockout`], keyed by username or account id); persistence
+//! across instances is the consumer's adapter choice, this tracker is
+//! the in-memory reference semantics.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 
 use crate::error::AccessFailure;
 
-/// Consecutive MFA failures before the lock engages.
+/// Consecutive failures before the lock engages.
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 5;
 
-/// Sliding window holding consecutive failures together (ms).
+/// Anchored window holding consecutive failures together (ms).
 pub const DEFAULT_WINDOW_MS: u64 = 300_000;
 
 /// Lock duration once the attempt budget is exhausted (ms).
@@ -24,7 +29,19 @@ struct AttemptRecord {
     locked_until_ms: u64,
 }
 
-/// Tracks MFA failures per subject and enforces temporary locks.
+/// Tracks consecutive failures per subject and enforces temporary locks.
+///
+/// # Examples
+///
+/// ```
+/// use orion_auth::MfaLockout;
+///
+/// let mut lockout = MfaLockout::new(2, 60_000, 60_000);
+/// lockout.record_failure("amy", 0);
+/// assert!(lockout.check("amy", 1).is_ok());
+/// lockout.record_failure("amy", 2);
+/// assert_eq!(lockout.check("amy", 3), Err(orion_auth::AccessFailure::AccountLocked));
+/// ```
 #[derive(Debug, Default, Clone)]
 pub struct MfaLockout {
     attempts: BTreeMap<String, AttemptRecord>,
@@ -52,6 +69,10 @@ impl MfaLockout {
     /// # Errors
     ///
     /// Returns [`AccessFailure::AccountLocked`] while the lock is live.
+    #[expect(
+        clippy::same_name_method,
+        reason = "inherent API predates the port trait; the trait forwards here"
+    )]
     pub fn check(&self, subject: &str, now_ms: u64) -> Result<(), AccessFailure> {
         if let Some(record) = self.attempts.get(subject)
             && now_ms < record.locked_until_ms
@@ -61,10 +82,25 @@ impl MfaLockout {
         Ok(())
     }
     /// Clears the failure record after a successful verification.
+    #[expect(
+        clippy::same_name_method,
+        reason = "inherent API predates the port trait; the trait forwards here"
+    )]
     pub fn record_success(&mut self, subject: &str) {
         self.attempts.remove(subject);
     }
     /// Records a failure, engaging the lock when the budget is exhausted.
+    ///
+    /// Callers should [`check`](MfaLockout::check) first: recording a
+    /// failure while locked re-arms the lock from `now_ms`, so repeated
+    /// failures extend it. The window stays anchored at the first
+    /// failure of the current streak; a failure exactly `window_ms`
+    /// after that anchor still counts in the same window, and only a
+    /// later failure restarts the count from one.
+    #[expect(
+        clippy::same_name_method,
+        reason = "inherent API predates the port trait; the trait forwards here"
+    )]
     pub fn record_failure(&mut self, subject: &str, now_ms: u64) {
         let budget = self.max_attempts.max(1);
         let window = self.window_ms;
@@ -86,5 +122,58 @@ impl MfaLockout {
         if record.count >= budget {
             record.locked_until_ms = now_ms.saturating_add(lock_for);
         }
+    }
+}
+
+/// Login lockout with the same anchored-window semantics as [`MfaLockout`],
+/// keyed by account subject (username or account id) instead of MFA subject.
+pub type LoginLockout = MfaLockout;
+
+/// Pluggable login-attempt lockout port.
+///
+/// The in-memory [`MfaLockout`] is the reference adapter; persistent
+/// implementations (shared across instances via a database pool or a
+/// KV connection owned by the consumer) implement this trait so the
+/// login composition depends on the port, not the concrete store.
+///
+/// # Examples
+///
+/// ```
+/// use orion_auth::{AccessFailure, LoginAttemptPort, LoginLockout};
+///
+/// let mut port: Box<dyn LoginAttemptPort> = Box::new(LoginLockout::new(2, 60_000, 60_000));
+/// port.record_failure("amy", 0);
+/// assert!(port.check("amy", 1).is_ok());
+/// port.record_failure("amy", 2);
+/// assert_eq!(port.check("amy", 3), Err(AccessFailure::AccountLocked));
+/// port.record_success("amy");
+/// assert!(port.check("amy", 4).is_ok());
+/// ```
+pub trait LoginAttemptPort: Send + Sync {
+    /// Rejects locked subjects; see [`MfaLockout::check`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccessFailure::AccountLocked`] while the lock is live.
+    fn check(&self, subject: &str, now_ms: u64) -> Result<(), AccessFailure>;
+
+    /// Clears the failure record after a successful verification.
+    fn record_success(&mut self, subject: &str);
+
+    /// Records a failure, engaging the lock when the budget is exhausted.
+    fn record_failure(&mut self, subject: &str, now_ms: u64);
+}
+
+impl LoginAttemptPort for MfaLockout {
+    fn check(&self, subject: &str, now_ms: u64) -> Result<(), AccessFailure> {
+        MfaLockout::check(self, subject, now_ms)
+    }
+
+    fn record_success(&mut self, subject: &str) {
+        MfaLockout::record_success(self, subject);
+    }
+
+    fn record_failure(&mut self, subject: &str, now_ms: u64) {
+        MfaLockout::record_failure(self, subject, now_ms);
     }
 }

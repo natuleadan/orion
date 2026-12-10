@@ -118,3 +118,4 @@ impl RelationAuthzPort for InMemoryRelationAuthz {
         Err(AccessFailure::NotFound)
     }
 }
+
