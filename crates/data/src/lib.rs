@@ -23,12 +23,18 @@ pub mod lock;
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub mod outbox;
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
+pub mod pool;
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub mod query;
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
+pub mod table;
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub mod uow;
 
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
-pub use driver::{DataValue, DriverKind, DriverPort, DriverRow, GenericInMemoryDriver};
+pub use driver::{
+    DataValue, DialectMarker, DriverKind, DriverPort, DriverRow, GenericInMemoryDriver,
+};
 #[cfg(feature = "std")]
 pub use driver::InMemoryDriver;
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
@@ -50,10 +56,16 @@ pub use outbox::{
 #[cfg(feature = "std")]
 pub use outbox::InMemoryOutbox;
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
+pub use pool::{DEGRADED_UTILIZATION_PCT, PoolPermit, PoolRegistry, SessionFactory, SessionPool};
+#[cfg(feature = "std")]
+pub use pool::{StdPoolPermit, StdPoolRegistry, StdSessionPool};
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub use query::{
     CrudOperation, CrudPolicy, FilterExpr, FilterOp, MAX_QUERY_LIMIT, MAX_QUERY_OFFSET, Projection,
     QuerySpec, SortDirection, SortSpec, TableContract, camel_to_snake_whitelisted,
 };
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
+pub use table::{MutationPort, TableRow, TypedTable};
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub use uow::{GenericInMemoryUnitOfWork, StandardErrorTranslator, TxScope};
 #[cfg(feature = "std")]

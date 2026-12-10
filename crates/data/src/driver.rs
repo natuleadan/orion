@@ -18,6 +18,12 @@ use orion_contracts::{
 };
 
 use crate::query::{CrudOperation, FilterOp, QuerySpec, SortDirection, TableContract};
+
+#[path = "driver/types.rs"]
+mod types;
+pub use types::{DataValue, DialectMarker, DriverRow};
+
+
 use crate::outbox::OutboxRecord;
 use crate::uow::GenericInMemoryUnitOfWork;
 
@@ -33,35 +39,18 @@ pub enum DriverKind {
     KeyValue,
 }
 
-/// Typed scalar value exchanged with a [`DriverPort`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum DataValue {
-    /// Null value.
-    Null,
-    /// Boolean value.
-    Bool(bool),
-    /// Signed 64-bit integer.
-    I64(i64),
-    /// Fixed-point decimal (`value`, `scale`).
-    Decimal(i128, u8),
-    /// UTF-8 text.
-    Text(String),
-    /// Opaque byte buffer.
-    Bytes(Vec<u8>),
-    /// 128-bit UUID bytes.
-    Uuid([u8; 16]),
-    /// Unix timestamp in milliseconds.
-    Timestamp(i64),
-}
-
-/// A single row returned by [`DriverPort::execute_query`].
-pub type DriverRow = BTreeMap<String, DataValue>;
-
 /// Engine-agnostic persistence driver port.
 pub trait DriverPort: Send + Sync {
     /// Returns the driver's stable identifier.
     fn driver_name(&self) -> &'static str;
+
+    /// Returns the driver's dialect placeholder marker.
+    ///
+    /// Defaults to [`DialectMarker::Question`]; adapters whose
+    /// engine binds differently override it.
+    fn dialect_marker(&self) -> DialectMarker {
+        DialectMarker::Question
+    }
 
     /// Returns the driver category.
     fn driver_kind(&self) -> DriverKind;
@@ -86,9 +75,9 @@ pub trait DriverPort: Send + Sync {
 /// The lock primitive is injected through `F`, so `no_std` consumers provide
 /// their own mutex while hosts keep using [`InMemoryDriver`].
 pub struct GenericInMemoryDriver<F: LockFactory> {
-    tables: Arc<F::Lock<BTreeMap<String, Vec<DriverRow>>>>,
+    pub(crate) tables: Arc<F::Lock<BTreeMap<String, Vec<DriverRow>>>>,
     replica_tables: Arc<F::Lock<BTreeMap<String, Vec<DriverRow>>>>,
-    audit_entries: Arc<F::Lock<Vec<String>>>,
+    pub(crate) audit_entries: Arc<F::Lock<Vec<String>>>,
 }
 
 impl<F: LockFactory> fmt::Debug for GenericInMemoryDriver<F> {
@@ -326,7 +315,7 @@ where
     }
 }
 
-fn tenant_matches(ctx: &CallContext, row: &DriverRow) -> bool {
+pub(crate) fn tenant_matches(ctx: &CallContext, row: &DriverRow) -> bool {
     match ctx.tenant() {
         TenantScope::Global => true,
         TenantScope::Tenant(tid) => {

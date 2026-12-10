@@ -211,6 +211,12 @@ pub struct QuerySpec {
     pub offset: u64,
     /// Include soft-deleted rows (requires `ProjectionRole::Admin`).
     pub include_deleted: bool,
+    /// Advisory execution timeout budget in milliseconds (`0` = driver default).
+    ///
+    /// The driver adapter enforces its own bounds; the typed helper
+    /// only carries the budget. Timeout expiry surfaces as a typed
+    /// driver error, never as a partial result presented as success.
+    pub timeout_ms: u64,
 }
 
 impl QuerySpec {
@@ -224,6 +230,7 @@ impl QuerySpec {
             limit: limit.min(MAX_QUERY_LIMIT),
             offset: offset.min(MAX_QUERY_OFFSET),
             include_deleted: false,
+            timeout_ms: 0,
         }
     }
 
