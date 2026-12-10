@@ -48,10 +48,26 @@ impl EnvelopeVersion {
 }
 
 const NONCE_LEN: usize = 24;
+
+/// AAD binding request whole-body encryption envelopes (extractor side).
+///
+/// Direction-separated from the response AAD so a captured envelope
+/// from one direction never opens as the other under a shared key.
+pub const BODY_ENCRYPTION_REQUEST_AAD: &[u8] = b"orion-body-encryption-request-v1";
+
+/// AAD binding response whole-body encryption envelopes (interceptor side).
+pub const BODY_ENCRYPTION_RESPONSE_AAD: &[u8] = b"orion-body-encryption-response-v1";
+
 const TAG_LEN: usize = 16;
 const V1_HEADER_LEN: usize = 1 + 4 + NONCE_LEN;
 const V2_PREFIX_LEN: usize = 1 + 4 + 2;
 const WRAPPED_DEK_LEN: usize = NONCE_LEN + 32 + TAG_LEN;
+
+/// Extra bytes a v2 envelope adds over its plaintext (prefix, wrapped
+/// DEK, payload nonce, and tag). Size caps for envelopes must add
+/// this to the plaintext cap they intend to admit.
+pub const ENVELOPE_V2_OVERHEAD: usize =
+    V2_PREFIX_LEN + WRAPPED_DEK_LEN + NONCE_LEN + TAG_LEN;
 
 /// Versioned AEAD cipher with key rotation and downgrade protection.
 ///

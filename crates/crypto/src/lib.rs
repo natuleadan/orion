@@ -45,7 +45,10 @@ pub mod spki;
 #[cfg(feature = "alloc")]
 pub use aad::AadBuilder;
 #[cfg(feature = "alloc")]
-pub use aead::{AeadCipher, EnvelopeVersion, fuzz_parse};
+pub use aead::{
+    AeadCipher, BODY_ENCRYPTION_REQUEST_AAD, BODY_ENCRYPTION_RESPONSE_AAD, ENVELOPE_V2_OVERHEAD,
+    EnvelopeVersion, fuzz_parse,
+};
 #[cfg(feature = "alloc")]
 pub use base64::{decode_base64, decode_base64url, encode_base64, encode_base64url};
 pub use chacha20_poly1305::{

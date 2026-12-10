@@ -1,6 +1,6 @@
 //! Log-field escaping that prevents forged records and terminal control injection.
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 
 /// Escapes carriage returns, line feeds, NUL and ANSI escape bytes.
 ///
@@ -139,9 +139,35 @@ fn email_domain_end(bytes: &[u8], start: usize) -> Option<usize> {
     (dots > 0 && end > start).then_some(end)
 }
 
+/// Field-name fragments whose values are always masked, whatever
+/// their shape (name-based masking complements value-pattern PII
+/// redaction: a `session_token=abc` carries no detectable PII
+/// pattern, yet must never be emitted).
+const SENSITIVE_NAME_FRAGMENTS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "session",
+    "apikey",
+    "api_key",
+    "api-key",
+    "authorization",
+    "cookie",
+    "credential",
+    "private",
+];
+
+fn is_sensitive_name(key: &str) -> bool {
+    let lowered = key.to_ascii_lowercase();
+    SENSITIVE_NAME_FRAGMENTS.iter().any(|fragment| lowered.contains(fragment))
+}
+
 /// Builds a structured log line with field values redacted and escaped.
 ///
 /// Field keys are caller-supplied static names and are emitted verbatim.
+/// Values under sensitive field names (see `is_sensitive_name`) are
+/// always masked, in addition to value-pattern PII redaction.
 #[must_use]
 pub fn format_redacted_log(fields: &[(&str, &str)]) -> String {
     let mut line = String::new();
@@ -151,7 +177,49 @@ pub fn format_redacted_log(fields: &[(&str, &str)]) -> String {
         }
         line.push_str(key);
         line.push('=');
-        line.push_str(&escape_log_value(&redact_pii(value)));
+        if is_sensitive_name(key) {
+            line.push_str("***");
+        } else {
+            line.push_str(&escape_log_value(&redact_pii(value)));
+        }
+    }
+    line
+}
+
+/// Typed log field value for [`format_typed_log`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LogValue {
+    /// Free text: PII-redacted and escaped like [`format_redacted_log`].
+    Text(String),
+    /// Always rendered masked, whatever the underlying secret was.
+    Redacted,
+    /// Signed integer rendered verbatim.
+    Number(i64),
+    /// Boolean rendered verbatim.
+    Bool(bool),
+}
+
+/// Builds a structured log line from typed field values.
+///
+/// Sensitive field names mask `Text` values exactly like
+/// [`format_redacted_log`]; `Redacted` always renders `***`.
+#[must_use]
+pub fn format_typed_log(fields: &[(&str, LogValue)]) -> String {
+    let mut line = String::new();
+    for (index, (key, value)) in fields.iter().enumerate() {
+        if index > 0 {
+            line.push(' ');
+        }
+        line.push_str(key);
+        line.push('=');
+        match value {
+            LogValue::Text(text) if is_sensitive_name(key) => line.push_str("***"),
+            LogValue::Text(text) => line.push_str(&escape_log_value(&redact_pii(text))),
+            LogValue::Redacted => line.push_str("***"),
+            LogValue::Number(number) => line.push_str(&number.to_string()),
+            LogValue::Bool(flag) => line.push_str(if *flag { "true" } else { "false" }),
+        }
     }
     line
 }
@@ -190,5 +258,31 @@ mod tests {
             format_structured_log(&[("email", "a@b.co")]),
             "both builders agree"
         );
+    }
+
+    #[test]
+    fn sensitive_field_names_mask_values_without_pii_shape() {
+        let line = format_redacted_log(&[
+            ("session_token", "abc"),
+            ("user_password", "hunter2"),
+            ("note", "hello"),
+        ]);
+        assert!(line.contains("session_token=***"), "token masked by name: {line}");
+        assert!(line.contains("user_password=***"), "password masked by name: {line}");
+        assert!(line.contains("note=hello"), "ordinary field untouched: {line}");
+        assert!(!line.contains("hunter2") && !line.contains("abc"), "secrets absent: {line}");
+
+        let typed = format_typed_log(&[
+            ("attempts", LogValue::Number(3)),
+            ("ok", LogValue::Bool(true)),
+            ("api_key", LogValue::Text(String::from("zzz"))),
+            ("hint", LogValue::Redacted),
+            ("msg", LogValue::Text(String::from("hi"))),
+        ]);
+        assert!(typed.contains("attempts=3"), "number rendered: {typed}");
+        assert!(typed.contains("ok=true"), "bool rendered: {typed}");
+        assert!(typed.contains("api_key=***"), "typed text masked by name: {typed}");
+        assert!(typed.contains("hint=***"), "redacted variant masked: {typed}");
+        assert!(typed.contains("msg=hi"), "typed text rendered: {typed}");
     }
 }
