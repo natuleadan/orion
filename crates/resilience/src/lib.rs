@@ -13,6 +13,7 @@ pub mod error;
 pub mod idempotency;
 pub mod policy;
 pub mod quota;
+pub mod quota_token;
 pub mod timer;
 
 pub use batch::BatchExecutor;
@@ -30,4 +31,5 @@ pub use quota::{
     ReconnectStateMachine, Reloadable, ScopedBandwidthQuota, StreamBackpressure, StreamMemoryBudget,
     UNLIMITED_BANDWIDTH,
 };
+pub use quota_token::{BurstTokens, TokenBucketLimiter, TokensPerSecond};
 pub use timer::DeadlineWheel;

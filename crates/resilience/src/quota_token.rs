@@ -1,0 +1,256 @@
+//! Token-bucket rate limiting with explicit millisecond timestamps.
+//!
+//! Unlike the fixed and sliding windows, tokens refill continuously
+//! at a configured rate and accumulate up to a bounded burst, so a
+//! caller may spend saved capacity after an idle period. All times
+//! are caller-supplied, keeping behavior deterministic on `no_std`
+//! targets and in tests.
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+
+use crate::error::ResilienceError;
+
+/// Milli-token scale: internal balances keep thousandths of a token so
+/// sub-token refills at low rates accumulate without floating point.
+const MILLI_PER_TOKEN: u64 = 1_000;
+
+/// Tokens refilled per second by a [`TokenBucketLimiter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TokensPerSecond(u32);
+
+impl TokensPerSecond {
+    /// Creates a tokens-per-second rate; zero disables refill.
+    #[must_use]
+    pub const fn new(value: u32) -> Self {
+        Self(value)
+    }
+
+    /// Returns the wrapped rate.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// Maximum token balance accumulated by a [`TokenBucketLimiter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BurstTokens(u32);
+
+impl BurstTokens {
+    /// Creates a burst capacity; zero denies every call.
+    #[must_use]
+    pub const fn new(value: u32) -> Self {
+        Self(value)
+    }
+
+    /// Returns the wrapped burst.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// Token-bucket limiter refilling continuously at a fixed rate.
+///
+/// ```
+/// use orion_resilience::quota_token::{BurstTokens, TokenBucketLimiter, TokensPerSecond};
+///
+/// let mut limiter = TokenBucketLimiter::new(TokensPerSecond::new(10), BurstTokens::new(2));
+/// assert_eq!(limiter.check_and_consume("api", 0), Ok(1));
+/// assert!(limiter.check_and_consume("api", 0).is_ok());
+/// assert!(limiter.check_and_consume("api", 0).is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TokenBucketLimiter {
+    rate_per_sec: TokensPerSecond,
+    burst: BurstTokens,
+    buckets: BTreeMap<String, (u64, u64)>,
+}
+
+impl TokenBucketLimiter {
+    /// Creates a limiter refilling at `rate_per_sec` tokens per second
+    /// with at most `burst` tokens accumulated per key.
+    ///
+    /// A zero `burst` denies every call. A zero rate never refills, so
+    /// only the initial burst can be spent.
+    #[must_use]
+    pub fn new(rate_per_sec: TokensPerSecond, burst: BurstTokens) -> Self {
+        Self { rate_per_sec, burst, buckets: BTreeMap::new() }
+    }
+
+    fn refilled(&self, state: (u64, u64), now_ms: u64) -> (u64, u64) {
+        let (balance_milli, last_refill_ms) = state;
+        let elapsed_ms = now_ms.saturating_sub(last_refill_ms);
+        let added_milli =
+            elapsed_ms.saturating_mul(u64::from(self.rate_per_sec.get()));
+        let cap_milli = u64::from(self.burst.get()) * MILLI_PER_TOKEN;
+        let balance_milli = balance_milli.saturating_add(added_milli).min(cap_milli);
+        let last_refill_ms = if now_ms >= last_refill_ms { now_ms } else { last_refill_ms };
+        (balance_milli, last_refill_ms)
+    }
+
+    /// Returns whole tokens available for `key` at `now_ms` without consuming.
+    #[must_use]
+    pub fn remaining(&self, key: &str, now_ms: u64) -> u32 {
+        match self.buckets.get(key) {
+            Some(state) => {
+                let (balance_milli, _) = self.refilled(*state, now_ms);
+                u32::try_from(balance_milli / MILLI_PER_TOKEN).unwrap_or(u32::MAX)
+            }
+            None => self.burst.get(),
+        }
+    }
+
+    /// Checks and consumes one token for `key` at `now_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResilienceError::RateLimited`] when fewer than one
+    /// whole token is available; the balance is left unchanged.
+    pub fn check_and_consume(&mut self, key: &str, now_ms: u64) -> Result<u32, ResilienceError> {
+        self.try_acquire_n(key, now_ms, 1)
+    }
+
+    /// Checks and consumes `cost` tokens for `key` at `now_ms` atomically.
+    ///
+    /// A cost above the burst can never be satisfied and always fails
+    /// without changing the balance. A zero cost succeeds without
+    /// consuming anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResilienceError::RateLimited`] when fewer than `cost`
+    /// whole tokens are available; the balance is left unchanged.
+    pub fn try_acquire_n(
+        &mut self,
+        key: &str,
+        now_ms: u64,
+        cost: u32,
+    ) -> Result<u32, ResilienceError> {
+        let cap_milli = u64::from(self.burst.get()) * MILLI_PER_TOKEN;
+        let state = self.buckets.get(key).copied().unwrap_or((cap_milli, now_ms));
+        let (balance_milli, _) = self.refilled(state, now_ms);
+        let cost_milli = u64::from(cost) * MILLI_PER_TOKEN;
+        let entry = self.buckets.entry(String::from(key)).or_insert((cap_milli, now_ms));
+        if balance_milli < cost_milli {
+            *entry = (balance_milli, now_ms.max(entry.1));
+            return Err(ResilienceError::RateLimited);
+        }
+        let remaining_milli = balance_milli - cost_milli;
+        *entry = (remaining_milli, now_ms.max(entry.1));
+        Ok(u32::try_from(remaining_milli / MILLI_PER_TOKEN).unwrap_or(u32::MAX))
+    }
+
+    /// Refunds one token to `key`, capped at the burst.
+    pub fn release(&mut self, key: &str) {
+        let cap_milli = u64::from(self.burst.get()) * MILLI_PER_TOKEN;
+        if let Some(entry) = self.buckets.get_mut(key) {
+            entry.0 = entry.0.saturating_add(MILLI_PER_TOKEN).min(cap_milli);
+        }
+    }
+
+    /// Drops the balance of `key`; the next call starts from a full bucket.
+    pub fn reset(&mut self, key: &str) {
+        let _ = self.buckets.remove(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BurstTokens, TokenBucketLimiter, TokensPerSecond};
+
+    fn token_limiter(rate_per_sec: u32, burst: u32) -> TokenBucketLimiter {
+        TokenBucketLimiter::new(TokensPerSecond::new(rate_per_sec), BurstTokens::new(burst))
+    }
+
+    #[test]
+    fn public_types_are_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<TokenBucketLimiter>();
+        assert_send_sync::<TokensPerSecond>();
+        assert_send_sync::<BurstTokens>();
+    }
+
+    #[test]
+    fn burst_exhausts_then_denies_without_consuming() {
+        let mut limiter = token_limiter(10, 2);
+        assert_eq!(limiter.check_and_consume("api", 0), Ok(1));
+        assert_eq!(limiter.check_and_consume("api", 0), Ok(0));
+        assert!(limiter.check_and_consume("api", 0).is_err(), "empty bucket denies");
+        assert_eq!(limiter.remaining("api", 0), 0);
+        assert_eq!(limiter.check_and_consume("other", 0), Ok(1));
+    }
+
+    #[test]
+    fn refill_accumulates_fractionally_until_a_whole_token() {
+        let mut limiter = token_limiter(1, 1);
+        assert_eq!(limiter.check_and_consume("api", 0), Ok(0));
+        assert!(limiter.check_and_consume("api", 500).is_err(), "half token is not spendable");
+        assert_eq!(limiter.remaining("api", 999), 0);
+        assert_eq!(limiter.check_and_consume("api", 1_000), Ok(0));
+    }
+
+    #[test]
+    fn refill_is_capped_at_burst_after_long_idle() {
+        let mut limiter = token_limiter(100, 3);
+        assert_eq!(limiter.check_and_consume("api", 0), Ok(2));
+        assert_eq!(limiter.remaining("api", 60_000), 3);
+        assert_eq!(limiter.try_acquire_n("api", 60_000, 3), Ok(0));
+    }
+
+    #[test]
+    fn cost_above_balance_never_partially_consumes() {
+        let mut limiter = token_limiter(1, 5);
+        assert_eq!(limiter.try_acquire_n("api", 0, 3), Ok(2));
+        assert!(limiter.try_acquire_n("api", 0, 3).is_err(), "cost above balance denies");
+        assert_eq!(limiter.remaining("api", 0), 2, "failed acquire leaves balance intact");
+        assert!(limiter.try_acquire_n("api", 0, 6).is_err(), "cost above burst always denies");
+        assert_eq!(limiter.try_acquire_n("api", 0, 0), Ok(2), "zero cost is a no-op");
+    }
+
+    #[test]
+    fn backwards_clock_never_mints_tokens() {
+        let mut limiter = token_limiter(10, 1);
+        assert_eq!(limiter.check_and_consume("api", 10_000), Ok(0));
+        assert!(limiter.check_and_consume("api", 5_000).is_err(), "backwards time adds nothing");
+        assert_eq!(limiter.remaining("api", 10_050), 0);
+        assert_eq!(limiter.check_and_consume("api", 10_100), Ok(0));
+    }
+
+    #[test]
+    fn zero_rate_spends_only_the_initial_burst() {
+        let mut limiter = token_limiter(0, 2);
+        assert_eq!(limiter.check_and_consume("api", 0), Ok(1));
+        assert_eq!(limiter.check_and_consume("api", 1_000_000), Ok(0));
+        assert!(limiter.check_and_consume("api", 2_000_000).is_err());
+    }
+
+    #[test]
+    fn zero_burst_denies_every_paid_call_but_not_zero_cost() {
+        let mut limiter = token_limiter(10, 0);
+        assert!(limiter.check_and_consume("api", 0).is_err(), "zero burst denies");
+        assert_eq!(limiter.remaining("api", 1_000_000), 0);
+        assert_eq!(limiter.try_acquire_n("api", 1_000_000, 0), Ok(0));
+    }
+
+    #[test]
+    fn huge_elapsed_saturates_at_burst_without_overflow() {
+        let mut limiter = token_limiter(1, 2);
+        assert_eq!(limiter.check_and_consume("api", 0), Ok(1));
+        assert_eq!(limiter.remaining("api", u64::MAX / 2), 2);
+        assert_eq!(limiter.check_and_consume("api", u64::MAX / 2), Ok(1));
+    }
+
+    #[test]
+    fn release_refunds_capped_at_burst_and_reset_restores_full() {
+        let mut limiter = token_limiter(1, 2);
+        assert_eq!(limiter.check_and_consume("api", 0), Ok(1));
+        limiter.release("api");
+        limiter.release("api");
+        assert_eq!(limiter.remaining("api", 0), 2, "refund is capped at burst");
+        assert_eq!(limiter.check_and_consume("api", 0), Ok(1));
+        limiter.reset("api");
+        assert_eq!(limiter.remaining("api", 0), 2);
+    }
+}

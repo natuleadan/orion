@@ -125,7 +125,8 @@ impl fmt::Debug for BulkheadPermit {
     }
 }
 
-/// Adaptive load shedder rejecting excess in-flight load above `max_in_flight`.
+/// Fixed-cap load shedder rejecting excess in-flight load above `max_in_flight`
+/// (static cap until reconstructed; no adaptive policy is claimed here).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoadShedder {
     max_in_flight: usize,
