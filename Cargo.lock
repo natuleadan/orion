@@ -605,6 +605,7 @@ dependencies = [
  "orion-codec",
  "orion-contracts",
  "orion-resilience",
+ "orion-security",
  "orion-transport-grpc",
  "orion-wire",
 ]

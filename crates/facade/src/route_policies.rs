@@ -97,6 +97,13 @@ pub struct RoutePolicy {
     pub guards: &'static [&'static str],
     /// Schema validating the JSON request body before handler invocation.
     pub body_schema: Option<&'static SchemaDescriptor>,
+    /// Schema validating the raw query string (`key=value&...` pairs,
+    /// no percent-decoding) before handler invocation.
+    pub query_schema: Option<&'static SchemaDescriptor>,
+    /// Schema validating a form-url-encoded request body before
+    /// handler invocation (applies only when the request declares a
+    /// form content type).
+    pub form_schema: Option<&'static SchemaDescriptor>,
     /// Schema projecting the JSON response on egress for the call role.
     ///
     /// When declared, dispatched/replayed/early-returned outputs are
@@ -191,6 +198,20 @@ impl RoutePolicy {
     #[must_use]
     pub const fn with_output_schema(mut self, schema: &'static SchemaDescriptor) -> Self {
         self.output_schema = Some(schema);
+        self
+    }
+
+    /// Validates the raw query string against `schema` before the handler.
+    #[must_use]
+    pub const fn with_query_schema(mut self, schema: &'static SchemaDescriptor) -> Self {
+        self.query_schema = Some(schema);
+        self
+    }
+
+    /// Validates form-url-encoded bodies against `schema` before the handler.
+    #[must_use]
+    pub const fn with_form_schema(mut self, schema: &'static SchemaDescriptor) -> Self {
+        self.form_schema = Some(schema);
         self
     }
 

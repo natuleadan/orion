@@ -83,6 +83,42 @@ impl Pipeline {
         Ok(output)
     }
 
+    /// Validates the raw query string and any form-url-encoded body
+    /// against the route schemas, when declared.
+    ///
+    /// # Errors
+    ///
+    /// Returns the validator's `422` failed validation before any
+    /// interceptor or handler runs.
+    pub(super) fn validate_route_query_form(
+        req: &PipelineRequest<'_>,
+        route: Option<(&str, &RoutePolicy)>,
+    ) -> Result<(), DomainError> {
+        let Some((_, policy)) = route else {
+            return Ok(());
+        };
+        if let Some(schema) = policy.query_schema {
+            orion_codec::validate::validate_str_map(parse_pairs(req.query()), schema)?;
+        }
+        if let Some(schema) = policy.form_schema {
+            let is_form = req.headers().iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("content-type")
+                    && value.to_ascii_lowercase().contains("application/x-www-form-urlencoded")
+            });
+            if is_form {
+                let text = core::str::from_utf8(&req.call().payload).map_err(|_err| {
+                    DomainError::new(
+                        ErrorKind::InvalidInput,
+                        "VALIDATION_BODY_JSON",
+                        "request body is not utf-8",
+                    )
+                })?;
+                orion_codec::validate::validate_str_map(parse_pairs(text), schema)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Records one dispatched outcome in the process-wide RED counters.
     #[expect(clippy::unused_self, reason = "kept as instance stage for composition")]
     pub(super) fn record_red_outcome(&self, status: u16, now_ms: u64) {
@@ -302,4 +338,14 @@ impl Pipeline {
         self.record_breaker(&outcome, now_ms);
         outcome
     }
+}
+
+fn parse_pairs(raw: &str) -> Vec<(&str, &str)> {
+    raw.split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((key, value)) => (key, value),
+            None => (pair, ""),
+        })
+        .collect()
 }

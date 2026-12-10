@@ -158,4 +158,39 @@ impl crate::stream::GrpcClient {
         self.update_endpoints(endpoints);
         Ok(())
     }
+
+    /// Resolves endpoints and installs them only if every endpoint
+    /// passes the SSRF policy as an IP-literal socket address.
+    ///
+    /// Discovered endpoints get exactly the policy an explicit
+    /// endpoint would get at dial time: unparseable endpoints fail
+    /// [`GrpcStatus::InvalidArgument`], policy-blocked addresses
+    /// fail [`GrpcStatus::PermissionDenied`], and on any failure the
+    /// current endpoints are unchanged. Hostname endpoints are
+    /// rejected here by design — checked resolution is for
+    /// IP-literal endpoints (resolvers that return names should
+    /// resolve them to addresses first, as DNS resolvers do).
+    ///
+    /// # Errors
+    ///
+    /// Returns the resolver's status, `InvalidArgument` for
+    /// unparseable endpoints, or `PermissionDenied` when the policy
+    /// blocks an endpoint.
+    pub fn resolve_endpoints_checked(
+        &mut self,
+        resolver: &dyn EndpointResolver,
+        target: &str,
+        policy: &orion_security::SsrfPolicy,
+    ) -> Result<(), GrpcStatus> {
+        let endpoints = resolver.resolve(target)?;
+        for endpoint in &endpoints {
+            let addr: std::net::SocketAddr =
+                endpoint.parse().map_err(|_parse| GrpcStatus::InvalidArgument)?;
+            policy
+                .validate_ip(addr.ip())
+                .map_err(|_blocked| GrpcStatus::PermissionDenied)?;
+        }
+        self.update_endpoints(endpoints);
+        Ok(())
+    }
 }

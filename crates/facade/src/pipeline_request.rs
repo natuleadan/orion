@@ -13,6 +13,7 @@ pub struct PipelineRequest<'a> {
     headers: &'a BTreeMap<String, String>,
     method: &'a str,
     path: &'a str,
+    query: &'a str,
     host: Option<&'a str>,
     client_ip: Option<&'a str>,
 }
@@ -45,9 +46,23 @@ impl<'a> PipelineRequest<'a> {
             headers,
             method,
             path,
+            query: "",
             host: None,
             client_ip: None,
         }
+    }
+
+    /// Attaches the raw query string (no percent-decoding).
+    #[must_use]
+    pub const fn with_query(mut self, query: &'a str) -> Self {
+        self.query = query;
+        self
+    }
+
+    /// Returns the raw query string (`""` when the transport did not supply one).
+    #[must_use]
+    pub const fn query(&self) -> &'a str {
+        self.query
     }
 
     /// Attaches the validated `Host` value.

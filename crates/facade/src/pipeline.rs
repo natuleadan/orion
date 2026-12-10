@@ -417,6 +417,7 @@ impl Pipeline {
         }
         // Validation precedes the idempotency claim and short-circuit hooks.
         Self::validate_route_body(&req, rv)?;
+        Self::validate_route_query_form(&req, rv)?;
         let idem = IdempotencyContext { fingerprint: self.fingerprint(&req), key: self.idem_key(&req, subject.as_deref(), &canonical) };
         if let Some(replayed) =
             self.resilience_stage(&req, &idem, now_ms, &mut executed_hooks)?

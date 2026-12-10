@@ -450,17 +450,28 @@ pub(crate) async fn dispatch(
         payload: request.body.clone(),
         metadata: BTreeMap::new(),
     };
-    let host = request.headers.get("host").map(String::as_str);
     let ip = effective_client_ip(peer, request, &policies.trusted_proxies);
-    let view = PipelineRequest::new(&ctx, &call, invoker, &request.headers, &request.method, &request.path)
-        .with_client_ip(&ip);
-    let view = match host {
-        Some(host) => view.with_host(host),
-        None => view,
-    };
+    let view = pipeline_view(&ctx, &call, invoker, request, &ip);
     let output = factory().invoke(view).await?;
     Ok((output.status, output.payload, output.metadata))
 }
+fn pipeline_view<'a>(
+    ctx: &'a CallContext,
+    call: &'a OperationCall,
+    invoker: &'a dyn OperationInvoker,
+    request: &'a HttpRequest,
+    ip: &'a str,
+) -> PipelineRequest<'a> {
+    let host = request.headers.get("host").map(String::as_str);
+    let view = PipelineRequest::new(ctx, call, invoker, &request.headers, &request.method, &request.path)
+        .with_query(request.path.split_once('?').map_or("", |(_, q)| q))
+        .with_client_ip(ip);
+    match host {
+        Some(host) => view.with_host(host),
+        None => view,
+    }
+}
+
 pub(crate) fn error_body(err: &DomainError) -> Vec<u8> {
     let code = HeaderSanitize::sanitize_component(err.code());
     let message = HeaderSanitize::sanitize_component(err.message());
