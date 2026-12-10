@@ -10,6 +10,8 @@ pub mod proto;
 pub mod status;
 pub mod status_details;
 pub mod stream;
+pub mod discovery;
+pub mod typed;
 #[cfg(feature = "tls")]
 pub mod tls;
 
@@ -40,6 +42,11 @@ pub use stream::LocalGrpcTransport;
 pub use stream::{
     DEFAULT_INTERCEPTOR_CHAIN, GrpcClient, GrpcInterceptor, GrpcInterceptorChain, GrpcStream,
     GrpcStreamMode, TraceparentInterceptor, parse_grpc_timeout_ms,
+};
+pub use discovery::{DirectEndpointResolver, DnsEndpointResolver, EndpointResolver};
+pub use typed::{
+    GrpcClientRegistry, GrpcDynService, GrpcService, GrpcServiceInvoker, RegistryTransport,
+    TypedGrpcClient, TypedGrpcRegistry,
 };
 #[cfg(feature = "tls")]
 pub use tls::{GrpcPeerIdentity, GrpcTlsConfig};
