@@ -411,4 +411,25 @@ mod tests {
         assert_eq!(served.status, 200);
         assert!(mux.dispatch_http("POST", "/openapi.json", b"", &BTreeMap::new()).is_none());
     }
+
+    #[test]
+    fn ui_paths_do_not_match_when_the_adapter_is_not_registered() {
+        let mux = ProtocolMux::new();
+        assert!(
+            !mux.routes_metadata().iter().any(|(_, path)| *path == OPENAPI_JSON_PATH),
+            "document route absent without registration"
+        );
+        assert!(
+            !mux.routes_metadata().iter().any(|(_, path)| *path == OPENAPI_UI_PATH),
+            "ui route absent without registration"
+        );
+        assert!(
+            mux.dispatch_http("GET", OPENAPI_JSON_PATH, b"", &BTreeMap::new()).is_none(),
+            "no adapter serves the document path"
+        );
+        assert!(
+            mux.dispatch_http("GET", OPENAPI_UI_PATH, b"", &BTreeMap::new()).is_none(),
+            "no adapter serves the ui path"
+        );
+    }
 }

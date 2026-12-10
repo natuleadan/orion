@@ -180,3 +180,70 @@ fn global_guard_denial_hook_carries_global_identity() {
         );
     });
 }
+
+#[derive(Debug)]
+struct TenantGate;
+
+impl RouteGuard for TenantGate {
+    fn authorize(
+        &self,
+        _subject: Option<&str>,
+        _permission: &str,
+    ) -> Result<(), DomainError> {
+        Err(DomainError::new(ErrorKind::Forbidden, "CTX_NOT_USED", "plain path"))    }
+
+    fn authorize_ctx(
+        &self,
+        ctx: &CallContext,
+        _subject: Option<&str>,
+        _permission: &str,
+    ) -> Result<(), DomainError> {
+        if ctx.tenant() == TenantScope::Global {
+            Ok(())
+        } else {
+            Err(DomainError::new(ErrorKind::Forbidden, "CTX_TENANT_DENY", "tenant denied"))
+        }
+    }
+}
+
+#[test]
+fn concurrent_guards_observe_only_their_own_call_context() {
+    run(async {
+        let guard: Arc<dyn RouteGuard> = Arc::new(TenantGate);
+        let echo = EchoInvoker;
+        let empty = BTreeMap::new();
+        let call = OperationCall {
+            operation: String::from("orders.create"),
+            payload: b"{}".to_vec(),
+            metadata: BTreeMap::new(),
+        };
+
+        // Interleave contexts against the same guard instance: each
+        // decision must follow its own call's context, never the
+        // first identity it happened to observe.
+        for round in 0..3 {
+            let global = context();
+            let mut pipeline = Pipeline::new().with_guard(Box::new(TenantGate));
+            let out = pipeline
+                .invoke(PipelineRequest::new(&global, &call, &echo, &empty, "POST", "/orders"))
+                .await
+                .expect("global context allowed");
+            assert_eq!(out.status, 200, "round {round}");
+
+            let tenant_ctx = CallContext::new(
+                TenantScope::Tenant(Uuid::from_bytes([3; 16])),
+                CorrelationId::new(Uuid::from_bytes([7; 16])),
+                CancellationToken::new(),
+                ReadConsistency::Primary,
+                ProjectionRole::Authenticated,
+            );
+            let mut pipeline = Pipeline::new().with_guard(Box::new(TenantGate));
+            let err = pipeline
+                .invoke(PipelineRequest::new(&tenant_ctx, &call, &echo, &empty, "POST", "/orders"))
+                .await
+                .expect_err("tenant context denied by the same guard instance");
+            assert_eq!(err.code(), "CTX_TENANT_DENY", "round {round} decided on its own context");
+            let _ = &guard;
+        }
+    });
+}

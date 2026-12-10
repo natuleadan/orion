@@ -353,3 +353,100 @@ fn endpoint_resolvers_parse_schemes_and_update_client() {
     );
     assert_eq!(client.endpoints(), ["127.0.0.1:50051"], "failed resolution keeps endpoints");
 }
+
+#[test]
+fn discovered_endpoint_never_bypasses_the_outbound_policy() {
+    use orion_transport_grpc::GrpcClient;
+    use orion_security::SsrfPolicy;
+    use orion_transport_grpc::DirectEndpointResolver;
+
+    let mut client = GrpcClient::new(3, 60_000);
+    let policy = SsrfPolicy::default();
+
+    // Loopback is policy-blocked: discovery cannot smuggle it in,
+    // and the current endpoint list is unchanged.
+    let before = client.endpoints().to_vec();
+    let err = client.resolve_endpoints_checked(
+        &DirectEndpointResolver,
+        "direct://127.0.0.1:50051",
+        &policy,
+    );
+    assert_eq!(err, Err(GrpcStatus::PermissionDenied));
+    assert_eq!(client.endpoints(), before.as_slice(), "blocked resolution installs nothing");
+
+    // An unparseable endpoint fails as invalid argument, also without changes.
+    let err = client.resolve_endpoints_checked(
+        &DirectEndpointResolver,
+        "direct://not-an-addr",
+        &policy,
+    );
+    assert_eq!(err, Err(GrpcStatus::InvalidArgument));
+    assert_eq!(client.endpoints(), before.as_slice());
+
+    // A public IP literal passes the same policy an explicit endpoint gets.
+    client
+        .resolve_endpoints_checked(
+            &DirectEndpointResolver,
+            "direct://93.184.216.34:443",
+            &policy,
+        )
+        .expect("public endpoint passes");
+    assert_eq!(client.endpoints(), ["93.184.216.34:443"].as_slice());
+}
+
+#[test]
+fn typed_call_over_a_real_socket_matches_the_local_contract() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    use orion_transport_grpc::{GrpcCompression, decode_grpc_frame, encode_grpc_frame};
+
+    fn read_frame(stream: &mut TcpStream) -> Vec<u8> {
+        let mut header = [0_u8; 5];
+        stream.read_exact(&mut header).expect("frame header");
+        let len = usize::try_from(u32::from_be_bytes(
+            header[1..5].try_into().expect("length bytes"),
+        ))
+        .expect("length fits usize");
+        let mut body = vec![0_u8; len];
+        stream.read_exact(&mut body).expect("frame body");
+        let mut frame = header.to_vec();
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    let registry = echo_registry();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let server_registry = Arc::clone(&registry);
+    let server = std::thread::spawn(move || {
+        let (mut stream, _peer) = listener.accept().expect("accept");
+        let frame = read_frame(&mut stream);
+        let (_compressed, payload) = decode_grpc_frame(&frame, 1_024).expect("request decodes");
+        let mut metadata = BTreeMap::new();
+        let response = server_registry
+            .handle("orion.v1.Echo", "Ping", payload, &mut metadata)
+            .expect("server dispatch");
+        let out = encode_grpc_frame(GrpcCompression::Uncompressed, &response, 1_024)
+            .expect("response encodes");
+        stream.write_all(&out).expect("write response");
+    });
+
+    // Local contract first.
+    let mut local_metadata = BTreeMap::new();
+    let local = registry
+        .handle("orion.v1.Echo", "Ping", b"ping", &mut local_metadata)
+        .expect("local dispatch");
+
+    // Wire contract over a real socket with the same frame codec.
+    let mut client = TcpStream::connect(addr).expect("connect loopback");
+    let request = encode_grpc_frame(GrpcCompression::Uncompressed, b"ping", 1_024)
+        .expect("request encodes");
+    client.write_all(&request).expect("write request");
+    let response_frame = read_frame(&mut client);
+    let (_compressed, wire_payload) =
+        decode_grpc_frame(&response_frame, 1_024).expect("response decodes");
+    server.join().expect("server thread");
+    assert_eq!(wire_payload, local.as_slice(), "socket result equals the local contract");
+    assert_eq!(wire_payload, b"ping");
+}

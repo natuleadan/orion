@@ -106,3 +106,25 @@ fn request_scope_identity_holds_only_until_eviction() {
     );
     assert!(builds.load(Ordering::Relaxed) > 64, "eviction forced rebuilds beyond the bound");
 }
+
+#[test]
+fn same_request_shares_instance_and_distinct_requests_do_not() {
+    let mut container = ProviderCatalog::new();
+    let builds = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&builds);
+    container.register::<Scoped, _>(Scope::RequestScope, vec![], move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Scoped
+    });
+
+    let first = RequestId::from(41);
+    let second = RequestId::from(42);
+    let a = container.resolve_scoped::<Scoped>(&first).expect("first request builds");
+    let b = container.resolve_scoped::<Scoped>(&first).expect("same request resolves again");
+    assert!(Arc::ptr_eq(&a, &b), "same request observes the same durable instance");
+    assert_eq!(builds.load(Ordering::Relaxed), 1, "built exactly once for the request");
+
+    let c = container.resolve_scoped::<Scoped>(&second).expect("second request builds");
+    assert!(!Arc::ptr_eq(&a, &c), "distinct requests never share the instance");
+    assert_eq!(builds.load(Ordering::Relaxed), 2, "one build per distinct request");
+}

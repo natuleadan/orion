@@ -86,7 +86,7 @@ fn route_body_schema_rejects_before_handler_and_passes_valid() {
 
 
     run(async {
-        let empty = BTreeMap::new();
+        let empty: BTreeMap<String, String> = BTreeMap::new();
         let ctx = context();
         let invoker = Counting { calls: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)) };
         let calls = std::sync::Arc::clone(&invoker.calls);
@@ -140,7 +140,7 @@ fn invalid_body_never_claims_the_idempotency_lease() {
     };
 
     run(async {
-        let empty = BTreeMap::new();
+        let empty: BTreeMap<String, String> = BTreeMap::new();
         let ctx = context();
         let invoker = Counting { calls: Arc::new(AtomicU32::new(0)) };
         let calls = Arc::clone(&invoker.calls);
@@ -171,5 +171,85 @@ fn invalid_body_never_claims_the_idempotency_lease() {
             .await
             .expect("valid body reaches the handler after invalid attempts");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn route_query_and_form_schemas_reject_before_the_handler() {
+    use orion_contracts::{
+        FieldDescriptor, Presence, PrimitiveKind, ProjectionRole, SchemaDescriptor, SchemaNode,
+        Sensitivity, UnknownFieldsPolicy,
+    };
+
+    static STR: SchemaNode = SchemaNode::Primitive(PrimitiveKind::Str);
+    static QUERY_FIELDS: &[FieldDescriptor] = &[FieldDescriptor {
+        name: "mode",
+        alias: None,
+        schema: &STR,
+        presence: Presence::Required,
+        sensitivity: Sensitivity::Normal,
+        constraints: &[],
+        default_value: None,
+        min_role: ProjectionRole::Public,
+    }];
+    static QUERY_SCHEMA: SchemaDescriptor = SchemaDescriptor {
+        name: "Query",
+        unknown_fields: UnknownFieldsPolicy::Ignore,
+        fields: QUERY_FIELDS,
+    };
+    static FORM_FIELDS: &[FieldDescriptor] = &[FieldDescriptor {
+        name: "name",
+        alias: None,
+        schema: &STR,
+        presence: Presence::Required,
+        sensitivity: Sensitivity::Normal,
+        constraints: &[],
+        default_value: None,
+        min_role: ProjectionRole::Public,
+    }];
+    static FORM_SCHEMA: SchemaDescriptor = SchemaDescriptor {
+        name: "Form",
+        unknown_fields: UnknownFieldsPolicy::Ignore,
+        fields: FORM_FIELDS,
+    };
+
+    run(async {
+        let counting = Counting { calls: Arc::new(AtomicU32::new(0)) };
+        let calls = Arc::clone(&counting.calls);
+        let table = RouteTable::new()
+            .group(
+                "checked",
+                RoutePolicy::new().with_query_schema(&QUERY_SCHEMA).with_form_schema(&FORM_SCHEMA),
+            )
+            .route("/orders", "checked");
+        let ctx = context();
+        let form_headers = BTreeMap::from([(
+            String::from("content-type"),
+            String::from("application/x-www-form-urlencoded"),
+        )]);
+
+        // Missing required query field: rejected, handler never runs.
+        let mut pipeline = Pipeline::new().with_route_table(table.clone());
+        let call = mk_call("orders.create", b"name=amy");
+        let req = PipelineRequest::new(&ctx, &call, &counting, &form_headers, "POST", "/orders")
+            .with_query("other=1");
+        assert!(pipeline.invoke(req).await.is_err(), "missing required query field rejects");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "handler untouched on query rejection");
+
+        // Valid query but invalid form body: still rejected pre-handler.
+        let mut pipeline = Pipeline::new().with_route_table(table.clone());
+        let call = mk_call("orders.create", b"other=1");
+        let req = PipelineRequest::new(&ctx, &call, &counting, &form_headers, "POST", "/orders")
+            .with_query("mode=strict");
+        assert!(pipeline.invoke(req).await.is_err(), "missing required form field rejects");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "handler untouched on form rejection");
+
+        // Both valid: handler runs exactly once.
+        let mut pipeline = Pipeline::new().with_route_table(table);
+        let call = mk_call("orders.create", b"name=amy");
+        let req = PipelineRequest::new(&ctx, &call, &counting, &form_headers, "POST", "/orders")
+            .with_query("mode=strict");
+        pipeline.invoke(req).await.expect("valid query and form pass");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "handler ran once for the valid call");
     });
 }

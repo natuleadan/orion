@@ -261,3 +261,62 @@ fn pipeline_records_dispatched_outcomes_in_red_counters() {
     });
 }
 
+#[test]
+fn retry_storm_alone_never_opens_the_logical_breaker() {
+    #[derive(Debug)]
+    struct AlwaysFailing {
+        calls: Arc<AtomicU32>,
+    }
+    impl OperationInvoker for AlwaysFailing {
+        fn invoke<'a>(
+            &'a self,
+            _ctx: &'a CallContext,
+            _call: OperationCall,
+        ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Err(DomainError::new(ErrorKind::Internal, "INVOKER_FAILURE", "operation failed"))
+            })
+        }
+    }
+
+    run(async {
+        // Threshold 3 logical failures; each logical call burns
+        // 1 initial attempt + 2 retries against the handler.
+        let breaker = orion_resilience::TripGate::new(3, 60_000);
+        let bundle = SharedGuards::new().with_breaker(breaker);
+        let invoker = AlwaysFailing { calls: Arc::new(AtomicU32::new(0)) };
+        let calls = Arc::clone(&invoker.calls);
+        let ctx = context();
+        let empty = BTreeMap::new();
+        let mut pipeline = Pipeline::new()
+            .with_retry(RetryPolicy::new(2, 0, 0))
+            .with_shared_bundle(&bundle);
+
+        for logical in 1..=3_u32 {
+            let call = mk_call("orders.create", b"{}");
+            let err = pipeline
+                .invoke(PipelineRequest::new(&ctx, &call, &invoker, &empty, "POST", "/orders"))
+                .await
+                .expect_err("handler keeps failing");
+            assert_eq!(err.code(), "INVOKER_FAILURE", "logical call {logical} reached the handler");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                logical * 3,
+                "logical call {logical} burned its own attempts only"
+            );
+        }
+
+        // Only now (3 logical failures recorded) the breaker is open:
+        // the next call fails fast without touching the handler. If
+        // recording were per attempt, it would have opened during
+        // the very first logical call.
+        let call = mk_call("orders.create", b"{}");
+        let err = pipeline
+            .invoke(PipelineRequest::new(&ctx, &call, &invoker, &empty, "POST", "/orders"))
+            .await
+            .expect_err("breaker open");
+        assert_eq!(err.code(), "RES_CIRCUIT_OPEN");
+        assert_eq!(calls.load(Ordering::SeqCst), 9, "open breaker never reaches the handler");
+    });
+}
