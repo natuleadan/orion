@@ -1,8 +1,8 @@
 //! Deterministic template rendering for the compilable hexagonal domain module files.
 
 use crate::{
-    DomainSpec, GenError, GeneratedFile, MAX_GENERATED_LINES, validate_domain_name,
-    validate_route_prefix,
+    CUSTOM_FILE_NAME, DomainSpec, GenError, GENERATED_FILE_MARKER, GeneratedFile,
+    MAX_GENERATED_LINES, validate_domain_name, validate_route_prefix,
 };
 
 /// Renders the canonical module tree with an explicit per-file line ceiling.
@@ -17,7 +17,7 @@ use crate::{
 /// use orion_gen::{DomainSpec, MAX_GENERATED_LINES, render_domain_with_limit};
 ///
 /// let files = render_domain_with_limit(&DomainSpec::new("orders"), MAX_GENERATED_LINES)?;
-/// assert_eq!(files.len(), 7);
+/// assert_eq!(files.len(), 8);
 /// # Ok(())
 /// # }
 /// ```
@@ -62,7 +62,24 @@ pub fn render_domain_with_limit(
             file_name: "module.rs",
             content: render_module(&spec.name, &pascal),
         },
+        GeneratedFile {
+            file_name: CUSTOM_FILE_NAME,
+            content: render_custom(&spec.name, &pascal, &prefix),
+        },
     ];
+    let files: Vec<GeneratedFile> = files
+        .into_iter()
+        .map(|file| {
+            if file.file_name == CUSTOM_FILE_NAME {
+                file
+            } else {
+                GeneratedFile {
+                    file_name: file.file_name,
+                    content: format!("{GENERATED_FILE_MARKER}\n{}", file.content),
+                }
+            }
+        })
+        .collect();
     for f in &files {
         let lines = f.content.lines().count();
         if lines > max_lines {
@@ -88,7 +105,7 @@ pub fn render_domain_with_limit(
 /// use orion_gen::{DomainSpec, render_domain};
 ///
 /// let files = render_domain(&DomainSpec::new("orders"))?;
-/// assert_eq!(files.len(), 7);
+/// assert_eq!(files.len(), 8);
 /// # Ok(())
 /// # }
 /// ```
@@ -112,6 +129,7 @@ fn render_mod_root(snake: &str) -> String {
     format!(
         "//! Hexagonal module root for `{snake}`.\n\n\
          pub mod controller;\n\
+         pub mod custom;\n\
          pub mod dto;\n\
          pub mod entity;\n\
          pub mod module;\n\
@@ -216,6 +234,24 @@ fn render_module(snake: &str, pascal: &str) -> String {
          #[must_use]\n\
          pub const fn module_summary() -> (&'static str, &'static str) {{\n\
              (MODULE_NAME, super::controller::ROUTE_PREFIX)\n\
+         }}\n"
+    )
+}
+
+fn render_custom(snake: &str, pascal: &str, prefix: &str) -> String {
+    format!(
+        "// @custom by orion-gen - preserved across regenerations; edit freely.\n\n\
+         //! Hand-written extension point for `{snake}`.\n\
+         //! Regeneration overwrites every `@generated` file but never this one;\n\
+         //! the defaults embedded below are the starting point for hand edits.\n\n\
+         /// Domain identifier (default).\n\
+         pub const DOMAIN_NAME: &str = \"{snake}\";\n\n\
+         /// Default route prefix (default).\n\
+         pub const DEFAULT_ROUTE_PREFIX: &str = \"{prefix}\";\n\n\
+         /// Returns the embedded defaults for `{pascal}`.\n\
+         #[must_use]\n\
+         pub const fn defaults() -> (&'static str, &'static str) {{\n\
+             (DOMAIN_NAME, DEFAULT_ROUTE_PREFIX)\n\
          }}\n"
     )
 }

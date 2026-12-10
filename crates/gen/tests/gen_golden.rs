@@ -34,7 +34,7 @@ fn rendered_orders_domain_matches_frozen_golden_fixtures_byte_for_byte() {
     let first = render_domain(&spec).expect("first render");
     let second = render_domain(&spec).expect("second render");
     assert_eq!(first, second, "render must be deterministic");
-    assert_eq!(first.len(), 7, "must emit mod.rs + 6 domain layer files");
+    assert_eq!(first.len(), 8, "must emit mod.rs + 6 domain layer files + custom.rs");
 
     let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/orders");
     for file in &first {
@@ -73,7 +73,7 @@ fn generate_to_dir_refuses_overwrite_and_compiles_with_rustc() {
 
     let spec = DomainSpec::new("billing_items").with_route_prefix("/v1/billing-items");
     let written = generate_to_dir(&spec, &base).expect("write");
-    assert_eq!(written.len(), 7);
+    assert_eq!(written.len(), 8);
     assert!(matches!(generate_to_dir(&spec, &base), Err(GenError::AlreadyExists(_))));
 
     let lib_rs = base.join("lib.rs");
@@ -119,7 +119,7 @@ fn configurable_line_limit_rejects_with_exact_fields() {
     let error = render_domain_with_limit(&DomainSpec::new("orders"), 7)
         .expect_err("limit must fire");
     if let GenError::LineLimitExceeded { file, lines, max } = &error {
-        assert_eq!((*file, *lines, *max), ("mod.rs", 8, 7));
+        assert_eq!((*file, *lines, *max), ("mod.rs", 10, 7));
     } else {
         panic!("unexpected error: {error:?}");
     }
@@ -151,7 +151,7 @@ fn invoices_domain_uses_its_own_identity_without_prefix() {
     assert!(controller.contains("Invoices"));
     assert!(controller.contains("/invoices"));
     assert!(!controller.contains("Orders"));
-    assert_eq!(files.len(), 7);
+    assert_eq!(files.len(), 8);
 }
 
 #[test]
@@ -206,4 +206,53 @@ fn gen_error_source_chains_io_and_nothing_else() {
     let io_err = GenError::from(std::io::Error::other("boom"));
     assert!(io_err.source().is_some());
     assert!(GenError::InvalidDomainName("x".to_owned()).source().is_none());
+}
+
+#[test]
+fn regeneration_overwrites_generated_files_and_preserves_custom() {
+    use orion_gen::regenerate_to_dir;
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("orion-gen-regen-{stamp}"));
+    let _ = fs::remove_dir_all(&base);
+    let spec = DomainSpec::new("invoices");
+
+    let first = generate_to_dir(&spec, &base).expect("first generation");
+    assert_eq!(first.len(), 8, "first generation writes generated files plus custom.rs");
+
+    let domain_dir = base.join("invoices");
+    // Hand-write into the custom file and vandalize a generated file.
+    let custom_path = domain_dir.join("custom.rs");
+    let hand_written = "// hand-written extension\npub const HAND_MADE: u32 = 42;\n";
+    fs::write(&custom_path, hand_written).expect("hand edit");
+    fs::write(domain_dir.join("entity.rs"), "// vandalized\n").expect("vandalize");
+
+    let regenerated = regenerate_to_dir(&spec, &base).expect("regeneration succeeds");
+    assert_eq!(regenerated.len(), 7, "custom.rs preserved, not rewritten");
+    assert!(
+        !regenerated.iter().any(|path| path.ends_with("custom.rs")),
+        "custom path excluded from written set"
+    );
+    assert_eq!(
+        fs::read_to_string(&custom_path).expect("read custom"),
+        hand_written,
+        "hand-written custom file survives regeneration byte-for-byte"
+    );
+    let fresh = render_domain(&spec).expect("render");
+    let entity_now = fs::read_to_string(domain_dir.join("entity.rs")).expect("read entity");
+    assert_eq!(
+        entity_now,
+        generated(&fresh, "entity.rs"),
+        "generated files are refreshed to the new render"
+    );
+
+    // Regenerating again still preserves the custom file.
+    let again = regenerate_to_dir(&spec, &base).expect("second regeneration");
+    assert_eq!(again.len(), 7);
+    assert_eq!(fs::read_to_string(&custom_path).expect("read custom"), hand_written);
+
+    let _ = fs::remove_dir_all(&base);
 }
