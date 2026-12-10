@@ -11,6 +11,11 @@ use crate::metrics::{RedSnapshot, StatusClass, StatusClassSnapshot};
 mod buckets;
 #[path = "observe_channel.rs"]
 mod channel;
+#[cfg(all(feature = "alloc", feature = "otel"))]
+#[path = "observe_otlp.rs"]
+mod otlp;
+#[cfg(all(feature = "alloc", feature = "otel"))]
+pub use otlp::OtlpJsonSpanExporter;
 #[path = "observe_text.rs"]
 mod text;
 

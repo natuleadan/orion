@@ -113,13 +113,63 @@ pub trait HealthProbe: Send + Sync {
     fn health(&self) -> BoxFuture<'_, Result<PoolHealth, DomainError>>;
 }
 
+/// Consumer-supplied sink for structured log lines.
+///
+/// Implementations receive one fully formatted, already-redacted
+/// line per call. Emission is best-effort: implementations must
+/// never panic, because the composition root calls them from the
+/// request path after the response has been written.
+pub trait LogSink: Send + Sync {
+    /// Consumes one formatted log line.
+    ///
+    /// Callers invoke this synchronously on the request path after
+    /// the response is written, while admission guards may still be
+    /// held, so implementations should be cheap and non-blocking.
+    ///
+    /// # Panics
+    ///
+    /// Implementations must not panic; a panic unwinds the
+    /// connection task after the response has been written.
+    fn emit(&self, line: &str);
+
+    /// Flushes buffered lines, if the sink buffers.
+    ///
+    /// The default implementation does nothing; buffered sinks
+    /// override it. Composition roots call it at shutdown.
+    fn flush(&self) {}
+
+    /// Closes the sink, releasing its resources.
+    ///
+    /// The default implementation does nothing; sinks holding
+    /// handles override it. After close, `emit` behavior is the
+    /// implementation's documented contract.
+    fn close(&self) {}
+}
+
 /// Cache store port with prefix invalidation support.
+///
+/// # Panics
+///
+/// Implementations must not panic; callers on request paths do not
+/// isolate store panics.
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub trait CacheStore: Send + Sync {
  /// Fetches a cached byte payload by key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when the fetch fails.
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, DomainError>>;
 
  /// Stores a byte payload with a TTL in milliseconds.
+ ///
+ /// A `ttl_ms` of zero expires the entry immediately (it can never
+ /// be read back); this is the established `CacheStore` semantics
+ /// and differs from `KvConnectionPort`, where zero persists.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] when the store fails.
     fn set<'a>(
         &'a self,
         key: &'a str,
@@ -128,10 +178,37 @@ pub trait CacheStore: Send + Sync {
     ) -> BoxFuture<'a, Result<(), DomainError>>;
 
  /// Deletes all keys matching `prefix` and returns the count removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when the deletion fails.
     fn remove_by_prefix<'a>(
         &'a self,
         prefix: &'a str,
     ) -> BoxFuture<'a, Result<u64, DomainError>>;
+
+ /// Fetches many keys in one call, preserving request order.
+ ///
+ /// The default implementation issues one `get` per key; stores
+ /// backed by a pipelining connection override it. The batch fails
+ /// as a whole: no partial vector is returned on error, so callers
+ /// bound batch sizes to their tolerance for re-fetching.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] when any underlying fetch fails.
+    fn get_many<'a>(
+        &'a self,
+        keys: &'a [&'a str],
+    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, DomainError>> {
+        Box::pin(async move {
+            let mut results = Vec::with_capacity(keys.len());
+            for key in keys {
+                results.push(self.get(key).await?);
+            }
+            Ok(results)
+        })
+    }
 }
 
 /// Distributed lock port for leader election and scheduled job coordination.
@@ -203,20 +280,6 @@ pub trait SyncRunner<Req> {
     fn run<'a>(&'a self, req: &'a Req) -> Result<Self::Output<'a>, crate::error::DomainError>;
 }
 
-/// Publish-subscribe port for distributed events and cache invalidation.
-#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-pub trait PubSubPort: Send + Sync {
- /// Publishes a payload to `topic`.
- ///
- /// # Errors
- /// Returns [`DomainError`] if the broker rejects the publish.
-    fn publish<'a>(
-        &'a self,
-        topic: &'a str,
-        payload: &'a [u8],
-    ) -> BoxFuture<'a, Result<(), DomainError>>;
-}
-
 /// Async timer port for non-blocking delays.
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub trait AsyncTimerPort: Send + Sync {
@@ -235,6 +298,11 @@ pub trait TaskSpawnerPort: Send + Sync {
 }
 
 /// Outbound HTTP client port.
+///
+/// Metadata protocol: a `method` entry (any casing) declares the
+/// verb for typed clients; absent means `GET`. Unknown verbs are
+/// rejected before transport. Other metadata entries become wire
+/// headers except reserved keys owned by the transport.
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub trait OutboundHttpPort: Send + Sync {
  /// Sends an HTTP call and returns the response status and body.
@@ -294,6 +362,14 @@ pub trait AssetStore: Send + Sync {
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub trait RateLimitStore: Send + Sync {
  /// Increments `key` within `window_ms` and returns the updated count.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] when the store fails.
+ ///
+ /// # Panics
+ ///
+ /// Implementations must not panic on request paths.
     fn increment<'a>(
         &'a self,
         key: &'a str,

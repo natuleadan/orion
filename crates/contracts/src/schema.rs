@@ -41,6 +41,8 @@ pub enum ParamKind {
     ParseBool,
     /// UUID conversion.
     ParseUuid,
+    /// Finite float conversion.
+    ParseFloat,
     /// Empty-input fallback.
     DefaultValue,
     /// Whitespace trimming.

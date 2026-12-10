@@ -231,6 +231,8 @@ impl Default for StatusClassCounts {
 
 static RED: RedMetrics = RedMetrics::new();
 
+static STATUS_CLASSES: StatusClassCounts = StatusClassCounts::new();
+
 /// Records one process-wide RED observation.
 ///
 /// # Examples
@@ -242,7 +244,15 @@ static RED: RedMetrics = RedMetrics::new();
 /// ```
 #[must_use]
 pub fn record_red(status: u16, duration_ms: u64) -> StatusClass {
-    RED.record(status, duration_ms)
+    let class = RED.record(status, duration_ms);
+    STATUS_CLASSES.record(class);
+    class
+}
+
+/// Returns the process-wide status-class counters snapshot.
+#[must_use]
+pub fn status_class_snapshot() -> StatusClassSnapshot {
+    STATUS_CLASSES.snapshot()
 }
 
 /// Returns a process-wide RED snapshot.

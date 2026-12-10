@@ -15,9 +15,24 @@ pub mod limits;
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
 pub mod metrics;
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
+pub mod metrics_slo;
+#[cfg(all(feature = "alloc", any(target_has_atomic = "64", feature = "std")))]
+pub mod metrics_text;
+#[cfg(any(target_has_atomic = "64", feature = "std"))]
 pub mod observe;
+pub mod pagination;
 pub mod patch;
 pub mod ports;
+#[cfg(feature = "alloc")]
+pub mod pubsub;
+#[cfg(feature = "alloc")]
+pub use pubsub::BusMessage;
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub mod kv_port;
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub use kv_port::KvConnectionPort;
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub use pubsub::PubSubPort;
 pub mod protocol;
 pub mod schema;
 pub mod types;
@@ -34,11 +49,20 @@ pub use context::{CallContext, CancellationToken};
 pub use context::PortableAtomicU64;
 pub use error::{DomainError, ErrorKind, ErrorText, DomainErrorExt};
 pub use limits::{ByteQuota, MaxBytes, Offset64, PageRequest};
+pub use pagination::{CursorEnvelope, PageEnvelope};
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
 pub use metrics::{
     HTTP_ENDPOINT_STATUS_TOTAL, HTTP_ERRORS_TOTAL, AccessLogMode, HttpErrorCounter, RedMetrics,
-    RedSnapshot, StatusClass, http_errors_total, record_http_error, record_red, red_snapshot,
+    RedSnapshot, StatusClass, StatusClassSnapshot, http_errors_total, record_http_error, record_red,
+    red_snapshot, status_class_snapshot,
 };
+#[cfg(all(feature = "alloc", any(target_has_atomic = "64", feature = "std")))]
+pub use metrics_text::{
+    HTTP_DURATION_MS_TOTAL, HTTP_REQUESTS_TOTAL, HTTP_SERVER_ERRORS_TOTAL, render_prometheus_text,
+    render_prometheus_text_with_status_classes,
+};
+#[cfg(any(target_has_atomic = "64", feature = "std"))]
+pub use metrics_slo::{SloReport, error_budget};
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
 pub use observe::{
     RED_SHARDS, UNMATCHED_TOTAL, SampleRate, ShardedRedMetrics, SingleHandleGuard, TraceContext,
@@ -50,11 +74,14 @@ pub use ports::BoxFuture;
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub use ports::{
     AssetStore, AsyncTimerPort, CacheStore, DistributedLockPort, ErrorTranslator, HealthProbe,
-    IdempotencyStore, JobQueuePort, OperationCall, OperationInvoker, OperationOutput,
-    OutboundGrpcPort, OutboundHttpPort, OutboundSsePort, OutboundWssPort, PubSubPort,
+    IdempotencyStore, JobQueuePort, OperationCall, OperationInvoker,
+    OperationOutput,
+    OutboundGrpcPort, OutboundHttpPort, OutboundSsePort, OutboundWssPort,
     RateLimitStore, TaskSpawnerPort, UnitOfWork,
 };
-pub use ports::{Decoder, Encoder, PoolHealth, PoolHealthState, RecordDecode, RecordEncode, SyncRunner};
+pub use ports::{
+    Decoder, Encoder, LogSink, PoolHealth, PoolHealthState, RecordDecode, RecordEncode, SyncRunner,
+};
 #[cfg(feature = "alloc")]
 pub use protocol::CapabilityManifest;
 pub use protocol::{
