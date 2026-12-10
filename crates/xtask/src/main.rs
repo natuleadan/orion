@@ -3,6 +3,7 @@
 #![expect(clippy::print_stdout, reason = "xtask CLI prints gate validation output to stdout")]
 #![expect(clippy::print_stderr, reason = "xtask CLI prints diagnostic errors to stderr")]
 
+mod bench_http;
 mod commit;
 mod extended;
 mod gates;
@@ -218,6 +219,20 @@ fn cmd_lint_check(root: &Path) -> ExitCode {
     lint_check::run(root)
 }
 
+fn run_extended(root: &Path, command: &str) -> Option<ExitCode> {
+    let ok = match command {
+        "coverage" => extended::coverage(root),
+        "miri" => extended::miri(root),
+        "supply" => extended::supply(root),
+        "fuzz" => extended::fuzz(root),
+        "mutants" => extended::mutants(root),
+        "bench" => extended::bench(root),
+        "bench-http" => bench_http::bench_http(root),
+        _ => return None,
+    };
+    Some(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
 fn main() -> ExitCode {
     let root = repo_root();
     let args: Vec<String> = env::args().skip(1).collect();
@@ -240,46 +255,10 @@ fn main() -> ExitCode {
         }
         Some("commit-check") => commit::run(&root, &args[1..]),
         Some("slow") => cmd_slow(&root),
-        Some("coverage") => {
-            if extended::coverage(&root) {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
-        }
-        Some("miri") => {
-            if extended::miri(&root) {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
-        }
-        Some("supply") => {
-            if extended::supply(&root) {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
-        }
-        Some("fuzz") => {
-            if extended::fuzz(&root) {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
-        }
-        Some("mutants") => {
-            if extended::mutants(&root) {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
-        }
-        Some("bench") => {
-            if extended::bench(&root) {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
+        Some(cmd @ ("coverage" | "miri" | "supply" | "fuzz" | "mutants" | "bench" | "bench-http")) => {
+            match run_extended(&root, cmd) {
+                Some(code) => code,
+                None => ExitCode::FAILURE,
             }
         }
         Some("notices") => {
@@ -314,7 +293,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "Usage: cargo xtask <validate|lint-check|profiles|slow|coverage|miri|supply|fuzz|mutants|bench|commit-check|notices [--check]|release [--check|--apply|--notes <path>]>"
+                "Usage: cargo xtask <validate|lint-check|profiles|slow|coverage|miri|supply|fuzz|mutants|bench|bench-http|commit-check|notices [--check]|release [--check|--apply|--notes <path>]>"
             );
             ExitCode::FAILURE
         }

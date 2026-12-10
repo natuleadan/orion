@@ -1,6 +1,12 @@
 //! Architecture boundary tests verifying crate isolation, DAG layers, and lint locks.
 use std::fs;
 use std::path::{Path, PathBuf};
+#[path = "architecture/support.rs"]
+mod support;
+use support::{
+    collect_rs_files, parse_all_dependency_names, parse_dependencies, parse_package_name,
+};
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -19,62 +25,8 @@ fn crate_tier(name: &str) -> Option<u8> {
         | "orion-transport-grpc"
         | "orion-transport-h3" => Some(4),
         "orion-facade" => Some(5),
-        "orion-gen" | "orion-xtask" | "xtask" => Some(6),
+        "orion-gen" | "orion-xtask" | "xtask" | "orion-cli" => Some(6),
         _ => None,
-    }
-}
-fn parse_dependencies(manifest: &str) -> Vec<(String, bool, String)> {
-    let mut deps = Vec::new();
-    let mut in_deps = false;
-    for raw_line in manifest.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') {
-            in_deps = line == "[dependencies]"
-                || (line.starts_with("[target.") && line.ends_with(".dependencies]"));
-            continue;
-        }
-        if !in_deps {
-            continue;
-        }
-        if let Some((key, rest)) = line.split_once('=') {
-            let dep_name = key.trim().trim_matches('"').to_owned();
-            let is_optional = rest.contains("optional = true");
-            deps.push((dep_name, is_optional, rest.trim().to_owned()));
-        }
-    }
-    deps
-}
-fn parse_package_name(manifest: &str) -> Option<String> {
-    let mut in_pkg = false;
-    for raw_line in manifest.lines() {
-        let line = raw_line.trim();
-        if line.starts_with('[') {
-            in_pkg = line == "[package]";
-            continue;
-        }
-        if in_pkg
-            && let Some((key, val)) = line.split_once('=')
-            && key.trim() == "name"
-        {
-            return Some(val.trim().trim_matches('"').to_owned());
-        }
-    }
-    None
-}
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(path);
-        }
     }
 }
 #[test]
@@ -86,14 +38,18 @@ fn hexagonal_dag_and_layer_rules_hold() {
         root_manifest.contains("exclude = [\"crates/lint-fixture\", \"fuzz\"]"),
         "workspace Cargo.toml must exclude lint-fixture and fuzz"
     );
-    let crates_dir = root.join("crates");
-    let entries = fs::read_dir(&crates_dir).expect("read crates directory");
-    for entry in entries.flatten() {
-        let crate_path = entry.path();
+    let mut crate_paths: Vec<PathBuf> = Vec::new();
+    for base in ["crates", "apps"] {
+        let entries = fs::read_dir(root.join(base)).expect("read workspace member directory");
+        for entry in entries.flatten() {
+            crate_paths.push(entry.path());
+        }
+    }
+    for crate_path in crate_paths {
         if !crate_path.is_dir() {
             continue;
         }
-        let dir_name = entry.file_name();
+        let dir_name = crate_path.file_name().unwrap_or_default();
         if dir_name == "lint-fixture" {
             continue;
         }
@@ -145,14 +101,22 @@ fn whitelist_dependencies_and_anti_olla_rest_profile() {
         "tokio-rustls",
         "rustls-pki-types",
         "miniz_oxide",
+        "argon2",
         "quinn",
         "h3",
         "h3-quinn",
     ];
     let crates_dir = workspace_root().join("crates");
-    for entry in fs::read_dir(&crates_dir).expect("read crates dir").flatten() {
-        let crate_path = entry.path();
-        if !crate_path.is_dir() || entry.file_name() == "lint-fixture" {
+    let mut manifest_paths: Vec<PathBuf> = Vec::new();
+    for base in ["crates", "apps"] {
+        for entry in fs::read_dir(workspace_root().join(base)).expect("read member dir").flatten() {
+            manifest_paths.push(entry.path());
+        }
+    }
+    for crate_path in manifest_paths {
+        if !crate_path.is_dir()
+            || crate_path.file_name().is_some_and(|n| n == "lint-fixture")
+        {
             continue;
         }
         let manifest_path = crate_path.join("Cargo.toml");
@@ -161,6 +125,12 @@ fn whitelist_dependencies_and_anti_olla_rest_profile() {
         }
         let manifest = fs::read_to_string(&manifest_path).expect("read crate Cargo.toml");
         let pkg_name = parse_package_name(&manifest).expect("package name");
+        for dep in parse_all_dependency_names(&manifest) {
+            assert!(
+                pkg_name == "orion-cli" || dep != "orion-cli",
+                "{pkg_name} must never depend on orion-cli (cli is outside the product DAG)"
+            );
+        }
         for (dep, _optional, spec) in parse_dependencies(&manifest) {
             if !dep.starts_with("orion-") {
                 assert!(

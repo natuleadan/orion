@@ -11,7 +11,12 @@ fn post_dns_guard_is_reached_from_the_outbound_client() {
     assert!(DNS_GUARD.contains("pub fn validate_resolved"));
     assert!(DNS_GUARD.contains("record_ssrf_block"));
     assert!(CLIENT.contains("dns_guard::validate_resolved"));
-    assert!(CLIENT.contains("self.validate_addresses(&addresses)?"));
+    // The guard is reached either through the `validate_addresses`
+    // method or directly in the shared blocking fetch helper.
+    assert!(
+        CLIENT.contains("self.validate_addresses(&addresses)?")
+            || CLIENT.contains("dns_guard::validate_resolved(&addresses, &policy, audit)?")
+    );
     assert!(DNS_GUARD.contains("every_address_is_validated_not_only_the_first"));
 }
 

@@ -141,14 +141,13 @@ fn orion_dependencies_map_to_a_declared_tier() {
     let start = architecture.find("fn crate_tier").expect("tier table");
     let end = architecture[start..].find("_ => None").expect("tier table end") + start;
     let table = &architecture[start..end];
-    let mut tiers: BTreeSet<String> = table
+    let tiers: BTreeSet<String> = table
         .split('"')
         .skip(1)
         .step_by(2)
         .filter(|name| name.starts_with("orion-") || *name == "xtask")
         .map(str::to_owned)
         .collect();
-    tiers.insert(String::from("orion-cli"));
 
     let mut manifests = Vec::new();
     for base in ["crates", "apps"] {
