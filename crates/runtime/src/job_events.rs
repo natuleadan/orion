@@ -167,4 +167,20 @@ impl JobQueue {
     pub fn drain_subscriber(&mut self, id: usize) -> Vec<JobStatusEvent> {
         self.broker.drain(id)
     }
+
+    /// Removes an observer; reports whether it existed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_runtime::JobQueue;
+    ///
+    /// let mut queue = JobQueue::default();
+    /// let id = queue.subscribe();
+    /// assert!(queue.unsubscribe(id));
+    /// assert!(!queue.unsubscribe(id));
+    /// ```
+    pub fn unsubscribe(&mut self, id: usize) -> bool {
+        self.broker.unsubscribe(id)
+    }
 }

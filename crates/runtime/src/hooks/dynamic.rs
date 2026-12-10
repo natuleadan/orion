@@ -39,7 +39,7 @@ impl DynamicModuleLoader {
         }
         self.graph.activate_lazy(name)?;
         self.loaded.insert(name);
-        hooks.emit(LifecycleHook::OnModuleLoad);
+        hooks.emit(&LifecycleHook::OnModuleLoad);
         Ok(true)
     }
 
@@ -49,7 +49,7 @@ impl DynamicModuleLoader {
             return false;
         }
         self.graph.deactivate_lazy(name);
-        hooks.emit(LifecycleHook::OnModuleUnload);
+        hooks.emit(&LifecycleHook::OnModuleUnload);
         true
     }
 }

@@ -12,6 +12,8 @@ use orion_contracts::BoxFuture;
 mod deferred_ref;
 #[path = "lifecycle/isolated.rs"]
 mod isolated;
+#[path = "lifecycle/discovery.rs"]
+mod discovery;
 #[cfg(feature = "parallel")]
 #[path = "lifecycle/parallel_boot.rs"]
 mod parallel_boot;
@@ -40,7 +42,7 @@ pub enum PipelineStage {
 }
 
 /// Complete set of 15 lifecycle hooks across startup, request, shutdown, and dynamic modules.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[expect(clippy::exhaustive_enums, reason = "fixed 15 lifecycle hooks")]
 pub enum LifecycleHook {
  /// Startup 1: module configuration.
@@ -57,8 +59,12 @@ pub enum LifecycleHook {
     OnRequestInit,
  /// Request 2: centralized error observation.
     OnError,
- /// Request 3: guard denied access.
-    OnGuardDenied,
+ /// Request 3: guard denied access, carrying the denying guard's name.
+    OnGuardDenied {
+        /// Name of the guard that denied (`<global>`/`<dispatch>` for
+        /// the pipeline-global guard and non-guard dispatch denials).
+        guard: String,
+    },
  /// Request 4: request scope dropped.
     OnRequestDestroy,
  /// Shutdown 1: idempotent pre-shutdown (`/_ready` -> 503).
@@ -268,7 +274,10 @@ impl ProviderCatalog {
         Ok(Arc::downcast::<T>(built).ok())
     }
 
- /// Resolves a `RequestScope` provider, caching one instance per [`RequestId`].
+ /// Resolves a `RequestScope` provider, caching one instance per [`RequestId`]
+ /// while the entry remains cached; after [`Self::release_request`] or
+ /// eviction at `MAX_REQUEST_CACHE` (oldest-insertion eviction — hits do
+ /// not refresh an entry's position) the provider is rebuilt on next use.
  /// Returns `None` when the provider is absent or has another scope.
     pub fn resolve_scoped<T: Any + Send + Sync + 'static>(
         &mut self,

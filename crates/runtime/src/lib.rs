@@ -25,13 +25,21 @@ pub mod job_shared;
 pub mod jobs_callback;
 #[cfg(feature = "work")]
 pub mod jobs;
+#[cfg(feature = "work")]
+pub mod job_store;
+pub mod kv;
+pub mod pubsub_inmemory;
 pub mod stores;
+pub mod typed_bus;
+pub mod typed_kv;
 pub mod lifecycle;
 pub mod pipeline_chain;
 #[cfg(feature = "parallel")]
 pub mod parallel;
 #[cfg(feature = "scheduler")]
 pub mod scheduler;
+#[cfg(feature = "scheduler")]
+pub mod scheduler_publish;
 
 #[cfg(feature = "cache")]
 pub use cache::{
@@ -60,6 +68,17 @@ pub use job_events::JobEventBroker;
 pub use job_shared::SharedJobQueue;
 #[cfg(feature = "work")]
 pub use jobs::{JobLane, JobQueue, JobRecord, JobStatus, JobStatusEvent};
+#[cfg(feature = "work")]
+pub use job_store::{InMemoryJobStore, JobStorePort};
+pub use kv::{InMemoryKvConnection, KvRateLimitAdapter};
+pub use pubsub_inmemory::InMemoryPubSub;
+pub use typed_bus::{
+    BytesCodec, EventCodec, PayloadValidator, TypedConsumer, TypedMessage, TypedProducer,
+    TypedPushWorker, TypedRequestReply,
+};
+pub use typed_kv::TypedKv;
+#[cfg(feature = "cache")]
+pub use kv::KvCacheAdapter;
 pub use stores::{InMemoryIdempotencyStore, InMemoryRateLimitStore, SingleNodeLock};
 pub use lifecycle::{
     LifecycleHook, ModuleCondition, ModuleGraph, OrionPlugin, PipelineStage, ExtensionFault,
@@ -69,6 +88,8 @@ pub use pipeline_chain::{
     CANONICAL_STAGES, ChainDecision, StageChain,
 };
 #[cfg(feature = "parallel")]
-pub use parallel::ParallelExecutor;
+pub use parallel::{MapReduceOutcome, ParallelExecutor};
 #[cfg(feature = "scheduler")]
 pub use scheduler::{OverlapPolicy, Scheduler, StdThreadTimer, cron_matches_utc};
+#[cfg(feature = "scheduler")]
+pub use scheduler_publish::CronPublisher;

@@ -19,7 +19,7 @@ pub enum HookFault {
 }
 
 /// One observer failure bound to the hook that produced it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookFailure {
     /// Hook being dispatched when the fault occurred.
     pub hook: LifecycleHook,
@@ -53,7 +53,7 @@ impl HookRegistry {
     #[must_use]
     pub fn emit_isolated(
         &self,
-        hook: LifecycleHook,
+        hook: &LifecycleHook,
         timeout_ms: u64,
         clock: &dyn MonotonicClockPort,
     ) -> IsolationReport {
@@ -61,18 +61,18 @@ impl HookRegistry {
         let mut report = IsolationReport::default();
         let mut timed_out = false;
         for (id, subscribed, observer) in &self.observers {
-            if *subscribed != hook {
+            if !super::same_hook(subscribed, hook) {
                 continue;
             }
             if timed_out || (timeout_ms > 0 && clock.now_ms() >= deadline) {
-                report.failures.push(HookFailure { hook, fault: HookFault::Timeout });
+                report.failures.push(HookFailure { hook: hook.clone(), fault: HookFault::Timeout });
                 timed_out = true;
                 continue;
             }
-            let outcome = catch_unwind(AssertUnwindSafe(|| observer(hook)));
+            let outcome = catch_unwind(AssertUnwindSafe(|| observer(hook.clone())));
             match outcome {
-                Ok(()) => report.fired.push((*id, hook)),
-                Err(_) => report.failures.push(HookFailure { hook, fault: HookFault::Panic }),
+                Ok(()) => report.fired.push((*id, hook.clone())),
+                Err(_) => report.failures.push(HookFailure { hook: hook.clone(), fault: HookFault::Panic }),
             }
         }
         report
@@ -90,7 +90,7 @@ impl HookRegistry {
     ) -> IsolationReport {
         let mut report = IsolationReport::default();
         for hook in SHUTDOWN_HOOKS {
-            let part = self.emit_isolated(hook, timeout_ms, clock);
+            let part = self.emit_isolated(&hook, timeout_ms, clock);
             report.fired.extend(part.fired);
             report.failures.extend(part.failures);
         }

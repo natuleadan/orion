@@ -41,7 +41,7 @@ pub const ALL_HOOKS: [LifecycleHook; 15] = [
     LifecycleHook::ListenerReady,
     LifecycleHook::OnRequestInit,
     LifecycleHook::OnError,
-    LifecycleHook::OnGuardDenied,
+    LifecycleHook::OnGuardDenied { guard: String::new() },
     LifecycleHook::OnRequestDestroy,
     LifecycleHook::BeforeShutdown,
     LifecycleHook::OnModuleDestroy,
@@ -55,13 +55,22 @@ pub const ALL_HOOKS: [LifecycleHook; 15] = [
 #[derive(Default)]
 pub struct HookRegistry {
     observers: Vec<(&'static str, LifecycleHook, Observer)>,
+    emissions: core::sync::atomic::AtomicU64,
 }
 
 impl core::fmt::Debug for HookRegistry {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("HookRegistry")
             .field("observers", &self.observers.len())
+            .field("emissions", &self.emissions.load(core::sync::atomic::Ordering::Relaxed))
             .finish()
+    }
+}
+
+fn same_hook(subscribed: &LifecycleHook, emitted: &LifecycleHook) -> bool {
+    match (subscribed, emitted) {
+        (LifecycleHook::OnGuardDenied { .. }, LifecycleHook::OnGuardDenied { .. }) => true,
+        _ => subscribed == emitted,
     }
 }
 
@@ -82,23 +91,34 @@ impl HookRegistry {
     }
 
  /// Emits a hook to its subscribers in registration order and returns their identifiers.
-    pub fn emit(&self, hook: LifecycleHook) -> Vec<&'static str> {
+    ///
+    /// `OnGuardDenied` matches by discriminant: a subscriber
+    /// registered for any guard name observes every guard denial
+    /// (the delivered value carries the actual denying guard).
+    pub fn emit(&self, hook: &LifecycleHook) -> Vec<&'static str> {
+        self.emissions.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         self.observers
             .iter()
-            .filter(|(_, subscribed, _)| *subscribed == hook)
+            .filter(|(_, subscribed, _)| same_hook(subscribed, hook))
             .map(|(id, _, observer)| {
-                observer(hook);
+                observer(hook.clone());
                 *id
             })
             .collect()
+    }
+
+    /// Total number of `emit` calls against this registry.
+    #[must_use]
+    pub fn emission_count(&self) -> u64 {
+        self.emissions.load(core::sync::atomic::Ordering::Relaxed)
     }
 
  /// Emits the canonical startup sequence.
     pub fn startup(&self) -> Vec<(&'static str, LifecycleHook)> {
         let mut fired = Vec::new();
         for hook in STARTUP_HOOKS {
-            for id in self.emit(hook) {
-                fired.push((id, hook));
+            for id in self.emit(&hook) {
+                fired.push((id, hook.clone()));
             }
         }
         fired
@@ -108,8 +128,8 @@ impl HookRegistry {
     pub fn shutdown(&self) -> Vec<(&'static str, LifecycleHook)> {
         let mut fired = Vec::new();
         for hook in SHUTDOWN_HOOKS {
-            for id in self.emit(hook) {
-                fired.push((id, hook));
+            for id in self.emit(&hook) {
+                fired.push((id, hook.clone()));
             }
         }
         fired

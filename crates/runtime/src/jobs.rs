@@ -1,12 +1,14 @@
 //! Priority-laned `JobQueue` with `SsrfPolicy`, deduplication, reaper, TTL eviction, and HMAC callbacks.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use orion_contracts::{DomainError, ErrorKind};
 use orion_resilience::TripGate;
 use orion_security::SsrfPolicy;
 
 use crate::job_events::JobEventBroker;
+use crate::job_store::JobStorePort;
 
 pub use crate::job_shared::SharedJobQueue;
 
@@ -65,7 +67,6 @@ pub struct JobStatusEvent {
 }
 
 /// Priority-laned job queue with SSRF-validated callbacks, concurrency caps, reaper, and DLQ.
-#[derive(Debug)]
 pub struct JobQueue {
     pub(crate) jobs: BTreeMap<String, JobRecord>,
     pub(crate) vip: VecDeque<String>,
@@ -82,6 +83,33 @@ pub struct JobQueue {
     pub(crate) max_events: usize,
     pub(crate) breakers: BTreeMap<String, TripGate>,
     pub(crate) observer: orion_resilience::TransitionCounter,
+    pub(crate) store: Option<Arc<dyn JobStorePort>>,
+    pub(crate) persist_failures: usize,
+}
+
+
+impl std::fmt::Debug for JobQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobQueue")
+            .field("jobs", &self.jobs)
+            .field("vip", &self.vip)
+            .field("standard", &self.standard)
+            .field("dlq", &self.dlq)
+            .field("events", &self.events)
+            .field("broker", &self.broker)
+            .field("ssrf", &self.ssrf)
+            .field("vip_cap", &self.vip_cap)
+            .field("standard_cap", &self.standard_cap)
+            .field("vip_in_flight", &self.vip_in_flight)
+            .field("standard_in_flight", &self.standard_in_flight)
+            .field("max_dlq", &self.max_dlq)
+            .field("max_events", &self.max_events)
+            .field("breakers", &self.breakers)
+            .field("observer", &self.observer)
+            .field("has_store", &self.store.is_some())
+            .field("persist_failures", &self.persist_failures)
+            .finish()
+    }
 }
 
 impl Default for JobQueue {
@@ -109,6 +137,8 @@ impl JobQueue {
             max_events: 1_024,
             breakers: BTreeMap::new(),
             observer: orion_resilience::TransitionCounter::new(),
+            store: None,
+            persist_failures: 0,
         }
     }
 
@@ -144,6 +174,7 @@ impl JobQueue {
                 JobStatus::Completed | JobStatus::Failed | JobStatus::DeadLettered => {}
             }
         }
+        let previous = self.jobs.get(&id_str).cloned();
         self.jobs.insert(
             id_str.clone(),
             JobRecord {
@@ -155,6 +186,21 @@ impl JobQueue {
                 attempts: 0,
             },
         );
+        if let Err(err) = self.persist(&id_str) {
+            match previous {
+                Some(previous_record) => {
+                    self.jobs.insert(id_str.clone(), previous_record);
+                }
+                None => {
+                    self.jobs.remove(&id_str);
+                }
+            }
+            self.persist_failures = self.persist_failures.saturating_add(1);
+            return Err(err);
+        }
+        if previous.is_some() {
+            self.remove_from_dlq(&id_str);
+        }
         match lane {
             JobLane::Vip => self.vip.push_back(id_str.clone()),
             JobLane::Standard => self.standard.push_back(id_str.clone()),
@@ -181,83 +227,48 @@ impl JobQueue {
     }
 
     fn pop_from_lane(&mut self, lane: JobLane, now_ms: u64) -> Option<JobRecord> {
-        let queue = match lane {
-            JobLane::Vip => &mut self.vip,
-            JobLane::Standard => &mut self.standard,
-        };
-        while let Some(id) = queue.pop_front() {
-            if let Some(rec) = self.jobs.get_mut(&id)
-                && rec.status == JobStatus::Pending
-            {
-                rec.status = JobStatus::Processing;
-                rec.updated_at_ms = now_ms;
-                let snapshot = rec.clone();
-                self.emit_event(&id, JobStatus::Processing, "leased");
-                return Some(snapshot);
+        loop {
+            let next_id = match lane {
+                JobLane::Vip => self.vip.pop_front(),
+                JobLane::Standard => self.standard.pop_front(),
+            };
+            let id = next_id?;
+            let leased = match self.jobs.get_mut(&id) {
+                Some(rec) if rec.status == JobStatus::Pending => {
+                    let previous_updated_at_ms = rec.updated_at_ms;
+                    rec.status = JobStatus::Processing;
+                    rec.updated_at_ms = now_ms;
+                    Some((rec.clone(), previous_updated_at_ms))
+                }
+                _ => None,
+            };
+            let Some((snapshot, previous_updated_at_ms)) = leased else {
+                continue;
+            };
+            if self.persist(&id).is_err() {
+                // Fail closed: unconfirmed lease reverts to Pending.
+                self.persist_failures = self.persist_failures.saturating_add(1);
+                if let Some(rec) = self.jobs.get_mut(&id) {
+                    rec.status = JobStatus::Pending;
+                    rec.updated_at_ms = previous_updated_at_ms;
+                }
+                match lane {
+                    JobLane::Vip => self.vip.push_front(id),
+                    JobLane::Standard => self.standard.push_front(id),
+                }
+                return None;
             }
-        }
-        None
-    }
-
- /// Marks an in-flight job completed and releases its lane slot.
-    pub fn complete(&mut self, id: &str, now_ms: u64) {
-        let mut released_lane = None;
-        if let Some(rec) = self.jobs.get_mut(id) {
-            if rec.status == JobStatus::Processing {
-                released_lane = Some(rec.lane);
-            }
-            rec.status = JobStatus::Completed;
-            rec.updated_at_ms = now_ms;
-        }
-        if let Some(lane) = released_lane {
-            self.release_slot(lane);
-            self.emit_event(id, JobStatus::Completed, "completed");
-        } else if self.jobs.contains_key(id) {
-            self.emit_event(id, JobStatus::Completed, "completed");
-        }
-    }
-
- /// Transitions an async-accepted job (`202`) to [`JobStatus::Failed`] after async validation fails.
-    pub fn fail_validation(&mut self, id: &str, reason: &str, now_ms: u64) {
-        let mut released_lane = None;
-        if let Some(rec) = self.jobs.get_mut(id) {
-            if rec.status == JobStatus::Processing {
-                released_lane = Some(rec.lane);
-            }
-            rec.status = JobStatus::Failed;
-            rec.updated_at_ms = now_ms;
-        }
-        if let Some(lane) = released_lane {
-            self.release_slot(lane);
-        }
-        if self.jobs.contains_key(id) {
-            self.emit_event(id, JobStatus::Failed, reason);
-        }
-    }
-
- /// Moves a job to the bounded dead-letter queue.
-    pub fn move_to_dlq(&mut self, id: &str, now_ms: u64) {
-        let mut released_lane = None;
-        if let Some(rec) = self.jobs.get_mut(id) {
-            if rec.status == JobStatus::Processing {
-                released_lane = Some(rec.lane);
-            }
-            rec.status = JobStatus::DeadLettered;
-            rec.updated_at_ms = now_ms;
-        }
-        if let Some(lane) = released_lane {
-            self.release_slot(lane);
-        }
-        if self.jobs.contains_key(id) {
-            if self.dlq.len() >= self.max_dlq {
-                let _ = self.dlq.pop_front();
-            }
-            self.dlq.push_back(id.to_string());
-            self.emit_event(id, JobStatus::DeadLettered, "dead-lettered");
+            self.emit_event(&id, JobStatus::Processing, "leased");
+            return Some(snapshot);
         }
     }
 
  /// Reaps stuck `Processing` jobs whose lease exceeded `lease_ms`, re-queuing up to `max_attempts`.
+ ///
+ /// With a store attached each reclaim is durable before the slot
+ /// is released and the event emitted; a rejected mirror reverts
+ /// the record to its previous `Processing` state, counts in
+ /// `persist_failures`, and is not included in the returned count.
     pub fn reap_stuck(&mut self, now_ms: u64, lease_ms: u64, max_attempts: u32) -> usize {
         let stuck_ids: Vec<String> = self
             .jobs
@@ -274,30 +285,41 @@ impl JobQueue {
             .collect();
         let mut reaped = 0_usize;
         for id in stuck_ids {
-            let mut action = None;
+            let previous = self.jobs.get(&id).cloned();
+            let Some(previous) = previous else {
+                continue;
+            };
+            let lane = previous.lane;
+            let attempts = previous.attempts.saturating_add(1);
+            let exhausted = attempts >= max_attempts;
+            if exhausted {
+                // move_to_dlq re-snapshots (with incremented
+                // attempts) and reverts on mirror failure.
+                if let Some(rec) = self.jobs.get_mut(&id) {
+                    rec.attempts = attempts;
+                }
+                self.move_to_dlq(&id, now_ms);
+                if self.jobs.get(&id).is_some_and(|rec| rec.status == JobStatus::DeadLettered) {
+                    reaped += 1;
+                }
+                continue;
+            }
             if let Some(rec) = self.jobs.get_mut(&id) {
-                let lane = rec.lane;
-                rec.attempts = rec.attempts.saturating_add(1);
+                rec.attempts = attempts;
                 rec.updated_at_ms = now_ms;
-                let exhausted = rec.attempts >= max_attempts;
-                if !exhausted {
-                    rec.status = JobStatus::Pending;
-                }
-                action = Some((lane, exhausted));
+                rec.status = JobStatus::Pending;
             }
-            if let Some((lane, exhausted)) = action {
-                if exhausted {
-                    self.move_to_dlq(&id, now_ms);
-                } else {
-                    self.release_slot(lane);
-                    match lane {
-                        JobLane::Vip => self.vip.push_back(id.clone()),
-                        JobLane::Standard => self.standard.push_back(id.clone()),
-                    }
-                    self.emit_event(&id, JobStatus::Pending, "reaped");
-                }
-                reaped += 1;
+            if self.persist_counted_result(&id).is_err() {
+                self.revert_record(previous);
+                continue;
             }
+            self.release_slot(lane);
+            match lane {
+                JobLane::Vip => self.vip.push_back(id.clone()),
+                JobLane::Standard => self.standard.push_back(id.clone()),
+            }
+            self.emit_event(&id, JobStatus::Pending, "reaped");
+            reaped += 1;
         }
         reaped
     }
@@ -322,6 +344,8 @@ impl JobQueue {
         let count = expired.len();
         for id in expired {
             self.jobs.remove(&id);
+            self.remove_from_dlq(&id);
+            self.store_remove_counted(&id);
         }
         count
     }
@@ -347,6 +371,8 @@ impl JobQueue {
             ));
         }
         self.jobs.remove(id);
+        self.remove_from_dlq(id);
+        self.store_remove_counted(id);
         Ok(())
     }
 
@@ -355,7 +381,7 @@ impl JobQueue {
         self.events.drain(..).collect()
     }
 
-    fn release_slot(&mut self, lane: JobLane) {
+    pub(crate) fn release_slot(&mut self, lane: JobLane) {
         match lane {
             JobLane::Vip => self.vip_in_flight = self.vip_in_flight.saturating_sub(1),
             JobLane::Standard => {
@@ -364,7 +390,7 @@ impl JobQueue {
         }
     }
 
-    fn emit_event(&mut self, job_id: &str, status: JobStatus, detail: &str) {
+    pub(crate) fn emit_event(&mut self, job_id: &str, status: JobStatus, detail: &str) {
         let event = JobStatusEvent {
             job_id: job_id.to_string(),
             status,

@@ -20,14 +20,30 @@ fn now_ms() -> u64 {
 /// In-memory [`RateLimitStore`] with per-key fixed windows.
 #[derive(Debug, Default)]
 pub struct InMemoryRateLimitStore {
-    windows: Mutex<BTreeMap<String, (u64, u64)>>,
+    state: Mutex<RateWindows>,
+    max_entries: usize,
+}
+
+#[derive(Debug, Default)]
+struct RateWindows {
+    windows: BTreeMap<String, (u64, u64)>,
+    order: std::collections::VecDeque<String>,
 }
 
 impl InMemoryRateLimitStore {
-    /// Creates an empty store.
+    /// Creates an empty store (unbounded distinct keys).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Caps distinct tracked keys, evicting the oldest-inserted
+    /// window when the cap is exceeded (`0` remains unbounded for
+    /// explicitly opted-in legacy behavior; prefer a positive cap).
+    #[must_use]
+    pub fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries;
+        self
     }
 }
 
@@ -39,10 +55,21 @@ impl RateLimitStore for InMemoryRateLimitStore {
     ) -> BoxFuture<'a, Result<u64, DomainError>> {
         Box::pin(async move {
             let now = now_ms();
-            let mut windows = self.windows.lock().map_err(|_lock| {
+            let mut state = self.state.lock().map_err(|_lock| {
                 DomainError::new(ErrorKind::Internal, "RATE_STORE_LOCK", "rate store poisoned")
             })?;
-            let entry = windows.entry(key.to_string()).or_insert((now, 0));
+            if !state.windows.contains_key(key) {
+                if self.max_entries > 0 {
+                    while state.windows.len() >= self.max_entries {
+                        let Some(oldest) = state.order.pop_front() else {
+                            break;
+                        };
+                        state.windows.remove(&oldest);
+                    }
+                }
+                state.order.push_back(key.to_string());
+            }
+            let entry = state.windows.entry(key.to_string()).or_insert((now, 0));
             if now.saturating_sub(entry.0) >= window_ms.max(1) {
                 *entry = (now, 0);
             }

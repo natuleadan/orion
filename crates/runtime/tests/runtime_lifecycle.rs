@@ -284,7 +284,7 @@ fn all_fifteen_hooks_dispatch_in_canonical_order_under_fixed_seed() {
         LifecycleHook::ListenerReady,
         LifecycleHook::OnRequestInit,
         LifecycleHook::OnError,
-        LifecycleHook::OnGuardDenied,
+        LifecycleHook::OnGuardDenied { guard: String::new() },
         LifecycleHook::OnRequestDestroy,
         LifecycleHook::BeforeShutdown,
         LifecycleHook::OnModuleDestroy,
@@ -307,7 +307,7 @@ fn all_fifteen_hooks_dispatch_in_canonical_order_under_fixed_seed() {
         }
         let fired: Vec<&str> = ALL_HOOKS
             .iter()
-            .flat_map(|hook| registry.emit(*hook))
+            .flat_map(|hook| registry.emit(hook))
             .collect();
         assert_eq!(fired, expected);
     }

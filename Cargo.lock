@@ -587,6 +587,7 @@ dependencies = [
  "orion-resilience",
  "orion-runtime",
  "orion-security",
+ "tokio",
 ]
 
 [[package]]

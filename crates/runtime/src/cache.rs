@@ -114,6 +114,19 @@ impl InMemoryCacheStore {
         Ok(())
     }
 
+ /// Synchronous single-key removal helper.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] if the internal lock is poisoned.
+    pub(crate) fn remove_key_sync(&self, key: &str) -> Result<bool, DomainError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_e| DomainError::new(orion_contracts::ErrorKind::Internal, "CACHE_LOCK", "lock poisoned"))?;
+        Ok(guard.remove(key).is_some())
+    }
+
  /// Synchronous prefix invalidation helper.
  ///
  /// # Errors
