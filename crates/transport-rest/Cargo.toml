@@ -13,7 +13,7 @@ compression = ["orion-codec/compression"]
 openapi = ["orion-codec/openapi"]
 sse = ["orion-codec/sse-decode"]
 assets = []
-crypto = ["dep:orion-crypto"]
+crypto = []
 multipart = []
 
 [dependencies]
@@ -21,7 +21,7 @@ orion-contracts = { path = "../contracts", features = ["std"] }
 orion-codec = { path = "../codec", features = ["std", "json"] }
 orion-resilience = { path = "../resilience", features = ["std"] }
 orion-security = { path = "../security", features = ["std"] }
-orion-crypto = { path = "../crypto", features = ["alloc"], optional = true }
+orion-crypto = { path = "../crypto", features = ["alloc"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "io-util", "sync"] }
 hyper = { version = "=1.12.0", default-features = false, features = ["http1", "http2", "server"] }
 http = "=1.5.0"
@@ -32,6 +32,7 @@ tokio-rustls = { version = "=0.26.6", optional = true, default-features = false,
 rustls-pki-types = { version = "=1.16.0", optional = true, features = ["std"] }
 
 [dev-dependencies]
+orion-crypto = { path = "../crypto", features = ["std"] }
 orion-transport-rest = { path = ".", features = ["assets", "compression", "openapi", "sse", "tls", "crypto", "multipart"] }
 
 [lints]

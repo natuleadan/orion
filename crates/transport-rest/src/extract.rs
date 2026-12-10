@@ -1,5 +1,7 @@
 //! Fuzz-target entry helper and safe key sanitization for REST extractors.
 
+use std::io::Read;
+
 use crate::error::RestError;
 use crate::http_types::HttpRequest;
 use crate::router::{
@@ -138,6 +140,37 @@ impl SharedBody {
     #[must_use]
     pub fn raw_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// Captures a streamed body once, bounded by `max_bytes`.
+    ///
+    /// The captured bytes are shared by every extractor exactly like a
+    /// buffered body; bodies exceeding the cap reject before any
+    /// extractor sees a partial view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::PayloadLimitExceeded`] when the stream
+    /// exceeds `max_bytes`, or [`RestError::BadRequest`] when reading
+    /// the stream fails.
+    pub fn from_stream<R: Read>(mut reader: R, max_bytes: usize) -> Result<Self, RestError> {
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 8_192];
+        loop {
+            let read = match reader.read(&mut buffer) {
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_err) => return Err(RestError::BadRequest("body stream read failed")),
+            };
+            if read == 0 {
+                break;
+            }
+            if bytes.len() + read > max_bytes {
+                return Err(RestError::PayloadLimitExceeded);
+            }
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+        Ok(Self { bytes })
     }
 
     /// Borrows the body as a trimmed JSON object without consuming it.
@@ -321,5 +354,91 @@ mod tests {
         assert_eq!(body.json_text().expect("json object"), r#"{"a":1}"#);
         assert_eq!(body.raw_bytes(), br#"{"a":1}"#, "no double consumption");
         assert_eq!(body.json_text().expect("still readable"), r#"{"a":1}"#);
+    }
+
+    struct FailReader;
+
+    /// Yields five bytes once, then fails: partial captures are discarded.
+    struct PartialThenFail {
+        served: bool,
+    }
+
+    impl std::io::Read for PartialThenFail {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.served {
+                return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "died mid-stream"));
+            }
+            self.served = true;
+            buf[..5].copy_from_slice(b"hello");
+            Ok(5)
+        }
+    }
+
+    /// Interrupts twice before serving its bytes: retries are not failures.
+    struct InterruptedThenOk {
+        attempts: u32,
+    }
+
+    impl std::io::Read for InterruptedThenOk {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.attempts += 1;
+            if self.attempts <= 2 {
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "again"));
+            }
+            if self.attempts == 3 {
+                buf[..3].copy_from_slice(b"abc");
+                return Ok(3);
+            }
+            Ok(0)
+        }
+    }
+
+    impl std::io::Read for FailReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stream died"))
+        }
+    }
+
+    #[test]
+    fn stream_capture_shares_one_bounded_body() {
+        use std::io::Cursor;
+
+        use crate::error::RestError;
+
+        let body = SharedBody::from_stream(Cursor::new(br#"{"a":1}"#.to_vec()), 64)
+            .expect("stream within cap");
+        assert_eq!(body.json_text().expect("json object"), r#"{"a":1}"#);
+        assert_eq!(body.raw_bytes(), br#"{"a":1}"#, "shared after capture");
+
+        let exact = SharedBody::from_stream(Cursor::new(vec![7_u8; 64]), 64).expect("at cap");
+        assert_eq!(exact.raw_bytes().len(), 64, "exactly at cap is accepted");
+
+        assert_eq!(
+            SharedBody::from_stream(Cursor::new(vec![7_u8; 65]), 64),
+            Err(RestError::PayloadLimitExceeded),
+            "one byte over the cap rejects"
+        );
+
+        assert_eq!(
+            SharedBody::from_stream(FailReader, 64),
+            Err(RestError::BadRequest("body stream read failed"))
+        );
+
+        let large = SharedBody::from_stream(Cursor::new(vec![3_u8; 20_000]), 20_000)
+            .expect("multi-chunk at cap");
+        assert_eq!(large.raw_bytes().len(), 20_000, "multi-chunk capture accumulates");
+        assert_eq!(
+            SharedBody::from_stream(Cursor::new(vec![3_u8; 20_001]), 20_000),
+            Err(RestError::PayloadLimitExceeded),
+            "cap enforced across chunk boundaries"
+        );
+        assert_eq!(
+            SharedBody::from_stream(PartialThenFail { served: false }, 64),
+            Err(RestError::BadRequest("body stream read failed")),
+            "mid-stream failure discards the partial body"
+        );
+        let retried = SharedBody::from_stream(InterruptedThenOk { attempts: 0 }, 64)
+            .expect("interrupted reads retry");
+        assert_eq!(retried.raw_bytes(), b"abc");
     }
 }

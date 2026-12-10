@@ -15,8 +15,10 @@ pub mod sse;
 pub mod asset_response;
 #[cfg(feature = "assets")]
 pub mod contracts_bridge;
+pub mod body_signature;
 pub mod ceiling;
 pub mod extract;
+pub mod request_extractor;
 pub mod params;
 pub mod method;
 pub mod pipeline;
@@ -45,6 +47,15 @@ pub use extract::{
     cookie_value, fuzz_parse_rest, parse_byte_range, query_is_safe, reject_smuggling,
     require_host, sanitize_asset_key,
 };
+pub use body_signature::{
+    BodySignatureVerifier, BodySigner, HmacBodySigner, SignedResponseHeaders,
+};
+pub use from_request::{
+    RequestExtractor, PaginationQuery, TransformedQueryParam, RequiredCookie, SchemaValidatedBody,
+    extract_from_request,
+};
+#[cfg(feature = "crypto")]
+pub use from_request::EncryptedBody;
 #[cfg(feature = "assets")]
 pub use extract::{RestParserOutcome, RestReplayOutcome, replay_rest};
 pub use method::HttpMethod;
@@ -56,7 +67,7 @@ pub use response::{ChunkSink, ResponseBudget};
 pub use ceiling::{MaxResponseBytes, ResponseCeiling};
 pub use range::{range_response, unsatisfiable_range_response};
 pub use params::{
-    ValueTransformer, ValueTransformKind, parse_bool, parse_int, parse_uuid, trim, with_default,
+    ValueTransformer, ValueTransformKind, parse_bool, parse_float, parse_int, parse_uuid, trim, with_default,
 };
 pub use router::{
     DuplicateParamPolicy, RouteGroup, RouteMatch, RoutePolicy, Router, apply_rate_limit, build_pagination_link, check_header_block_limits,
