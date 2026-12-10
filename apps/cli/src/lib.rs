@@ -8,7 +8,7 @@ use std::fmt;
 use std::io::Write;
 use std::path::PathBuf;
 
-use orion_gen::{DomainSpec, GenError, generate_to_dir};
+use orion_gen::{CUSTOM_FILE_NAME, DomainSpec, GenError, generate_to_dir, regenerate_to_dir};
 
 pub use redact::redact_secret_literals;
 pub use render::{
@@ -77,6 +77,13 @@ pub enum CliCommand {
     Doctor,
     /// Generates a compilable hexagonal domain module.
     Gen {
+        /// Domain `snake_case` name.
+        domain: String,
+        /// Target parent directory.
+        out_dir: PathBuf,
+    },
+    /// Regenerates generated files, preserving the `custom.rs` extension point.
+    Regen {
         /// Domain `snake_case` name.
         domain: String,
         /// Target parent directory.
@@ -223,14 +230,21 @@ pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFa
         "doctor" => CliCommand::Doctor,
         "metrics" => CliCommand::Metrics,
         "version" => CliCommand::Version,
-        "gen" => {
+        "gen" | "regen" => {
             let Some(&domain) = positional.get(1) else {
                 return Err(CommandFailure::InvalidFlag("gen requires <domain>".to_owned()));
             };
             let out_dir = PathBuf::from(positional.get(2).copied().unwrap_or("src/modules"));
-            CliCommand::Gen {
-                domain: domain.to_owned(),
-                out_dir,
+            if cmd == "regen" {
+                CliCommand::Regen {
+                    domain: domain.to_owned(),
+                    out_dir,
+                }
+            } else {
+                CliCommand::Gen {
+                    domain: domain.to_owned(),
+                    out_dir,
+                }
             }
         }
         other => return Err(CommandFailure::UnknownCommand(other.to_owned())),
@@ -292,6 +306,29 @@ pub fn execute<W: Write>(
             render_doctor(&findings, format, writer)?;
             if !findings.is_empty() {
                 return Err(CommandFailure::DoctorFindings(findings.len()));
+            }
+        }
+        CliCommand::Regen { domain, out_dir } => {
+            let written = regenerate_to_dir(&DomainSpec::new(domain), out_dir)?;
+            let custom_preserved =
+                !written.iter().any(|path| path.ends_with(CUSTOM_FILE_NAME));
+            let custom_note = if custom_preserved { "preserved" } else { "created" };
+            match format {
+                OutputFormat::Json => {
+                    let esc_domain = escape_json_str(domain);
+                    writeln!(
+                        writer,
+                        "{{\"domain\":\"{esc_domain}\",\"files\":{},\"custom_preserved\":{custom_preserved}}}",
+                        written.len()
+                    )?;
+                }
+                OutputFormat::Text | OutputFormat::Table | OutputFormat::Dot => {
+                    writeln!(
+                        writer,
+                        "regenerated {} files for '{domain}' (custom.rs {custom_note})",
+                        written.len()
+                    )?;
+                }
             }
         }
         CliCommand::Gen { domain, out_dir } => {

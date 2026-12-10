@@ -141,6 +141,35 @@ fn compiled_binary_reports_non_empty_workspace_snapshot_and_generates_module() {
     let controller = fs::read_to_string(tmp.join("invoices/controller.rs")).expect("controller");
     assert!(controller.contains("Invoices"));
     assert!(controller.contains("/invoices"));
+    assert!(tmp.join("invoices/custom.rs").is_file(), "generation includes the preserved custom file");
+
+    // Hand-edit the custom file, then regenerate through the binary:
+    // generated files refresh, the custom file survives byte-for-byte.
+    let custom_path = tmp.join("invoices/custom.rs");
+    let hand_written = "// hand-written via cli test\npub const HAND_MADE: u32 = 7;\n";
+    fs::write(&custom_path, hand_written).expect("hand edit");
+    let regen_out = Command::new(bin)
+        .args(["regen", "invoices", tmp.to_str().expect("utf8"), "--output", "json"])
+        .output()
+        .expect("regen");
+    assert!(regen_out.status.success(), "regen succeeds: {}", String::from_utf8_lossy(&regen_out.stderr));
+    let regen_stdout = String::from_utf8(regen_out.stdout).expect("utf8");
+    assert!(regen_stdout.contains("\"custom_preserved\":true"), "regen reports preservation: {regen_stdout}");
+    assert_eq!(fs::read_to_string(&custom_path).expect("custom"), hand_written);
+
+    // Fresh regen into an empty tree creates custom.rs and reports so.
+    let fresh_tmp = std::env::temp_dir().join(format!("orion-cli-regen-fresh-{stamp}"));
+    let _ = fs::remove_dir_all(&fresh_tmp);
+    let fresh_out = Command::new(bin)
+        .args(["regen", "invoices", fresh_tmp.to_str().expect("utf8"), "--output", "json"])
+        .output()
+        .expect("fresh regen");
+    assert!(fresh_out.status.success(), "fresh regen succeeds");
+    let fresh_stdout = String::from_utf8(fresh_out.stdout).expect("utf8");
+    assert!(fresh_stdout.contains("\"custom_preserved\":false"), "fresh regen reports created: {fresh_stdout}");
+    assert!(fresh_tmp.join("invoices/custom.rs").is_file(), "fresh regen creates custom.rs");
+    let _ = fs::remove_dir_all(&fresh_tmp);
+
     let _ = fs::remove_dir_all(&tmp);
     assert_eq!(OutputFormat::parse("json").expect("fmt"), OutputFormat::Json);
 }
