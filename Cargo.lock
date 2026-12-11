@@ -538,6 +538,7 @@ dependencies = [
 name = "orion-facade"
 version = "0.2.0"
 dependencies = [
+ "http-body",
  "hyper",
  "orion-auth",
  "orion-codec",

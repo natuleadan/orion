@@ -23,6 +23,7 @@ outbound-sse = ["orion-codec/sse-decode"]
 outbound-wss = ["dep:orion-transport-wss", "orion-transport-wss?/outbound-wss"]
 outbound-grpc = ["dep:orion-transport-grpc", "orion-transport-grpc?/outbound-grpc"]
 http3 = ["dep:orion-transport-h3"]
+h2c = ["dep:hyper", "dep:http-body", "resilience"]
 data = ["dep:orion-data", "orion-data/crypto", "orion-data/std"]
 toml-config = ["orion-codec/toml", "orion-runtime/toml-config"]
 openapi = ["orion-codec/openapi"]
@@ -49,15 +50,18 @@ orion-transport-grpc = { path = "../transport-grpc", optional = true }
 orion-transport-h3 = { path = "../transport-h3", optional = true, features = ["http3"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "io-util", "sync", "macros"] }
 hyper = { version = "=1.12.0", optional = true, default-features = false, features = ["http1", "http2", "client"] }
+http-body = { version = "=1.1.0", optional = true }
 
 [dev-dependencies]
+hyper = { version = "=1.12.0", default-features = false, features = ["http1", "http2", "client"] }
+http-body = "=1.1.0"
 orion-contracts = { path = "../contracts", features = ["std", "test-util"] }
 orion-embedded = { path = "../embedded" }
 orion-codec = { path = "../codec", features = ["std", "json", "compression", "openapi"] }
 orion-runtime = { path = "../runtime", features = ["work", "events", "cache"] }
 orion-transport-rest = { path = "../transport-rest", features = ["assets"] }
 orion-wire = { path = "../wire" }
-orion-facade = { path = ".", features = ["rest", "wss", "grpc", "http3", "wire-gateway", "udp", "mcp", "uds", "outbound-http", "outbound-sse", "outbound-wss", "outbound-grpc", "data", "crypto", "auth", "resilience", "tls", "toml-config", "openapi", "rest-formats", "test-util", "serverless"] }
+orion-facade = { path = ".", features = ["rest", "wss", "grpc", "http3", "h2c", "wire-gateway", "udp", "mcp", "uds", "outbound-http", "outbound-sse", "outbound-wss", "outbound-grpc", "data", "crypto", "auth", "resilience", "tls", "toml-config", "openapi", "rest-formats", "test-util", "serverless"] }
 
 [lints]
 workspace = true

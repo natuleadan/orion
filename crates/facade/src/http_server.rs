@@ -13,7 +13,7 @@ use orion_runtime::HookRegistry;
 use orion_security::HeaderSanitize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use crate::http_dispatch::{error_body, handle_connection, internal};
+use crate::http_dispatch::{error_body, handle_connection_guarded, internal};
 use crate::http_drain;
 use crate::http_util::bad_request;
 use crate::http_metrics::metrics_body;
@@ -273,6 +273,8 @@ pub async fn write_response<S: tokio::io::AsyncWrite + Unpin>(
     stream.shutdown().await.map_err(|_err| internal("shutdown failed"))?;
     Ok(())
 }
+#[cfg(feature = "h2c")] #[path = "h2c_server.rs"] mod h2c;
+
 /// Serves the TCP accept loop until cancellation.
 ///
 /// # Errors
@@ -302,7 +304,12 @@ pub async fn serve_http_with_drain_ms(
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (stream, peer) = accepted.map_err(|_err| internal("accept failed"))?;
+                let (mut stream, peer) = accepted.map_err(|_err| internal("accept failed"))?;
+                let conn_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
+                    Some(Ok(guard)) => Some(guard),
+                    Some(Err(err)) => { crate::access_log::reject_observed(&mut stream, policies.access_log.as_ref(), None, std::time::Instant::now(), 503, &err).await; continue; }
+                    None => None,
+                };
                 let targets = ConnectionTargets {
                     mux: Arc::clone(&mux),
                     invoker: Arc::clone(&invoker),
@@ -312,7 +319,16 @@ pub async fn serve_http_with_drain_ms(
                     cancellation: cancellation.clone(),
                     hooks: hooks.clone(),
                 };
-                tokio::spawn(handle_connection(stream, peer, targets, HttpTransportVersion::Http1));
+                #[cfg(feature = "h2c")]
+                tokio::spawn(async move {
+                    if h2c::is_http2_preface(&stream).await {
+                        h2c::serve_h2c_connection(stream, peer, targets).await;
+                    } else {
+                        handle_connection_guarded(stream, peer, targets, HttpTransportVersion::Http1, conn_guard).await;
+                    }
+                });
+                #[cfg(not(feature = "h2c"))]
+                tokio::spawn(handle_connection_guarded(stream, peer, targets, HttpTransportVersion::Http1, conn_guard));
             }
             () = wait_cancelled(&cancellation) => {
                 if let Some(hooks) = &hooks {

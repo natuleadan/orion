@@ -8,7 +8,7 @@ use orion_runtime::HookRegistry;
 use tokio::net::TcpListener;
 
 use crate::http_drain;
-use crate::http_dispatch::{handle_connection, internal};
+use crate::http_dispatch::{handle_connection_guarded, internal};
 use crate::http_server::wait_cancelled;
 use crate::http_targets::ConnectionTargets;
 use crate::mux::ProtocolMux;
@@ -49,7 +49,15 @@ pub async fn serve_https_with_drain_ms(
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (stream, peer) = accepted.map_err(|_err| internal("accept failed"))?;
+                let (mut stream, peer) = accepted.map_err(|_err| internal("accept failed"))?;
+                let conn_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
+                    Some(Ok(guard)) => Some(guard),
+                    Some(Err(err)) => {
+                        crate::access_log::reject_observed(&mut stream, policies.access_log.as_ref(), None, std::time::Instant::now(), 503, &err).await;
+                        continue;
+                    }
+                    None => None,
+                };
                 let acceptor = tls.acceptor();
                 let targets = ConnectionTargets {
                     mux: Arc::clone(&mux),
@@ -67,7 +75,7 @@ pub async fn serve_https_with_drain_ms(
                         } else {
                             crate::HttpTransportVersion::Http1
                         };
-                        handle_connection(tls_stream, peer, targets, version).await;
+                        handle_connection_guarded(tls_stream, peer, targets, version, conn_guard).await;
                     }
                 });
             }

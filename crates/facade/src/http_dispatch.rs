@@ -40,9 +40,7 @@ use crate::route_policies::RoutePolicies;
 
 /// Returns `true` when `peer` falls inside the configured trusted proxy CIDRs.
 pub(crate) fn is_trusted_proxy(peer: std::net::IpAddr, proxies: &[String]) -> bool {
-    if proxies.is_empty() {
-        return false;
-    }
+    if proxies.is_empty() { return false; }
     let refs: Vec<&str> = proxies.iter().map(String::as_str).collect();
     TrustedCidrs::try_from(refs.as_slice()).is_ok_and(|cidrs| cidrs.allows(peer))
 }
@@ -53,9 +51,7 @@ pub(crate) fn effective_client_ip(
     request: &HttpRequest,
     proxies: &[String],
 ) -> String {
-    if !is_trusted_proxy(peer.ip(), proxies) {
-        return peer.ip().to_string();
-    }
+    if !is_trusted_proxy(peer.ip(), proxies) { return peer.ip().to_string(); }
     if let Some(forwarded) = request.headers.get("x-forwarded-for") {
         if let Some(first) = forwarded.split(',').next().map(str::trim).filter(|hop| !hop.is_empty()) {
             return String::from(first);
@@ -75,14 +71,12 @@ pub(crate) fn parse_traceparent(header: Option<&str>) -> Option<Uuid> {
 /// Strips spoofable identity/proxy headers for untrusted peers. Trusted
 /// proxies keep their headers so `X-Forwarded-For` survives for client-IP
 /// resolution downstream.
-fn sanitize_inbound(
+pub(crate) fn sanitize_inbound(
     request: &mut HttpRequest,
     peer: SocketAddr,
     policies: &RoutePolicies,
 ) -> Result<(), DomainError> {
-    if is_trusted_proxy(peer.ip(), &policies.trusted_proxies) {
-        return Ok(());
-    }
+    if is_trusted_proxy(peer.ip(), &policies.trusted_proxies) { return Ok(()); }
     let mut raw: Vec<(String, String)> = std::mem::take(&mut request.headers).into_iter().collect();
     sanitize_inbound_headers(&mut raw, ProxyTrust::Untrusted)?;
     request.headers = raw.into_iter().collect();
@@ -129,11 +123,28 @@ async fn dispatch_isolated(
         Err(_) => Err(internal("request cancelled")),
     }
 }
-pub(crate) async fn handle_connection<S>(
+#[cfg(test)]
+pub(crate) async fn handle_connection<S>(mut stream: S, peer: SocketAddr, targets: ConnectionTargets, version: crate::HttpTransportVersion) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let started = std::time::Instant::now();
+    let conn_guard = match targets.admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
+        Some(Ok(guard)) => Some(guard),
+        Some(Err(err)) => {
+            reject_observed(&mut stream, targets.policies.access_log.as_ref(), None, started, 503, &err).await;
+            return;
+        }
+        None => None,
+    };
+    handle_connection_guarded(stream, peer, targets, version, conn_guard).await;
+}
+
+pub(crate) async fn handle_connection_guarded<S>(
     mut stream: S,
     peer: SocketAddr,
     targets: ConnectionTargets,
     version: crate::HttpTransportVersion,
+    conn_guard: Option<crate::admission::ConnectionGuard>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -148,14 +159,7 @@ pub(crate) async fn handle_connection<S>(
     } = targets;
     let started = std::time::Instant::now();
     let mut log_capture: Option<LogCapture> = None;
-    let socket_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
-        Some(Ok(guard)) => Some(guard),
-        Some(Err(err)) => {
-            reject_observed(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, 503, &err).await;
-            return;
-        }
-        None => None,
-    };
+    let socket_guard = conn_guard;
     let mut request = match tokio::time::timeout(
         std::time::Duration::from_secs(5),
         read_request(&mut stream),
@@ -485,9 +489,7 @@ pub(crate) fn error_body(err: &DomainError) -> Vec<u8> {
     let title = orion_security::escape_json_string(title);
     let detail = orion_security::escape_json_string(&HeaderSanitize::sanitize_component(detail));
     let code = orion_security::escape_json_string(&HeaderSanitize::sanitize_component(code));
-    let backtrace_part = if cfg!(debug_assertions) {
-        err.backtrace().map_or_else(String::new, |trace| format!(",\"backtrace\":\"{}\"", orion_security::escape_json_string(trace)))
-    } else { String::new() };
+    let backtrace_part = if cfg!(debug_assertions) { err.backtrace().map_or_else(String::new, |trace| format!(",\"backtrace\":\"{}\"", orion_security::escape_json_string(trace))) } else { String::new() };
     format!(
         "{{\"type\":\"about:blank\",\"title\":\"{title}\",\"status\":{status},\"detail\":\"{detail}\",\"code\":\"{code}\"{backtrace_part}}}"
     )
