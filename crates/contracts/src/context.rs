@@ -294,6 +294,7 @@ pub struct CallContext {
     cancellation: CancellationToken,
     consistency: ReadConsistency,
     role: ProjectionRole,
+    authenticated_subject: Option<alloc::sync::Arc<str>>,
 }
 
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
@@ -312,6 +313,7 @@ impl CallContext {
             cancellation,
             consistency,
             role,
+            authenticated_subject: None,
         }
     }
 
@@ -338,5 +340,22 @@ impl CallContext {
  /// Returns the active projection role.
     pub const fn role(&self) -> ProjectionRole {
         self.role
+    }
+
+    /// Returns the authenticated subject attached by the pipeline, if any.
+    #[must_use]
+    pub fn authenticated_subject(&self) -> Option<&str> {
+        self.authenticated_subject.as_deref()
+    }
+
+    /// Attaches the authenticated subject to this context.
+    ///
+    /// The pipeline calls this after authentication succeeds so
+    /// handlers and interceptors read the identity from the same
+    /// immutable context they already receive.
+    #[must_use]
+    pub fn with_authenticated_subject(mut self, subject: impl Into<alloc::string::String>) -> Self {
+        self.authenticated_subject = Some(alloc::sync::Arc::from(subject.into()));
+        self
     }
 }

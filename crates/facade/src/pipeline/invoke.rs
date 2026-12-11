@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use orion_contracts::{DomainError, ErrorKind, OperationOutput, SchemaDescriptor};
+use orion_contracts::{CallContext, DomainError, ErrorKind, OperationOutput, SchemaDescriptor};
 use orion_resilience::{TripPhase, FailurePolicy, RateLimitDimension, decide};
 use orion_runtime::PipelineStage;
 
@@ -272,9 +272,17 @@ impl Pipeline {
         timeout_ms: Option<u64>,
         failure_policy: FailurePolicy,
     ) -> Result<OperationOutput, DomainError> {
+        let effective_ctx_storage;
+        let effective_ctx: &CallContext = match subject {
+            Some(subject) => {
+                effective_ctx_storage = req.ctx().clone().with_authenticated_subject(subject);
+                &effective_ctx_storage
+            }
+            None => req.ctx(),
+        };
         let before = crate::interceptor::run_before_chain(
             &self.interceptors,
-            req.ctx(),
+            effective_ctx,
             req.call(),
             req.headers(),
         )
@@ -300,6 +308,7 @@ impl Pipeline {
                             charged = true;
                             self.invoke_with_resilience(
                                 req,
+                                effective_ctx,
                                 subject,
                                 now_ms,
                                 timeout_ms,
@@ -319,7 +328,7 @@ impl Pipeline {
         crate::interceptor::run_after_chain(
             &self.interceptors,
             before.entered,
-            req.ctx(),
+            effective_ctx,
             req.call(),
             req.headers(),
             &mut outcome,
@@ -337,6 +346,7 @@ impl Pipeline {
     pub(super) async fn invoke_with_resilience(
         &mut self,
         req: &PipelineRequest<'_>,
+        ctx: &CallContext,
         subject: Option<&str>,
         now_ms: u64,
         timeout_ms: Option<u64>,
@@ -345,7 +355,7 @@ impl Pipeline {
         let mut attempt: u32 = 0;
         let outcome = loop {
             let call = req.call().clone();
-            let invocation = req.invoker().invoke(req.ctx(), call);
+            let invocation = req.invoker().invoke(ctx, call);
             let responded = match timeout_ms {
                 Some(ms) => match tokio::time::timeout(
                     std::time::Duration::from_millis(ms),
