@@ -53,13 +53,11 @@ pub struct AppBuilder {
     pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
     pub(crate) metrics_registry: Option<Arc<orion_contracts::metrics_registry::InstrumentCatalog>>, pub(crate) route_status_metrics: bool, pub(crate) slo_window: Option<(u64, u32)>,
     mux: ProtocolMux, pub(crate) extra_http: Vec<Box<dyn crate::mux::HttpProtocolAdapter>>,
-    invoker: Option<Arc<dyn OperationInvoker>>,
-    factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
+    invoker: Option<Arc<dyn OperationInvoker>>, factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
     shared_guards: crate::shared::SharedGuards,
-    cancellation: CancellationToken,
-    pub(crate) shutdown_drain_ms: u64,
+    cancellation: CancellationToken, pub(crate) shutdown_drain_ms: u64,
     pub(crate) transport_family: Option<crate::transport_profile::TransportFamily>,
-    hooks: Option<Arc<orion_runtime::HookRegistry>>,
+    hooks: Option<Arc<orion_runtime::HookRegistry>>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>,
     uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
     pub(crate) reload: Option<crate::app_reload::ReloadConfig>,
@@ -86,13 +84,10 @@ impl Default for AppBuilder {
             span_exporter: None,
             metrics_registry: None, route_status_metrics: false, slo_window: None,
             mux: ProtocolMux::new(), extra_http: Vec::new(),
-            invoker: None,
-            factory: Arc::new(Pipeline::new),
+            invoker: None, factory: Arc::new(Pipeline::new),
             shared_guards: crate::shared::SharedGuards::new(),
-            cancellation: CancellationToken::new(),
-            shutdown_drain_ms: crate::server_config::ServerTimeouts::default().shutdown_drain_ms,
-            transport_family: None,
-            hooks: None, uds_peer_policy: None,
+            cancellation: CancellationToken::new(), shutdown_drain_ms: crate::server_config::ServerTimeouts::default().shutdown_drain_ms,
+            transport_family: None, hooks: None, uds_peer_policy: None, request_scope: None,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             reload: None,
         }
@@ -253,6 +248,10 @@ impl AppBuilder {
         self
     }
 
+    /// Attaches request-scoped providers to every pipeline the factory builds.
+    #[must_use]
+    pub fn with_request_scope(mut self, registry: Arc<crate::scoped_providers::ScopedProviderRegistry>) -> Self { self.request_scope = Some(registry); self }
+
     /// Shares a cancellation token with the composed application.
     #[must_use]
     pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
@@ -337,8 +336,9 @@ impl AppBuilder {
         }
         let shared = Arc::new(shared_guards);
         let family_factory = crate::transport_quotas::apply_family(unshared_factory, self.transport_family);
+        let request_scope = self.request_scope.clone();
         let factory: Arc<dyn Fn() -> Pipeline + Send + Sync> =
-            Arc::new(move || family_factory().with_shared_bundle(&shared));
+            Arc::new(move || family_factory().with_shared_bundle(&shared).with_request_scope_opt(request_scope.clone()));
         let mut mux = self.mux;
         crate::http_adapters::register_extra(&mut mux, self.extra_http);
         Ok(App {

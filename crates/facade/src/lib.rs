@@ -225,9 +225,7 @@ pub mod admission;
 #[cfg(feature = "auth")]
 pub mod auth_audit;
 #[cfg(feature = "resilience")]
-pub mod app_signal;
-pub mod audit_bridge;
-pub mod bidi_session;
+pub mod app_signal; pub mod audit_bridge; pub mod bidi_session;
 #[cfg(feature = "resilience")]
 pub mod builder;
 pub mod client;
@@ -302,6 +300,8 @@ pub mod transport_profile;
 pub mod transport_quotas;
 #[cfg(feature = "resilience")]
 pub mod pipeline;
+#[cfg(feature = "resilience")] pub mod scoped_providers;
+#[cfg(feature = "resilience")] pub use scoped_providers::ScopedProviderRegistry;
 #[cfg(feature = "resilience")]
 pub mod pipeline_edge;
 #[cfg(all(test, feature = "resilience"))]

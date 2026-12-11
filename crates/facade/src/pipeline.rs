@@ -82,11 +82,9 @@ pub struct Pipeline {
     bruteforce: Option<Shared<BruteForceProtector>>,
     retry: Option<RetryPolicy>,
     failure_policy: FailurePolicy,
-    timeout_ms: Option<u64>,
-    route_table: Option<RouteTable>,
-    features: BTreeSet<String>,
-    chain: Option<StageChain>,
-    chain_valid: bool,
+    timeout_ms: Option<u64>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>,
+    route_table: Option<RouteTable>, features: BTreeSet<String>,
+    chain: Option<StageChain>, chain_valid: bool,
     hooks: Vec<Box<dyn StageHook>>,
     lifecycle_hooks: Option<std::sync::Arc<HookRegistry>>,
     guard_denied_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -118,11 +116,9 @@ impl Default for Pipeline {
             bruteforce: None,
             retry: None,
             failure_policy: FailurePolicy::FailClosed,
-            timeout_ms: None,
-            route_table: None,
-            features: BTreeSet::new(),
-            chain: None,
-            chain_valid: true,
+            timeout_ms: None, request_scope: None,
+            route_table: None, features: BTreeSet::new(),
+            chain: None, chain_valid: true,
             hooks: Vec::new(),
             lifecycle_hooks: None,
             guard_denied_flag: None,
@@ -384,6 +380,13 @@ impl Pipeline {
     /// Installs a preconfigured keep-alive buffer on the pipeline.
     #[must_use]
     pub fn with_keepalive(mut self, buffer: HttpKeepAliveBuffer) -> Self { self.keepalive = buffer; self }
+    /// Attaches request-scoped providers resolved once per call correlation.
+    #[must_use]
+    pub fn with_request_scope(mut self, registry: Arc<crate::scoped_providers::ScopedProviderRegistry>) -> Self { self.request_scope = Some(registry); self }
+    pub(crate) fn with_request_scope_opt(mut self, registry: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>) -> Self {
+        if let Some(registry) = registry { self.request_scope = Some(registry); }
+        self
+    }
     /// Runs all seven stages and returns the operation output.
     ///
     /// # Errors
@@ -391,6 +394,7 @@ impl Pipeline {
     /// Returns [`DomainError`] when any stage short-circuits or the operation
     /// fails. Server-side messages are reduced to the stable code in stage 7.
     pub async fn invoke(&mut self, req: PipelineRequest<'_>) -> Result<OperationOutput, DomainError> {
+        let _scope_guard = self.request_scope.as_ref().map(|registry| registry.scope_guard(req.ctx()));
         self.stages.clear();
         self.ensure_valid_chain()?;
         let now_ms = now_millis();

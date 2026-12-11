@@ -264,6 +264,12 @@ impl CancellationToken {
         self.cancelled.store(true, Ordering::Release);
     }
 
+ /// Returns `true` when both tokens share the same underlying signal.
+    #[must_use]
+    pub fn same_token(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cancelled, &other.cancelled)
+    }
+
  /// Returns `true` if cancellation has been requested.
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
