@@ -319,6 +319,8 @@ pub mod body_encryption;
 pub mod response_cache;
 #[cfg(feature = "openapi")]
 pub mod openapi_adapter;
+#[cfg(feature = "openapi")]
+pub mod openapi_derive;
 #[cfg(feature = "resilience")]
 pub mod pipeline_request;
 #[cfg(all(feature = "resilience", feature = "auth"))]
@@ -346,6 +348,8 @@ mod wss_upgrade_tests;
 pub(crate) mod app;
 #[cfg(feature = "resilience")]
 pub(crate) mod access_log;
+#[cfg(feature = "resilience")]
+pub(crate) mod server_span;
 #[cfg(all(test, feature = "resilience"))]
 mod access_log_tests;
 mod http_metrics;

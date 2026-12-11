@@ -91,6 +91,38 @@ fn generate_to_dir_refuses_overwrite_and_compiles_with_rustc() {
 }
 
 #[test]
+fn generate_to_dir_rolls_back_partial_writes_on_collision() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("orion-gen-rollback-{stamp}"));
+    let _ = fs::remove_dir_all(&base);
+    let domain_dir = base.join("billing_items");
+    fs::create_dir_all(&domain_dir).expect("mkdir domain");
+    let preexisting = domain_dir.join("custom.rs");
+    fs::write(&preexisting, "// preexisting marker\n").expect("seed custom.rs");
+
+    let spec = DomainSpec::new("billing_items").with_route_prefix("/v1/billing-items");
+    let result = generate_to_dir(&spec, &base);
+    assert!(
+        matches!(result, Err(GenError::AlreadyExists(_))),
+        "collision on the last rendered file must fail: {result:?}"
+    );
+    let remaining: Vec<String> = fs::read_dir(&domain_dir)
+        .expect("read domain dir")
+        .filter_map(|entry| entry.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect();
+    assert_eq!(remaining, vec![String::from("custom.rs")], "partial writes rolled back");
+    assert_eq!(
+        fs::read_to_string(&preexisting).expect("read marker"),
+        "// preexisting marker\n",
+        "preexisting file untouched"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
 fn generator_uses_atomic_create_new_without_existence_probe() {
     let start = GEN_LIB.find("pub fn generate_to_dir").expect("generate_to_dir");
     let tail = &GEN_LIB[start..];

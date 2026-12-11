@@ -307,3 +307,50 @@ fn filters_observe_interceptor_after_rewrites() {
     });
 }
 
+
+#[test]
+fn idempotency_key_sorts_query_pairs() {
+    #[derive(Debug)]
+    struct CountingEcho {
+        calls: Arc<AtomicU32>,
+    }
+    impl OperationInvoker for CountingEcho {
+        fn invoke<'a>(
+            &'a self,
+            _ctx: &'a CallContext,
+            call: OperationCall,
+        ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(OperationOutput { status: 200, payload: call.payload, metadata: BTreeMap::new() })
+            })
+        }
+    }
+
+    run(async {
+        let ctx = context();
+        let invoker = CountingEcho { calls: Arc::new(AtomicU32::new(0)) };
+        let calls = Arc::clone(&invoker.calls);
+        let headers =
+            BTreeMap::from([(String::from("idempotency-key"), String::from("req-sorted-1"))]);
+        let mut pipeline = Pipeline::new().with_idempotency(IdempotencyGuard::new(60_000));
+        let call = mk_call("orders.create", b"{}");
+        let first = pipeline
+            .invoke(PipelineRequest::new(&ctx, &call, &invoker, &headers, "POST", "/orders?b=2&a=1"))
+            .await
+            .expect("first request executes");
+        let second = pipeline
+            .invoke(PipelineRequest::new(&ctx, &call, &invoker, &headers, "POST", "/orders?a=1&b=2"))
+            .await
+            .expect("reordered query replays");
+        assert_eq!(second.payload, first.payload, "replay returns the stored response");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "sorted query shares one idempotency key");
+        // A %3F inside a path segment is path data, not the query delimiter:
+        // /a%3Fb/c?x=1 and /a?x=1 are different requests and must not replay.
+        let encoded = PipelineRequest::new(&ctx, &call, &invoker, &headers, "POST", "/a%3Fb/c?x=1");
+        pipeline.invoke(encoded).await.expect("encoded path executes");
+        let plain = PipelineRequest::new(&ctx, &call, &invoker, &headers, "POST", "/a?x=1");
+        pipeline.invoke(plain).await.expect("plain path executes separately");
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "encoded and plain paths keep distinct keys");
+    });
+}

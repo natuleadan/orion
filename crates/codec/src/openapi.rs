@@ -7,8 +7,10 @@ use alloc::vec::Vec;
 
 use crate::error::CodecError;
 use crate::json::{JsonValue, to_json_string};
+use crate::openapi_params::{OperationParameter, RequestBodySpec};
+pub use crate::openapi_params::project_param_kind;
 use orion_contracts::{
-    Constraint, FieldDescriptor, ParamKind, Presence, PrimitiveKind, SchemaDescriptor, SchemaNode,
+    Constraint, FieldDescriptor, Presence, PrimitiveKind, SchemaDescriptor, SchemaNode,
     Sensitivity,
 };
 
@@ -57,7 +59,7 @@ impl SecurityScheme {
 }
 
 /// `OpenAPI` operation specification.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct OperationSpec {
     /// Operation summary.
     pub summary: String,
@@ -67,6 +69,12 @@ pub struct OperationSpec {
     pub security: Vec<SecurityScheme>,
     /// Public cache lifetime in seconds emitted as a `max-age` header.
     pub cache_control: Option<u64>,
+    /// Parameters projected from the route query, header, or path schemas.
+    pub parameters: Vec<OperationParameter>,
+    /// Request body projected from the route body or form schema.
+    pub request_body: Option<RequestBodySpec>,
+    /// Registered component schema returned on success responses, if any.
+    pub response_schema: Option<String>,
 }
 
 /// Builds the exact `Cache-Control` response headers object for a header value.
@@ -139,6 +147,12 @@ impl OpenApiDocument {
             for (method, spec) in methods {
                 let mut op = BTreeMap::new();
                 op.insert(String::from("summary"), JsonValue::String(spec.summary.clone()));
+                if !spec.parameters.is_empty() {
+                    op.insert(String::from("parameters"), crate::openapi_params::render_parameters(&spec.parameters));
+                }
+                if let Some(body) = &spec.request_body {
+                    op.insert(String::from("requestBody"), crate::openapi_params::render_request_body(body));
+                }
                 let cache_value = match spec.cache_control {
                     Some(ttl) => alloc::format!("public, max-age={ttl}"),
                     None if spec.security.is_empty() => String::new(),
@@ -170,19 +184,18 @@ impl OpenApiDocument {
                     if !cache_value.is_empty() {
                         resp.insert(String::from("headers"), cache_headers(&cache_value));
                     }
-                    if code >= 400 {
+                    let reference = if code >= 400 { Some("ProblemDetails") } else { spec.response_schema.as_deref() };
+                    if let Some(reference) = reference {
                         let mut ref_obj = BTreeMap::new();
                         ref_obj.insert(
                             String::from("$ref"),
-                            JsonValue::String(String::from("#/components/schemas/ProblemDetails")),
+                            JsonValue::String(alloc::format!("#/components/schemas/{reference}")),
                         );
-                        let mut app_problem = BTreeMap::new();
-                        app_problem.insert(String::from("schema"), JsonValue::Object(ref_obj));
+                        let mut media = BTreeMap::new();
+                        media.insert(String::from("schema"), JsonValue::Object(ref_obj));
                         let mut content = BTreeMap::new();
-                        content.insert(
-                            String::from("application/problem+json"),
-                            JsonValue::Object(app_problem),
-                        );
+                        let media_type = if code >= 400 { "application/problem+json" } else { "application/json" };
+                        content.insert(String::from(media_type), JsonValue::Object(media));
                         resp.insert(String::from("content"), JsonValue::Object(content));
                     }
                     responses.insert(alloc::format!("{code}"), JsonValue::Object(resp));
@@ -197,6 +210,9 @@ impl OpenApiDocument {
         let mut schemas = self.schemas.clone();
         let mut problem = BTreeMap::new();
         problem.insert(String::from("type"), JsonValue::String(String::from("object")));
+        let fields: BTreeMap<String, JsonValue> = [("type", "string"), ("title", "string"), ("status", "integer"), ("detail", "string"), ("code", "string"), ("request_id", "string"), ("timestamp_ms", "integer")].into_iter().map(|(name, kind)| (String::from(name), JsonValue::Object(BTreeMap::from([(String::from("type"), JsonValue::String(String::from(kind)))])))).collect();
+        problem.insert(String::from("properties"), JsonValue::Object(fields));
+        problem.insert(String::from("required"), JsonValue::Array(alloc::vec![JsonValue::String(String::from("title")), JsonValue::String(String::from("status")), JsonValue::String(String::from("detail"))]));
         schemas.insert(String::from("ProblemDetails"), JsonValue::Object(problem));
         let mut components = BTreeMap::new();
         components.insert(String::from("schemas"), JsonValue::Object(schemas));
@@ -230,7 +246,7 @@ fn project_descriptor(schema: &SchemaDescriptor) -> JsonValue {
     JsonValue::Object(obj)
 }
 
-fn project_field(field: &FieldDescriptor) -> JsonValue {
+pub(crate) fn project_field(field: &FieldDescriptor) -> JsonValue {
     let mut map = project_node(field.schema);
     for constraint in field.constraints {
         match *constraint {
@@ -322,31 +338,11 @@ fn project_node(node: &SchemaNode) -> BTreeMap<String, JsonValue> {
     map
 }
 
-/// Projects a neutral [`ParamKind`] into an `OpenAPI` 3.1 schema type.
-#[must_use]
-pub const fn project_param_kind(kind: ParamKind) -> &'static str {
-    match kind {
-        ParamKind::ParseInt | ParamKind::DefaultValue => "integer",
-        ParamKind::ParseFloat => "number",
-        ParamKind::ParseBool => "boolean",
-        _ => "string",
-    }
-}
-
 #[cfg(test)]
 mod param_kind_tests {
-    use orion_contracts::{ParamKind, SchemaNode, VariantDescriptor};
+    use orion_contracts::{SchemaNode, VariantDescriptor};
 
-    use super::{JsonValue, project_node, project_param_kind};
-
-    #[test]
-    fn all_param_kinds_project_to_schema_types() {
-        assert_eq!(project_param_kind(ParamKind::ParseInt), "integer");
-        assert_eq!(project_param_kind(ParamKind::ParseBool), "boolean");
-        assert_eq!(project_param_kind(ParamKind::ParseUuid), "string");
-        assert_eq!(project_param_kind(ParamKind::DefaultValue), "integer");
-        assert_eq!(project_param_kind(ParamKind::Trim), "string");
-    }
+    use super::{JsonValue, project_node};
 
     #[test]
     fn enum_schema_projects_one_of_and_discriminator() {
@@ -374,7 +370,7 @@ mod param_kind_tests {
 }
 
 #[cfg(test)]
-mod e130_openapi_metadata_tests {
+mod openapi_metadata_tests {
     use alloc::collections::BTreeMap;
     use alloc::string::String;
     use alloc::vec;
@@ -400,6 +396,7 @@ mod e130_openapi_metadata_tests {
                 status_codes: vec![200],
                 security: vec![SecurityScheme::Bearer],
                 cache_control: Some(60),
+                ..Default::default()
             },
         );
         doc.add_operation(
@@ -410,6 +407,7 @@ mod e130_openapi_metadata_tests {
                 status_codes: vec![201, 400],
                 security: vec![SecurityScheme::ApiKey],
                 cache_control: Some(10),
+                ..Default::default()
             },
         );
         doc.add_operation(
@@ -420,6 +418,7 @@ mod e130_openapi_metadata_tests {
                 status_codes: vec![200],
                 security: Vec::new(),
                 cache_control: None,
+                ..Default::default()
             },
         );
         doc
@@ -478,6 +477,8 @@ mod e130_openapi_metadata_tests {
         assert!(matches!(api_key.get("in"), Some(JsonValue::String(v)) if v == "header"));
         assert!(matches!(api_key.get("name"), Some(JsonValue::String(v)) if v == "X-API-Key"));
         assert!(!schemes.contains_key("MutualTls"), "unreferenced scheme must be absent");
+        assert!(rendered.contains("\"request_id\""), "problem schema describes request_id: {rendered}");
+        assert!(rendered.contains("\"timestamp_ms\""), "problem schema describes timestamp_ms: {rendered}");
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::vec::Vec;
 
 use orion_contracts::{DomainError, ErrorKind, OperationOutput, TenantScope};
 use orion_crypto::sha256;
@@ -296,8 +297,10 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
         if let Some(ref guard) = self.guard
             && let Err(error) = guard.authorize_ctx(req.ctx(), subject, &req.call().operation)
         {
-            self.emit_guard_denied("<global>");
-            return Err(error);
+            if error.kind() == ErrorKind::Forbidden {
+                self.emit_guard_denied("<global>");
+            }
+            return Err(DomainError::with_owned_message(error.kind(), error.code(), String::from("route guard denied access")));
         }
         self.check_named_guards(req.ctx(), route, subject, &req.call().operation)?;
         // Anonymous routes have no authenticated subject and omit post-auth quotas.
@@ -306,6 +309,8 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
         {
             shared.lock().check_post_auth(key.as_str(), now_ms)?;
         }
+        self.check_token_bucket(subject, now_ms)?;
+        self.check_sliding_window(subject, now_ms)?;
         Ok(())
     }
     #[expect(clippy::unused_self, reason = "kept as instance stage for composition")]
@@ -313,26 +318,26 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
         sha256(&req.call().payload)
     }
     #[expect(clippy::unused_self, reason = "kept as instance stage for composition")]
-    pub(super)fn idem_key(&self, req: &PipelineRequest<'_>, subject: Option<&str>, canonical: &str) -> String {
-        // Length-prefixed canonical form (same fields as before, unambiguous
-        // separators): the fingerprint travels separately so key reuse with a
+    pub(super)fn idem_key(&self, req: &PipelineRequest<'_>, subject: Option<&str>) -> String {
+        // Length-prefixed canonical form (unambiguous separators, query pairs
+        // sorted): the fingerprint travels separately so key reuse with a
         // different body still surfaces as `IdempotencyConflict`.
-        let query = req.path().split_once('?').map_or("", |(_, query)| query);
-        let path = if query.is_empty() {
-            String::from(canonical)
+        let (raw_head, raw_query) =
+            req.path().split_once('?').map_or((req.path(), ""), |(h, q)| (h, q));
+        let mut pairs: Vec<&str> = raw_query.split('&').filter(|p| !p.is_empty()).collect();
+        pairs.sort_unstable();
+        let base = canonicalize_path(raw_head).unwrap_or_else(|_| String::from(raw_head));
+        let path = if pairs.is_empty() {
+            base
         } else {
-            format!("{canonical}?{query}")
+            format!("{base}?{}", pairs.join("&"))
         };
         let tenant = match req.ctx().tenant() {
-            TenantScope::Global => String::from("global"),
             TenantScope::Tenant(id) => id.to_string(),
-            _ => String::from("unknown"),
+            other => String::from(if matches!(other, TenantScope::Global) { "global" } else { "unknown" }),
         };
         let subject = subject.unwrap_or("public");
-        let supplied = req
-            .headers()
-            .get("idempotency-key")
-            .map_or("public", String::as_str);
+        let supplied = req.headers().get("idempotency-key").map_or("public", String::as_str);
         format!(
             "{}:{}|{}:{}|{}:{}|{}:{}|{}:{}",
             req.method().len(),
@@ -416,7 +421,8 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
     #[expect(clippy::unused_self, reason = "kept as instance stage for composition")]
     pub(super)fn translate(&self, outcome: Result<OperationOutput, DomainError>) -> Result<OperationOutput, DomainError> {
         outcome.map_err(|err| {
-            let message = if err.kind() == ErrorKind::Internal {
+            let status = err.kind().http_status();
+            let message = if status >= 500 {
                 String::from("internal operation failure")
             } else {
                 HeaderSanitize::sanitize_component(err.message())
@@ -478,7 +484,7 @@ pub(super) fn csrf_cookie(headers: &BTreeMap<String, String>) -> Option<&str> {
 }
 
 /// Builds the post-auth bucket key, or `None` for anonymous routes.
-fn post_auth_key(subject: Option<&str>) -> Option<String> {
+pub(super) fn post_auth_key(subject: Option<&str>) -> Option<String> {
     subject.map(|sub| RateLimitDimension::Identity.scoped_key(sub))
 }
 

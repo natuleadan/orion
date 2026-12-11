@@ -10,7 +10,7 @@ use orion_contracts::{
 };
 use orion_facade::route_policies::{RoutePolicy, RouteTable};
 use orion_facade::{RouteGuard, Pipeline, PipelineRequest};
-use orion_runtime::{HookRegistry, LifecycleHook};
+use orion_runtime::{HookRegistry, LifecycleEvent};
 
 #[derive(Debug)]
 struct EchoInvoker;
@@ -97,10 +97,10 @@ fn named_guard_receives_call_context_and_denial_hook_carries_its_name() {
     run(async {
         let seen_guard = Arc::new(Mutex::new(Vec::new()));
         let guard = ContextGuard { seen: Arc::clone(&seen_guard), deny: true };
-        let fired: Arc<Mutex<Vec<LifecycleHook>>> = Arc::new(Mutex::new(Vec::new()));
+        let fired: Arc<Mutex<Vec<LifecycleEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let fired_capture = Arc::clone(&fired);
         let mut registry = HookRegistry::new();
-        registry.subscribe("denied", LifecycleHook::OnGuardDenied { guard: String::new() }, move |hook| {
+        registry.subscribe("denied", LifecycleEvent::AccessRefused { guard: orion_runtime::GuardRef::Named(String::new()) }, move |hook| {
             fired_capture.lock().expect("fired lock").push(hook);
         });
         let hooks = Arc::new(registry);
@@ -135,7 +135,7 @@ fn named_guard_receives_call_context_and_denial_hook_carries_its_name() {
         let fired = fired.lock().expect("fired lock");
         assert_eq!(fired.len(), 1, "exactly one denial hook fired");
         assert!(
-            matches!(&fired[0], LifecycleHook::OnGuardDenied { guard } if guard == "ctxguard"),
+            matches!(&fired[0], LifecycleEvent::AccessRefused { guard: orion_runtime::GuardRef::Named(name) } if name == "ctxguard"),
             "denial hook carries the denying guard name: {:?}",
             fired[0]
         );
@@ -147,10 +147,10 @@ fn global_guard_denial_hook_carries_global_identity() {
     run(async {
         let seen_guard = Arc::new(Mutex::new(Vec::new()));
         let guard = ContextGuard { seen: Arc::clone(&seen_guard), deny: true };
-        let fired: Arc<Mutex<Vec<LifecycleHook>>> = Arc::new(Mutex::new(Vec::new()));
+        let fired: Arc<Mutex<Vec<LifecycleEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let fired_capture = Arc::clone(&fired);
         let mut registry = HookRegistry::new();
-        registry.subscribe("denied", LifecycleHook::OnGuardDenied { guard: String::new() }, move |hook| {
+        registry.subscribe("denied", LifecycleEvent::AccessRefused { guard: orion_runtime::GuardRef::Named(String::new()) }, move |hook| {
             fired_capture.lock().expect("fired lock").push(hook);
         });
         let hooks = Arc::new(registry);
@@ -174,7 +174,7 @@ fn global_guard_denial_hook_carries_global_identity() {
         let fired = fired.lock().expect("fired lock");
         assert_eq!(fired.len(), 1);
         assert!(
-            matches!(&fired[0], LifecycleHook::OnGuardDenied { guard } if guard == "<global>"),
+            matches!(&fired[0], LifecycleEvent::AccessRefused { guard: orion_runtime::GuardRef::Global }),
             "global denial identity: {:?}",
             fired[0]
         );
@@ -245,5 +245,134 @@ fn concurrent_guards_observe_only_their_own_call_context() {
             assert_eq!(err.code(), "CTX_TENANT_DENY", "round {round} decided on its own context");
             let _ = &guard;
         }
+    });
+}
+
+#[derive(Debug)]
+struct InternalGuard;
+
+impl RouteGuard for InternalGuard {
+    fn authorize(
+        &self,
+        _subject: Option<&str>,
+        _permission: &str,
+    ) -> Result<(), DomainError> {
+        Err(DomainError::new(ErrorKind::Internal, "CTX_INTERNAL", "guard failed internally"))
+    }
+
+    fn authorize_ctx(
+        &self,
+        _ctx: &CallContext,
+        _subject: Option<&str>,
+        _permission: &str,
+    ) -> Result<(), DomainError> {
+        Err(DomainError::new(ErrorKind::Internal, "CTX_INTERNAL", "guard failed internally"))
+    }
+}
+
+#[test]
+fn internal_named_guard_error_does_not_emit_denial() {
+    run(async {
+        let fired: Arc<Mutex<Vec<LifecycleEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let fired_capture = Arc::clone(&fired);
+        let mut registry = HookRegistry::new();
+        registry.subscribe("denied", LifecycleEvent::AccessRefused { guard: orion_runtime::GuardRef::Named(String::new()) }, move |hook| {
+            fired_capture.lock().expect("fired lock").push(hook);
+        });
+        let hooks = Arc::new(registry);
+        let table = RouteTable::new()
+            .group("admin", RoutePolicy::new().with_guards(&["internalguard"]))
+            .route("/orders", "admin");
+        let mut pipeline = Pipeline::new()
+            .with_route_table(table)
+            .with_named_guard("internalguard", Arc::new(InternalGuard))
+            .with_lifecycle_hooks(Arc::clone(&hooks));
+        let ctx = context();
+        let call = OperationCall {
+            operation: String::from("orders.create"),
+            payload: b"{}".to_vec(),
+            metadata: BTreeMap::new(),
+        };
+        let empty = BTreeMap::new();
+        let err = pipeline
+            .invoke(PipelineRequest::new(&ctx, &call, &EchoInvoker, &empty, "POST", "/orders"))
+            .await
+            .expect_err("internal guard failure propagates");
+        assert_eq!(err.code(), "CTX_INTERNAL", "internal code preserved");
+        assert_eq!(err.kind(), ErrorKind::Internal, "internal kind preserved");
+        let fired = fired.lock().expect("fired lock");
+        assert!(fired.is_empty(), "internal failure must not emit denial: {fired:?}");
+    });
+}
+
+#[test]
+fn named_guard_denial_message_never_propagates_guard_text() {
+    #[derive(Debug)]
+    struct LeakGuard;
+    impl RouteGuard for LeakGuard {
+        fn authorize(
+            &self,
+            subject: Option<&str>,
+            _permission: &str,
+        ) -> Result<(), DomainError> {
+            Err(DomainError::with_owned_message(
+                ErrorKind::Forbidden,
+                "LEAK_DENY",
+                format!("denied for subject {subject:?} with internal reason"),
+            ))
+        }
+    }
+
+    run(async {
+        let table = RouteTable::new()
+            .group("admin", RoutePolicy::new().with_guards(&["leakguard"]))
+            .route("/orders", "admin");
+        let mut pipeline = Pipeline::new()
+            .with_route_table(table)
+            .with_named_guard("leakguard", Arc::new(LeakGuard));
+        let ctx = context();
+        let call = OperationCall {
+            operation: String::from("orders.create"),
+            payload: b"{}".to_vec(),
+            metadata: BTreeMap::new(),
+        };
+        let empty = BTreeMap::new();
+        let err = pipeline
+            .invoke(PipelineRequest::new(&ctx, &call, &EchoInvoker, &empty, "POST", "/orders"))
+            .await
+            .expect_err("leaking guard denies");
+        assert_eq!(err.code(), "LEAK_DENY", "stable guard code preserved");
+        assert_eq!(err.kind(), ErrorKind::Forbidden, "guard kind preserved");
+        assert_eq!(
+            err.message(),
+            "guard leakguard refused this route",
+            "guard name prefixes a fixed message; subject text never propagates"
+        );
+    });
+}
+
+#[test]
+fn global_guard_denial_message_never_propagates_guard_text() {
+    run(async {
+        let seen_guard = Arc::new(Mutex::new(Vec::new()));
+        let guard = ContextGuard { seen: seen_guard, deny: true };
+        let mut pipeline = Pipeline::new().with_guard(Box::new(guard));
+        let ctx = context();
+        let call = OperationCall {
+            operation: String::from("orders.create"),
+            payload: b"{}".to_vec(),
+            metadata: BTreeMap::new(),
+        };
+        let empty = BTreeMap::new();
+        let err = pipeline
+            .invoke(PipelineRequest::new(&ctx, &call, &EchoInvoker, &empty, "POST", "/orders"))
+            .await
+            .expect_err("global guard denies");
+        assert_eq!(err.code(), "CTX_DENY", "stable guard code preserved");
+        assert_eq!(
+            err.message(),
+            "guard refused this route",
+            "global guard text never propagates either"
+        );
     });
 }

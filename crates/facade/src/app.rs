@@ -44,6 +44,7 @@ pub struct App {
     pub(crate) https_policy: HttpsPolicy,
     pub(crate) metrics: Option<Arc<crate::admission::ProviderVitals>>,
     pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>,
+    pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
     pub(crate) mux: Arc<ProtocolMux>,
     pub(crate) invoker: Option<Arc<dyn OperationInvoker>>,
     pub(crate) factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
@@ -127,6 +128,7 @@ impl App {
                         wss: self.wss.clone(),
                         https_policy: self.https_policy,
                         access_log: self.access_log.clone(),
+                        span_exporter: self.span_exporter.clone(),
                         #[cfg(all(feature = "resilience", feature = "toml-config"))]
                         trusted_proxies: self.trusted_proxies.clone(),
                         #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
@@ -168,6 +170,7 @@ impl App {
                         wss: self.wss.clone(),
                         https_policy: self.https_policy,
                         access_log: self.access_log.clone(),
+                        span_exporter: self.span_exporter.clone(),
                         // UDS peers use credentials; XFF is never trusted here.
                         ..crate::route_policies::RoutePolicies::default()
                     },

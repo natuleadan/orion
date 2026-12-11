@@ -7,7 +7,7 @@
 
 use core::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -274,14 +274,37 @@ impl UploadSpool {
         self.disk.as_ref().map(|sink| sink.guard.path.as_path())
     }
 
+    /// Reads all spooled bytes back into memory (`Memory` clone or disk file read).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpoolError::Io`] when reading the temporary disk file fails.
+    pub fn read_all(&self) -> Result<Vec<u8>, SpoolError> {
+        if let Some(path) = self.path() {
+            return std::fs::read(path).map_err(|_error| SpoolError::Io);
+        }
+        Ok(self.memory.clone())
+    }
+
+    /// Reads at most the first `max` spooled bytes (sniffing prefix).
+    ///
+    /// # Errors
+    /// Returns [`SpoolError::Io`] when reading the temporary disk file fails.
+    pub fn read_prefix(&self, max: usize) -> Result<Vec<u8>, SpoolError> {
+        if let Some(path) = self.path() {
+            let file = File::open(path).map_err(|_error| SpoolError::Io)?;
+            let mut buf = Vec::with_capacity(max.min(512));
+            file.take(u64::try_from(max).unwrap_or(u64::MAX)).read_to_end(&mut buf).map_err(|_error| SpoolError::Io)?;
+            return Ok(buf);
+        }
+        Ok(self.memory.iter().take(max).copied().collect())
+    }
+
     fn validate_eof(&self, expected: u64) -> Result<(), SpoolError> {
         if self.len == expected {
             Ok(())
         } else {
-            Err(SpoolError::UnexpectedEof {
-                expected,
-                received: self.len,
-            })
+            Err(SpoolError::UnexpectedEof { expected, received: self.len })
         }
     }
 

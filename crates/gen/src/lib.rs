@@ -166,7 +166,8 @@ pub fn validate_route_prefix(prefix: &str) -> Result<(), GenError> {
 
 /// Writes the generated domain files (`mod.rs` + 6 layer files + `custom.rs`) into `output_dir/<domain>/`.
 ///
-/// Fails without modifying any existing file if any target file already exists.
+/// Fails without modifying any existing file if any target file already exists;
+/// files created by this call before the collision are removed again.
 ///
 /// # Errors
 /// Returns [`GenError`] on invalid domain name/prefix, existing target file, or I/O error.
@@ -185,6 +186,7 @@ pub fn generate_to_dir(spec: &DomainSpec, output_dir: &Path) -> Result<Vec<PathB
         {
             Ok(handle) => handle,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                cleanup_written(&written);
                 return Err(GenError::AlreadyExists(target));
             }
             Err(error) => {

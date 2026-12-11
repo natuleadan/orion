@@ -286,8 +286,8 @@ fn shared_rate_quota_is_consumed_across_pipelines() {
         let call2 = mk_call("orders.create", b"{}");
         let req2 = PipelineRequest::new(&ctx, &call2, &invoker, &empty, "POST", "/orders");
         assert_eq!(
-            second.invoke(req2).await.expect_err("quota exhausted").kind(),
-            ErrorKind::RateLimited
+            second.invoke(req2).await.expect("quota exhausted is a terminal 429").status,
+            429
         );
         // Owned guards stay isolated: separate pipelines do not share.
         let mut lone_a = Pipeline::new().with_pre_rate_limit(RateLimiter::new(1, 60_000));

@@ -10,7 +10,7 @@ use self::stages::{cancelled, denied, now_millis};
 use orion_contracts::{CallContext, DomainError, ErrorKind, OperationOutput};
 use orion_resilience::{
     BruteForceProtector, Bulkhead, TripGate, FailurePolicy, IdempotencyGuard, LoadShedder,
-    RateLimiter, RetryPolicy,
+    RateLimiter, RetryPolicy, SlidingWindowLimiter, TokenBucketLimiter,
 };
 use orion_runtime::{HookRegistry, PipelineStage, StageChain};
 use orion_security::AllowedHosts;
@@ -21,7 +21,7 @@ use crate::shared::{Shared, SharedGuards};
 pub use crate::pipeline_request::PipelineRequest; use crate::transport_quotas::UniformQuota;
 
 /// Stage implementations live in `stages`; this keeps the root under budget.
-mod stages; mod quotas;
+mod stages; mod quotas; mod error_chain;
 /// Handler invocation with retries lives in `invoke`; same budget rationale.
 mod invoke;
 /// Named route guards live in `guards`; same budget rationale.
@@ -67,6 +67,10 @@ pub struct Pipeline {
     max_body_bytes: Option<u64>, uniform_quota: Option<UniformQuota>,
     pre_rate: Option<Shared<RateLimiter>>,
     post_rate: Option<Shared<RateLimiter>>,
+    token_bucket: Option<Shared<TokenBucketLimiter>>,
+    #[cfg(feature = "resilience")]
+    error_chain: crate::request_hooks::ErrorRecoveryChain,
+    window_limiter: Option<Shared<SlidingWindowLimiter>>,
     auth: Option<Box<dyn AuthHook>>,
     guard: Option<Box<dyn RouteGuard>>,
     named_guards: BTreeMap<String, Arc<dyn RouteGuard>>,
@@ -99,6 +103,10 @@ impl Default for Pipeline {
             max_body_bytes: None, uniform_quota: None,
             pre_rate: None,
             post_rate: None,
+            token_bucket: None,
+            #[cfg(feature = "resilience")]
+            error_chain: crate::request_hooks::ErrorRecoveryChain::new(),
+            window_limiter: None,
             auth: None,
             guard: None,
             named_guards: BTreeMap::new(),
@@ -243,6 +251,12 @@ impl Pipeline {
         self.pre_rate = Some(Shared::Owned(limiter));
         self
     }
+    /// Sets the pre-authentication quota from a listener-wide shared slot.
+    #[must_use]
+    pub fn with_shared_pre_rate_limit(mut self, limiter: Shared<RateLimiter>) -> Self {
+        self.pre_rate = Some(limiter);
+        self
+    }
     /// Sets the post-authentication quota for stage 4.
     #[must_use]
     pub fn with_post_rate_limit(mut self, limiter: RateLimiter) -> Self {
@@ -305,6 +319,12 @@ impl Pipeline {
         }
         if let Some(shared) = bundle.post_rate_limiter() {
             self.post_rate = Some(shared);
+        }
+        if let Some(shared) = bundle.token_bucket_limiter() {
+            self.token_bucket = Some(shared);
+        }
+        if let Some(shared) = bundle.sliding_window_limiter() {
+            self.window_limiter = Some(shared);
         }
         if let Some(shared) = bundle.idempotency_guard() {
             self.idempotency = Some(shared);
@@ -378,7 +398,7 @@ impl Pipeline {
             return Err(cancelled());
         }
         let mut executed_hooks = BTreeSet::new();
-        let (canonical, skip, route, preflight) = self.resolve_request(&req)?;
+        let (_canonical, skip, route, preflight) = self.resolve_request(&req)?;
         if let Some(output) = preflight {
             return Ok(output);
         }
@@ -405,7 +425,15 @@ impl Pipeline {
             subject = if skip {
                 None
             } else {
-                self.authenticate_stage(&req, now_ms, rv)?
+                match self.authenticate_stage(&req, now_ms, rv) {
+                    Ok(subject) => subject,
+                    Err(err) if err.code() == "RES_RATE_LIMITED" && err.kind() == ErrorKind::RateLimited && self.pre_rate.is_some() => {
+                        let limited = self.rate_limited_output(&req, now_ms);
+                        self.record_red_outcome(limited.status, now_ms);
+                        return Ok(limited);
+                    }
+                    Err(err) => return Err(err),
+                }
             };
         }
         if self.allows("guard") {
@@ -418,7 +446,7 @@ impl Pipeline {
         // Validation precedes the idempotency claim and short-circuit hooks.
         Self::validate_route_body(&req, rv)?;
         Self::validate_route_query_form(&req, rv)?;
-        let idem = IdempotencyContext { fingerprint: self.fingerprint(&req), key: self.idem_key(&req, subject.as_deref(), &canonical) };
+        let idem = IdempotencyContext { fingerprint: self.fingerprint(&req), key: self.idem_key(&req, subject.as_deref()) };
         if let Some(replayed) =
             self.resilience_stage(&req, &idem, now_ms, &mut executed_hooks)?
         {
@@ -457,10 +485,7 @@ impl Pipeline {
         // RED recording covers dispatched outcomes and replays; pre-outcome rejections are not recorded.
         let output = match self.translate(outcome) {
             Ok(output) => output,
-            Err(error) => {
-                self.record_red_outcome(error.kind().http_status(), now_ms);
-                return Err(error);
-            }
+            Err(error) => return self.finish_chained(rv, error, now_ms),
         };
         self.finish_output(&req, rv, output, now_ms)
     }

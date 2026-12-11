@@ -26,6 +26,8 @@ use orion_transport_rest::{
 };
 use tokio::io::AsyncWriteExt;
 
+use crate::access_log::{LogCapture, capture_log_fields, elapsed_ms, reject_observed};
+use crate::server_span::ServerSpanCapture;
 use crate::header_sanitize::sanitize_inbound_headers;
 use crate::http_probe::probe_state;
 use crate::http_server::{HttpRequest, read_request, write_response};
@@ -150,11 +152,12 @@ pub(crate) async fn handle_connection<S>(
         cancellation,
         hooks,
     } = targets;
+    let started = std::time::Instant::now();
+    let mut log_capture: Option<LogCapture> = None;
     let socket_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
         Some(Ok(guard)) => Some(guard),
         Some(Err(err)) => {
-            let body = error_body(&err);
-            let _ = write_response(&mut stream, 503, &body, &BTreeMap::new()).await;
+            reject_observed(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, 503, &err).await;
             return;
         }
         None => None,
@@ -167,30 +170,32 @@ pub(crate) async fn handle_connection<S>(
     {
         Ok(Ok(request)) => request,
         Ok(Err(err)) => {
-            let body = error_body(&err);
-            let _ = write_response(&mut stream, err.kind().http_status(), &body, &BTreeMap::new()).await;
+            let status = err.kind().http_status();
+            reject_observed(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, status, &err).await;
             return;
         }
         Err(_) => {
             let err = internal("request timeout");
-            let body = error_body(&err);
-            let _ = write_response(&mut stream, 504, &body, &BTreeMap::new()).await;
+            reject_observed(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, 504, &err).await;
             return;
         }
     };
     request.is_http2 = version == crate::HttpTransportVersion::Http2;
+    if policies.access_log.is_some() {
+        log_capture = Some(capture_log_fields(&request));
+    }
     let request_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::start_request) {
         Some(Ok(guard)) => Some(guard),
         Some(Err(err)) => {
-            let body = error_body(&err);
-            let _ = write_response(&mut stream, err.kind().http_status(), &body, &BTreeMap::new()).await;
+            let status = err.kind().http_status();
+            reject_observed(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, status, &err).await;
             return;
         }
         None => None,
     };
     if let Err(error) = sanitize_inbound(&mut request, peer, &policies) {
-        let body = error_body(&error);
-        let _ = write_response(&mut stream, error.kind().http_status(), &body, &BTreeMap::new()).await;
+        let status = error.kind().http_status();
+        reject_observed(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, status, &error).await;
         return;
     }
     finish_connection(
@@ -214,16 +219,9 @@ async fn finish_connection<S>(
 {
     let started = std::time::Instant::now();
     let access_log = targets.policies.access_log.clone();
-    let log_capture = access_log.as_ref().map(|_| {
-        (
-            request.method.clone(),
-            request.path.clone(),
-            request
-                .headers
-                .get("x-request-id")
-                .map(|value| value.split_whitespace().next().unwrap_or_default().to_owned())
-                .unwrap_or_default(),
-        )
+    let log_capture = access_log.as_ref().map(|_| capture_log_fields(&request));
+    let span_capture = targets.policies.span_exporter.as_ref().map(|runtime| {
+        ServerSpanCapture::capture(&request, &targets.mux, runtime.exporter())
     });
     let response = dispatch_isolated(targets, request, peer).await;
     let status = match &response {
@@ -234,16 +232,11 @@ async fn finish_connection<S>(
         Ok((status, body, extra)) => {
             if extra.contains_key("upgrade") && body.starts_with(b"HTTP/1.1 ") {
                 let _ = stream.write_all(&body).await;
-                if let (Some(runtime), Some((log_method, log_path, log_request_id))) =
-                    (&access_log, &log_capture)
-                {
-                    runtime.maybe_emit(
-                        log_method,
-                        log_path,
-                        status,
-                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        log_request_id,
-                    );
+                if let Some(runtime) = &access_log {
+                    runtime.emit_captured(log_capture.as_ref(), status, elapsed_ms(started));
+                }
+                if let Some(capture) = &span_capture {
+                    capture.finish(status);
                 }
                 return;
             }
@@ -251,17 +244,14 @@ async fn finish_connection<S>(
         }
         Err(err) => {
             let body = error_body(&err);
-            let _ = write_response(stream, err.kind().http_status(), &body, &BTreeMap::new()).await;
+            let _ = write_response(stream, err.kind().http_status(), &body, &BTreeMap::from([(String::from("content-type"), String::from("application/problem+json"))])).await;
         }
     }
-    if let (Some(runtime), Some((log_method, log_path, log_request_id))) = (&access_log, &log_capture) {
-        runtime.maybe_emit(
-            log_method,
-            log_path,
-            status,
-            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            log_request_id,
-        );
+    if let Some(runtime) = &access_log {
+        runtime.emit_captured(log_capture.as_ref(), status, elapsed_ms(started));
+    }
+    if let Some(capture) = &span_capture {
+        capture.finish(status);
     }
 }
 
@@ -473,16 +463,18 @@ fn pipeline_view<'a>(
 }
 
 pub(crate) fn error_body(err: &DomainError) -> Vec<u8> {
-    let code = HeaderSanitize::sanitize_component(err.code());
-    let message = HeaderSanitize::sanitize_component(err.message());
+    let status = err.kind().http_status();
+    let (title, detail, code) = if status >= 500 {
+        ("Internal Server Error", "internal server error", "internal_error")
+    } else {
+        ("Domain Error", err.message(), err.code())
+    };
+    let title = orion_security::escape_json_string(title);
+    let detail = orion_security::escape_json_string(&HeaderSanitize::sanitize_component(detail));
+    let code = orion_security::escape_json_string(&HeaderSanitize::sanitize_component(code));
     format!(
-        "{{\"error\":{{\"code\":\"{}\",\"message\":\"{}\"}},\"status\":{}}}",
-        code,
-        message,
-        err.kind().http_status()
+        "{{\"type\":\"about:blank\",\"title\":\"{title}\",\"status\":{status},\"detail\":\"{detail}\",\"code\":\"{code}\"}}"
     )
     .into_bytes()
 }
-pub(crate) fn internal(message: &'static str) -> DomainError {
-    DomainError::new(ErrorKind::Unavailable, "HTTP_SERVER", message)
-}
+pub(crate) fn internal(message: &'static str) -> DomainError { DomainError::new(ErrorKind::Unavailable, "HTTP_SERVER", message) }

@@ -33,7 +33,7 @@ pub use csp_nonce::{nonce_from_entropy, render_with_nonce};
 pub use csrf_rules::{
     CsrfBody, CsrfRoute, is_exempt_path, issue_csrf_cookie, verify_csrf_request,
 };
-pub use log::{escape_log_value, format_structured_log};
+pub use log::{escape_json_string, escape_log_value, format_structured_log};
 pub use outbound::HeaderSanitize;
 pub use policies::{
     AuthTransport, CorsOutcome, CorsPolicy, CredentialsMode, CspBuilder, CsrfGuard, HstsOptions,

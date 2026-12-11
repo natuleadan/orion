@@ -10,7 +10,9 @@ use orion_security::canonicalize_path;
 use crate::ceiling::MaxResponseBytes;
 use crate::error::{DiagnosticTrace, ProblemContext, RestError};
 use crate::extract::{reject_smuggling, require_host};
-use self::compression::{CompressionInput, compression_allowed, vary_accept_encoding};
+use self::compression::{CompressionInput, vary_accept_encoding};
+#[cfg(feature = "compression")]
+use self::compression::compression_allowed;
 use crate::response::{ChunkSink, ResponseBody, ResponseBudget};
 use crate::redirect::https_redirect_response;
 use crate::router::{
@@ -344,19 +346,22 @@ impl HttpPipeline {
         let mut fallback = String::new();
         let key = bucket_key(request.header("host"), &mut fallback);
         if apply_rate_limit(&mut self.limiter, key, request.now_ms).is_err() {
-            return Err(self.rate_limited_response());
+            return Err(self.rate_limited_response(request));
         }
         Ok(())
     }
-    pub(crate) fn rate_limited_response(&self) -> HttpResponse {
+    pub(crate) fn rate_limited_response(&self, request: &HttpRequest) -> HttpResponse {
         record_http_error();
         let (limit, window) = self.policy.rate_limit_values();
-        let seconds = (window / 1_000).max(1);
+        let window_seconds = (window / 1_000).max(1);
+        let mut fallback = String::new();
+        let key = bucket_key(request.header("host"), &mut fallback);
+        let retry_seconds = self.limiter.window_resets_in_ms(key, request.now_ms).div_ceil(1_000).max(1);
         let mut response = HttpResponse::new(429);
         response.push_header("Cache-Control", "no-store");
-        response.push_header("RateLimit", &format!("limit={limit}"));
-        response.push_header("RateLimit-Policy", &format!("{limit};w={seconds};burst={limit}"));
-        response.push_header("Retry-After", &seconds.to_string());
+        response.push_header("RateLimit", &format!("limit={limit}, remaining=0, reset={retry_seconds}"));
+        response.push_header("RateLimit-Policy", &format!("{limit};w={window_seconds};burst={limit}"));
+        response.push_header("Retry-After", &retry_seconds.to_string());
         response.body = RestError::RateLimited.to_problem_json().into_bytes();
         response.push_header("Content-Type", "application/problem+json");
         response
@@ -365,7 +370,7 @@ impl HttpPipeline {
         &self,
         request: &HttpRequest,
         status: u16,
-        mut body: Vec<u8>,
+        body: Vec<u8>,
         body_state: ResponseBody,
     ) -> HttpResponse {
         let mut response = HttpResponse::new(status);
@@ -393,14 +398,16 @@ impl HttpPipeline {
         }
         if body_state == ResponseBody::Present {
             #[cfg(feature = "compression")]
-            if request
+            let body = if request
                 .header("accept-encoding")
                 .is_some_and(|value| value.contains("gzip"))
                 && compression_allowed(&compression)
             {
-                body = orion_codec::gzip_compress(&body);
                 response.push_header("Content-Encoding", "gzip");
-            }
+                orion_codec::gzip_compress(&body)
+            } else {
+                body
+            };
             if let Err(error) = check_max_response_bytes(
                 u64::try_from(body.len()).unwrap_or(u64::MAX),
                 self.response_limit(),
@@ -440,7 +447,7 @@ impl HttpPipeline {
         response
     }
     pub(crate) fn rate_limited_response_for(&self, request: &HttpRequest) -> HttpResponse {
-        let mut response = self.rate_limited_response();
+        let mut response = self.rate_limited_response(request);
         let context = ProblemContext::from_request(request);
         response.push_header("X-Request-Id", &context.request_id_header());
         response.push_header("X-Request-Timestamp", &context.timestamp_ms().to_string());

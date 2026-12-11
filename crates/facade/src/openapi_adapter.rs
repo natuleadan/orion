@@ -131,6 +131,24 @@ impl OpenApiAdapter {
         Ok(adapter)
     }
 
+    /// Creates an adapter deriving the document from mux `routes` and the
+    /// route `table` (see [`crate::openapi_derive::derive_openapi_document`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError`] when the derived document cannot be rendered.
+    #[must_use = "rendered adapter must be registered to serve"]
+    pub fn try_new_derived(
+        title: impl Into<String>,
+        version: impl Into<String>,
+        routes: &[(&'static str, &'static str)],
+        table: &crate::route_policies::RouteTable,
+        ui_html: impl Into<String>,
+    ) -> Result<Self, CodecError> {
+        let document = crate::openapi_derive::derive_openapi_document(title, version, routes, table);
+        Self::try_new(&document, ui_html)
+    }
+
     /// Creates an adapter and runs `mutator` over the document first.
     ///
     /// The mutator sees the fully built [`OpenApiDocument`]; rendering

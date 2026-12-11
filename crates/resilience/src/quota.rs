@@ -23,9 +23,7 @@ pub struct BandwidthQuota {
 
 impl BandwidthQuota {
  /// Creates a [`BandwidthQuota`] with an initial dynamic cap in bytes/sec.
-    pub const fn new(bytes_per_sec: u64) -> Self {
-        Self { bytes_per_sec, window_start_ms: 0, used_in_window: 0 }
-    }
+    pub const fn new(bytes_per_sec: u64) -> Self { Self { bytes_per_sec, window_start_ms: 0, used_in_window: 0 } }
 
  /// Dynamically updates the throughput limit (e.g. from `100 KiB/s` to `1 GiB/s`).
     pub const fn set_bytes_per_sec(&mut self, bytes_per_sec: u64) {
@@ -119,9 +117,7 @@ pub struct StreamMemoryBudget {
 
 impl StreamMemoryBudget {
  /// Creates a [`StreamMemoryBudget`] with a strict `max_bytes` ceiling.
-    pub const fn new(max_bytes: u64) -> Self {
-        Self { max_bytes, in_use: 0 }
-    }
+    pub const fn new(max_bytes: u64) -> Self { Self { max_bytes, in_use: 0 } }
 
  /// Reserves `bytes` from the stream RAM budget.
  ///
@@ -222,6 +218,11 @@ impl RateLimiter {
             role_limits: None,
         }
     }
+
+    /// Returns the per-window permit limit.
+    #[must_use] pub const fn limit(&self) -> u32 { self.limit }
+    /// Returns the window length in milliseconds.
+    #[must_use] pub const fn window_ms(&self) -> u64 { self.window_ms }
 
     /// Attaches a dynamic cap evaluated per bucket key.
     #[must_use]
@@ -334,6 +335,13 @@ impl RateLimitDimension {
     }
 }
 
+/// Canonical brute-force bucket key: endpoint without query or fragment,
+/// length-prefixed so endpoint/actor boundaries cannot collide.
+fn brute_key(endpoint: &str, actor: &str) -> String {
+    let ep = endpoint.split(['?', '#']).next().unwrap_or(endpoint);
+    alloc::format!("{}:{}|{}:{}", ep.len(), ep, actor.len(), actor)
+}
+
 /// Progressive brute-force protector keyed by `(endpoint, actor)`.
 #[derive(Debug, Clone)]
 pub struct BruteForceProtector {
@@ -358,7 +366,7 @@ impl BruteForceProtector {
  ///
  /// Returns [`ResilienceError::BruteForceLocked`] while locked.
     pub fn check(&self, endpoint: &str, actor: &str, now_ms: u64) -> Result<(), ResilienceError> {
-        let key = alloc::format!("{endpoint}|{actor}");
+        let key = brute_key(endpoint, actor);
         if let Some(&(_, until_ms)) = self.entries.get(&key)
             && now_ms < until_ms
         {
@@ -369,7 +377,7 @@ impl BruteForceProtector {
 
  /// Records a failed authentication attempt.
     pub fn record_failure(&mut self, endpoint: &str, actor: &str, now_ms: u64) {
-        let key = alloc::format!("{endpoint}|{actor}");
+        let key = brute_key(endpoint, actor);
         let entry = self.entries.entry(key).or_insert((0, 0));
         entry.0 = entry.0.saturating_add(1);
         if entry.0 >= self.max_failures {
@@ -381,7 +389,7 @@ impl BruteForceProtector {
 
  /// Clears failure history upon successful authentication.
     pub fn record_success(&mut self, endpoint: &str, actor: &str) {
-        let key = alloc::format!("{endpoint}|{actor}");
+        let key = brute_key(endpoint, actor);
         self.entries.remove(&key);
     }
 }
@@ -399,13 +407,7 @@ pub struct ReconnectStateMachine {
 impl ReconnectStateMachine {
  /// Creates a new [`ReconnectStateMachine`].
     pub const fn new(base_delay_ms: u64, max_delay_ms: u64, max_attempts: u32) -> Self {
-        Self {
-            base_delay_ms,
-            max_delay_ms,
-            max_attempts,
-            attempts: 0,
-            last_heartbeat_ms: None,
-        }
+        Self { base_delay_ms, max_delay_ms, max_attempts, attempts: 0, last_heartbeat_ms: None }
     }
 
  /// Advances attempt counter and returns the next capped backoff delay in milliseconds.

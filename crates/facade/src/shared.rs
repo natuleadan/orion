@@ -21,7 +21,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use orion_resilience::{
-    BruteForceProtector, Bulkhead, TripGate, IdempotencyGuard, RateLimiter,
+    BruteForceProtector, Bulkhead, TripGate, IdempotencyGuard, RateLimiter, SlidingWindowLimiter,
+    TokenBucketLimiter,
 };
 
 /// Policy state owned privately or borrowed from a shared listener bundle.
@@ -134,6 +135,8 @@ impl core::fmt::Display for DegradeNotice {
 pub struct SharedGuards {
     pre_rate: Option<Arc<Mutex<RateLimiter>>>,
     post_rate: Option<Arc<Mutex<RateLimiter>>>,
+    token_bucket: Option<Arc<Mutex<TokenBucketLimiter>>>,
+    window_limiter: Option<Arc<Mutex<SlidingWindowLimiter>>>,
     idempotency: Option<Arc<Mutex<IdempotencyGuard>>>,
     breaker: Option<Arc<Mutex<TripGate>>>,
     bulkhead: Option<Arc<Mutex<Bulkhead>>>,
@@ -157,6 +160,18 @@ impl SharedGuards {
     #[must_use]
     pub fn with_post_rate_limiter(mut self, limiter: RateLimiter) -> Self {
         self.post_rate = Some(Arc::new(Mutex::new(limiter)));
+        self
+    }
+    /// Shares one token-bucket quota across pipelines.
+    #[must_use]
+    pub fn with_token_bucket_limiter(mut self, limiter: TokenBucketLimiter) -> Self {
+        self.token_bucket = Some(Arc::new(Mutex::new(limiter)));
+        self
+    }
+    /// Shares one sliding-window quota across pipelines.
+    #[must_use]
+    pub fn with_sliding_window_limiter(mut self, limiter: SlidingWindowLimiter) -> Self {
+        self.window_limiter = Some(Arc::new(Mutex::new(limiter)));
         self
     }
     /// Shares one idempotency guard across pipelines.
@@ -194,6 +209,65 @@ impl SharedGuards {
     pub fn kv_ref(&self) -> Option<&KvRef> {
         self.kv_ref.as_ref()
     }
+    /// Fills every empty slot from `other`, keeping explicitly configured
+    /// entries. Used to layer profile defaults under a consumer bundle.
+    pub(crate) fn fill_missing(&mut self, other: Self) {
+        if self.pre_rate.is_none() {
+            self.pre_rate = other.pre_rate;
+        }
+        if self.post_rate.is_none() {
+            self.post_rate = other.post_rate;
+        }
+        if self.token_bucket.is_none() {
+            self.token_bucket = other.token_bucket;
+        }
+        if self.window_limiter.is_none() {
+            self.window_limiter = other.window_limiter;
+        }
+        if self.idempotency.is_none() {
+            self.idempotency = other.idempotency;
+        }
+        if self.breaker.is_none() {
+            self.breaker = other.breaker;
+        }
+        if self.bulkhead.is_none() {
+            self.bulkhead = other.bulkhead;
+        }
+        if self.bruteforce.is_none() {
+            self.bruteforce = other.bruteforce;
+        }
+        if self.kv_ref.is_none() {
+            self.kv_ref = other.kv_ref;
+        }
+    }
+
+    /// Seeds the pre-auth quota only when the consumer left it empty.
+    pub(crate) fn fill_pre_rate_missing(&mut self, limiter: Arc<Mutex<RateLimiter>>) {
+        if self.pre_rate.is_none() {
+            self.pre_rate = Some(limiter);
+        }
+    }
+}
+
+impl crate::transport_profile::TransportProfile {
+    /// Builds the listener-wide guard bundle for this profile, created
+    /// once at composition time instead of per pipeline.
+    pub(crate) fn shared_guards(&self) -> SharedGuards {
+        use crate::transport_profile::{BREAKER_FAILURE_THRESHOLD, BREAKER_RESET_TIMEOUT_MS, POLICY_WINDOW_MS};
+        let mut bundle = SharedGuards::new()
+            .with_bulkhead(Bulkhead::new(self.in_flight().max(1)))
+            .with_breaker(TripGate::new(BREAKER_FAILURE_THRESHOLD, BREAKER_RESET_TIMEOUT_MS));
+        if self.rate_limit() > 0 {
+            bundle = bundle.with_pre_rate_limiter(RateLimiter::new(self.rate_limit(), POLICY_WINDOW_MS));
+        }
+        if self.family().supports_idempotency() {
+            bundle = bundle.with_idempotency(IdempotencyGuard::new(POLICY_WINDOW_MS));
+        }
+        bundle
+    }
+}
+
+impl SharedGuards {
     /// Returns a notice when configured guards lack an external KV reference.
     ///
     /// Guards stay usable but their counters are local to one replica until a
@@ -202,6 +276,8 @@ impl SharedGuards {
     pub fn degradation_notice(&self) -> Option<DegradeNotice> {
         let has_guards = self.pre_rate.is_some()
             || self.post_rate.is_some()
+            || self.token_bucket.is_some()
+            || self.window_limiter.is_some()
             || self.idempotency.is_some()
             || self.breaker.is_some()
             || self.bulkhead.is_some()
@@ -221,6 +297,16 @@ impl SharedGuards {
         self.post_rate
             .as_ref()
             .map(|slot| Shared::Shared(Arc::clone(slot)))
+    }
+    /// Returns the shared token-bucket quota, if configured.
+    #[must_use]
+    pub fn token_bucket_limiter(&self) -> Option<Shared<TokenBucketLimiter>> {
+        self.token_bucket.as_ref().map(|slot| Shared::Shared(Arc::clone(slot)))
+    }
+    /// Returns the shared sliding-window quota, if configured.
+    #[must_use]
+    pub fn sliding_window_limiter(&self) -> Option<Shared<SlidingWindowLimiter>> {
+        self.window_limiter.as_ref().map(|slot| Shared::Shared(Arc::clone(slot)))
     }
     /// Returns the shared idempotency guard, if configured.
     #[must_use]
@@ -256,6 +342,8 @@ impl SharedGuards {
         BTreeMap::from([
             ("pre_rate", self.pre_rate.is_some()),
             ("post_rate", self.post_rate.is_some()),
+            ("token_bucket", self.token_bucket.is_some()),
+            ("window_limiter", self.window_limiter.is_some()),
             ("idempotency", self.idempotency.is_some()),
             ("breaker", self.breaker.is_some()),
             ("bulkhead", self.bulkhead.is_some()),

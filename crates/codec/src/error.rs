@@ -53,8 +53,7 @@ impl fmt::Display for CodecError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for CodecError {}
+impl core::error::Error for CodecError {}
 
 impl From<CodecError> for DomainError {
     fn from(err: CodecError) -> Self {
@@ -91,5 +90,16 @@ impl From<CodecError> for DomainError {
             }
         };
         Self::new(kind, code, msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CodecError;
+
+    #[test]
+    fn codec_error_implements_core_error_unconditionally() {
+        fn assert_core_error<T: core::error::Error>() {}
+        assert_core_error::<CodecError>();
     }
 }

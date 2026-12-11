@@ -1,0 +1,101 @@
+//! Derivation of the `OpenAPI` document from mux routes and route policies.
+
+use orion_contracts::{
+    DescribeSchema, Presence, PrimitiveKind, SchemaNode, Sensitivity, define_dto,
+};
+use orion_facade::OpenApiAdapter;
+use orion_facade::route_policies::{RoutePolicy, RouteTable};
+
+static TEXT: SchemaNode = SchemaNode::Primitive(PrimitiveKind::Str);
+static COUNT: SchemaNode = SchemaNode::Primitive(PrimitiveKind::I32);
+static IDENT: SchemaNode = SchemaNode::Primitive(PrimitiveKind::Uuid);
+
+define_dto! {
+    /// Query parameters of the sample route.
+    pub struct QueryDto {
+        /// Required search text.
+        pub q: String => {
+            schema: &TEXT,
+            presence: Presence::Required,
+            sensitivity: Sensitivity::Normal,
+            constraints: &[],
+        },
+        /// Optional page number.
+        pub page: i64 => {
+            schema: &COUNT,
+            presence: Presence::Optional,
+            sensitivity: Sensitivity::Normal,
+            constraints: &[],
+        }
+    }
+}
+
+define_dto! {
+    /// Body of the sample creation route.
+    pub struct BodyDto {
+        /// Required title.
+        pub title: String => {
+            schema: &TEXT,
+            presence: Presence::Required,
+            sensitivity: Sensitivity::Normal,
+            constraints: &[],
+        }
+    }
+}
+
+define_dto! {
+    /// Response body of the sample route.
+    pub struct OrderOut {
+        /// Created order identifier.
+        pub id: String => {
+            schema: &IDENT,
+            presence: Presence::Required,
+            sensitivity: Sensitivity::Normal,
+            constraints: &[],
+        }
+    }
+}
+
+#[test]
+fn document_derives_from_routes_and_policy_schemas() {
+    let table = RouteTable::new()
+        .group(
+            "api",
+            RoutePolicy::new()
+                .with_auth_modes(&["bearer", "cookie"])
+                .with_query_schema(QueryDto::schema())
+                .with_body_schema(BodyDto::schema())
+                .with_output_schema(OrderOut::schema()),
+        )
+        .route("/orders", "api");
+    let routes: &[(&str, &str)] = &[("GET", "/orders"), ("POST", "/orders/{id}")];
+    let adapter = OpenApiAdapter::try_new_derived("Orders", "1.0.0", routes, &table, "<html>docs</html>")
+        .expect("derived document renders");
+    let json = adapter.document_json();
+
+    assert!(json.contains("\"/orders/{id}\""), "template route derived: {json}");
+    assert!(json.contains("\"BearerAuth\""), "bearer scheme derived: {json}");
+    assert!(!json.contains("Cookie"), "cookie mode has no closed scheme: {json}");
+    assert!(json.contains("\"401\""), "auth failure documented: {json}");
+    assert!(json.contains("\"422\""), "validation failure documented: {json}");
+    assert!(json.contains("\"parameters\""), "query parameters derived: {json}");
+    assert!(json.contains("\"name\":\"q\""), "required query parameter: {json}");
+    assert!(json.contains("\"in\":\"query\""), "query location: {json}");
+    assert!(json.contains("\"requestBody\""), "request body derived: {json}");
+    assert!(
+        json.contains("\"$ref\":\"#/components/schemas/BodyDto\""),
+        "body schema ref resolves: {json}"
+    );
+    assert!(
+        json.contains("\"$ref\":\"#/components/schemas/OrderOut\""),
+        "success schema ref resolves: {json}"
+    );
+
+    let bare = RouteTable::new();
+    let open = OpenApiAdapter::try_new_derived("Open", "0", &[("GET", "/health")], &bare, "ui")
+        .expect("bare document renders");
+    let bare_json = open.document_json();
+    assert!(bare_json.contains("\"/health\""), "unpolicied route still derived: {bare_json}");
+    assert!(!bare_json.contains("BearerAuth"), "no scheme without a policy: {bare_json}");
+    assert!(!bare_json.contains("parameters"), "no parameters without a schema: {bare_json}");
+}

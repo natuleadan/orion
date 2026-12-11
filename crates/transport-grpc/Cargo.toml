@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "HTTP/2 gRPC transport adapter with 17 status codes, streaming, interceptors, reflection, and GrpcClient."
+description = "gRPC codec, gateway, and outbound port adapter for a protocol-agnostic service framework."
 
 [features]
 default = []

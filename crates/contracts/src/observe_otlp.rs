@@ -4,10 +4,11 @@
 //! consumer's [`LogSink`](crate::LogSink), which owns the transport
 //! (file, console, or an HTTP collector client in the consumer binary).
 //! The core links no telemetry SDK and performs no I/O: without an
-//! exporter configured, behavior and cost are unchanged. Span timestamps
-//! and names are omitted because [`FinishedSpan`] carries no start
-//! instant: receivers see unset (zero) start/end times, and the
-//! `duration_ms` attribute preserves elapsed time as data, not position.
+//! exporter configured, behavior and cost are unchanged. Name, start
+//! and end instants, parent link, and closed attributes render from
+//! the [`FinishedSpan`] fields; spans built with zero instants render
+//! zero times, and the `duration_ms` attribute preserves elapsed time
+//! as data, not position.
 //! Only error spans carry an explicit OTLP status (`2`); successful
 //! spans stay unset (`0`), matching SDKs that never set a status.
 
@@ -17,7 +18,9 @@ use alloc::sync::Arc;
 use crate::LogSink;
 use crate::error::DomainError;
 
-use super::{ExportOutcome, FinishedSpan, SpanExporter, TraceState};
+use super::{
+    ExportOutcome, FinishedSpan, FinishedSpanAttributeValue, SpanExporter, TraceState,
+};
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
@@ -53,11 +56,13 @@ impl OtlpJsonSpanExporter {
     /// }
     ///
     /// let exporter = OtlpJsonSpanExporter::new(Arc::new(Discard));
-    /// let span = FinishedSpan {
-    ///     context: TraceContext { trace_id: [1; 16], span_id: [2; 8] },
-    ///     duration_ms: 3,
-    ///     status: 200,
-    /// };
+    /// let span = FinishedSpan::new(
+    ///     TraceContext { trace_id: [1; 16], span_id: [2; 8] },
+    ///     "example",
+    ///     1_000_000,
+    ///     4_000_000,
+    ///     200,
+    /// );
     /// assert!(exporter.export(&[span], None).is_ok());
     /// ```
     #[must_use]
@@ -110,9 +115,43 @@ fn render_batch(spans: &[FinishedSpan], state: Option<&TraceState<'_>>) -> Strin
         push_hex(&mut out, &span.context.trace_id);
         out.push_str("\",\"spanId\":\"");
         push_hex(&mut out, &span.context.span_id);
-        out.push_str("\",\"attributes\":[{\"key\":\"duration_ms\",\"value\":{\"intValue\":\"");
+        out.push_str("\",\"name\":\"");
+        push_escaped(&mut out, span.name);
+        out.push_str("\",\"startTimeUnixNano\":\"");
+        out.push_str(&span.start_unix_nano.to_string());
+        out.push_str("\",\"endTimeUnixNano\":\"");
+        out.push_str(&span.end_unix_nano.to_string());
+        out.push('"');
+        if let Some(parent) = span.parent_span_id {
+            out.push_str(",\"parentSpanId\":\"");
+            push_hex(&mut out, &parent);
+            out.push('"');
+        }
+        out.push_str(",\"attributes\":[{\"key\":\"duration_ms\",\"value\":{\"intValue\":\"");
         out.push_str(&span.duration_ms.to_string());
-        out.push_str("\"}}]");
+        out.push_str("\"}}");
+        for attribute in &span.attributes {
+            if attribute.key.is_empty() {
+                continue;
+            }
+            out.push_str(",{\"key\":\"");
+            push_escaped(&mut out, attribute.key);
+            out.push_str("\",\"value\":{");
+            match attribute.value {
+                FinishedSpanAttributeValue::Text(text) => {
+                    out.push_str("\"stringValue\":\"");
+                    push_escaped(&mut out, text);
+                    out.push('"');
+                }
+                FinishedSpanAttributeValue::Integer(value) => {
+                    out.push_str("\"intValue\":\"");
+                    out.push_str(&value.to_string());
+                    out.push('"');
+                }
+            }
+            out.push_str("}}");
+        }
+        out.push(']');
         if let Some(value) = tracestate {
             out.push_str(",\"traceState\":\"");
             push_escaped(&mut out, value);
@@ -177,14 +216,16 @@ mod tests {
     }
 
     fn span(status: u16, duration_ms: u64) -> FinishedSpan {
-        FinishedSpan {
-            context: TraceContext {
+        FinishedSpan::new(
+            TraceContext {
                 trace_id: [0x4b, 0xf9, 0x2f, 0x35, 0x77, 0xb3, 0x4d, 0xa6, 0xa0, 0x3c, 0xe6, 0x71, 0x2d, 0xec, 0x74, 0x73],
                 span_id: [0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7],
             },
-            duration_ms,
+            "test",
+            0,
+            duration_ms * 1_000_000,
             status,
-        }
+        )
     }
 
     #[test]
@@ -192,7 +233,7 @@ mod tests {
         let rendered = render_batch(&[span(500, 7)], None);
         assert_eq!(
             rendered,
-            "{\"resourceSpans\":[{\"resource\":{\"attributes\":[]},\"scopeSpans\":[{\"scope\":{\"name\":\"orion\"},\"spans\":[{\"traceId\":\"4bf92f3577b34da6a03ce6712dec7473\",\"spanId\":\"00f067aa0ba902b7\",\"attributes\":[{\"key\":\"duration_ms\",\"value\":{\"intValue\":\"7\"}}],\"status\":{\"code\":2}}]}]}]}"
+            "{\"resourceSpans\":[{\"resource\":{\"attributes\":[]},\"scopeSpans\":[{\"scope\":{\"name\":\"orion\"},\"spans\":[{\"traceId\":\"4bf92f3577b34da6a03ce6712dec7473\",\"spanId\":\"00f067aa0ba902b7\",\"name\":\"test\",\"startTimeUnixNano\":\"0\",\"endTimeUnixNano\":\"7000000\",\"attributes\":[{\"key\":\"duration_ms\",\"value\":{\"intValue\":\"7\"}}],\"status\":{\"code\":2}}]}]}]}"
         );
     }
 
@@ -215,7 +256,7 @@ mod tests {
         let rendered = render_batch(&[span(200, 1), span(503, 2)], Some(&state));
         assert_eq!(
             rendered,
-            "{\"resourceSpans\":[{\"resource\":{\"attributes\":[]},\"scopeSpans\":[{\"scope\":{\"name\":\"orion\"},\"spans\":[{\"traceId\":\"4bf92f3577b34da6a03ce6712dec7473\",\"spanId\":\"00f067aa0ba902b7\",\"attributes\":[{\"key\":\"duration_ms\",\"value\":{\"intValue\":\"1\"}}],\"traceState\":\"vendor=v\",\"status\":{\"code\":0}},{\"traceId\":\"4bf92f3577b34da6a03ce6712dec7473\",\"spanId\":\"00f067aa0ba902b7\",\"attributes\":[{\"key\":\"duration_ms\",\"value\":{\"intValue\":\"2\"}}],\"traceState\":\"vendor=v\",\"status\":{\"code\":2}}]}]}]}"
+            "{\"resourceSpans\":[{\"resource\":{\"attributes\":[]},\"scopeSpans\":[{\"scope\":{\"name\":\"orion\"},\"spans\":[{\"traceId\":\"4bf92f3577b34da6a03ce6712dec7473\",\"spanId\":\"00f067aa0ba902b7\",\"name\":\"test\",\"startTimeUnixNano\":\"0\",\"endTimeUnixNano\":\"1000000\",\"attributes\":[{\"key\":\"duration_ms\",\"value\":{\"intValue\":\"1\"}}],\"traceState\":\"vendor=v\",\"status\":{\"code\":0}},{\"traceId\":\"4bf92f3577b34da6a03ce6712dec7473\",\"spanId\":\"00f067aa0ba902b7\",\"name\":\"test\",\"startTimeUnixNano\":\"0\",\"endTimeUnixNano\":\"2000000\",\"attributes\":[{\"key\":\"duration_ms\",\"value\":{\"intValue\":\"2\"}}],\"traceState\":\"vendor=v\",\"status\":{\"code\":2}}]}]}]}"
         );
         let empty = TraceState::parse("").expect("empty tracestate");
         assert!(
@@ -243,6 +284,34 @@ mod tests {
         let mut out = alloc::string::String::new();
         super::push_escaped(&mut out, "a\"b\\c\nd\u{1}e");
         assert_eq!(out, "a\\\"b\\\\c\\nd\\u0001e");
+    }
+
+    #[test]
+    fn renders_name_instants_parent_and_attributes() {
+        use super::FinishedSpanAttributeValue;
+        let linked = span(201, 3)
+            .with_parent_span_id([0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7])
+            .with_attribute("http.method", FinishedSpanAttributeValue::Text("POST"))
+            .with_attribute("http.status_code", FinishedSpanAttributeValue::Integer(201))
+            .with_attribute("hostile", FinishedSpanAttributeValue::Text("a\"b"));
+        let rendered = render_batch(&[linked], None);
+        assert!(rendered.contains("\"name\":\"test\""), "name rendered: {rendered}");
+        assert!(rendered.contains("\"startTimeUnixNano\":\"0\""), "start rendered: {rendered}");
+        assert!(rendered.contains("\"endTimeUnixNano\":\"3000000\""), "end rendered: {rendered}");
+        assert!(
+            rendered.contains("\"parentSpanId\":\"00f067aa0ba902b7\""),
+            "parent rendered: {rendered}"
+        );
+        assert!(
+            rendered.contains("\"key\":\"http.method\",\"value\":{\"stringValue\":\"POST\"}"),
+            "text attribute rendered: {rendered}"
+        );
+        assert!(
+            rendered.contains("\"key\":\"http.status_code\",\"value\":{\"intValue\":\"201\"}"),
+            "integer attribute rendered: {rendered}"
+        );
+        assert!(rendered.contains("a\\\"b"), "attribute text escaped: {rendered}");
+        assert!(!rendered.contains("\"code\":2"), "201 stays unset: {rendered}");
     }
 
     #[test]

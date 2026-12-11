@@ -265,7 +265,7 @@ fn respond_inner(
     .map_err(|_error| WireError::InvalidSessionState)?;
     reply.confirmation = confirmation_tag(&transcript, &pq_bytes, &classical);
     let mut root = match policy.psk {
-        Some(value) => psk_bound_root(value, &pq_bytes, &classical, &transcript)
+        Some(value) => psk_bound_root(value, &classical, &pq_bytes, &transcript)
             .ok_or(WireError::HmacMismatch)?,
         None => combine(&pq_bytes, &classical, &transcript),
     };
@@ -315,7 +315,7 @@ fn finish_inner(
         return Err(WireError::ConfirmationMismatch);
     }
     let mut root = match policy.psk {
-        Some(value) => psk_bound_root(value, &pq_bytes, &classical, &transcript)
+        Some(value) => psk_bound_root(value, &classical, &pq_bytes, &transcript)
             .ok_or(WireError::HmacMismatch)?,
         None => combine(&pq_bytes, &classical, &transcript),
     };

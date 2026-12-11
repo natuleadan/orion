@@ -44,8 +44,7 @@ impl fmt::Display for SecurityError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for SecurityError {}
+impl core::error::Error for SecurityError {}
 
 impl From<SecurityError> for DomainError {
     fn from(err: SecurityError) -> Self {
@@ -81,5 +80,16 @@ impl From<SecurityError> for DomainError {
             }
         };
         Self::new(kind, code, msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SecurityError;
+
+    #[test]
+    fn security_error_implements_core_error_unconditionally() {
+        fn assert_core_error<T: core::error::Error>() {}
+        assert_core_error::<SecurityError>();
     }
 }

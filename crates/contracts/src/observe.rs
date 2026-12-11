@@ -11,6 +11,8 @@ use crate::metrics::{RedSnapshot, StatusClass, StatusClassSnapshot};
 mod buckets;
 #[path = "observe_channel.rs"]
 mod channel;
+#[path = "observe_span.rs"]
+mod span;
 #[cfg(all(feature = "alloc", feature = "otel"))]
 #[path = "observe_otlp.rs"]
 mod otlp;
@@ -22,6 +24,9 @@ mod text;
 pub use buckets::{DurationBuckets, MAX_DURATION_BUCKETS};
 pub use channel::{
     FlushOutcome, PushOutcome, SPAN_CHANNEL_CAPACITY, SPAN_CHANNEL_DROPPED_TOTAL, SpanBatchChannel,
+};
+pub use span::{
+    FINISHED_SPAN_MAX_ATTRIBUTES, FinishedSpan, FinishedSpanAttribute, FinishedSpanAttributeValue,
 };
 use text::{hex_byte, valid_tracestate_key, valid_tracestate_value};
 
@@ -329,17 +334,6 @@ pub enum ExportOutcome {
     Rejected,
 }
 
-/// One finished span handed to a [`SpanExporter`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FinishedSpan {
-    /// Identity of the trace the span belongs to.
-    pub context: TraceContext,
-    /// Observed duration in milliseconds.
-    pub duration_ms: u64,
-    /// Terminal HTTP-like status class of the span.
-    pub status: u16,
-}
-
 /// Dependency-free, object-safe sink for finished spans.
 ///
 /// Implementations own their transport; the core never links an external trace SDK.
@@ -473,11 +467,7 @@ mod tests {
             "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
         )
         .expect("valid parent");
-        let spans = [FinishedSpan {
-            context,
-            duration_ms: 3,
-            status: 200,
-        }];
+        let spans = [FinishedSpan::new(context, "test", 0, 3_000_000, 200)];
         let state = TraceState::parse("vendor=value");
         assert_eq!(
             exporter.export(&spans, state.as_ref()).expect("export"),

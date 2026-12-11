@@ -192,8 +192,8 @@ fn raw_body_and_bounded_decode_keep_one_coherent_view() {
 fn openapi_merges_methods_and_pipeline_emits_deprecation() {
     use orion_codec::openapi::{OperationSpec, SecurityScheme, OpenApiDocument};
     let mut doc = OpenApiDocument::new("Orion", "0.2.0");
-    doc.add_operation("/items", "GET", OperationSpec { summary: String::from("List items"), status_codes: vec![200], security: vec![SecurityScheme::Bearer], cache_control: Some(60) });
-    doc.add_operation("/items", "POST", OperationSpec { summary: String::from("Create item"), status_codes: vec![201], security: vec![SecurityScheme::ApiKey], cache_control: None });
+    doc.add_operation("/items", "GET", OperationSpec { summary: String::from("List items"), status_codes: vec![200], security: vec![SecurityScheme::Bearer], cache_control: Some(60) , ..Default::default() });
+    doc.add_operation("/items", "POST", OperationSpec { summary: String::from("Create item"), status_codes: vec![201], security: vec![SecurityScheme::ApiKey], cache_control: None , ..Default::default() });
     let first = doc.to_json().expect("render");
     assert_eq!(first, doc.to_json().expect("render again"), "deterministic rendering");
     assert!(first.contains("\"get\"") && first.contains("\"post\""), "methods merged");
@@ -247,7 +247,7 @@ fn openapi_merges_methods_and_pipeline_emits_deprecation() {
 }
 
 #[test] fn openapi_ref_9457_and_304_compression() {
- let mut doc = OpenApiDocument::new("orion", "1.0"); doc.add_operation("/x", "get", OperationSpec { summary: String::from("get x"), status_codes: vec![200, 404], security: Vec::new(), cache_control: Some(60) });
+ let mut doc = OpenApiDocument::new("orion", "1.0"); doc.add_operation("/x", "get", OperationSpec { summary: String::from("get x"), status_codes: vec![200, 404], security: Vec::new(), cache_control: Some(60) , ..Default::default() });
  let json = doc.to_json().expect("openapi json"); assert!(json.contains("\"$ref\":\"#/components/schemas/ProblemDetails\""), "RFC 9457 ref present"); assert!(json.contains("public, max-age=60"), "cache ttl emitted");
  let in304 = orion_transport_rest::pipeline::compression::CompressionInput { status: 304, body_len: 512, threshold: 8, path: "/x", content_type: "application/json", accept: "" };
  assert!(!compression_allowed(&in304), "304 has no body to compress");

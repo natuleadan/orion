@@ -265,16 +265,18 @@ impl HttpPipeline {
                 None,
             );
         }
-        let mut body = plain_bytes.to_vec();
-        let mut coding = coding;
         #[cfg(feature = "compression")]
-        if coding.is_none()
-            && accept_encoding.to_ascii_lowercase().contains("gzip")
-            && body.len() >= self.gzip_threshold()
-        {
-            body = orion_codec::gzip_compress(&body);
-            coding = Some("gzip");
-        }
+        let (body, coding) = {
+            let mut body = plain_bytes.to_vec();
+            let mut coding = coding;
+            if coding.is_none() && accept_encoding.to_ascii_lowercase().contains("gzip") && body.len() >= self.gzip_threshold() {
+                body = orion_codec::gzip_compress(&body);
+                coding = Some("gzip");
+            }
+            (body, coding)
+        };
+        #[cfg(not(feature = "compression"))]
+        let (body, coding) = (plain_bytes.to_vec(), coding);
         if let Err(error) = check_max_response_bytes(
             u64::try_from(body.len()).unwrap_or(u64::MAX),
             self.response_limit(),

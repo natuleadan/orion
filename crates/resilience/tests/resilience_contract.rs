@@ -179,3 +179,27 @@ fn timing_wheel_delivers_each_id_once() {
     assert_eq!(wheel.due(10), vec!["job-2"]);
     assert_eq!(wheel.due(20).len(), 0);
 }
+
+#[test]
+fn brute_force_bucket_ignores_query_variants_and_separators() {
+    let mut protector = BruteForceProtector::new(2, 1_000);
+    protector.record_failure("/login?next=/a", "1.2.3.4", 0);
+    protector.record_failure("/login?next=/b", "1.2.3.4", 0);
+    assert_eq!(
+        protector.check("/login?next=/c", "1.2.3.4", 1),
+        Err(ResilienceError::BruteForceLocked),
+        "query variants share one canonical bucket"
+    );
+    assert_eq!(
+        protector.check("/login", "1.2.3.4", 1),
+        Err(ResilienceError::BruteForceLocked),
+        "bare pattern shares the bucket"
+    );
+    let mut other = BruteForceProtector::new(1, 1_000);
+    other.record_failure("/a|b", "c", 0);
+    assert_eq!(other.check("/a|b", "c", 1), Err(ResilienceError::BruteForceLocked));
+    assert!(
+        other.check("/a", "b|c", 1).is_ok(),
+        "endpoint/actor boundary cannot shift through the separator"
+    );
+}

@@ -486,3 +486,15 @@ fn asset_ranges_emit_206_and_416_without_breaking_suffix_or_multirange() {
     let stale_if_range = serve(&[("range", "bytes=2-5"), ("if-range", "\"old\"")]);
     assert_eq!(stale_if_range.status(), 200);
 }
+#[test]
+fn rate_limited_headers_carry_exact_reset() {
+    let policy = PipelinePolicy::new().with_posture(RedirectPolicy::None, CachePolicy::Public).with_rate_limit(1, 60_000);
+    let mut pipeline = HttpPipeline::new(policy);
+    let headers: Vec<(String, String)> = vec![(String::from("host"), String::from("localhost")), (String::from("accept"), String::from("application/json"))];
+    let first = HttpRequest::new(HttpMethod::Get, "/items", "", &headers, b"", 1_000);
+    assert_ne!(pipeline.handle(&first).status(), 429, "first request within limit");
+    let limited = pipeline.handle(&HttpRequest::new(HttpMethod::Get, "/items", "", &headers, b"", 2_000));
+    assert_eq!(limited.status(), 429, "second request exceeds the window");
+    assert_eq!(limited.header("retry-after"), Some("59"), "exact reset to window end");
+    assert_eq!(limited.header("ratelimit"), Some("limit=1, remaining=0, reset=59"), "exact rate headers");
+}

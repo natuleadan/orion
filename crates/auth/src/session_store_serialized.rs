@@ -53,8 +53,12 @@ impl fmt::Display for SerializedSessionError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for SerializedSessionError {}
+impl core::error::Error for SerializedSessionError {}
+
+const _: fn() = || {
+    fn assert_core_error<T: core::error::Error>() {}
+    assert_core_error::<SerializedSessionError>();
+};
 
 /// Encodes one length-prefixed UTF-8 field into `out`.
 fn encode_field(out: &mut Vec<u8>, value: &str) -> Result<(), SerializedSessionError> {

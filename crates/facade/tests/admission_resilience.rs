@@ -49,7 +49,7 @@ fn single_flight_and_shared_guard_defenses() {
     let gate = SingleFlight::new(); assert!(gate.try_acquire("orders:1")); assert!(!gate.try_acquire("orders:1")); assert_eq!(gate.in_flight_count(), 1); gate.release("orders:1"); assert!(gate.try_acquire("orders:1")); gate.release("orders:1");
     run(async { let bundle = orion_facade::shared::SharedGuards::new().with_pre_rate_limiter(RateLimiter::new(1, 60_000)); let c = ctx(); let op = OperationCall { operation: String::from("cache.load"), payload: Vec::new(), metadata: BTreeMap::new() };
         let mut first = Pipeline::new().with_shared_bundle(&bundle); first.invoke(PipelineRequest::new(&c, &op, &Echo, &BTreeMap::new(), "GET", "/hot")).await.expect("permit");
-        let mut second = Pipeline::new().with_shared_bundle(&bundle); assert_eq!(second.invoke(PipelineRequest::new(&c, &op, &Echo, &BTreeMap::new(), "GET", "/hot")).await.unwrap_err().kind(), ErrorKind::RateLimited); });
+        let mut second = Pipeline::new().with_shared_bundle(&bundle); assert_eq!(second.invoke(PipelineRequest::new(&c, &op, &Echo, &BTreeMap::new(), "GET", "/hot")).await.expect("terminal 429 output").status, 429); });
 }
 
 #[test]

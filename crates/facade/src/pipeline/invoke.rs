@@ -1,7 +1,9 @@
 //! Handler invocation with timeout, bounded retries and breaker accounting.
 
-use orion_contracts::{DomainError, ErrorKind, OperationOutput};
-use orion_resilience::{TripPhase, FailurePolicy, decide};
+use std::collections::BTreeMap;
+
+use orion_contracts::{DomainError, ErrorKind, OperationOutput, SchemaDescriptor};
+use orion_resilience::{TripPhase, FailurePolicy, RateLimitDimension, decide};
 use orion_runtime::PipelineStage;
 
 use crate::route_policies::RoutePolicy;
@@ -98,12 +100,16 @@ impl Pipeline {
             return Ok(());
         };
         if let Some(schema) = policy.query_schema {
-            orion_codec::validate::validate_str_map(parse_pairs(req.query()), schema)?;
+            let decoded = orion_codec::validate::parse_pairs_strict(req.query())?;
+            Self::reject_name_alias_duplicates(&decoded, schema)?;
+            let pairs: Vec<(&str, &str)> =
+                decoded.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+            orion_codec::validate::validate_str_map(pairs, schema)?;
         }
         if let Some(schema) = policy.form_schema {
             let is_form = req.headers().iter().any(|(name, value)| {
                 name.eq_ignore_ascii_case("content-type")
-                    && value.to_ascii_lowercase().contains("application/x-www-form-urlencoded")
+                    && value.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/x-www-form-urlencoded")
             });
             if is_form {
                 let text = core::str::from_utf8(&req.call().payload).map_err(|_err| {
@@ -113,10 +119,69 @@ impl Pipeline {
                         "request body is not utf-8",
                     )
                 })?;
-                orion_codec::validate::validate_str_map(parse_pairs(text), schema)?;
+                let decoded = orion_codec::validate::parse_pairs_strict(text)?;
+                Self::reject_name_alias_duplicates(&decoded, schema)?;
+                let pairs: Vec<(&str, &str)> =
+                    decoded.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+                orion_codec::validate::validate_str_map(pairs, schema)?;
+            } else if matches!(req.method(), "POST" | "PUT" | "PATCH" | "DELETE") {
+                return Err(DomainError::new(
+                    ErrorKind::UnsupportedMediaType,
+                    "VALIDATION_CONTENT_TYPE",
+                    "expected application/x-www-form-urlencoded",
+                ));
             }
         }
         Ok(())
+    }
+
+    fn reject_name_alias_duplicates(
+        pairs: &[(String, String)],
+        schema: &SchemaDescriptor,
+    ) -> Result<(), DomainError> {
+        for field in schema.fields {
+            if let Some(alias) = field.alias.filter(|alias| *alias != field.name) {
+                let has_name = pairs.iter().any(|(key, _)| key == field.name);
+                let has_alias = pairs.iter().any(|(key, _)| key == alias);
+                if has_name && has_alias {
+                    return Err(DomainError::new(
+                        ErrorKind::InvalidInput,
+                        "VALIDATION_DUPLICATE_PARAM",
+                        "duplicate parameter under name and alias",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds the terminal 429 output for a pre-auth rate-limit rejection,
+    /// with the exact reset taken from the shared limiter that refused it.
+    pub(super) fn rate_limited_output(&mut self, req: &PipelineRequest<'_>, now_ms: u64) -> OperationOutput {
+        let (limit, window_ms, reset_ms) = match &mut self.pre_rate {
+            Some(shared) => {
+                let limiter = shared.lock();
+                let scoped;
+                let key = match req.client_ip() {
+                    Some(ip) => {
+                        scoped = RateLimitDimension::Ip.scoped_key(ip);
+                        scoped.as_str()
+                    }
+                    None => "global",
+                };
+                (limiter.limit(), limiter.window_ms(), limiter.window_resets_in_ms(key, now_ms))
+            }
+            None => (0, 60_000, 0),
+        };
+        let retry_seconds = reset_ms.div_ceil(1_000).max(1);
+        let window_seconds = (window_ms / 1_000).max(1);
+        let err = DomainError::from(orion_resilience::ResilienceError::RateLimited);
+        let mut metadata = BTreeMap::new();
+        metadata.insert(String::from("Content-Type"), String::from("application/problem+json"));
+        metadata.insert(String::from("RateLimit"), format!("limit={limit}, remaining=0, reset={retry_seconds}"));
+        metadata.insert(String::from("RateLimit-Policy"), format!("{limit};w={window_seconds};burst={limit}"));
+        metadata.insert(String::from("Retry-After"), retry_seconds.to_string());
+        OperationOutput { status: 429, payload: crate::http_dispatch::error_body(&err), metadata }
     }
 
     /// Records one dispatched outcome in the process-wide RED counters.
@@ -143,10 +208,7 @@ impl Pipeline {
                 self.record_red_outcome(projected.status, now_ms);
                 Ok(projected)
             }
-            Err(error) => {
-                self.record_red_outcome(error.kind().http_status(), now_ms);
-                Err(error)
-            }
+            Err(error) => self.finish_chained(route, error, now_ms),
         }
     }
 
@@ -172,10 +234,7 @@ impl Pipeline {
                 self.record_red_outcome(finished.status, now_ms);
                 Ok(finished)
             }
-            Err(error) => {
-                self.record_red_outcome(error.kind().http_status(), now_ms);
-                Err(error)
-            }
+            Err(error) => self.finish_chained(route, error, now_ms),
         }
     }
 
@@ -340,12 +399,4 @@ impl Pipeline {
     }
 }
 
-fn parse_pairs(raw: &str) -> Vec<(&str, &str)> {
-    raw.split('&')
-        .filter(|pair| !pair.is_empty())
-        .map(|pair| match pair.split_once('=') {
-            Some((key, value)) => (key, value),
-            None => (pair, ""),
-        })
-        .collect()
-}
+

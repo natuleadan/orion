@@ -9,6 +9,8 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use orion_crypto::sha256;
+
 use crate::error::AccessFailure;
 use crate::jwt::{
     TokenClaims, b64url_decode, parse_and_validate_header, validate_claims_json,
@@ -32,9 +34,7 @@ pub struct StaticJwks {
 
 impl StaticJwks {
     /// Creates an empty key set.
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub fn new() -> Self { Self::default() }
     /// Pins `key` for `kid` until `expires_at_ms` (`u64::MAX` = no expiry).
     pub fn insert(&mut self, kid: impl Into<String>, key: Vec<u8>, expires_at_ms: u64) {
         self.keys.insert(kid.into(), (key, expires_at_ms));
@@ -75,12 +75,23 @@ pub trait OAuthIntrospector: Send + Sync {
     fn introspect(&self, token: &str, now_ms: u64) -> Result<Introspection, AccessFailure>;
 }
 
-/// Caches only active answers; inactives are never stored, revokes evict.
-#[derive(Debug, Default, Clone)]
+/// Caches only active answers keyed by token digest; inactives are never stored and revokes evict.
+/// Raw bearer tokens are never retained; the inner introspector's Debug is the consumer's responsibility.
+#[derive(Default, Clone)]
 pub struct CachingIntrospector<I> {
     inner: I,
-    cached: BTreeMap<String, (String, u64)>,
+    cached: BTreeMap<[u8; 32], (String, u64)>,
     max_entries: usize,
+}
+
+impl<I: core::fmt::Debug> core::fmt::Debug for CachingIntrospector<I> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CachingIntrospector")
+            .field("inner", &self.inner)
+            .field("cached_entries", &self.cached.len())
+            .field("max_entries", &self.max_entries)
+            .finish()
+    }
 }
 
 impl<I> CachingIntrospector<I> {
@@ -94,7 +105,7 @@ impl<I> CachingIntrospector<I> {
     }
     /// Evicts any cached answer for `token` (call on revocation).
     pub fn revoke(&mut self, token: &str) {
-        self.cached.remove(token);
+        self.cached.remove(&sha256(token.as_bytes()));
     }
     /// Returns the live cache size (for tests and monitoring).
     pub fn len(&self) -> usize {
@@ -105,15 +116,9 @@ impl<I> CachingIntrospector<I> {
         self.cached.is_empty()
     }
     fn evict_nearest_expiry(&mut self) {
-        let mut oldest: Option<(String, u64)> = None;
-        for (token, (_, exp)) in &self.cached {
-            let replace = oldest.as_ref().is_none_or(|(_, e)| *exp < *e);
-            if replace {
-                oldest = Some((token.clone(), *exp));
-            }
-        }
-        if let Some((token, _)) = oldest {
-            self.cached.remove(&token);
+        let oldest = self.cached.iter().min_by_key(|(_, (_, exp))| *exp).map(|(d, _)| *d);
+        if let Some(digest) = oldest {
+            self.cached.remove(&digest);
         }
     }
 }
@@ -125,7 +130,7 @@ impl<I: OAuthIntrospector> CachingIntrospector<I> {
     ///
     /// Propagates the inner [`AccessFailure`] when delegation fails.
     pub fn introspect(&mut self, token: &str, now_ms: u64) -> Result<Introspection, AccessFailure> {
-        if let Some((sub, exp)) = self.cached.get(token)
+        if let Some((sub, exp)) = self.cached.get(&sha256(token.as_bytes()))
             && now_ms < *exp
         {
             return Ok(Introspection {
@@ -146,14 +151,13 @@ impl<I: OAuthIntrospector> CachingIntrospector<I> {
                 }
             }
             self.cached.insert(
-                String::from(token),
+                sha256(token.as_bytes()),
                 (answer.sub.clone(), answer.expires_at_ms),
             );
         }
         Ok(answer)
     }
 }
-
 
 /// JWA algorithms accepted by [`AsymmetricJwtVerifier`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -270,10 +274,7 @@ impl<P: JwksProvider> SingleFlightJwks<P> {
         if let Ok(key) = &result
             && self.ttl_ms > 0
         {
-            self.cached.insert(
-                String::from(kid),
-                (key.clone(), now_ms.saturating_add(self.ttl_ms)),
-            );
+            self.cached.insert(String::from(kid), (key.clone(), now_ms.saturating_add(self.ttl_ms)));
         }
         result
     }

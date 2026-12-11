@@ -65,6 +65,7 @@ fn cli_renders_valid_proto_openapi_graph_and_escapes_json() {
     let openapi = String::from_utf8(out).expect("utf8");
     assert_eq!(openapi.matches("\"/orders\":{").count(), 1, "merged path keys");
     assert!(openapi.contains("\"get\":") && openapi.contains("\"post\":"));
+    assert!(openapi.contains("ProblemDetails"), "codec-rendered document carries the problem schema: {openapi}");
 
     let (cmd, fmt) = parse_args(&["graph", "--output", "json"]).expect("parse graph json");
     let mut out = Vec::new();

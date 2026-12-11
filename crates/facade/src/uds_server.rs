@@ -65,7 +65,7 @@ pub async fn serve_http_unix_with_drain_ms(
                     .and_then(|creds| policy.authorize(&creds));
                 if let Err(err) = authorized {
                     let body = error_body(&err);
-                    let _ = write_response(&mut stream, err.kind().http_status(), &body, &BTreeMap::new()).await;
+                    let _ = write_response(&mut stream, err.kind().http_status(), &body, &BTreeMap::from([(String::from("content-type"), String::from("application/problem+json"))])).await;
                     continue;
                 }
                 let targets = ConnectionTargets {

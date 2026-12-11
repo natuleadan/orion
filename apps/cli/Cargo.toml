@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 orion-contracts = { path = "../../crates/contracts", features = ["std"] }
+orion-codec = { path = "../../crates/codec", default-features = false, features = ["openapi"] }
 orion-gen = { path = "../../crates/gen" }
 
 [lints]

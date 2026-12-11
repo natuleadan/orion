@@ -13,8 +13,8 @@ impl Pipeline {
     /// Runs the route's named guards in declaration order.
     ///
     /// An unregistered name fails closed; a denial keeps the guard's
-    /// kind and code with the guard name prefixed into the message so
-    /// the denying guard stays identifiable downstream.
+    /// kind and code, names the denying guard, and drops the guard's
+    /// own message text so subject data cannot leak through it.
     ///
     /// # Errors
     ///
@@ -39,8 +39,10 @@ impl Pipeline {
                 ));
             };
             if let Err(error) = guard.authorize_ctx(ctx, subject, operation) {
-                self.emit_guard_denied(name);
-                let message = format!("{name}: {}", error.message());
+                if error.kind() == ErrorKind::Forbidden {
+                    self.emit_guard_denied(name);
+                }
+                let message = format!("{name}: route guard denied access");
                 return Err(DomainError::with_owned_message(
                     error.kind(),
                     error.code(),

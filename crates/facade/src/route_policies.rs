@@ -37,6 +37,9 @@ pub struct RoutePolicies {
     /// Access-log runtime emitted after dispatched responses.
     #[cfg(feature = "resilience")]
     pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>,
+    /// Span exporter receiving one automatic server span per dispatched request.
+    #[cfg(feature = "resilience")]
+    pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
     /// Declarative redirects applied before REST dispatch.
     #[cfg(feature = "rest")]
     pub(crate) redirects: RedirectTable,
@@ -93,6 +96,9 @@ pub struct RoutePolicy {
     pub timeout_status: TimeoutStatus,
     /// Required feature flag; requests 404 when the pipeline lacks it.
     pub flag_gate: Option<String>,
+    /// Levelled error-status overrides for terminal post-outcome errors (opt-in).
+    #[cfg(feature = "resilience")]
+    pub error_chain: crate::request_hooks::ErrorRecoveryChain,
     /// Named guards resolved by the pipeline guard registry, in order.
     pub guards: &'static [&'static str],
     /// Schema validating the JSON request body before handler invocation.
@@ -154,6 +160,15 @@ impl RoutePolicy {
     #[must_use]
     pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
         self.max_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Sets the levelled error-status chain for this route's group
+    /// (only the route and group slots are read from a route policy).
+    #[cfg(feature = "resilience")]
+    #[must_use]
+    pub fn with_error_chain(mut self, chain: crate::request_hooks::ErrorRecoveryChain) -> Self {
+        self.error_chain = chain;
         self
     }
 

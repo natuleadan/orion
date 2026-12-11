@@ -49,6 +49,8 @@ pub struct AppBuilder {
     metrics: Option<Arc<crate::admission::ProviderVitals>>,
     #[cfg(feature = "resilience")]
     access_log: Option<crate::access_log::AccessLogRuntime>,
+    #[cfg(feature = "resilience")]
+    span_exporter: Option<crate::server_span::SpanRuntime>,
     mux: ProtocolMux, pub(crate) extra_http: Vec<Box<dyn crate::mux::HttpProtocolAdapter>>,
     invoker: Option<Arc<dyn OperationInvoker>>,
     factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
@@ -79,6 +81,8 @@ impl Default for AppBuilder {
             metrics: None,
             #[cfg(feature = "resilience")]
             access_log: None,
+            #[cfg(feature = "resilience")]
+            span_exporter: None,
             mux: ProtocolMux::new(), extra_http: Vec::new(),
             invoker: None,
             factory: Arc::new(Pipeline::new),
@@ -160,6 +164,17 @@ impl AppBuilder {
     #[must_use]
     pub fn with_operational_config(mut self, config: OperationalConfig) -> Self {
         self.operational = Some(config);
+        self
+    }
+
+    /// Exports one automatic server span per dispatched request to `exporter`.
+    #[cfg(feature = "resilience")]
+    #[must_use]
+    pub fn with_span_exporter(
+        mut self,
+        exporter: Arc<dyn orion_contracts::observe::SpanExporter + Send + Sync>,
+    ) -> Self {
+        self.span_exporter = Some(crate::server_span::SpanRuntime::new(exporter));
         self
     }
 
@@ -284,13 +299,20 @@ impl AppBuilder {
         let admission = self.admission;
         let base_factory = self.factory;
         #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        let toml_limiter_slot = operational.as_ref().map(|config| {
+            Arc::new(std::sync::Mutex::new(RateLimiter::new(config.rate_limit_per_minute(), 60_000)))
+        });
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
         let unshared_factory: Arc<dyn Fn() -> Pipeline + Send + Sync> = match operational {
             Some(config) => {
                 let origins = config.cors_origins().to_vec();
-                let rate = config.rate_limit_per_minute();
+                let limiter_slot = toml_limiter_slot.clone().map_or_else(
+                    || Arc::new(std::sync::Mutex::new(RateLimiter::new(config.rate_limit_per_minute(), 60_000))),
+                    |slot| Arc::clone(&slot),
+                );
                 Arc::new(move || {
                     base_factory()
-                        .with_pre_rate_limit(RateLimiter::new(rate, 60_000))
+                        .with_shared_pre_rate_limit(crate::shared::Shared::Shared(Arc::clone(&limiter_slot)))
                         .with_allowed_origins(origins.clone())
                 })
             }
@@ -298,10 +320,19 @@ impl AppBuilder {
         };
         #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
         let unshared_factory = base_factory;
-        let shared = Arc::new(self.shared_guards);
+        let mut shared_guards = self.shared_guards;
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        if let Some(slot) = &toml_limiter_slot {
+            shared_guards.fill_pre_rate_missing(Arc::clone(slot));
+        }
+        if let Some(family) = self.transport_family {
+            let profile = crate::transport_profile::TransportProfile::for_family(family);
+            shared_guards.fill_missing(profile.shared_guards());
+        }
+        let shared = Arc::new(shared_guards);
+        let family_factory = crate::transport_quotas::apply_family(unshared_factory, self.transport_family);
         let factory: Arc<dyn Fn() -> Pipeline + Send + Sync> =
-            Arc::new(move || unshared_factory().with_shared_bundle(&shared));
-        let factory = crate::transport_quotas::apply_family(factory, self.transport_family);
+            Arc::new(move || family_factory().with_shared_bundle(&shared));
         let mut mux = self.mux;
         crate::http_adapters::register_extra(&mut mux, self.extra_http);
         Ok(App {
@@ -320,6 +351,7 @@ impl AppBuilder {
             factory,
             https_policy: self.https_policy,
             access_log: self.access_log.clone(),
+            span_exporter: self.span_exporter.clone(),
             cancellation: self.cancellation,
             shutdown_drain_ms: self.shutdown_drain_ms,
             hooks: self.hooks,
@@ -359,8 +391,9 @@ pub type BoxedInvocation<'a> = BoxFuture<'a, Result<OperationOutput, DomainError
 mod tests {
     use super::AppBuilder;
     use orion_contracts::{
-        AccessLogMode, BoxFuture, CallContext, DomainError, LogSink, OperationCall,
-        OperationInvoker, OperationOutput,
+        AccessLogMode, BoxFuture, CallContext, CancellationToken, CorrelationId, DomainError,
+        LogSink, OperationCall, OperationInvoker, OperationOutput, ProjectionRole,
+        ReadConsistency, TenantScope, Uuid,
     };
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -405,5 +438,56 @@ mod tests {
             .build()
             .expect("build app without access log");
         assert!(bare.access_log.is_none(), "access log stays off unless configured");
+    }
+
+    #[test]
+    fn shared_pre_rate_limit_survives_transport_family() {
+        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
+        let app = AppBuilder::default()
+            .with_bind(crate::server_config::BindAddress::Tcp(addr))
+            .with_invoker(Arc::new(Echo))
+            .with_transport_family(crate::transport_profile::TransportFamily::Rest)
+            .with_shared_guards(
+                crate::shared::SharedGuards::new()
+                    .with_pre_rate_limiter(orion_resilience::RateLimiter::new(1, 60_000)),
+            )
+            .build()
+            .expect("build app with shared guards and family");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let ctx = CallContext::new(
+                    TenantScope::Global,
+                    CorrelationId::new(Uuid::from_bytes([7; 16])),
+                    CancellationToken::new(),
+                    ReadConsistency::Primary,
+                    ProjectionRole::Authenticated,
+                );
+                let call = OperationCall {
+                    operation: "GET /x".to_owned(),
+                    payload: Vec::new(),
+                    metadata: BTreeMap::new(),
+                };
+                let empty = BTreeMap::new();
+                let mut first = (app.factory)();
+                let first_out = first
+                    .invoke(crate::PipelineRequest::new(&ctx, &call, &Echo, &empty, "GET", "/x"))
+                    .await
+                    .expect("first request passes the shared limiter");
+                assert_eq!(first_out.status, 200, "first request served");
+                let mut second = (app.factory)();
+                let limited = second
+                    .invoke(crate::PipelineRequest::new(&ctx, &call, &Echo, &empty, "GET", "/x"))
+                    .await
+                    .expect("second request is a terminal 429 output");
+                assert_eq!(limited.status, 429, "shared limiter survives the family profile");
+                assert_eq!(
+                    limited.metadata.get("Retry-After").map(String::as_str),
+                    Some("60"),
+                    "exact retry-after from the shared limiter window"
+                );
+            });
     }
 }

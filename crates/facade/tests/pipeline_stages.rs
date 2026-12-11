@@ -365,8 +365,8 @@ fn pre_auth_rate_limit_rejects_second_call() {
         pipeline.invoke(first).await.expect("first allowed");
         let second = PipelineRequest::new(&ctx, &call, &invoker, &hdrs, "POST", "/orders")
             .with_client_ip("203.0.113.7");
-        let err = pipeline.invoke(second).await.expect_err("second rejected");
-        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        let limited = pipeline.invoke(second).await.expect("second rejected as terminal 429");
+        assert_eq!(limited.status, 429, "pre-rate rejection is a 429 output");
     });
 }
 

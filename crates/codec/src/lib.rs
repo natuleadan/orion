@@ -18,6 +18,8 @@ pub mod validate;
 pub mod safe;
 #[cfg(feature = "openapi")]
 pub mod openapi;
+#[cfg(feature = "openapi")]
+pub mod openapi_params;
 #[cfg(feature = "json")]
 pub mod projection;
 #[cfg(feature = "sse-decode")]
@@ -40,9 +42,13 @@ pub use json::{
 #[cfg(feature = "json")]
 pub use safe::{SafeStr, escape_html};
 #[cfg(feature = "json")]
-pub use validate::{validate_json, validate_str_map};
+pub use validate::{parse_pairs_strict, validate_json, validate_str_map};
 #[cfg(feature = "openapi")]
-pub use openapi::{OpenApiDocument, OperationSpec, project_param_kind};
+pub use openapi::{OpenApiDocument, OperationSpec, SecurityScheme, project_param_kind};
+#[cfg(feature = "openapi")]
+pub use openapi_params::{
+    OperationParameter, ParameterLocation, RequestBodySpec, parameters_from_schema,
+};
 #[cfg(all(feature = "json", feature = "alloc", target_has_atomic = "ptr"))]
 pub use projection::project_for_context;
 #[cfg(feature = "json")]

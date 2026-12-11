@@ -9,7 +9,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use orion_contracts::PeerCredentials;
-use orion_crypto::ct_eq;
+use orion_crypto::sha256;
 
 use crate::api_keys::KeyRecord;
 use crate::error::AccessFailure;
@@ -18,6 +18,9 @@ use crate::revocation::{InMemoryRevocationList, TokenRevocationPort};
 
 /// Maximum ticket lifetime in seconds: query tickets above it are rejected.
 pub const MAX_TICKET_LIFETIME_SECS: u64 = 300;
+
+/// Digests a credential secret for storage and lookup; secrets stay unretained.
+fn secret_digest(secret: &str) -> [u8; 32] { sha256(secret.as_bytes()) }
 
 /// AEAD cookie envelope configuration with a plaintext allowlist.
 #[derive(Debug, Clone)]
@@ -70,18 +73,36 @@ pub struct AuthPrincipal {
 }
 
 /// Ordered multi-scheme authentication router that short-circuits on the first valid scheme.
-#[derive(Debug, Clone)]
+///
+/// Credential digests are never printed by `Debug`; logs must not carry them
+/// either, since fast unsalted digests of low-entropy passwords crack offline.
+/// Lookup is by digest map access, not a constant-time scan over secrets.
+#[derive(Clone)]
 pub struct AuthRouter {
     order: Vec<CredentialSource>,
-    internal_tokens: BTreeMap<String, KeyRecord>,
-    api_keys: BTreeMap<String, KeyRecord>,
+    internal_tokens: BTreeMap<[u8; 32], KeyRecord>,
+    api_keys: BTreeMap<[u8; 32], KeyRecord>,
     issuer: Option<TokenIssuer>,
     tokens_valid_after: BTreeMap<String, u64>,
-    basic_users: BTreeMap<String, String>,
+    basic_users: BTreeMap<String, [u8; 32]>,
     one_time: Option<InMemoryRevocationList>,
     cookie_aead: Option<CookieAead>,
     expected_peer: Option<PeerCredentials>,
     tenant_guard: TenantGuard,
+}
+
+impl core::fmt::Debug for AuthRouter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AuthRouter")
+            .field("schemes", &self.order.len())
+            .field("internal_tokens", &self.internal_tokens.len())
+            .field("api_keys", &self.api_keys.len())
+            .field("basic_users", &self.basic_users.len())
+            .field("issuer_configured", &self.issuer.is_some())
+            .field("encrypted_cookies", &self.cookie_aead.is_some())
+            .field("peer_bound", &self.expected_peer.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl AuthRouter {
@@ -101,7 +122,7 @@ impl AuthRouter {
         }
     }
 
-    /// Registers Basic credentials; passwords are compared in constant time.
+    /// Registers Basic credentials; only password digests are retained.
     ///
     /// # Examples
     ///
@@ -115,7 +136,7 @@ impl AuthRouter {
     #[must_use]
     pub fn with_basic_user(mut self, user: &str, password: &str) -> Self {
         self.basic_users
-            .insert(String::from(user), String::from(password));
+            .insert(String::from(user), secret_digest(password));
         self
     }
 
@@ -124,24 +145,11 @@ impl AuthRouter {
     /// # Errors
     ///
     /// Returns [`AccessFailure::Unauthorized`] if the header is absent or invalid.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use orion_auth::{CredentialSource, AuthRouter};
-    ///
-    /// let router = AuthRouter::new(vec![CredentialSource::Basic])
-    ///     .with_basic_user("user", "pass");
-    /// assert!(router.authenticate_basic(Some("Basic dXNlcjpwYXNz")).is_ok());
-    /// ```
     pub fn authenticate_basic(&self, header: Option<&str>) -> Result<AuthPrincipal, AccessFailure> {
         let header = header.ok_or(AccessFailure::Unauthorized)?;
         let (user, _password) = crate::basic::parse_basic_header(header)?;
-        let stored = self
-            .basic_users
-            .get(&user)
-            .ok_or(AccessFailure::Unauthorized)?;
-        crate::basic::authenticate_basic_credentials(Some(header), &user, stored)?;
+        let stored = self.basic_users.get(&user).ok_or(AccessFailure::Unauthorized)?;
+        crate::basic::authenticate_basic_credentials_hashed(Some(header), &user, stored)?;
         Ok(AuthPrincipal {
             subject_id: user,
             tenant_id: None,
@@ -160,7 +168,7 @@ impl AuthRouter {
         if s.is_empty() {
             return Err(AccessFailure::Unauthorized);
         }
-        self.internal_tokens.insert(s, KeyRecord::new("internal-service"));
+        self.internal_tokens.insert(secret_digest(&s), KeyRecord::new("internal-service"));
         Ok(())
     }
 
@@ -179,13 +187,13 @@ impl AuthRouter {
             return Err(AccessFailure::Unauthorized);
         }
         self.internal_tokens
-            .insert(s, KeyRecord::with_grace("internal-service", grace_until));
+            .insert(secret_digest(&s), KeyRecord::with_grace("internal-service", grace_until));
         Ok(())
     }
 
  /// Revokes one `X-Internal-Token`, leaving all others untouched.
     pub fn revoke_internal_token(&mut self, secret: &str) -> bool {
-        self.internal_tokens.remove(secret).is_some()
+        self.internal_tokens.remove(&secret_digest(secret)).is_some()
     }
 
  /// Registers a non-empty API key bound to a subject.
@@ -198,7 +206,7 @@ impl AuthRouter {
         if k.is_empty() {
             return Err(AccessFailure::Unauthorized);
         }
-        self.api_keys.insert(k, KeyRecord::new(subject.into()));
+        self.api_keys.insert(secret_digest(&k), KeyRecord::new(subject.into()));
         Ok(())
     }
 
@@ -217,13 +225,13 @@ impl AuthRouter {
         if k.is_empty() {
             return Err(AccessFailure::Unauthorized);
         }
-        self.api_keys.insert(k, KeyRecord::with_grace(subject.into(), grace_until));
+        self.api_keys.insert(secret_digest(&k), KeyRecord::with_grace(subject.into(), grace_until));
         Ok(())
     }
 
  /// Revokes one API key, leaving all others untouched.
     pub fn revoke_api_key(&mut self, key: &str) -> bool {
-        self.api_keys.remove(key).is_some()
+        self.api_keys.remove(&secret_digest(key)).is_some()
     }
 
  /// Attaches a [`TokenIssuer`] for `Bearer` / `Cookie` JWT verification.
@@ -349,10 +357,7 @@ impl AuthRouter {
                 CredentialSource::InternalToken => {
                     if let Some(tok) = internal_token
                         && !tok.is_empty()
-                        && let Some((_, record)) = self
-                            .internal_tokens
-                            .iter()
-                            .find(|(s, _)| ct_eq(s.as_bytes(), tok.as_bytes()))
+                        && let Some(record) = self.internal_tokens.get(&secret_digest(tok))
                         && record.is_live(now_unix)
                     {
                         return Ok(AuthPrincipal {
@@ -368,10 +373,7 @@ impl AuthRouter {
                 CredentialSource::ApiKey => {
                     if let Some(key) = api_key
                         && !key.is_empty()
-                        && let Some((_, record)) = self
-                            .api_keys
-                            .iter()
-                            .find(|(k, _)| ct_eq(k.as_bytes(), key.as_bytes()))
+                        && let Some(record) = self.api_keys.get(&secret_digest(key))
                         && record.is_live(now_unix)
                     {
                         return Ok(AuthPrincipal {

@@ -43,8 +43,13 @@ impl UniformQuota {
     ///
     /// Returns [`DomainError`] when either O(1) budget is exhausted.
     pub fn charge(&mut self, bytes: u64, now_ms: u64) -> Result<(), DomainError> {
-        self.bandwidth.try_consume(bytes, now_ms)?;
+        // Reserve memory first and compensate on bandwidth failure so a
+        // rejected charge never consumes either budget (atomic charge).
         self.memory.try_reserve(bytes)?;
+        if let Err(error) = self.bandwidth.try_consume(bytes, now_ms) {
+            self.memory.release(bytes);
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -106,5 +111,28 @@ pub fn apply_family(
             Arc::new(move || profile.configure(factory()))
         }
         None => factory,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_memory_charge_leaves_bandwidth_untouched() {
+        let mut quota = UniformQuota::new(10_000, 100, 50);
+        assert!(quota.charge(60, 0).is_err(), "over the memory cap");
+        assert!(quota.charge(50, 0).is_ok(), "full bandwidth rate still available");
+        assert_eq!(quota.in_use(), 50, "only the admitted charge holds memory");
+    }
+
+    #[test]
+    fn rejected_bandwidth_charge_releases_memory() {
+        let mut quota = UniformQuota::new(10_000, 100, 1_000);
+        quota.charge(80, 0).expect("first charge");
+        assert!(quota.charge(30, 0).is_err(), "over the bandwidth rate");
+        assert_eq!(quota.in_use(), 80, "failed charge holds no memory");
+        assert!(quota.charge(20, 0).is_ok(), "remaining rate still chargeable");
+        assert_eq!(quota.in_use(), 100);
     }
 }

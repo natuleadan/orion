@@ -487,6 +487,7 @@ dependencies = [
 name = "orion-cli"
 version = "0.2.0"
 dependencies = [
+ "orion-codec",
  "orion-contracts",
  "orion-gen",
 ]

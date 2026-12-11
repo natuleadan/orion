@@ -15,14 +15,13 @@ pub const SPAN_CHANNEL_DROPPED_TOTAL: &str = "orion_span_channel_dropped_total";
 /// Default bounded capacity of a [`SpanBatchChannel`].
 pub const SPAN_CHANNEL_CAPACITY: usize = 32;
 
-const PLACEHOLDER: FinishedSpan = FinishedSpan {
-    context: TraceContext {
-        trace_id: [0_u8; 16],
-        span_id: [0_u8; 8],
-    },
-    duration_ms: 0,
-    status: 0,
-};
+const PLACEHOLDER: FinishedSpan = FinishedSpan::new(
+    TraceContext { trace_id: [0_u8; 16], span_id: [0_u8; 8] },
+    "",
+    0,
+    0,
+    0,
+);
 
 /// Outcome of offering one span to a [`SpanBatchChannel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -178,14 +177,13 @@ mod tests {
     fn sample_span(seed: u8) -> FinishedSpan {
         let mut trace_id = [0_u8; 16];
         trace_id[0] = seed;
-        FinishedSpan {
-            context: TraceContext {
-                trace_id,
-                span_id: [seed; 8],
-            },
-            duration_ms: u64::from(seed),
-            status: 200,
-        }
+        FinishedSpan::new(
+            TraceContext { trace_id, span_id: [seed; 8] },
+            "sample",
+            0,
+            u64::from(seed) * 1_000_000,
+            200,
+        )
     }
 
     struct FixedSink(ExportOutcome);

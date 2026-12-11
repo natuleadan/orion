@@ -12,8 +12,11 @@ use orion_contracts::{
 };
 use orion_facade::route_policies::{RoutePolicy, RouteTable};
 use orion_facade::shared::SharedGuards;
-use orion_facade::{Pipeline, PipelineRequest};
-use orion_resilience::{CallOutcome, FailurePolicy, IdempotencyGuard, RetryPolicy};
+use orion_facade::{ErrorRecoveryChain, Pipeline, PipelineRequest};
+use orion_resilience::{
+    BurstTokens, CallOutcome, FailurePolicy, IdempotencyGuard, RateLimiter, RetryPolicy, SlidingWindowLimiter,
+    TokenBucketLimiter, TokensPerSecond,
+};
 
 #[derive(Debug)]
 struct FailingInvoker;
@@ -318,5 +321,165 @@ fn retry_storm_alone_never_opens_the_logical_breaker() {
             .expect_err("breaker open");
         assert_eq!(err.code(), "RES_CIRCUIT_OPEN");
         assert_eq!(calls.load(Ordering::SeqCst), 9, "open breaker never reaches the handler");
+    });
+}
+
+#[test]
+fn pre_rate_rejection_returns_429_output_with_exact_headers() {
+    run(async {
+        let empty = BTreeMap::new();
+        let ctx = context();
+        let mut pipeline = Pipeline::new().with_pre_rate_limit(RateLimiter::new(1, 60_000));
+        let call = mk_call("orders.create", b"{}");
+        let first = pipeline
+            .invoke(PipelineRequest::new(&ctx, &call, &Echo, &empty, "POST", "/orders"))
+            .await
+            .expect("first request passes the pre-rate limiter");
+        assert_eq!(first.status, 200, "first request served");
+        let second = pipeline
+            .invoke(PipelineRequest::new(&ctx, &call, &Echo, &empty, "POST", "/orders"))
+            .await
+            .expect("second request is a terminal 429 output");
+        assert_eq!(second.status, 429, "second request rate limited");
+        assert_eq!(
+            second.metadata.get("RateLimit").map(String::as_str),
+            Some("limit=1, remaining=0, reset=60"),
+            "exact reset header from the limiter window"
+        );
+        assert_eq!(
+            second.metadata.get("Retry-After").map(String::as_str),
+            Some("60"),
+            "exact retry-after from the limiter window"
+        );
+        let body = String::from_utf8_lossy(&second.payload);
+        assert!(body.contains("RES_RATE_LIMITED"), "429 body keeps the stable code: {body}");
+    });
+}
+
+#[derive(Debug)]
+struct SubjectAuth;
+impl orion_facade::AuthHook for SubjectAuth {
+    fn authenticate(&self, headers: &BTreeMap<String, String>) -> Result<Option<String>, DomainError> {
+        Ok(headers.get("x-subject").cloned())
+    }
+}
+
+#[test]
+fn token_bucket_denies_after_burst_and_skips_anonymous() {
+    run(async {
+        let ctx = context();
+        let empty = BTreeMap::new();
+        let auth = BTreeMap::from([(String::from("x-subject"), String::from("svc-a"))]);
+        let bucket = TokenBucketLimiter::new(TokensPerSecond::new(0), BurstTokens::new(1));
+        let mut pipeline = Pipeline::new().with_auth(Box::new(SubjectAuth)).with_token_bucket(bucket);
+        let call = mk_call("orders.create", b"{}");
+        let req = PipelineRequest::new(&ctx, &call, &Echo, &auth, "POST", "/orders");
+        assert_eq!(pipeline.invoke(req).await.expect("burst token").status, 200);
+        let req2 = PipelineRequest::new(&ctx, &call, &Echo, &auth, "POST", "/orders");
+        let err = pipeline.invoke(req2).await.expect_err("empty bucket denies");
+        assert_eq!(err.code(), "RES_RATE_LIMITED", "token bucket denial keeps the quota code");
+        // Anonymous calls carry no subject and are not charged.
+        let anon = PipelineRequest::new(&ctx, &call, &Echo, &empty, "POST", "/orders");
+        assert_eq!(pipeline.invoke(anon).await.expect("anonymous skipped").status, 200);
+    });
+}
+
+#[test]
+fn sliding_window_denies_inside_window_and_opt_out_is_unlimited() {
+    run(async {
+        let ctx = context();
+        let auth = BTreeMap::from([(String::from("x-subject"), String::from("svc-a"))]);
+        let call = mk_call("orders.create", b"{}");
+        let mut limited = Pipeline::new()
+            .with_auth(Box::new(SubjectAuth))
+            .with_sliding_window(SlidingWindowLimiter::new(1, 60_000));
+        let first = PipelineRequest::new(&ctx, &call, &Echo, &auth, "POST", "/orders");
+        assert_eq!(limited.invoke(first).await.expect("first in window").status, 200);
+        let second = PipelineRequest::new(&ctx, &call, &Echo, &auth, "POST", "/orders");
+        let err = limited.invoke(second).await.expect_err("window full denies");
+        assert_eq!(err.code(), "RES_RATE_LIMITED", "sliding denial keeps the quota code");
+        // Without either limiter configured, nothing changes (opt-out = unlimited).
+        let mut plain = Pipeline::new().with_auth(Box::new(SubjectAuth));
+        for _ in 0..3 {
+            let req = PipelineRequest::new(&ctx, &call, &Echo, &auth, "POST", "/orders");
+            assert_eq!(plain.invoke(req).await.expect("unlimited without wiring").status, 200);
+        }
+    });
+}
+
+#[derive(Debug)]
+struct InvalidFailer;
+
+impl OperationInvoker for InvalidFailer {
+    fn invoke<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _call: OperationCall,
+    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+        Box::pin(async {
+            Err(DomainError::new(ErrorKind::InvalidInput, "BAD_INPUT", "bad input detail"))
+        })
+    }
+}
+
+#[test]
+fn error_chain_levels_resolve_route_then_group_then_global_then_default() {
+    run(async {
+        let ctx = context();
+        let empty = BTreeMap::new();
+        let call = mk_call("orders.create", b"{}");
+        // Route slot wins over group/global/default.
+        let table = RouteTable::new()
+            .group("g", RoutePolicy::new().with_error_chain(
+                ErrorRecoveryChain::new().with_route(499).with_group(498).with_global(497).with_default(496),
+            ))
+            .route("/orders", "g");
+        let mut routed = Pipeline::new()
+            .with_route_table(table)
+            .with_error_chain(ErrorRecoveryChain::new().with_global(497).with_default(496));
+        let req = PipelineRequest::new(&ctx, &call, &InvalidFailer, &empty, "POST", "/orders");
+        let out = routed.invoke(req).await.expect("route level maps the status");
+        assert_eq!(out.status, 499, "route slot wins");
+        let body = String::from_utf8_lossy(&out.payload);
+        assert!(body.contains("\"code\":\"BAD_INPUT\""), "stable code survives: {body}");
+        assert!(body.contains("\"detail\":\"bad input detail\""), "detail survives: {body}");
+        // Group slot wins when the route slot is absent.
+        let table2 = RouteTable::new()
+            .group("g", RoutePolicy::new().with_error_chain(ErrorRecoveryChain::new().with_group(498)))
+            .route("/orders", "g");
+        let mut grouped = Pipeline::new().with_route_table(table2);
+        let req2 = PipelineRequest::new(&ctx, &call, &InvalidFailer, &empty, "POST", "/orders");
+        assert_eq!(grouped.invoke(req2).await.expect("group level").status, 498, "group slot wins over fallback");
+        // Global and default slots on the pipeline itself.
+        let mut global = Pipeline::new().with_error_chain(ErrorRecoveryChain::new().with_global(497).with_default(496));
+        let req3 = PipelineRequest::new(&ctx, &call, &InvalidFailer, &empty, "POST", "/orders");
+        assert_eq!(global.invoke(req3).await.expect("global level").status, 497, "global slot wins over default");
+        let mut defaulted = Pipeline::new().with_error_chain(ErrorRecoveryChain::new().with_default(496));
+        let req4 = PipelineRequest::new(&ctx, &call, &InvalidFailer, &empty, "POST", "/orders");
+        assert_eq!(defaulted.invoke(req4).await.expect("default level").status, 496, "default slot wins over kind");
+        // Without any chain the plain error path is unchanged.
+        let mut plain = Pipeline::new();
+        let req5 = PipelineRequest::new(&ctx, &call, &InvalidFailer, &empty, "POST", "/orders");
+        let err = plain.invoke(req5).await.expect_err("no chain keeps the error");
+        assert_eq!(err.code(), "BAD_INPUT", "fallback keeps the typed error");
+    });
+}
+
+#[test]
+fn shared_token_bucket_spans_pipeline_instances() {
+    run(async {
+        let ctx = context();
+        let auth = BTreeMap::from([(String::from("x-subject"), String::from("svc-a"))]);
+        let call = mk_call("orders.create", b"{}");
+        let bundle = SharedGuards::new()
+            .with_token_bucket_limiter(TokenBucketLimiter::new(TokensPerSecond::new(0), BurstTokens::new(1)))
+            .with_sliding_window_limiter(SlidingWindowLimiter::new(1, 60_000));
+        let mut first = Pipeline::new().with_auth(Box::new(SubjectAuth)).with_shared_bundle(&bundle);
+        let req = PipelineRequest::new(&ctx, &call, &Echo, &auth, "POST", "/orders");
+        assert_eq!(first.invoke(req).await.expect("first instance consumes").status, 200);
+        let mut second = Pipeline::new().with_auth(Box::new(SubjectAuth)).with_shared_bundle(&bundle);
+        let req2 = PipelineRequest::new(&ctx, &call, &Echo, &auth, "POST", "/orders");
+        let err = second.invoke(req2).await.expect_err("shared bucket already spent");
+        assert_eq!(err.code(), "RES_RATE_LIMITED", "shared bundle spans pipeline instances");
     });
 }

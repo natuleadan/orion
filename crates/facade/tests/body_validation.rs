@@ -184,7 +184,7 @@ fn route_query_and_form_schemas_reject_before_the_handler() {
     static STR: SchemaNode = SchemaNode::Primitive(PrimitiveKind::Str);
     static QUERY_FIELDS: &[FieldDescriptor] = &[FieldDescriptor {
         name: "mode",
-        alias: None,
+        alias: Some("m"),
         schema: &STR,
         presence: Presence::Required,
         sensitivity: Sensitivity::Normal,
@@ -247,6 +247,108 @@ fn route_query_and_form_schemas_reject_before_the_handler() {
         // Both valid: handler runs exactly once.
         let mut pipeline = Pipeline::new().with_route_table(table);
         let call = mk_call("orders.create", b"name=amy");
+        let req = PipelineRequest::new(&ctx, &call, &counting, &form_headers, "POST", "/orders")
+            .with_query("mode=strict");
+        pipeline.invoke(req).await.expect("valid query and form pass");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "handler ran once for the valid call");
+    });
+}
+
+#[test]
+fn query_and_form_duplicates_reject_after_decode_and_form_needs_ct() {
+    use orion_contracts::{
+        FieldDescriptor, Presence, PrimitiveKind, ProjectionRole, SchemaDescriptor, SchemaNode,
+        Sensitivity, UnknownFieldsPolicy,
+    };
+
+    static STR: SchemaNode = SchemaNode::Primitive(PrimitiveKind::Str);
+    static QUERY_FIELDS: &[FieldDescriptor] = &[FieldDescriptor {
+        name: "mode",
+        alias: Some("m"),
+        schema: &STR,
+        presence: Presence::Required,
+        sensitivity: Sensitivity::Normal,
+        constraints: &[],
+        default_value: None,
+        min_role: ProjectionRole::Public,
+    }];
+    static QUERY_SCHEMA: SchemaDescriptor = SchemaDescriptor {
+        name: "Query",
+        unknown_fields: UnknownFieldsPolicy::Ignore,
+        fields: QUERY_FIELDS,
+    };
+    static FORM_FIELDS: &[FieldDescriptor] = &[FieldDescriptor {
+        name: "name",
+        alias: None,
+        schema: &STR,
+        presence: Presence::Required,
+        sensitivity: Sensitivity::Normal,
+        constraints: &[],
+        default_value: None,
+        min_role: ProjectionRole::Public,
+    }];
+    static FORM_SCHEMA: SchemaDescriptor = SchemaDescriptor {
+        name: "Form",
+        unknown_fields: UnknownFieldsPolicy::Ignore,
+        fields: FORM_FIELDS,
+    };
+
+    run(async {
+        let counting = Counting { calls: Arc::new(AtomicU32::new(0)) };
+        let calls = Arc::clone(&counting.calls);
+        let table = RouteTable::new()
+            .group(
+                "checked",
+                RoutePolicy::new().with_query_schema(&QUERY_SCHEMA).with_form_schema(&FORM_SCHEMA),
+            )
+            .route("/orders", "checked");
+        let ctx = context();
+        let empty: BTreeMap<String, String> = BTreeMap::new();
+        let form_headers = BTreeMap::from([(
+            String::from("content-type"),
+            String::from("application/x-www-form-urlencoded"),
+        )]);
+        let call = mk_call("orders.create", b"name=amy");
+
+        let mut pipeline = Pipeline::new().with_route_table(table.clone());
+        let req = PipelineRequest::new(&ctx, &call, &counting, &form_headers, "POST", "/orders")
+            .with_query("mode=a&mode=b");
+        let err = pipeline.invoke(req).await.expect_err("raw duplicate query rejects");
+        assert_eq!(err.code(), "VALIDATION_DUPLICATE_PARAM", "raw duplicate code");
+        assert_eq!(err.kind().http_status(), 422, "facade validation taxonomy is 422");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "handler untouched on raw duplicate");
+
+        let mut pipeline = Pipeline::new().with_route_table(table.clone());
+        let req = PipelineRequest::new(&ctx, &call, &counting, &form_headers, "POST", "/orders")
+            .with_query("%6dode=a&mode=b");
+        let err = pipeline.invoke(req).await.expect_err("encoded duplicate query rejects");
+        assert_eq!(err.code(), "VALIDATION_DUPLICATE_PARAM", "encoded duplicate code");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "handler untouched on encoded duplicate");
+
+        let mut pipeline = Pipeline::new().with_route_table(table.clone());
+        let req = PipelineRequest::new(&ctx, &call, &counting, &empty, "POST", "/orders")
+            .with_query("mode=strict");
+        let err = pipeline.invoke(req).await.expect_err("form mutation without form content type rejects");
+        assert_eq!(err.code(), "VALIDATION_CONTENT_TYPE", "missing form content type code");
+        assert_eq!(err.kind().http_status(), 415, "form mutation requires form content type");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "handler untouched on missing content type");
+
+        let mut pipeline = Pipeline::new().with_route_table(table.clone());
+        let req = PipelineRequest::new(&ctx, &call, &counting, &form_headers, "POST", "/orders")
+            .with_query("mode=a&m=b");
+        let err = pipeline.invoke(req).await.expect_err("name plus alias duplicate rejects");
+        assert_eq!(err.code(), "VALIDATION_DUPLICATE_PARAM", "name-alias duplicate code");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "handler untouched on name-alias duplicate");
+
+        let mut pipeline = Pipeline::new().with_route_table(table.clone());
+        let dup_form = mk_call("orders.create", b"name=a&name=b");
+        let req = PipelineRequest::new(&ctx, &dup_form, &counting, &form_headers, "POST", "/orders")
+            .with_query("mode=strict");
+        let err = pipeline.invoke(req).await.expect_err("duplicate form field rejects");
+        assert_eq!(err.code(), "VALIDATION_DUPLICATE_PARAM", "duplicate form code");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "handler untouched on duplicate form");
+
+        let mut pipeline = Pipeline::new().with_route_table(table);
         let req = PipelineRequest::new(&ctx, &call, &counting, &form_headers, "POST", "/orders")
             .with_query("mode=strict");
         pipeline.invoke(req).await.expect("valid query and form pass");

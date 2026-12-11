@@ -14,6 +14,7 @@ pub mod idempotency;
 pub mod policy;
 pub mod quota;
 pub mod quota_token;
+pub mod quota_gcra;
 pub mod timer;
 
 pub use batch::BatchExecutor;
@@ -32,4 +33,6 @@ pub use quota::{
     UNLIMITED_BANDWIDTH,
 };
 pub use quota_token::{BurstTokens, TokenBucketLimiter, TokensPerSecond};
+pub use quota::SlidingWindowLimiter;
+pub use quota_gcra::{EmissionIntervalMs, GcraBurst, GcraDecision, GcraLimiter, GcraPolicy, GcraRejection};
 pub use timer::DeadlineWheel;

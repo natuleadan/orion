@@ -1,7 +1,7 @@
 //! HTTP pipeline stages, routing, uploads, redirects, and protocol adapters.
 
 use std::collections::BTreeMap;
-use orion_contracts::{CapabilityManifest, CancellationToken, ProtocolVersion, BoxFuture, CallContext, CorrelationId, DomainError, ErrorKind, OperationCall, OperationInvoker, OperationOutput, ProjectionRole, ReadConsistency, TenantScope, PageRequest as ContractPage, Offset64};
+use orion_contracts::{CapabilityManifest, CancellationToken, ProtocolVersion, BoxFuture, CallContext, CorrelationId, DomainError, OperationCall, OperationInvoker, OperationOutput, ProjectionRole, ReadConsistency, TenantScope, PageRequest as ContractPage, Offset64};
 use orion_facade::{ProtocolMux, MatchPriority, Pipeline, PipelineRequest, TestHarness, BidiSession, DetectedProtocol, HarnessResponse, sniff_preface, RapidResetGuard, GoAwayFrame, HttpAdapterResponse, HttpProtocolAdapter, StreamProtocolAdapter, StreamResponse};
 use orion_resilience::RateLimiter;
 use orion_runtime::{RuntimeError, StageChain, CANONICAL_STAGES, ChainDecision};
@@ -174,7 +174,7 @@ fn shared_guard_bundle_coordinates_replicas() {
         let mut first = Pipeline::new().with_shared_bundle(&b);
         first.invoke(PipelineRequest::new(&ctx(), &call("op", b""), &Echo, &BTreeMap::new(), "POST", "/o")).await.expect("first permit");
         let mut second = Pipeline::new().with_shared_bundle(&b);
-        assert_eq!(second.invoke(PipelineRequest::new(&ctx(), &call("op", b""), &Echo, &BTreeMap::new(), "POST", "/o")).await.unwrap_err().kind(), ErrorKind::RateLimited);
+        assert_eq!(second.invoke(PipelineRequest::new(&ctx(), &call("op", b""), &Echo, &BTreeMap::new(), "POST", "/o")).await.expect("terminal 429 output").status, 429);
     });
 }
 
@@ -185,11 +185,11 @@ fn shared_guard_bundle_coordinates_replicas() {
 
 #[test] fn independent_multipart_limits_are_enforced() {
     let ct = "multipart/form-data; boundary=b"; let body = multipart_body();
-    assert_eq!(parse_multipart(&body, ct, MultipartLimits { max_field_size: 4, ..MultipartLimits::default() }), Err(RestError::PayloadLimitExceeded), "field cap independent");
+    assert_eq!(parse_multipart(&body, ct, MultipartLimits { max_field_bytes: 4, ..MultipartLimits::default() }), Err(RestError::PayloadLimitExceeded), "field cap independent");
     let file = b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n\r\n12345\r\n--b--\r\n";
-    assert_eq!(parse_multipart(file, ct, MultipartLimits { max_file_size: 4, ..MultipartLimits::default() }), Err(RestError::PayloadLimitExceeded), "file cap independent");
+    assert_eq!(parse_multipart(file, ct, MultipartLimits { max_file_bytes: 4, ..MultipartLimits::default() }), Err(RestError::PayloadLimitExceeded), "file cap independent");
     assert_eq!(parse_multipart(file, ct, MultipartLimits { max_files: 0, ..MultipartLimits::default() }), Err(RestError::PayloadLimitExceeded), "file count independent");
-    let parts = parse_multipart(file, ct, MultipartLimits { max_field_size: 1, max_file_size: 5, max_files: 1, ..MultipartLimits::default() }).expect("file allowed");
+    let parts = parse_multipart(file, ct, MultipartLimits { max_field_bytes: 1, max_file_bytes: 5, max_files: 1, ..MultipartLimits::default() }).expect("file allowed");
     assert_eq!((parts[0].filename.as_deref(), parts[0].bytes.as_slice()), (Some("a.bin"), &b"12345"[..]), "file decoded"); }
 
 #[test] fn api_routes_beat_spa_fallback_and_trailing_slash_is_stable() {

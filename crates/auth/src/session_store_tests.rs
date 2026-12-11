@@ -130,3 +130,9 @@ fn session_record_kv_codec_roundtrips_and_rejects_malformed() {
     let encoded = empty.encode_kv().expect("encodes empty subject");
     assert_eq!(SessionRecord::decode_kv(&encoded).expect("decodes"), empty);
 }
+
+#[test]
+fn serialized_session_error_implements_core_error_unconditionally() {
+    fn assert_core_error<T: core::error::Error>() {}
+    assert_core_error::<SerializedSessionError>();
+}

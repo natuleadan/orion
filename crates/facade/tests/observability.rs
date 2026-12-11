@@ -53,7 +53,7 @@ fn tracestate_exporter_and_log_redaction() {
     let state = TraceContext::parse_tracestate("vendor=v1,other=x").expect("tracestate");
     assert_eq!(state.len(), 2); assert_eq!(state.get("vendor"), Some("v1"));
     assert!(TraceContext::parse_tracestate("vendor=v1,vendor=v2").is_none());
-    let spans = [FinishedSpan { context: parent, duration_ms: 7, status: 200 }];
+    let spans = [FinishedSpan::new(parent, "test", 0, 7_000_000, 200)];
     assert_eq!(Sink.export(&spans, Some(&state)).expect("export"), ExportOutcome::Accepted);
     let safe = redact_pii("mail user@example.com Bearer abc123 call 5551234567");
     assert!(!safe.contains("user@example.com") && !safe.contains("abc123") && !safe.contains("5551234567")); }
@@ -91,7 +91,7 @@ fn red_metrics_count_status_classes_without_panics() {
 
 #[test] fn span_channel_drops_excess_and_counts_sink_failures() {
     let mut ch = SpanBatchChannel::new(); assert_eq!(ch.capacity(), SPAN_CHANNEL_CAPACITY, "fixed capacity");
-    let span = |n: u8| FinishedSpan { context: SpanTraceContext { trace_id: [n; 16], span_id: [n; 8] }, duration_ms: u64::from(n), status: 200 };
+    let span = |n: u8| FinishedSpan::new(SpanTraceContext { trace_id: [n; 16], span_id: [n; 8] }, "n", 0, u64::from(n) * 1_000_000, 200);
     for i in 0..SPAN_CHANNEL_CAPACITY { let n = u8::try_from(i).expect("fits u8"); assert_eq!(ch.try_push(span(n)), PushOutcome::Accepted, "within capacity"); }
     assert_eq!(ch.try_push(span(99)), PushOutcome::Dropped, "over capacity dropped"); assert_eq!(ch.dropped(), 1, "drop counted");
     assert_eq!(SPAN_CHANNEL_DROPPED_TOTAL, "orion_span_channel_dropped_total", "stable metric");

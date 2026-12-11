@@ -2,7 +2,7 @@
 
 use alloc::string::{String, ToString};
 
-use orion_crypto::{ct_eq, decode_base64};
+use orion_crypto::{ct_eq, decode_base64, sha256};
 
 use crate::error::AccessFailure;
 
@@ -60,6 +60,26 @@ pub fn authenticate_basic_credentials(
     let (user, password) = parse_basic_header(header)?;
     if !ct_eq(user.as_bytes(), expected_user.as_bytes())
         || !ct_eq(password.as_bytes(), expected_password.as_bytes())
+    {
+        return Err(AccessFailure::Unauthorized);
+    }
+    Ok(())
+}
+
+/// Verifies a Basic header against a stored password digest in constant time.
+///
+/// # Errors
+///
+/// Returns [`AccessFailure::Unauthorized`] when the header is absent or mismatched.
+pub(crate) fn authenticate_basic_credentials_hashed(
+    header: Option<&str>,
+    expected_user: &str,
+    expected_password_digest: &[u8; 32],
+) -> Result<(), AccessFailure> {
+    let header = header.ok_or(AccessFailure::Unauthorized)?;
+    let (user, password) = parse_basic_header(header)?;
+    if !ct_eq(user.as_bytes(), expected_user.as_bytes())
+        || !ct_eq(&sha256(password.as_bytes()), expected_password_digest)
     {
         return Err(AccessFailure::Unauthorized);
     }

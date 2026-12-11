@@ -17,8 +17,9 @@
 //! mismatched kinds are `VALIDATION_TYPE` errors. A present `null`
 //! on an `Option`/`Patch` field skips constraints entirely.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use orion_contracts::{
     Constraint, DomainError, ErrorKind, FieldDescriptor, Presence, PrimitiveKind, SchemaDescriptor,
@@ -389,6 +390,45 @@ pub fn validate_str_map<'a>(
         }
     }
     Ok(())
+}
+
+/// Parses query/form pairs strictly: percent-decodes (`+` is a space) and rejects duplicate decoded keys.
+/// # Errors
+/// Returns `VALIDATION_DUPLICATE_PARAM` / `VALIDATION_ENCODING`.
+pub fn parse_pairs_strict(raw: &str) -> Result<Vec<(String, String)>, DomainError> {
+    let mut seen = BTreeSet::new();
+    let mut pairs = Vec::new();
+    for pair in raw.split('&').filter(|part| !part.is_empty()) {
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = decode_pair_component(raw_key)?;
+        let value = decode_pair_component(raw_value)?;
+        if !seen.insert(key.clone()) { return Err(failure("$", "VALIDATION_DUPLICATE_PARAM", "duplicate query parameter rejected")); }
+        pairs.push((key, value));
+    }
+    Ok(pairs)
+}
+
+fn decode_pair_component(raw: &str) -> Result<String, DomainError> {
+    let encoding = || failure("$", "VALIDATION_ENCODING", "malformed percent escape");
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let (Some(hi), Some(lo)) = (bytes.get(i + 1).and_then(|b| hex_pair_value(*b)), bytes.get(i + 2).and_then(|b| hex_pair_value(*b))) else { return Err(encoding()) };
+                out.push(hi * 16 + lo);
+                i += 3;
+            }
+            b'+' => { out.push(b' '); i += 1; }
+            byte => { out.push(byte); i += 1; }
+        }
+    }
+    String::from_utf8(out).map_err(|_err| failure("$", "VALIDATION_ENCODING", "invalid utf-8 parameter"))
+}
+
+fn hex_pair_value(byte: u8) -> Option<u8> {
+    match byte { b'0'..=b'9' => Some(byte - b'0'), b'a'..=b'f' => Some(byte - b'a' + 10), b'A'..=b'F' => Some(byte - b'A' + 10), _ => None }
 }
 
 fn validate_constraint_text(

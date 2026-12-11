@@ -45,6 +45,24 @@ pub enum RestError {
     Domain(DomainError),
 }
 
+/// Escapes a value for interpolation inside a JSON string literal.
+fn escape_problem_value(value: &str) -> String {
+ use core::fmt::Write as _;
+ let mut escaped = String::with_capacity(value.len());
+ for character in value.chars() {
+  match character {
+   '"' => escaped.push_str("\\\""),
+   '\\' => escaped.push_str("\\\\"),
+   '\n' => escaped.push_str("\\n"),
+   '\r' => escaped.push_str("\\r"),
+   '\t' => escaped.push_str("\\t"),
+   c if c.is_control() => { let _ = write!(escaped, "\\u{:04x}", u32::from(c)); }
+   c => escaped.push(c),
+  }
+ }
+ escaped
+}
+
 impl RestError {
  /// Maps the error to an HTTP status code.
     pub const fn status_code(&self) -> u16 {
@@ -127,6 +145,8 @@ impl RestError {
     #[must_use]
     pub fn to_problem_json(&self) -> String {
         let (status, title, detail) = self.parts();
+        let title = escape_problem_value(title);
+        let detail = escape_problem_value(detail);
         format!(r#"{{"type":"about:blank","title":"{title}","status":{status},"detail":"{detail}"}}"#)
     }
 
@@ -139,6 +159,10 @@ impl RestError {
         let code = self.stable_code();
         let request_id = context.request_id_header();
         let timestamp_ms = context.timestamp_ms();
+        let title = escape_problem_value(title);
+        let detail = escape_problem_value(detail);
+        let code = escape_problem_value(code);
+        let request_id = escape_problem_value(&request_id);
         format!(
             r#"{{"type":"about:blank","title":"{title}","status":{status},"detail":"{detail}","code":"{code}","request_id":"{request_id}","timestamp_ms":{timestamp_ms}}}"#
         )
@@ -366,6 +390,20 @@ mod tests {
         assert!(trace.is_redacted());
         assert_eq!(trace.status(), 500);
         assert_eq!(trace.code(), "internal_error");
+    }
+
+    #[test]
+    fn problem_json_escapes_hostile_detail() {
+        let error = RestError::Domain(DomainError::with_owned_message(
+            ErrorKind::InvalidInput,
+            "BAD_INPUT",
+            "bad \"quote\" \\ slash\nnewline",
+        ));
+        let body = error.to_problem_json_with(&ProblemContext::from_seed(3, 5));
+        assert!(body.contains("\\\"quote\\\""), "quote escaped: {body}");
+        assert!(body.contains("\\\\ slash"), "backslash escaped: {body}");
+        assert!(body.contains("\\nnewline"), "newline escaped: {body}");
+        assert!(!body.contains('\n'), "no raw newline in json: {body}");
     }
 
     #[test]

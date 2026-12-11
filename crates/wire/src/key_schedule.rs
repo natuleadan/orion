@@ -175,6 +175,33 @@ mod tests {
     }
 
     #[test]
+    fn psk_root_matches_documented_ikm_order() {
+        const DOMAIN_LITERAL: &[u8] = b"orion/hybrid/v2/psk/";
+        let classical = [1_u8; 32];
+        let post_quantum = [2_u8; 32];
+        let transcript = [3_u8; 32];
+        let root = psk_bound_root(b"psk-a", &classical, &post_quantum, &transcript).expect("root");
+        let mut ikm = [0_u8; 64];
+        ikm[..32].copy_from_slice(&classical);
+        ikm[32..].copy_from_slice(&post_quantum);
+        let prk = hkdf_sha256_extract(b"psk-a", &ikm);
+        assert_eq!(PSK_DOMAIN, DOMAIN_LITERAL, "domain separator pinned to the specification");
+        let mut info = alloc::vec::Vec::with_capacity(DOMAIN_LITERAL.len() + 32);
+        info.extend_from_slice(DOMAIN_LITERAL);
+        info.extend_from_slice(&transcript);
+        let mut expected = [0_u8; 32];
+        hkdf_sha256_expand(&prk, &info, &mut expected).expect("expand");
+        assert_eq!(root, expected, "root follows signature order classical then pq");
+        let mut swapped = [0_u8; 64];
+        swapped[..32].copy_from_slice(&post_quantum);
+        swapped[32..].copy_from_slice(&classical);
+        let swapped_prk = hkdf_sha256_extract(b"psk-a", &swapped);
+        let mut inverted = [0_u8; 32];
+        hkdf_sha256_expand(&swapped_prk, &info, &mut inverted).expect("expand");
+        assert_ne!(root, inverted, "inverted ikm order derives a different root");
+    }
+
+    #[test]
     fn rekey_fresh_separates_entropy_from_deterministic_derivation() {
         let keys = SessionKeys {
             client_to_server: [7_u8; KEY_LEN],

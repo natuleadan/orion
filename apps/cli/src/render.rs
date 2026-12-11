@@ -1,9 +1,10 @@
 //! Output formatters for CLI inspection commands with safe JSON/DOT/proto escaping.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Write as _;
 use std::io::{self, Write};
+
+use orion_codec::{OpenApiDocument, OperationSpec, SecurityScheme};
 
 use crate::OutputFormat;
 use crate::redact::redact_secret_literals;
@@ -157,37 +158,31 @@ pub fn render_openapi<W: Write>(
     if matches!(format, OutputFormat::Dot) {
         return render_openapi_dot(routes, writer);
     }
-    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for r in routes {
-        grouped
-            .entry(redact_secret_literals(&r.path))
-            .or_default()
-            .push(r.method.to_ascii_lowercase());
-    }
-    let ver = escape_json_str(env!("CARGO_PKG_VERSION"));
-    write!(
-        writer,
-        "{{\"openapi\":\"3.1.0\",\"info\":{{\"title\":\"Orion API\",\"version\":\"{ver}\"}},\"paths\":{{"
-    )?;
-    for (p_idx, (path, methods)) in grouped.iter().enumerate() {
-        if p_idx > 0 {
-            write!(writer, ",")?;
+    // JSON rendering delegates to the codec document builder, the single
+    // source shared with the served document; text/table/dot stay summaries.
+    let mut document = OpenApiDocument::new("Orion API", env!("CARGO_PKG_VERSION"));
+    for route in routes {
+        let path = redact_secret_literals(&route.path);
+        let authed = route.auth_posture.as_deref() == Some("Auth");
+        let mut status_codes = vec![200];
+        if authed {
+            status_codes.push(401);
         }
-        let esc_path = escape_json_str(path);
-        write!(writer, "\"{esc_path}\":{{")?;
-        for (m_idx, method) in methods.iter().enumerate() {
-            if m_idx > 0 {
-                write!(writer, ",")?;
-            }
-            let esc_method = escape_json_str(method);
-            write!(
-                writer,
-                "\"{esc_method}\":{{\"responses\":{{\"200\":{{\"description\":\"OK\"}}}}}}"
-            )?;
-        }
-        write!(writer, "}}")?;
+        document.add_operation(
+            path.clone(),
+            &route.method,
+            OperationSpec {
+                summary: format!("{} {path}", route.method.to_ascii_uppercase()),
+                status_codes,
+                security: if authed { vec![SecurityScheme::Bearer] } else { Vec::new() },
+                ..Default::default()
+            },
+        );
     }
-    writeln!(writer, "}}}}")
+    let rendered = document
+        .to_json()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    writeln!(writer, "{rendered}")
 }
 
 /// Renders a valid `.proto` service descriptor (or JSON wrapper when `--output json`).

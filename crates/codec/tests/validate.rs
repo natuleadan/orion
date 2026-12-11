@@ -1,7 +1,7 @@
 //! Schema-driven validation: nested recursion, constraints, text maps.
 
 use orion_codec::json::parse_json;
-use orion_codec::{validate_json, validate_str_map};
+use orion_codec::{parse_pairs_strict, validate_json, validate_str_map};
 use orion_contracts::{
     Constraint, FieldDescriptor, Presence, PrimitiveKind, ProjectionRole, SchemaDescriptor,
     SchemaNode, Sensitivity, UnknownFieldsPolicy, VariantDescriptor,
@@ -206,4 +206,17 @@ fn present_null_skips_constraints_only_for_option_patch() {
     let required_null = json(r#"{"name":null,"profile":{"bio":"hi"},"state":"Banned"}"#);
     let err = validate_json(&required_null, &USER).expect_err("required null rejects");
     assert_eq!(err.code(), "VALIDATION_TYPE");
+}
+
+#[test]
+fn strict_pairs_decode_reject_duplicates_and_bad_escapes() {
+    let decoded = parse_pairs_strict("%61=1&b=x+y").expect("decoded pairs");
+    assert_eq!(
+        decoded,
+        vec![(String::from("a"), String::from("1")), (String::from("b"), String::from("x y"))]
+    );
+    let duplicate = parse_pairs_strict("%61=1&a=2").expect_err("duplicate after decode");
+    assert_eq!(duplicate.code(), "VALIDATION_DUPLICATE_PARAM");
+    let malformed = parse_pairs_strict("a=%2").expect_err("malformed escape");
+    assert_eq!(malformed.code(), "VALIDATION_ENCODING");
 }

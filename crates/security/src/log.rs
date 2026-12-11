@@ -20,6 +20,31 @@ pub fn escape_log_value(input: &str) -> String {
     escaped
 }
 
+/// Escapes a value for embedding inside a JSON string literal.
+///
+/// Quotes, backslashes, and control characters are escaped so the
+/// result can be interpolated between JSON quotes without breaking the
+/// document or injecting structure.
+#[must_use]
+pub fn escape_json_string(value: &str) -> String {
+    use core::fmt::Write as _;
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(escaped, "\\u{:04x}", u32::from(c));
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
 /// Categories of personally identifiable information removed from log values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -241,6 +266,12 @@ mod tests {
         assert!(!redacted.contains("abc123"), "token removed");
         assert!(!redacted.contains("5551234567"), "digits removed");
         assert_eq!(redacted.matches(PII_REDACTION).count(), 3, "three spans");
+    }
+
+    #[test]
+    fn json_string_escaping_covers_quotes_backslash_and_controls() {
+        let escaped = escape_json_string("a\"b\\c\n\u{1}");
+        assert_eq!(escaped, "a\\\"b\\\\c\\n\\u0001", "json escaped");
     }
 
     #[test]
