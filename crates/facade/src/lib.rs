@@ -349,9 +349,21 @@ pub(crate) mod app;
 #[cfg(feature = "resilience")]
 pub(crate) mod access_log;
 #[cfg(feature = "resilience")]
-pub(crate) mod server_span;
+pub mod server_span;
+#[cfg(feature = "resilience")]
+pub use server_span::{SpanRuntime, export_user_span, user_span, with_user_span, with_user_span_async};
+#[cfg(feature = "resilience")]
+pub mod observability;
+#[cfg(feature = "resilience")]
+pub mod file_log_sink;
+#[cfg(feature = "resilience")]
+pub mod health_probes;
 #[cfg(all(test, feature = "resilience"))]
 mod access_log_tests;
+#[cfg(all(test, feature = "resilience"))]
+mod observability_tests;
+#[cfg(all(test, feature = "resilience"))]
+mod server_span_tests;
 mod http_metrics;
 pub mod route_policies;
 pub use route_policies::HttpsPolicy;

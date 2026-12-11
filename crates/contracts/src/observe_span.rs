@@ -75,6 +75,32 @@ impl FinishedSpan {
         }
     }
 
+    /// Creates a child span of `parent` continuing its trace.
+    ///
+    /// The child span id is derived deterministically from `seed`
+    /// (zero maps to the single low bit) and the parent link points at
+    /// `parent.span_id`. The seed must be unique per span within the
+    /// trace; a repeated seed repeats the span id.
+    #[must_use]
+    pub const fn child(
+        parent: &TraceContext,
+        name: &'static str,
+        start_unix_nano: u64,
+        end_unix_nano: u64,
+        status: u16,
+        seed: u64,
+    ) -> Self {
+        let span_id = if seed == 0 { [1, 0, 0, 0, 0, 0, 0, 0] } else { seed.to_le_bytes() };
+        Self::new(
+            TraceContext { trace_id: parent.trace_id, span_id },
+            name,
+            start_unix_nano,
+            end_unix_nano,
+            status,
+        )
+        .with_parent_span_id(parent.span_id)
+    }
+
     /// Returns the span linked to the parent span `parent_span_id`.
     #[must_use]
     pub const fn with_parent_span_id(mut self, parent_span_id: [u8; 8]) -> Self {
@@ -134,6 +160,18 @@ mod tests {
         assert_eq!(span.name, "GET /orders", "name kept");
         let inverted = FinishedSpan::new(context, "x", 9, 2, 500);
         assert_eq!(inverted.duration_ms, 0, "end before start saturates to zero");
+    }
+
+    #[test]
+    fn child_continues_the_parent_trace_with_a_seeded_span_id() {
+        let parent = TraceContext { trace_id: [9; 16], span_id: [3; 8] };
+        let child = FinishedSpan::child(&parent, "handler.work", 10, 2_000_010, 201, 7);
+        assert_eq!(child.context.trace_id, [9; 16], "same trace as the parent");
+        assert_eq!(child.context.span_id, 7_u64.to_le_bytes(), "span id derives from the seed");
+        assert_eq!(child.parent_span_id, Some([3; 8]), "parent link kept");
+        assert_eq!(child.duration_ms, 2, "duration derived from instants");
+        let zero_seed = FinishedSpan::child(&parent, "x", 0, 0, 200, 0);
+        assert_eq!(zero_seed.context.span_id, [1, 0, 0, 0, 0, 0, 0, 0], "zero seed never yields a zero span id");
     }
 
     #[test]

@@ -34,6 +34,7 @@ pub struct ProbeConfig {
     health: Option<String>,
     readiness: Option<String>,
     version: Option<&'static str>,
+    version_json: Option<&'static str>,
 }
 
 impl Default for ProbeConfig {
@@ -46,6 +47,7 @@ impl Default for ProbeConfig {
             health: Some("/_health".to_owned()),
             readiness: Some("/_readiness".to_owned()),
             version: None,
+            version_json: None,
         }
     }
 }
@@ -89,6 +91,17 @@ impl ProbeConfig {
         self
     }
 
+    /// Injects a consumer-built JSON document served verbatim at `/_version`.
+    ///
+    /// Takes precedence over plain version metadata when both are set;
+    /// the core never invents build identity, it only serves the
+    /// document the deployment stamped itself.
+    #[must_use]
+    pub const fn with_version_json(mut self, json: &'static str) -> Self {
+        self.version_json = Some(json);
+        self
+    }
+
     /// Returns the injected version metadata, when configured.
     #[must_use]
     pub const fn version_metadata(&self) -> Option<&'static str> {
@@ -118,7 +131,7 @@ pub(crate) fn eval_probe(
     // Reserved endpoints stay admin-only even when a probe overrides their path.
     match path {
         "/_version" => {
-            return match (scope, config.version) {
+            return match (scope, config.version_json.or(config.version)) {
                 (ProbeScope::Admin, Some(version)) => Some((200, version)),
                 _ => None,
             };

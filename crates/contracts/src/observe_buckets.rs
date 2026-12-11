@@ -9,7 +9,7 @@ use crate::error::{DomainError, ErrorKind};
 use super::ShardedRedMetrics;
 
 /// Cardinality cap on the number of duration buckets retained per instance.
-pub const MAX_DURATION_BUCKETS: usize = 8;
+pub const MAX_DURATION_BUCKETS: usize = 12;
 
 /// Validated, strictly increasing duration bucket upper bounds in milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -65,6 +65,12 @@ impl DurationBuckets {
             uppers: stored,
             len: uppers.len(),
         })
+    }
+
+    /// Returns the standard Prometheus-style bounds in milliseconds.
+    #[must_use]
+    pub const fn standard() -> Self {
+        Self { uppers: [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000], len: MAX_DURATION_BUCKETS }
     }
 
     /// Returns a single unbounded bucket used by the default constructor.
@@ -161,8 +167,8 @@ mod tests {
             "zero rejection"
         );
         assert_eq!(
-            DurationBuckets::new(&[1, 2, 3, 4, 5, 6, 7, 8, 9])
-                .expect_err("nine exceeds cap")
+            DurationBuckets::new(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+                .expect_err("thirteen exceeds cap")
                 .code(),
             "buckets_cardinality",
             "cardinality cap"

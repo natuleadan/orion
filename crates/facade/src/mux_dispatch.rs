@@ -69,6 +69,14 @@ impl ProtocolMux {
         selected.and_then(|adapter| adapter.handle_datagram(packet))
     }
 
+    /// Returns whether any adapter declares a template matching `(method, path)`.
+    pub fn has_route_template(&self, method: &str, path: &str) -> bool {
+        self.http
+            .iter()
+            .flat_map(|adapter| adapter.routes_metadata().iter().copied())
+            .any(|(candidate, pattern)| candidate == method && crate::http_util::pattern_matches(pattern, path))
+    }
+
     /// Collects declared `(method, path)` metadata from all HTTP adapters.
     pub fn routes_metadata(&self) -> Vec<(&'static str, &'static str)> {
         self.http

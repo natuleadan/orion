@@ -11,7 +11,12 @@
 use alloc::string::String;
 use core::fmt::Write as _;
 
-use crate::metrics::{HTTP_ENDPOINT_STATUS_TOTAL, RedSnapshot, StatusClassSnapshot};
+use crate::metrics::{
+    HTTP_ENDPOINT_STATUS_TOTAL, HTTP_ERRORS_TOTAL, HTTP_REQUEST_DURATION_SECONDS,
+    HTTP_REQUESTS_IN_FLIGHT, RedSnapshot, StatusClassSnapshot, duration_histogram_snapshot,
+    duration_histograms_by_class, http_errors_total, requests_in_flight,
+};
+use crate::observe::{UNMATCHED_TOTAL, unmatched_total};
 use crate::metrics_slo::SloReport;
 
 /// Metric name for total observed requests.
@@ -25,6 +30,20 @@ pub const HTTP_SERVER_ERRORS_TOTAL: &str = "orion_http_server_errors_total";
 
 /// Metric name for accumulated observed duration.
 pub const HTTP_DURATION_MS_TOTAL: &str = "orion_http_duration_milliseconds_total";
+
+/// Formats milliseconds as a Prometheus seconds decimal without floats.
+pub(crate) fn format_seconds_ms(ms: u64) -> String {
+    let whole = ms / 1_000;
+    let frac = ms % 1_000;
+    if frac == 0 {
+        return alloc::format!("{whole}");
+    }
+    let mut digits = alloc::format!("{frac:03}");
+    while digits.ends_with('0') {
+        digits.pop();
+    }
+    alloc::format!("{whole}.{digits}")
+}
 
 fn push_family(out: &mut String, name: &str, help: &str, value: u64) {
     out.push_str("# HELP ");
@@ -100,6 +119,38 @@ pub fn render_prometheus_text_with_status_classes(
     {
         let _ = writeln!(out, "{HTTP_ENDPOINT_STATUS_TOTAL}{{class=\"{label}\"}} {value}");
     }
+    let histogram = duration_histogram_snapshot();
+    let _ = writeln!(out, "# HELP {HTTP_REQUEST_DURATION_SECONDS} Request duration in seconds.");
+    let _ = writeln!(out, "# TYPE {HTTP_REQUEST_DURATION_SECONDS} histogram");
+    let mut cumulative = 0_u64;
+    for index in 0..histogram.bucket_len {
+        cumulative = cumulative.saturating_add(histogram.counts[index]);
+        let bound = format_seconds_ms(histogram.bounds_ms[index]);
+        let _ = writeln!(out, "{HTTP_REQUEST_DURATION_SECONDS}_bucket{{le=\"{bound}\"}} {cumulative}");
+    }
+    let _ = writeln!(out, "{HTTP_REQUEST_DURATION_SECONDS}_bucket{{le=\"+Inf\"}} {}", histogram.count);
+    let _ = writeln!(out, "{HTTP_REQUEST_DURATION_SECONDS}_sum {}", format_seconds_ms(histogram.sum_ms));
+    let _ = writeln!(out, "{HTTP_REQUEST_DURATION_SECONDS}_count {}", histogram.count);
+    for (label, snapshot) in ["2xx", "4xx", "5xx"].into_iter().zip(duration_histograms_by_class()) {
+        let mut cumulative = 0_u64;
+        for index in 0..snapshot.bucket_len {
+            cumulative = cumulative.saturating_add(snapshot.counts[index]);
+            let bound = format_seconds_ms(snapshot.bounds_ms[index]);
+            let _ = writeln!(out, "{HTTP_REQUEST_DURATION_SECONDS}_bucket{{le=\"{bound}\",class=\"{label}\"}} {cumulative}");
+        }
+        let _ = writeln!(out, "{HTTP_REQUEST_DURATION_SECONDS}_bucket{{le=\"+Inf\",class=\"{label}\"}} {}", snapshot.count);
+        let _ = writeln!(out, "{HTTP_REQUEST_DURATION_SECONDS}_sum{{class=\"{label}\"}} {}", format_seconds_ms(snapshot.sum_ms));
+        let _ = writeln!(out, "{HTTP_REQUEST_DURATION_SECONDS}_count{{class=\"{label}\"}} {}", snapshot.count);
+    }
+    let _ = writeln!(out, "# HELP {HTTP_ERRORS_TOTAL} Total translated HTTP errors.");
+    let _ = writeln!(out, "# TYPE {HTTP_ERRORS_TOTAL} counter");
+    let _ = writeln!(out, "{HTTP_ERRORS_TOTAL} {}", http_errors_total());
+    let _ = writeln!(out, "# HELP {UNMATCHED_TOTAL} Total unmatched HTTP requests (404 without a route template).");
+    let _ = writeln!(out, "# TYPE {UNMATCHED_TOTAL} counter");
+    let _ = writeln!(out, "{UNMATCHED_TOTAL} {}", unmatched_total());
+    let _ = writeln!(out, "# HELP {HTTP_REQUESTS_IN_FLIGHT} Requests currently in flight.");
+    let _ = writeln!(out, "# TYPE {HTTP_REQUESTS_IN_FLIGHT} gauge");
+    let _ = writeln!(out, "{HTTP_REQUESTS_IN_FLIGHT} {}", requests_in_flight());
     out
 }
 
@@ -197,6 +248,29 @@ mod tests {
         assert!(text.contains("orion_http_endpoint_status_total{class=\"4xx\"} 0\n"), "{text}");
         assert!(text.contains("orion_http_endpoint_status_total{class=\"5xx\"} 0\n"), "{text}");
         assert!(!text.contains("other"), "unbounded label must never render: {text}");
+    }
+
+    #[test]
+    fn histogram_and_gauge_render_with_bounded_families() {
+        assert_eq!(super::format_seconds_ms(0), "0");
+        assert_eq!(super::format_seconds_ms(5), "0.005");
+        assert_eq!(super::format_seconds_ms(10), "0.01");
+        assert_eq!(super::format_seconds_ms(250), "0.25");
+        assert_eq!(super::format_seconds_ms(1000), "1");
+        assert_eq!(super::format_seconds_ms(1500), "1.5");
+        let metrics = RedMetrics::new();
+        let classes = StatusClassCounts::new();
+        let text = render_prometheus_text_with_status_classes(&metrics.snapshot(), &classes.snapshot());
+        assert!(text.contains("# TYPE orion_http_request_duration_seconds histogram"), "{text}");
+        assert!(text.contains("orion_http_request_duration_seconds_bucket{le=\"0.005\"}"), "{text}");
+        assert!(text.contains("orion_http_request_duration_seconds_bucket{le=\"+Inf\"}"), "{text}");
+        assert!(text.contains("orion_http_request_duration_seconds_sum "), "{text}");
+        assert!(text.contains("orion_http_request_duration_seconds_count "), "{text}");
+        assert_eq!(text.matches("# HELP orion_http_requests_in_flight ").count(), 1, "gauge help once: {text}");
+        assert!(text.contains("# TYPE orion_http_requests_in_flight gauge"), "{text}");
+        assert!(text.contains("orion_http_request_duration_seconds_bucket{le=\"0.005\",class=\"2xx\"}"), "per-class buckets render: {text}");
+        assert!(text.contains("# TYPE orion_http_errors_total counter"), "errors family rendered: {text}");
+        assert!(text.contains("# TYPE orion_unmatched_total counter"), "unmatched family rendered: {text}");
     }
 
     #[test]

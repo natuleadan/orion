@@ -162,6 +162,19 @@ impl Default for UnmatchedCounter {
     }
 }
 
+static UNMATCHED: UnmatchedCounter = UnmatchedCounter::new();
+
+/// Records one unmatched (404 without a route template) request.
+pub fn record_unmatched() -> u64 {
+    UNMATCHED.record()
+}
+
+/// Returns the process-wide unmatched total.
+#[must_use]
+pub fn unmatched_total() -> u64 {
+    UNMATCHED.snapshot()
+}
+
 /// Deterministic sampling rate in parts per million.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SampleRate {

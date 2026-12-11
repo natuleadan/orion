@@ -18,6 +18,8 @@ pub mod metrics;
 pub mod metrics_slo;
 #[cfg(all(feature = "alloc", any(target_has_atomic = "64", feature = "std")))]
 pub mod metrics_text;
+#[cfg(all(feature = "alloc", feature = "std"))]
+pub mod metrics_registry;
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
 pub mod observe;
 pub mod pagination;
@@ -52,10 +54,15 @@ pub use limits::{ByteQuota, MaxBytes, Offset64, PageRequest};
 pub use pagination::{CursorEnvelope, PageEnvelope};
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
 pub use metrics::{
-    HTTP_ENDPOINT_STATUS_TOTAL, HTTP_ERRORS_TOTAL, AccessLogMode, HttpErrorCounter, RedMetrics,
-    RedSnapshot, StatusClass, StatusClassSnapshot, http_errors_total, record_http_error, record_red,
-    red_snapshot, status_class_snapshot,
+    HTTP_ENDPOINT_STATUS_TOTAL, HTTP_ERRORS_TOTAL, HTTP_REQUEST_DURATION_SECONDS,
+    HTTP_REQUESTS_IN_FLIGHT, AccessLogMode, DurationHistogram, DurationHistogramSnapshot,
+    HttpErrorCounter, RedMetrics, RedSnapshot, StatusClass, StatusClassSnapshot,
+    duration_histogram_snapshot, duration_histograms_by_class, http_errors_total, record_http_error,
+    record_red, red_snapshot,
+    requests_in_flight, requests_in_flight_enter, requests_in_flight_exit, status_class_snapshot,
 };
+#[cfg(all(feature = "alloc", feature = "std"))]
+pub use metrics_registry::{MetricCounter, MetricGauge, MetricHistogram, InstrumentCatalog};
 #[cfg(all(feature = "alloc", any(target_has_atomic = "64", feature = "std")))]
 pub use metrics_text::{
     HTTP_DURATION_MS_TOTAL, HTTP_REQUESTS_TOTAL, HTTP_SERVER_ERRORS_TOTAL, render_prometheus_text,
@@ -66,14 +73,14 @@ pub use metrics_slo::{SloReport, error_budget};
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
 pub use observe::{
     RED_SHARDS, UNMATCHED_TOTAL, SampleRate, ShardedRedMetrics, SingleHandleGuard, TraceContext,
-    UnmatchedCounter,
+    UnmatchedCounter, record_unmatched, unmatched_total,
 };
 pub use patch::Patch;
 #[cfg(feature = "alloc")]
 pub use ports::BoxFuture;
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub use ports::{
-    AssetStore, AsyncTimerPort, CacheStore, DistributedLockPort, ErrorTranslator, HealthProbe,
+    AssetStore, AsyncTimerPort, CacheStore, DistributedLockPort, ErrorTranslator, HealthProbe, HealthVerdict,
     IdempotencyStore, JobQueuePort, OperationCall, OperationInvoker,
     OperationOutput,
     OutboundGrpcPort, OutboundHttpPort, OutboundSsePort, OutboundWssPort,

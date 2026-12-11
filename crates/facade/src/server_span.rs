@@ -5,22 +5,35 @@
 //! matched route template from the mux metadata (or the method token), so
 //! raw paths never enter span names or attributes.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use orion_contracts::SampleRate;
 use orion_contracts::observe::{
-    FinishedSpan, FinishedSpanAttributeValue, SpanExporter, TraceContext,
+    FinishedSpan, FinishedSpanAttributeValue, SPAN_CHANNEL_CAPACITY, SpanBatchChannel,
+    SpanExporter, TraceContext,
 };
 
 use crate::http_server::HttpRequest;
 use crate::http_util::fnv_digest;
 use crate::mux::ProtocolMux;
 
+#[derive(Clone)]
+enum SpanSink {
+    Direct(Arc<dyn SpanExporter + Send + Sync>),
+    Batched {
+        exporter: Arc<dyn SpanExporter + Send + Sync>,
+        channel: Arc<std::sync::Mutex<SpanBatchChannel>>,
+    },
+}
+
 /// Configured span exporter shared across connections.
 #[derive(Clone)]
-pub(crate) struct SpanRuntime {
-    exporter: Arc<dyn SpanExporter + Send + Sync>,
+pub struct SpanRuntime {
+    sink: SpanSink,
+    sample_rate: SampleRate,
 }
 
 impl fmt::Debug for SpanRuntime {
@@ -30,26 +43,191 @@ impl fmt::Debug for SpanRuntime {
 }
 
 impl SpanRuntime {
-    /// Wraps the consumer's span exporter.
-    pub(crate) fn new(exporter: Arc<dyn SpanExporter + Send + Sync>) -> Self {
-        Self { exporter }
+    /// Wraps the consumer's span exporter at `sample_rate`.
+    #[must_use]
+    pub fn new(exporter: Arc<dyn SpanExporter + Send + Sync>, sample_rate: SampleRate) -> Self {
+        Self { sink: SpanSink::Direct(exporter), sample_rate }
     }
 
-    /// Returns a shared handle to the wrapped exporter.
-    pub(crate) fn exporter(&self) -> Arc<dyn SpanExporter + Send + Sync> {
-        Arc::clone(&self.exporter)
+    /// Wraps the consumer's span exporter behind the bounded batch channel.
+    ///
+    /// Spans buffer in process and flush when the channel fills or on
+    /// flush; overflow is dropped and counted, never queued
+    /// unboundedly behind a slow exporter.
+    #[must_use]
+    pub fn new_batched(exporter: Arc<dyn SpanExporter + Send + Sync>, sample_rate: SampleRate) -> Self {
+        Self {
+            sink: SpanSink::Batched {
+                exporter,
+                channel: Arc::new(std::sync::Mutex::new(SpanBatchChannel::new())),
+            },
+            sample_rate,
+        }
     }
+
+    /// Wraps the consumer's span exporter sampling every span.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the maximum sample rate is rejected, which cannot
+    /// happen for the constant rate.
+    #[must_use]
+    pub fn all(exporter: Arc<dyn SpanExporter + Send + Sync>) -> Self {
+        Self::new(exporter, SampleRate::new(SampleRate::MAX).expect("max sample rate is valid"))
+    }
+
+    /// Offers one finished span to the exporter, buffering when batched.
+    pub(crate) fn export_span(
+        &self,
+        span: FinishedSpan,
+        state: Option<&orion_contracts::observe::TraceState<'_>>,
+    ) {
+        match &self.sink {
+            SpanSink::Direct(exporter) => {
+                let _ = exporter.export(&[span], state);
+            }
+            SpanSink::Batched { exporter, channel } => {
+                if let Ok(mut buffered) = channel.lock() {
+                    let _ = buffered.try_push(span);
+                    if buffered.len() >= SPAN_CHANNEL_CAPACITY {
+                        let _ = buffered.flush_to(exporter.as_ref(), state);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Flushes buffered spans and the wrapped exporter (app shutdown).
+    pub(crate) fn flush(&self) {
+        match &self.sink {
+            SpanSink::Direct(exporter) => {
+                let _ = exporter.flush();
+            }
+            SpanSink::Batched { exporter, channel } => {
+                if let Ok(mut buffered) = channel.lock() {
+                    let _ = buffered.flush_to(exporter.as_ref(), None);
+                }
+                let _ = exporter.flush();
+            }
+        }
+    }
+
+    /// Returns spans dropped by the bounded batch channel (0 when direct).
+    #[must_use]
+    pub fn dropped_spans(&self) -> u64 {
+        match &self.sink {
+            SpanSink::Direct(_) => 0,
+            SpanSink::Batched { channel, .. } => channel.lock().map_or(0, |buffered| buffered.dropped()),
+        }
+    }
+
+    /// Returns whether `span` is sampled under the configured rate.
+    pub(crate) fn should_sample(&self, span: &FinishedSpan) -> bool {
+        self.sample_rate.should_sample(u64::from_le_bytes(span.context.span_id))
+    }
+}
+
+/// Opens a user span linked to `parent`, continuing its trace.
+///
+/// The consumer picks the seed, which must be unique per span within
+/// the trace (for instance from a per-request counter or a unique
+/// request id hash, never from the operation name alone); the span id
+/// derives deterministically from it, so a repeated seed repeats the
+/// span id and its sampling decision.
+///
+/// # Examples
+///
+/// ```
+/// use orion_contracts::TraceContext;
+/// use orion_facade::user_span;
+///
+/// let parent = TraceContext { trace_id: [1; 16], span_id: [2; 8] };
+/// let span = user_span(&parent, "handler.work", 0, 1_000_000, 200, 7);
+/// assert_eq!(span.parent_span_id, Some([2; 8]));
+/// assert_eq!(span.context.trace_id, [1; 16]);
+/// ```
+#[must_use]
+pub fn user_span(
+    parent: &TraceContext,
+    name: &'static str,
+    start_unix_nano: u64,
+    end_unix_nano: u64,
+    status: u16,
+    seed: u64,
+) -> FinishedSpan {
+    FinishedSpan::child(parent, name, start_unix_nano, end_unix_nano, status, seed)
+}
+
+/// Exports one user span through `runtime` when sampling admits it.
+///
+/// Export failure is ignored, matching the server-span path: telemetry
+/// never fails the operation it observes.
+pub fn export_user_span(runtime: &SpanRuntime, span: FinishedSpan) {
+    if runtime.should_sample(&span) {
+        runtime.export_span(span, None);
+    }
+}
+
+/// Runs `work`, exports its user span, and returns the work result.
+///
+/// The closure returns the terminal status alongside its value; the
+/// span instants are measured around the call, so the consumer only
+/// chooses the parent, name, and seed.
+pub fn with_user_span<R>(
+    runtime: &SpanRuntime,
+    parent: &TraceContext,
+    name: &'static str,
+    seed: u64,
+    work: impl FnOnce() -> (R, u16),
+) -> R {
+    let start = unix_nano_now();
+    let (value, status) = work();
+    export_user_span(runtime, user_span(parent, name, start, unix_nano_now(), status, seed));
+    value
+}
+
+/// Runs async `work`, exports its user span, and returns the result.
+///
+/// The async counterpart of [`with_user_span`] for handlers whose
+/// work suspends: instants are measured around the awaited future.
+pub async fn with_user_span_async<R>(
+    runtime: &SpanRuntime,
+    parent: &TraceContext,
+    name: &'static str,
+    seed: u64,
+    work: impl std::future::Future<Output = (R, u16)>,
+) -> R {
+    let start = unix_nano_now();
+    let (value, status) = work.await;
+    export_user_span(runtime, user_span(parent, name, start, unix_nano_now(), status, seed));
+    value
+}
+
+/// Builds the validated ambient trace metadata for one inbound request.
+pub(crate) fn ambient_trace_metadata(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut metadata = BTreeMap::new();
+    if let Some(traceparent) = headers.get("traceparent") {
+        if TraceContext::parse_traceparent(traceparent).is_some() {
+            metadata.insert(String::from("traceparent"), traceparent.clone());
+        }
+    }
+    if let Some(tracestate) = headers.get("tracestate") {
+        if TraceContext::parse_tracestate(tracestate).is_some() {
+            metadata.insert(String::from("tracestate"), tracestate.clone());
+        }
+    }
+    metadata
 }
 
 /// Fields captured before dispatch for one server span.
 pub(crate) struct ServerSpanCapture {
-    exporter: Arc<dyn SpanExporter + Send + Sync>,
+    runtime: SpanRuntime,
     context: TraceContext,
     parent_span_id: Option<[u8; 8]>,
-    name: &'static str,
-    route: Option<&'static str>,
+    pub(crate) name: &'static str,
+    pub(crate) route: Option<&'static str>,
     method: &'static str,
-    trace_state: Option<String>,
+    pub(crate) trace_state: Option<String>,
     start_unix_nano: u64,
 }
 
@@ -58,22 +236,19 @@ impl ServerSpanCapture {
     pub(crate) fn capture(
         request: &HttpRequest,
         mux: &ProtocolMux,
-        exporter: Arc<dyn SpanExporter + Send + Sync>,
+        runtime: SpanRuntime,
     ) -> Self {
         let parent = request
             .headers
             .get("traceparent")
             .and_then(|header| TraceContext::parse_traceparent(header));
-        let route = mux
-            .routes_metadata()
-            .into_iter()
-            .find(|(method, pattern)| *method == request.method && pattern_matches(pattern, &request.path))
-            .map(|(_, pattern)| pattern);
+        let route = route_template(mux, &request.method, &request.path);
         let method = static_method(&request.method);
-        let trace_id = parent.map_or_else(|| derived_trace_id(request), |ctx| ctx.trace_id);
+        let derivation = next_derivation();
+        let trace_id = parent.map_or_else(|| derived_trace_id(request, derivation), |ctx| ctx.trace_id);
         Self {
-            exporter,
-            context: TraceContext { trace_id, span_id: derived_span_id(request, &trace_id) },
+            runtime,
+            context: TraceContext { trace_id, span_id: derived_span_id(request, &trace_id, derivation) },
             parent_span_id: parent.map(|ctx| ctx.span_id),
             name: route.unwrap_or(method),
             route,
@@ -81,6 +256,11 @@ impl ServerSpanCapture {
             trace_state: request.headers.get("tracestate").cloned(),
             start_unix_nano: unix_nano_now(),
         }
+    }
+
+    /// Returns the trace context assigned to this captured span.
+    pub(crate) fn context(&self) -> TraceContext {
+        self.context
     }
 
     /// Exports the finished span for terminal `status`; export failure is ignored.
@@ -104,37 +284,24 @@ impl ServerSpanCapture {
             span =
                 span.with_attribute("http.route", FinishedSpanAttributeValue::Text(route));
         }
+        if !self.runtime.should_sample(&span) {
+            return;
+        }
         let state = self.trace_state.as_deref().and_then(TraceContext::parse_tracestate);
-        let _ = self.exporter.export(&[span], state.as_ref());
+        self.runtime.export_span(span, state.as_ref());
     }
 }
 
-/// Decides whether a concrete request path satisfies a mux template.
-fn pattern_matches(pattern: &str, path: &str) -> bool {
-    let bare = path.split_once('?').map_or(path, |(head, _)| head);
-    if pattern == bare {
-        return true;
-    }
-    let mut pattern_segments = pattern.split('/');
-    let mut path_segments = bare.split('/');
-    loop {
-        match (pattern_segments.next(), path_segments.next()) {
-            (None, None) => return true,
-            (Some(segment), Some(value)) => {
-                let placeholder = segment.len() >= 2
-                    && segment.starts_with('{')
-                    && segment.ends_with('}');
-                if !placeholder && segment != value {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
+/// Returns the mux route template matching `(method, path)`, if any.
+pub(crate) fn route_template(mux: &ProtocolMux, method: &str, path: &str) -> Option<&'static str> {
+    mux.routes_metadata()
+        .into_iter()
+        .find(|(candidate, pattern)| *candidate == method && crate::http_util::pattern_matches(pattern, path))
+        .map(|(_, pattern)| pattern)
 }
 
 /// Maps a method token onto its static label, or the generic HTTP label.
-fn static_method(method: &str) -> &'static str {
+pub(crate) fn static_method(method: &str) -> &'static str {
     match method {
         "GET" => "GET",
         "POST" => "POST",
@@ -147,8 +314,14 @@ fn static_method(method: &str) -> &'static str {
     }
 }
 
-fn derived_trace_id(request: &HttpRequest) -> [u8; 16] {
-    let first = fnv_digest(&request.method, &request.path, &request.body);
+static DERIVATION_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_derivation() -> u64 {
+    DERIVATION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn derived_trace_id(request: &HttpRequest, derivation: u64) -> [u8; 16] {
+    let first = fnv_digest(&request.method, &request.path, &derivation.to_le_bytes());
     let request_id = request.headers.get("x-request-id").map_or("", String::as_str);
     let second = fnv_digest(&request.path, &request.method, request_id.as_bytes());
     let mut trace_id = [0_u8; 16];
@@ -160,8 +333,11 @@ fn derived_trace_id(request: &HttpRequest) -> [u8; 16] {
     trace_id
 }
 
-fn derived_span_id(request: &HttpRequest, trace_id: &[u8; 16]) -> [u8; 8] {
-    let digest = fnv_digest(&request.method, &request.path, trace_id);
+fn derived_span_id(request: &HttpRequest, trace_id: &[u8; 16], derivation: u64) -> [u8; 8] {
+    let mut seed_material = [0_u8; 24];
+    seed_material[..16].copy_from_slice(trace_id);
+    seed_material[16..].copy_from_slice(&derivation.to_le_bytes());
+    let digest = fnv_digest(&request.method, &request.path, &seed_material);
     let mut span_id = digest.to_le_bytes();
     if span_id == [0_u8; 8] {
         span_id[0] = 1;
@@ -175,122 +351,3 @@ fn unix_nano_now() -> u64 {
         .map_or(0, |duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
 }
 
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex};
-
-    use orion_contracts::{DomainError, ErrorKind};
-    use orion_contracts::observe::{
-        ExportOutcome, FinishedSpan, SpanExporter, TraceState,
-    };
-
-    use super::ServerSpanCapture;
-    use crate::http_server::HttpRequest;
-    use crate::mux::{HttpProtocolAdapter, MatchPriority, ProtocolMux};
-
-    #[derive(Debug)]
-    struct VecExporter {
-        spans: Arc<Mutex<Vec<FinishedSpan>>>,
-    }
-
-    impl SpanExporter for VecExporter {
-        fn export(
-            &self,
-            spans: &[FinishedSpan],
-            _state: Option<&TraceState<'_>>,
-        ) -> Result<ExportOutcome, DomainError> {
-            let mut captured = self
-                .spans
-                .lock()
-                .map_err(|_poisoned| DomainError::new(ErrorKind::Internal, "TEST_SINK_LOCK", "spans lock poisoned"))?;
-            captured.extend(spans.iter().copied());
-            Ok(ExportOutcome::Accepted)
-        }
-    }
-
-    #[derive(Debug)]
-    struct MetaHttp;
-
-    impl HttpProtocolAdapter for MetaHttp {
-        fn name(&self) -> &'static str {
-            "meta"
-        }
-        fn matches_http(&self, _method: &str, _path: &str, _upgrade: Option<&str>) -> MatchPriority {
-            MatchPriority::NoMatch
-        }
-        fn routes_metadata(&self) -> &'static [(&'static str, &'static str)] {
-            &[("POST", "/orders/{id}"), ("GET", "/health")]
-        }
-    }
-
-    fn request(method: &str, path: &str) -> HttpRequest {
-        HttpRequest {
-            method: String::from(method),
-            path: String::from(path),
-            headers: BTreeMap::from([(
-                String::from("traceparent"),
-                String::from("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
-            )]),
-            body: Vec::new(),
-            is_http2: false,
-        }
-    }
-
-    #[test]
-    fn capture_links_parent_names_template_and_finish_exports() {
-        let mut mux = ProtocolMux::new();
-        mux.register_http(Box::new(MetaHttp));
-        let exporter = VecExporter { spans: Arc::new(Mutex::new(Vec::new())) };
-        let captured = Arc::clone(&exporter.spans);
-        let capture = ServerSpanCapture::capture(
-            &request("POST", "/orders/42"),
-            &mux,
-            Arc::new(exporter),
-        );
-        capture.finish(201);
-
-        let spans = captured.lock().expect("spans lock");
-        assert_eq!(spans.len(), 1, "exactly one span exported: {spans:?}");
-        let span = &spans[0];
-        assert_eq!(
-            span.context.trace_id[0],
-            0x4b,
-            "trace id continues the inbound trace: {span:?}"
-        );
-        assert_eq!(
-            span.parent_span_id,
-            Some([0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7]),
-            "parent is the inbound span id"
-        );
-        assert_ne!(span.context.span_id, [0_u8; 8], "a child span id was derived");
-        assert_eq!(span.name, "/orders/{id}", "template name, never the raw path");
-        assert_eq!(span.status, 201, "terminal status kept");
-        assert!(span.end_unix_nano >= span.start_unix_nano, "instants ordered");
-        let keys: Vec<&str> = span.attributes.iter().map(|attr| attr.key).collect();
-        assert_eq!(
-            keys,
-            vec!["http.method", "http.status_code", "http.route", ""],
-            "closed attributes in order: {keys:?}"
-        );
-        assert!(
-            capture
-                .trace_state
-                .is_none(),
-            "absent tracestate stays absent"
-        );
-    }
-
-    #[test]
-    fn unmatched_route_falls_back_to_the_method_label() {
-        let mux = ProtocolMux::new();
-        let exporter = VecExporter { spans: Arc::new(Mutex::new(Vec::new())) };
-        let capture = ServerSpanCapture::capture(
-            &request("DELETE", "/elsewhere"),
-            &mux,
-            Arc::new(exporter),
-        );
-        assert_eq!(capture.name, "DELETE", "method token is the fallback name");
-        assert_eq!(capture.route, None, "no route attribute without a template");
-    }
-}

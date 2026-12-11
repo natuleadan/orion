@@ -1,6 +1,12 @@
 //! Administrative health probe and Prometheus exposition rendering for the HTTP server.
 
-use orion_contracts::{HealthProbe, PoolHealthState};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::{Mutex, OnceLock};
+
+use orion_contracts::metrics::StatusClassCounts;
+use orion_contracts::metrics_registry::InstrumentCatalog;
+use orion_contracts::{HealthProbe, PoolHealthState, StatusClass};
 
 /// Renders the process-wide RED counters in Prometheus text format,
 /// including the bounded status-class family.
@@ -9,6 +15,115 @@ pub(crate) fn prometheus_body() -> (u16, Vec<u8>) {
     let classes = orion_contracts::status_class_snapshot();
     let text = orion_contracts::render_prometheus_text_with_status_classes(&snapshot, &classes);
     (200, text.into_bytes())
+}
+
+/// SLO window configuration: `(window_requests, target_permille)`.
+pub(crate) type SloWindow = (u64, u32);
+
+static SLO_BASELINE: OnceLock<Mutex<Option<orion_contracts::RedSnapshot>>> = OnceLock::new();
+
+/// Computes the SLO report when the window between snapshots is complete.
+pub(crate) fn slo_report_if_ready(
+    baseline: &orion_contracts::RedSnapshot,
+    current: &orion_contracts::RedSnapshot,
+    window_requests: u64,
+    target_permille: u32,
+) -> Option<orion_contracts::metrics_slo::SloReport> {
+    let observed = current.requests.checked_sub(baseline.requests)?;
+    if observed < window_requests {
+        return None;
+    }
+    orion_contracts::metrics_slo::error_budget(baseline, current, target_permille)
+}
+
+/// Renders the SLO section for a completed window, rotating the baseline.
+pub(crate) fn render_slo_section(window_requests: u64, target_permille: u32) -> String {
+    if window_requests == 0 {
+        return String::new();
+    }
+    let current = orion_contracts::red_snapshot();
+    let slot = SLO_BASELINE.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().expect("slo baseline lock");
+    let Some(baseline) = *guard else {
+        *guard = Some(current);
+        return String::new();
+    };
+    let Some(report) = slo_report_if_ready(&baseline, &current, window_requests, target_permille) else {
+        return String::new();
+    };
+    let text = orion_contracts::metrics_text::render_slo_text(&report);
+    *guard = Some(current);
+    text
+}
+
+/// Renders the process counters plus, when configured, the consumer
+/// registry families, any recorded per-template route counters, and
+/// the SLO section for a completed window.
+pub(crate) fn prometheus_body_with(
+    registry: Option<&InstrumentCatalog>,
+    slo: Option<SloWindow>,
+) -> (u16, Vec<u8>) {
+    let (status, mut body) = prometheus_body();
+    if let Some(registry) = registry {
+        body.extend_from_slice(registry.render_prometheus().as_bytes());
+    }
+    body.extend_from_slice(render_route_status().as_bytes());
+    if let Some((window, target)) = slo {
+        body.extend_from_slice(render_slo_section(window, target).as_bytes());
+    }
+    (status, body)
+}
+
+static ROUTE_STATUS: OnceLock<Mutex<BTreeMap<(String, String), StatusClassCounts>>> = OnceLock::new();
+
+/// Records one dispatched outcome under its method and route template.
+pub(crate) fn record_route_status(template: &str, method: &str, status: u16) {
+    let counts = ROUTE_STATUS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    counts
+        .lock()
+        .expect("route status lock")
+        .entry((String::from(method), String::from(template)))
+        .or_default()
+        .record(StatusClass::from_status(status));
+}
+
+/// Renders recorded per-template counters, or nothing when none exist.
+pub(crate) fn render_route_status() -> String {
+    let Some(counts) = ROUTE_STATUS.get() else { return String::new() };
+    let counts = counts.lock().expect("route status lock");
+    if counts.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "# HELP orion_http_route_status_total Observed HTTP responses by route template and status class.\n# TYPE orion_http_route_status_total counter\n",
+    );
+    for ((method, template), classes) in counts.iter() {
+        let template = template.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+        let snapshot = classes.snapshot();
+        for (label, value) in
+            [("2xx", snapshot.success), ("4xx", snapshot.client_error), ("5xx", snapshot.server_error)]
+        {
+            let _ = writeln!(out, "orion_http_route_status_total{{route=\"{template}\",method=\"{method}\",class=\"{label}\"}} {value}");
+        }
+    }
+    out
+}
+
+/// Scope guard holding one dispatched request in the in-flight gauge.
+pub(crate) struct InFlightGuard;
+
+impl InFlightGuard {
+    /// Enters one dispatched request into the gauge.
+    pub(crate) fn new() -> Self {
+        orion_contracts::requests_in_flight_enter();
+        Self
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        orion_contracts::requests_in_flight_exit();
+    }
 }
 
 pub(crate) async fn metrics_body(health: &crate::admission::ProviderVitals) -> (u16, Vec<u8>) {
@@ -31,5 +146,71 @@ pub(crate) async fn metrics_body(health: &crate::admission::ProviderVitals) -> (
             )
         }
         Err(_) => (503, b"{\"error\":\"health unavailable\"}".to_vec()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use orion_contracts::metrics_registry::InstrumentCatalog;
+
+    use super::{prometheus_body_with, record_route_status, render_route_status};
+
+    #[test]
+    fn registry_families_append_to_the_admin_exposition() {
+        let registry = Arc::new(InstrumentCatalog::new());
+        let counter = registry.counter("orders_placed_total", "Orders placed").expect("valid name");
+        counter.inc_by(3);
+        let (status, body) = prometheus_body_with(Some(&registry), None);
+        assert_eq!(status, 200, "admin exposition status");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("orion_http_requests_total"), "base families kept: {text}");
+        assert!(text.contains("orders_placed_total 3\n"), "custom family appended: {text}");
+
+        let (_, bare) = prometheus_body_with(None, None);
+        let bare_text = String::from_utf8_lossy(&bare);
+        assert!(!bare_text.contains("orders_placed_total"), "no registry, no custom family: {bare_text}");
+    }
+
+    #[test]
+    fn slo_report_waits_for_a_complete_window() {
+        use super::slo_report_if_ready;
+        use orion_contracts::RedMetrics;
+
+        let metrics = RedMetrics::new();
+        for _ in 0..100 {
+            metrics.record(200, 0);
+        }
+        let baseline = metrics.snapshot();
+        for _ in 0..48 {
+            metrics.record(200, 0);
+        }
+        metrics.record(503, 0);
+        let partial = metrics.snapshot();
+        assert!(slo_report_if_ready(&baseline, &partial, 50, 20).is_none(), "partial window yields no report");
+        metrics.record(200, 0);
+        let complete = metrics.snapshot();
+        let report = slo_report_if_ready(&baseline, &complete, 50, 20).expect("complete window reports");
+        assert_eq!(report.window_requests, 50, "window observed");
+        assert_eq!(report.allowed_errors, 1, "two percent of fifty allows one error");
+        assert_eq!(report.remaining_errors, 0, "budget exactly consumed");
+        assert!(!report.exhausted, "equal to allowance is not exhausted");
+    }
+
+    #[test]
+    fn route_template_counters_render_per_class() {
+        record_route_status("/items/{id}", "GET", 201);
+        record_route_status("/items/{id}", "GET", 503);
+        let rendered = render_route_status();
+        assert!(rendered.contains("# TYPE orion_http_route_status_total counter"), "{rendered}");
+        assert!(
+            rendered.contains("orion_http_route_status_total{route=\"/items/{id}\",method=\"GET\",class=\"2xx\"} 1\n"),
+            "template success counted: {rendered}"
+        );
+        assert!(
+            rendered.contains("orion_http_route_status_total{route=\"/items/{id}\",method=\"GET\",class=\"5xx\"} 1\n"),
+            "template server error counted: {rendered}"
+        );
     }
 }

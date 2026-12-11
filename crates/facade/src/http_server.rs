@@ -127,6 +127,19 @@ pub async fn serve_admin_with_config(
     metrics: Option<Arc<crate::admission::ProviderVitals>>,
     config: Option<&crate::mux::ProbeConfig>,
 ) -> Result<(), DomainError> {
+    serve_admin_with_registry(addr, cancellation, metrics, config, None, None, None).await
+}
+
+/// Serves admin probes with an optional custom metrics registry.
+pub(crate) async fn serve_admin_with_registry(
+    addr: SocketAddr,
+    cancellation: CancellationToken,
+    metrics: Option<Arc<crate::admission::ProviderVitals>>,
+    config: Option<&crate::mux::ProbeConfig>,
+    registry: Option<Arc<orion_contracts::metrics_registry::InstrumentCatalog>>,
+    slo: Option<crate::http_metrics::SloWindow>,
+    span_runtime: Option<crate::server_span::SpanRuntime>,
+) -> Result<(), DomainError> {
     let default_config = crate::mux::ProbeConfig::new();
     let config = config.unwrap_or(&default_config);
     let listener = TcpListener::bind(addr)
@@ -139,7 +152,14 @@ pub async fn serve_admin_with_config(
                 match read_request(&mut stream).await {
                     Ok(request) => {
                         let response = if request.path == "/metrics" && request.method == "GET" {
-                            crate::http_metrics::prometheus_body()
+                            {
+                                let (status, mut body) = crate::http_metrics::prometheus_body_with(registry.as_deref(), slo);
+                                if let Some(runtime) = &span_runtime {
+                                    let dropped_name = orion_contracts::observe::SPAN_CHANNEL_DROPPED_TOTAL;
+                                    body.extend_from_slice(format!("# HELP {dropped_name} Spans dropped by the bounded batch channel.\n# TYPE {dropped_name} counter\n{dropped_name} {}\n", runtime.dropped_spans()).as_bytes());
+                                }
+                                (status, body)
+                            }
                         } else if request.path == "/metrics" {
                             (405, b"{\"error\":\"method not allowed\"}".to_vec())
                         } else {

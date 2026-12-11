@@ -218,40 +218,58 @@ async fn finish_connection<S>(
     S: tokio::io::AsyncWrite + Unpin,
 {
     let started = std::time::Instant::now();
+    let _in_flight = crate::http_metrics::InFlightGuard::new();
     let access_log = targets.policies.access_log.clone();
-    let log_capture = access_log.as_ref().map(|_| capture_log_fields(&request));
-    let span_capture = targets.policies.span_exporter.as_ref().map(|runtime| {
-        ServerSpanCapture::capture(&request, &targets.mux, runtime.exporter())
-    });
+    let mut log_capture = access_log.as_ref().map(|_| capture_log_fields(&request));
+    let span_capture = targets.policies.span_exporter.as_ref().map(|runtime| ServerSpanCapture::capture(&request, &targets.mux, runtime.clone()));
+    if let (Some(captured), Some(span)) = (&mut log_capture, &span_capture) {
+        captured.span_id = crate::access_log::hex_bytes(&span.context().span_id);
+        if captured.trace_id.is_empty() { captured.trace_id = crate::access_log::hex_bytes(&span.context().trace_id); }
+    }
+    let route_template = if targets.policies.route_status_metrics { crate::server_span::route_template(&targets.mux, &request.method, &request.path) } else { None };
+    let path_has_template = route_template.is_some() || targets.mux.has_route_template(&request.method, &request.path); let request_method = crate::server_span::static_method(&request.method);
     let response = dispatch_isolated(targets, request, peer).await;
     let status = match &response {
         Ok((status, _, _)) => *status,
         Err(error) => error.kind().http_status(),
     };
+    let outcome_response_bytes: u64; let mut outcome_error_code: Option<String> = None;
     match response {
         Ok((status, body, extra)) => {
             if extra.contains_key("upgrade") && body.starts_with(b"HTTP/1.1 ") {
                 let _ = stream.write_all(&body).await;
                 if let Some(runtime) = &access_log {
-                    runtime.emit_captured(log_capture.as_ref(), status, elapsed_ms(started));
+                    runtime.emit_captured(log_capture.as_ref(), status, elapsed_ms(started), u64::try_from(body.len()).unwrap_or(u64::MAX), None);
                 }
                 if let Some(capture) = &span_capture {
                     capture.finish(status);
                 }
+                if let Some(template) = route_template {
+                    crate::http_metrics::record_route_status(template, request_method, status);
+                } else if status == 404 && !path_has_template {
+                    orion_contracts::record_unmatched();
+                }
                 return;
             }
+            outcome_response_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
             let _ = write_response(stream, status, &body, &extra).await;
         }
         Err(err) => {
-            let body = error_body(&err);
+            outcome_error_code = Some(err.code().to_owned());
+            let body = error_body(&err); outcome_response_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
             let _ = write_response(stream, err.kind().http_status(), &body, &BTreeMap::from([(String::from("content-type"), String::from("application/problem+json"))])).await;
         }
     }
     if let Some(runtime) = &access_log {
-        runtime.emit_captured(log_capture.as_ref(), status, elapsed_ms(started));
+        runtime.emit_captured(log_capture.as_ref(), status, elapsed_ms(started), outcome_response_bytes, outcome_error_code.as_deref());
     }
     if let Some(capture) = &span_capture {
         capture.finish(status);
+    }
+    if let Some(template) = route_template {
+        crate::http_metrics::record_route_status(template, request_method, status);
+    } else if status == 404 && !path_has_template {
+        orion_contracts::record_unmatched();
     }
 }
 
@@ -438,7 +456,7 @@ pub(crate) async fn dispatch(
     let call = OperationCall {
         operation: format!("{} {}", request.method, request.path),
         payload: request.body.clone(),
-        metadata: BTreeMap::new(),
+        metadata: crate::server_span::ambient_trace_metadata(&request.headers),
     };
     let ip = effective_client_ip(peer, request, &policies.trusted_proxies);
     let view = pipeline_view(&ctx, &call, invoker, request, &ip);

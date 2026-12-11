@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use orion_contracts::{AccessLogMode, DomainError, LogSink};
+use orion_security::log::LogValue;
 
 use crate::http_dispatch::error_body;
 use crate::http_server::{HttpRequest, write_response};
@@ -40,6 +41,15 @@ impl fmt::Debug for AccessLogRuntime {
     }
 }
 
+/// Maps a terminal status onto its access-log level name.
+fn level_for_status(status: u16) -> &'static str {
+    match status {
+        200..=299 => "info",
+        400..=499 => "warn",
+        _ => "error",
+    }
+}
+
 impl AccessLogRuntime {
     /// Creates a runtime emitting according to `mode`, keeping at
     /// most `sample_permille` of every thousand eligible responses
@@ -51,12 +61,11 @@ impl AccessLogRuntime {
     /// Emits one access-log line if policy and sampling admit it.
     pub(crate) fn maybe_emit(
         &self,
-        method: &str,
-        path: &str,
+        captured: &LogCapture,
         status: u16,
         duration_ms: u64,
-        request_id: &str,
-        trace_id: &str,
+        response_body_bytes: u64,
+        error_code: Option<&str>,
     ) {
         if !self.mode.should_log(status) || self.sample_permille == 0 {
             return;
@@ -68,28 +77,55 @@ impl AccessLogRuntime {
                 return;
             }
         }
-        let status_text = status.to_string();
-        let duration_text = duration_ms.to_string();
-        let line = orion_security::format_structured_log(&[
-            ("method", method),
-            ("path", path),
-            ("status", &status_text),
-            ("duration_ms", &duration_text),
-            ("request_id", request_id),
-            ("trace_id", trace_id),
+        let line = orion_security::log::format_typed_log(&[
+            ("method", LogValue::Text(captured.method.clone())),
+            ("path", LogValue::Text(captured.path.clone())),
+            ("status", LogValue::Number(i64::from(status))),
+            ("level", LogValue::Text(String::from(level_for_status(status)))),
+            ("duration_ms", LogValue::Number(i64::try_from(duration_ms).unwrap_or(i64::MAX))),
+            ("request_body_bytes", LogValue::Number(i64::try_from(captured.request_body_bytes).unwrap_or(i64::MAX))),
+            ("response_body_bytes", LogValue::Number(i64::try_from(response_body_bytes).unwrap_or(i64::MAX))),
+            ("request_id", LogValue::Text(captured.request_id.clone())),
+            ("trace_id", LogValue::Text(captured.trace_id.clone())),
+            ("span_id", LogValue::Text(captured.span_id.clone())),
+            ("error_code", LogValue::Text(String::from(error_code.unwrap_or("")))),
         ]);
         self.sink.emit(&line);
     }
 
+    /// Flushes the wrapped sink (called once at application shutdown).
+    pub(crate) fn flush_sink(&self) {
+        self.sink.flush();
+    }
+
+    /// Closes the wrapped sink (called once at application shutdown).
+    pub(crate) fn close_sink(&self) {
+        self.sink.close();
+    }
+
     /// Emits through [`Self::maybe_emit`] with captured fields, or with
     /// empty fields when no request head could be captured.
-    pub(crate) fn emit_captured(&self, capture: Option<&LogCapture>, status: u16, duration_ms: u64) {
-        match capture {
-            Some(captured) => {
-                self.maybe_emit(&captured.method, &captured.path, status, duration_ms, &captured.request_id, &captured.trace_id);
-            }
-            None => self.maybe_emit("", "", status, duration_ms, "", ""),
+    pub(crate) fn emit_captured(
+        &self,
+        capture: Option<&LogCapture>,
+        status: u16,
+        duration_ms: u64,
+        response_body_bytes: u64,
+        error_code: Option<&str>,
+    ) {
+        if let Some(captured) = capture {
+            self.maybe_emit(captured, status, duration_ms, response_body_bytes, error_code);
+            return;
         }
+        let empty = LogCapture {
+            method: String::new(),
+            path: String::new(),
+            request_id: String::new(),
+            trace_id: String::new(),
+            span_id: String::new(),
+            request_body_bytes: 0,
+        };
+        self.maybe_emit(&empty, status, duration_ms, response_body_bytes, error_code);
     }
 }
 
@@ -108,6 +144,21 @@ pub(crate) struct LogCapture {
     pub(crate) request_id: String,
     /// Hex trace identifier from a valid `traceparent`, if present.
     pub(crate) trace_id: String,
+    /// Hex server-span identifier when a span was captured, else empty.
+    pub(crate) span_id: String,
+    /// Request body size in bytes as read from the wire.
+    pub(crate) request_body_bytes: u64,
+}
+
+/// Renders bytes as lowercase hex.
+pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
+    let mut rendered = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        for nibble in [byte >> 4, byte & 0x0f] {
+            rendered.push(char::from_digit(u32::from(nibble), 16).unwrap_or('0'));
+        }
+    }
+    rendered
 }
 
 /// Renders a W3C `traceparent` header as its 32-digit hex trace ID.
@@ -115,13 +166,7 @@ pub(crate) fn trace_id_hex(header: Option<&str>) -> String {
     let Some(context) = header.and_then(orion_contracts::TraceContext::parse_traceparent) else {
         return String::new();
     };
-    let mut rendered = String::with_capacity(32);
-    for byte in context.trace_id {
-        for nibble in [byte >> 4, byte & 0x0f] {
-            rendered.push(char::from_digit(u32::from(nibble), 16).unwrap_or('0'));
-        }
-    }
-    rendered
+    hex_bytes(&context.trace_id)
 }
 
 /// Captures the log fields of `request` before any sanitization runs.
@@ -135,6 +180,8 @@ pub(crate) fn capture_log_fields(request: &HttpRequest) -> LogCapture {
             .map(|value| value.split_whitespace().next().unwrap_or_default().to_owned())
             .unwrap_or_default(),
         trace_id: trace_id_hex(request.headers.get("traceparent").map(String::as_str)),
+        span_id: String::new(),
+        request_body_bytes: u64::try_from(request.body.len()).unwrap_or(u64::MAX),
     }
 }
 
@@ -165,10 +212,11 @@ pub(crate) async fn reject_observed<S>(
 {
     let duration_ms = elapsed_ms(started);
     record_rejected(status, duration_ms);
-    if let Some(runtime) = runtime {
-        runtime.emit_captured(capture, status, duration_ms);
-    }
     let body = error_body(err);
+    if let Some(runtime) = runtime {
+        let response_body_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        runtime.emit_captured(capture, status, duration_ms, response_body_bytes, Some(err.code()));
+    }
     let _ = write_response(
         stream,
         status,
@@ -180,7 +228,7 @@ pub(crate) async fn reject_observed<S>(
 
 #[cfg(test)]
 mod tests {
-    use super::AccessLogRuntime;
+    use super::{AccessLogRuntime, LogCapture};
     use orion_contracts::{AccessLogMode, LogSink};
     use std::sync::{Arc, Mutex};
 
@@ -195,6 +243,17 @@ mod tests {
         }
     }
 
+    fn captured(method: &str, path: &str, request_id: &str, trace_id: &str, span_id: &str) -> LogCapture {
+        LogCapture {
+            method: String::from(method),
+            path: String::from(path),
+            request_id: String::from(request_id),
+            trace_id: String::from(trace_id),
+            span_id: String::from(span_id),
+            request_body_bytes: 0,
+        }
+    }
+
     fn runtime(mode: AccessLogMode, permille: u32) -> (AccessLogRuntime, Arc<Mutex<Vec<String>>>) {
         let sink = VecSink::default();
         let lines = Arc::clone(&sink.lines);
@@ -204,8 +263,8 @@ mod tests {
     #[test]
     fn skip_2xx_suppresses_successes_and_emits_errors_with_fields() {
         let (runtime, lines) = runtime(AccessLogMode::Skip2xx, 1_000);
-        runtime.maybe_emit("GET", "/ok", 200, 3, "req-1", "");
-        runtime.maybe_emit("GET", "/users/a@example.com", 404, 7, "req-2", "4bf92f3577b34da6a03ce929d0e0e4736");
+        runtime.maybe_emit(&captured("GET", "/ok", "req-1", "", ""), 200, 3, 0, None);
+        runtime.maybe_emit(&captured("GET", "/users/a@example.com", "req-2", "4bf92f3577b34da6a03ce929d0e0e4736", "00f067aa0ba902b7"), 404, 7, 0, Some("SCHEMA_REJECTED"));
         let lines = lines.lock().expect("lines lock");
         assert_eq!(lines.len(), 1, "only the error response is logged: {lines:?}");
         let line = &lines[0];
@@ -214,6 +273,11 @@ mod tests {
         assert!(line.contains("duration_ms=7"), "{line}");
         assert!(line.contains("request_id=req-2"), "{line}");
         assert!(line.contains("trace_id=4bf92f3577b34da6a03ce929d0e0e4736"), "{line}");
+        assert!(line.contains("span_id=00f067aa0ba902b7"), "{line}");
+        assert!(line.contains("level=warn"), "404 maps to warn: {line}");
+        assert!(line.contains("request_body_bytes=0"), "request size rendered: {line}");
+        assert!(line.contains("response_body_bytes=0"), "response size rendered: {line}");
+        assert!(line.contains("error_code=SCHEMA_REJECTED"), "error code rendered: {line}");
         assert!(!line.contains("a@example.com"), "path PII is redacted: {line}");
         assert!(line.contains("[REDACTED]"), "redaction token present: {line}");
     }
@@ -222,13 +286,13 @@ mod tests {
     fn sampling_zero_never_emits_and_full_always_emits() {
         let (never, lines) = runtime(AccessLogMode::All, 0);
         for _ in 0..20 {
-            never.maybe_emit("GET", "/x", 500, 1, "r", "");
+            never.maybe_emit(&captured("GET", "/x", "r", "", ""), 500, 1, 0, None);
         }
         assert!(lines.lock().expect("lines lock").is_empty());
 
         let (always, lines) = runtime(AccessLogMode::All, 1_000);
         for _ in 0..20 {
-            always.maybe_emit("GET", "/x", 500, 1, "r", "");
+            always.maybe_emit(&captured("GET", "/x", "r", "", ""), 500, 1, 0, None);
         }
         assert_eq!(lines.lock().expect("lines lock").len(), 20);
     }
@@ -237,14 +301,14 @@ mod tests {
     fn sampling_half_permille_spreads_deterministically() {
         let (half, lines) = runtime(AccessLogMode::All, 500);
         for _ in 0..1_000 {
-            half.maybe_emit("GET", "/x", 500, 1, "r", "");
+            half.maybe_emit(&captured("GET", "/x", "r", "", ""), 500, 1, 0, None);
         }
         let emitted = lines.lock().expect("lines lock").len();
         assert_eq!(emitted, 500, "modular sampling emits exactly permille per thousand");
 
         let (one, lines) = runtime(AccessLogMode::All, 1);
         for _ in 0..1_000 {
-            one.maybe_emit("GET", "/x", 500, 1, "r", "");
+            one.maybe_emit(&captured("GET", "/x", "r", "", ""), 500, 1, 0, None);
         }
         assert_eq!(lines.lock().expect("lines lock").len(), 1, "1 permille emits exactly once per thousand");
     }
@@ -252,7 +316,7 @@ mod tests {
     #[test]
     fn sample_permille_above_1000_clamps_to_full() {
         let (runtime, lines) = runtime(AccessLogMode::All, 5_000);
-        runtime.maybe_emit("GET", "/x", 200, 1, "r", "");
+        runtime.maybe_emit(&captured("GET", "/x", "r", "", ""), 200, 1, 0, None);
         assert_eq!(lines.lock().expect("lines lock").len(), 1);
     }
 }

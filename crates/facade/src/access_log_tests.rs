@@ -1,6 +1,7 @@
 //! Integration tests for access-log emission through `handle_connection`.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,18 +23,26 @@ use crate::pipeline::Pipeline;
 use crate::route_policies::RoutePolicies;
 
 #[derive(Debug, Default)]
-struct VecSink {
-    lines: Arc<Mutex<Vec<String>>>,
+pub(crate) struct VecSink {
+    pub(crate) lines: Arc<Mutex<Vec<String>>>,
+    pub(crate) flush_calls: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) close_calls: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl LogSink for VecSink {
     fn emit(&self, line: &str) {
         self.lines.lock().expect("sink lock").push(String::from(line));
     }
+    fn flush(&self) {
+        self.flush_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn close(&self) {
+        self.close_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug)]
-struct Echo;
+pub(crate) struct Echo;
 
 impl OperationInvoker for Echo {
     fn invoke<'a>(
@@ -60,7 +69,7 @@ impl OperationInvoker for Boom {
     }
 }
 
-async fn roundtrip(
+pub(crate) async fn roundtrip(
     invoker: Arc<dyn OperationInvoker>,
     runtime: AccessLogRuntime,
     request: &[u8],
@@ -68,7 +77,7 @@ async fn roundtrip(
     roundtrip_with(invoker, runtime, None, request).await
 }
 
-async fn roundtrip_with(
+pub(crate) async fn roundtrip_with(
     invoker: Arc<dyn OperationInvoker>,
     runtime: AccessLogRuntime,
     admission: Option<ConnectionAdmission>,
@@ -222,8 +231,8 @@ fn pre_dispatch_rejections_emit_access_log_and_red() {
 }
 
 #[derive(Debug)]
-struct VecExporter {
-    spans: Arc<Mutex<Vec<FinishedSpan>>>,
+pub(crate) struct VecExporter {
+    pub(crate) spans: Arc<Mutex<Vec<FinishedSpan>>>,
 }
 
 impl SpanExporter for VecExporter {
@@ -242,7 +251,7 @@ impl SpanExporter for VecExporter {
 }
 
 #[derive(Debug)]
-struct NullExporter;
+pub(crate) struct NullExporter;
 
 impl SpanExporter for NullExporter {
     fn export(
@@ -254,16 +263,17 @@ impl SpanExporter for NullExporter {
     }
 }
 
-async fn roundtrip_span(
+pub(crate) async fn roundtrip_span(
     exporter: Arc<VecExporter>,
     access_log: AccessLogRuntime,
+    rate: orion_contracts::SampleRate,
     request: &[u8],
 ) -> String {
     let (mut client, server) = tokio::io::duplex(65_536);
     let peer: std::net::SocketAddr = "1.2.3.4:5678".parse().expect("peer");
     let policies = RoutePolicies {
         access_log: Some(access_log),
-        span_exporter: Some(crate::server_span::SpanRuntime::new(exporter)),
+        span_exporter: Some(crate::server_span::SpanRuntime::new(exporter, rate)),
         ..RoutePolicies::default()
     };
     let targets = ConnectionTargets {
@@ -295,10 +305,12 @@ fn dispatched_request_exports_one_linked_server_span() {
         let exporter = Arc::new(VecExporter { spans: Arc::new(Mutex::new(Vec::new())) });
         let captured = Arc::clone(&exporter.spans);
         let sink = VecSink::default();
+        let log_lines = Arc::clone(&sink.lines);
         let access_log = AccessLogRuntime::new(Arc::new(sink), AccessLogMode::All, 1_000);
         let response = roundtrip_span(
             exporter,
             access_log,
+            orion_contracts::SampleRate::new(orion_contracts::SampleRate::MAX).expect("max rate"),
             b"GET /health HTTP/1.1\r\nHost: api.test\r\ntraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\ntracestate: vendor=v1\r\nConnection: close\r\n\r\n",
         )
         .await;
@@ -316,6 +328,15 @@ fn dispatched_request_exports_one_linked_server_span() {
         assert_eq!(span.name, "GET", "empty mux falls back to the method label");
         assert_eq!(span.status, 200, "terminal status kept");
         assert!(span.end_unix_nano >= span.start_unix_nano, "instants ordered");
+        let expected_span_id: String = span.context.span_id.iter().fold(String::new(), |mut acc, byte| { let _ = write!(acc, "{byte:02x}"); acc });
+        let lines = log_lines.lock().expect("lines lock");
+        assert_eq!(lines.len(), 1, "one access line: {lines:?}");
+        assert!(
+            lines[0].contains(&format!("span_id={expected_span_id}")),
+            "access log correlates the server span: {}",
+            lines[0]
+        );
+        drop(lines);
         assert_eq!(span.attributes[0].key, "http.method", "method attribute first");
         assert_eq!(span.attributes[1].key, "http.status_code", "status attribute second");
     });

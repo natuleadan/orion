@@ -85,7 +85,7 @@ fn red_metrics_count_status_classes_without_panics() {
     assert_eq!(DurationBuckets::new(&[10, 5]).expect_err("unordered").code(), "buckets_unordered", "descending rejected");
     assert_eq!(DurationBuckets::new(&[5, 5]).expect_err("duplicate").code(), "buckets_unordered", "duplicate rejected");
     assert_eq!(DurationBuckets::new(&[0]).expect_err("zero").code(), "buckets_invalid", "zero rejected");
-    assert_eq!(DurationBuckets::new(&[1, 2, 3, 4, 5, 6, 7, 8, 9]).expect_err("cardinality").code(), "buckets_cardinality", "cap enforced"); let b = DurationBuckets::new(&[5, 10, 50]).expect("valid");
+    assert_eq!(DurationBuckets::new(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]).expect_err("cardinality").code(), "buckets_cardinality", "cap enforced"); let b = DurationBuckets::new(&[5, 10, 50]).expect("valid");
     assert_eq!((b.bucket_for(7), b.bucket_for(51)), (Some(1), None), "bucket lookup exact");
     assert_eq!(orion_contracts::observe::ShardedRedMetrics::from_buckets(&[5, 10]).expect("metrics").record_on(0, 200, 3), StatusClass::Success, "2xx class counted"); }
 

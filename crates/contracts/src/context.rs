@@ -180,6 +180,26 @@ impl PortableAtomicU64 {
         }
     }
 
+    /// Atomically subtracts `delta`, returning the previous value.
+    pub fn fetch_sub(&self, delta: u64) -> u64 {
+        #[cfg(target_has_atomic = "64")]
+        {
+            self.inner
+                .fetch_sub(delta, core::sync::atomic::Ordering::Relaxed)
+        }
+        #[cfg(all(not(target_has_atomic = "64"), feature = "std"))]
+        {
+            self.inner
+                .lock()
+                .map(|mut g| {
+                    let prev = *g;
+                    *g = prev.saturating_sub(delta);
+                    prev
+                })
+                .unwrap_or(0)
+        }
+    }
+
     /// Atomically sets `new` when the current value equals `current`.
     ///
     /// Returns `true` when the swap happened.

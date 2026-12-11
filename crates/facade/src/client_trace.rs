@@ -139,6 +139,18 @@ fn child_span(trace_id: &[u8; 16], request_id: &str) -> [u8; 8] {
 
 
 impl OutboundHttpClient {
+    /// Sets fallback parent trace context for calls carrying none.
+    ///
+    /// A call's own metadata `traceparent`/`tracestate` always wins;
+    /// the configured values only fill the gap, and the tracestate is
+    /// forwarded only when it parses as valid W3C tracestate.
+    #[must_use]
+    pub fn with_parent_traceparent(mut self, traceparent: Option<String>, tracestate: Option<String>) -> Self {
+        self.parent_traceparent = traceparent;
+        self.parent_tracestate = tracestate;
+        self
+    }
+
     /// Replaces the breaker used by the outbound port.
     #[must_use]
     pub fn with_breaker(mut self, breaker: OutboundBreaker) -> Self {
@@ -222,6 +234,7 @@ impl OutboundHttpClient {
             "connection",
             "transfer-encoding",
             "traceparent",
+            "tracestate",
             "x-request-id",
         ];
         let request_id = call.metadata.get("x-request-id").map_or_else(
@@ -237,11 +250,18 @@ impl OutboundHttpClient {
         }
         let mut headers = BTreeMap::new();
         headers.insert(String::from("x-request-id"), request_id.clone());
-        if let Some(parent) = call.metadata.get("traceparent") {
+        let parent = call.metadata.get("traceparent").or(self.parent_traceparent.as_ref());
+        if let Some(parent) = parent {
             headers.insert(
                 String::from("traceparent"),
                 Self::child_traceparent(parent, &request_id)?,
             );
+            let tracestate = call.metadata.get("tracestate").or(self.parent_tracestate.as_ref());
+            if let Some(tracestate) = tracestate {
+                if TraceContext::parse_tracestate(tracestate).is_some() && valid_header_value(tracestate) {
+                    headers.insert(String::from("tracestate"), tracestate.clone());
+                }
+            }
         }
         for (name, value) in &call.metadata {
             if RESERVED.iter().any(|reserved| name.eq_ignore_ascii_case(reserved)) {

@@ -106,11 +106,39 @@ pub struct PoolHealth {
     pub utilization_pct: u8,
 }
 
+/// Verdict of one liveness or readiness check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HealthVerdict {
+    /// The component is healthy.
+    Ok,
+    /// The component is usable but impaired.
+    Degraded,
+    /// The component must not receive traffic or be restarted.
+    Unhealthy,
+}
+
 /// Health check port implemented by external pools, stores, and adapters.
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub trait HealthProbe: Send + Sync {
  /// Returns the current [`PoolHealth`] snapshot.
     fn health(&self) -> BoxFuture<'_, Result<PoolHealth, DomainError>>;
+
+ /// Returns the liveness verdict; the default is always [`HealthVerdict::Ok`].
+ fn liveness_verdict(&self) -> BoxFuture<'_, Result<HealthVerdict, DomainError>> {
+        Box::pin(async { Ok(HealthVerdict::Ok) })
+    }
+
+ /// Returns the readiness verdict, derived from [`Self::health`] by default.
+ fn readiness_verdict(&self) -> BoxFuture<'_, Result<HealthVerdict, DomainError>> {
+        Box::pin(async move {
+            self.health().await.map(|pool| match pool.state {
+                PoolHealthState::Healthy => HealthVerdict::Ok,
+                PoolHealthState::Degraded => HealthVerdict::Degraded,
+                _ => HealthVerdict::Unhealthy,
+            })
+        })
+    }
 }
 
 /// Consumer-supplied sink for structured log lines.

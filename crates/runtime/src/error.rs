@@ -34,6 +34,12 @@ pub enum RuntimeError {
     SingletonCaptureTrace(String),
     /// Exact dependency cycle chain from boot-order analysis.
     DiCycleTrace(String),
+    /// Provider type is already registered in the container.
+    ProviderAlreadyRegistered,
+    /// Runtime synchronization lock was poisoned.
+    LockPoisoned,
+    /// Filesystem or sink I/O operation failed.
+    IoError,
 }
 
 impl fmt::Display for RuntimeError {
@@ -54,6 +60,9 @@ impl fmt::Display for RuntimeError {
                 write!(f, "singleton request-scope capture: {chain}")
             }
             Self::DiCycleTrace(chain) => write!(f, "dependency cycle: {chain}"),
+            Self::ProviderAlreadyRegistered => f.write_str("provider already registered"),
+            Self::LockPoisoned => f.write_str("runtime synchronization lock poisoned"),
+            Self::IoError => f.write_str("runtime I/O error"),
         }
     }
 }
@@ -101,6 +110,15 @@ impl From<RuntimeError> for DomainError {
             }
             RuntimeError::DiCycleTrace(_) => {
                 (ErrorKind::Internal, "RT_DI_CYCLE_TRACE", "dependency cycle detected")
+            }
+            RuntimeError::ProviderAlreadyRegistered => {
+                (ErrorKind::Conflict, "RT_DUPLICATE_PROVIDER", "provider already registered")
+            }
+            RuntimeError::LockPoisoned => {
+                (ErrorKind::Internal, "RT_LOCK_POISONED", "runtime lock poisoned")
+            }
+            RuntimeError::IoError => {
+                (ErrorKind::Internal, "RT_IO_ERROR", "runtime I/O error")
             }
         };
         Self::new(kind, code, msg)

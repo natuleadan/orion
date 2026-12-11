@@ -45,6 +45,9 @@ pub struct App {
     pub(crate) metrics: Option<Arc<crate::admission::ProviderVitals>>,
     pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>,
     pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
+    pub(crate) metrics_registry: Option<Arc<orion_contracts::metrics_registry::InstrumentCatalog>>,
+    pub(crate) route_status_metrics: bool,
+    pub(crate) slo_window: Option<(u64, u32)>,
     pub(crate) mux: Arc<ProtocolMux>,
     pub(crate) invoker: Option<Arc<dyn OperationInvoker>>,
     pub(crate) factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
@@ -106,6 +109,13 @@ impl App {
         if let Some(hooks) = &self.hooks {
             hooks.shutdown();
         }
+        if let Some(access_log) = &self.access_log {
+            access_log.flush_sink();
+            access_log.close_sink();
+        }
+        if let Some(span_exporter) = &self.span_exporter {
+            span_exporter.flush();
+        }
         result
     }
 
@@ -129,6 +139,7 @@ impl App {
                         https_policy: self.https_policy,
                         access_log: self.access_log.clone(),
                         span_exporter: self.span_exporter.clone(),
+                        route_status_metrics: self.route_status_metrics,
                         #[cfg(all(feature = "resilience", feature = "toml-config"))]
                         trusted_proxies: self.trusted_proxies.clone(),
                         #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
@@ -143,11 +154,14 @@ impl App {
                     Some(admin) => {
                         tokio::select! {
                             result = http => result,
-                            result = crate::http_server::serve_admin_with_config(
+                            result = crate::http_server::serve_admin_with_registry(
                                 admin,
                                 self.cancellation.clone(),
                                 self.metrics.clone(),
                                 self.probe_config.as_ref(),
+                                self.metrics_registry.clone(),
+                                self.slo_window,
+                                self.span_exporter.clone(),
                             ) => result,
                         }
                     }
@@ -171,6 +185,7 @@ impl App {
                         https_policy: self.https_policy,
                         access_log: self.access_log.clone(),
                         span_exporter: self.span_exporter.clone(),
+                        route_status_metrics: self.route_status_metrics,
                         // UDS peers use credentials; XFF is never trusted here.
                         ..crate::route_policies::RoutePolicies::default()
                     },

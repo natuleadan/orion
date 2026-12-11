@@ -36,3 +36,19 @@ impl DatagramProtocolAdapter for Dat {
  assert_eq!(mux.route_datagram(b"D12345"), None, "mtu ceiling enforced"); let mut guard = UdpAntiAmplificationGuard::new(2); guard.record_rx("1.2.3.4", 4); assert!(guard.try_tx("1.2.3.4", 8).is_ok(), "response within budget");
  assert_eq!(guard.try_tx("1.2.3.4", 1).expect_err("amplify").code(), "UDP_ANTI_AMPLIFICATION", "amplification refused");
 }
+
+#[test] fn configured_parent_traceparent_and_tracestate_are_forwarded() {
+    let parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let client = OutboundHttpClient::new(SsrfPolicy::default(), ClientTlsConfig { ca_pem: None, spki_pins: None })
+        .with_parent_traceparent(Some(String::from(parent)), Some(String::from("vendor=v1")));
+    let call = OperationCall { operation: String::from("https://example.com"), payload: Vec::new(), metadata: BTreeMap::from([(String::from("x-request-id"), String::from("req-9"))]) };
+    let headers = client.outbound_headers(&call).expect("outbound headers");
+    let forwarded = headers.get("traceparent").expect("child traceparent forwarded");
+    assert!(forwarded.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"), "configured parent continues trace: {forwarded}");
+    assert_ne!(forwarded, parent, "child span id differs from parent");
+    assert_eq!(headers.get("tracestate").map(String::as_str), Some("vendor=v1"), "valid tracestate forwarded");
+
+    let bare = OutboundHttpClient::new(SsrfPolicy::default(), ClientTlsConfig { ca_pem: None, spki_pins: None });
+    let bare_headers = bare.outbound_headers(&call).expect("bare outbound headers");
+    assert!(!bare_headers.contains_key("traceparent"), "no configured parent, no traceparent header");
+}

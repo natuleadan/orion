@@ -46,6 +46,8 @@ pub struct OutboundHttpClient {
     ssrf: SsrfPolicy,
     tls: ClientTlsConfig,
     allow_unix_sockets: bool,
+    parent_traceparent: Option<String>,
+    parent_tracestate: Option<String>,
     audit: Arc<AuditBridge>,
     breaker: Arc<std::sync::Mutex<client_trace::OutboundBreaker>>,
 }
@@ -57,6 +59,8 @@ impl OutboundHttpClient {
             ssrf,
             tls,
             allow_unix_sockets: false,
+            parent_traceparent: None,
+            parent_tracestate: None,
             audit: Arc::new(AuditBridge::new()),
             breaker: Arc::new(std::sync::Mutex::new(client_trace::OutboundBreaker::default())),
         }

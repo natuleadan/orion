@@ -50,7 +50,8 @@ pub struct AppBuilder {
     #[cfg(feature = "resilience")]
     access_log: Option<crate::access_log::AccessLogRuntime>,
     #[cfg(feature = "resilience")]
-    span_exporter: Option<crate::server_span::SpanRuntime>,
+    pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
+    pub(crate) metrics_registry: Option<Arc<orion_contracts::metrics_registry::InstrumentCatalog>>, pub(crate) route_status_metrics: bool, pub(crate) slo_window: Option<(u64, u32)>,
     mux: ProtocolMux, pub(crate) extra_http: Vec<Box<dyn crate::mux::HttpProtocolAdapter>>,
     invoker: Option<Arc<dyn OperationInvoker>>,
     factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
@@ -83,6 +84,7 @@ impl Default for AppBuilder {
             access_log: None,
             #[cfg(feature = "resilience")]
             span_exporter: None,
+            metrics_registry: None, route_status_metrics: false, slo_window: None,
             mux: ProtocolMux::new(), extra_http: Vec::new(),
             invoker: None,
             factory: Arc::new(Pipeline::new),
@@ -90,8 +92,7 @@ impl Default for AppBuilder {
             cancellation: CancellationToken::new(),
             shutdown_drain_ms: crate::server_config::ServerTimeouts::default().shutdown_drain_ms,
             transport_family: None,
-            hooks: None,
-            uds_peer_policy: None,
+            hooks: None, uds_peer_policy: None,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             reload: None,
         }
@@ -170,11 +171,16 @@ impl AppBuilder {
     /// Exports one automatic server span per dispatched request to `exporter`.
     #[cfg(feature = "resilience")]
     #[must_use]
-    pub fn with_span_exporter(
-        mut self,
-        exporter: Arc<dyn orion_contracts::observe::SpanExporter + Send + Sync>,
-    ) -> Self {
-        self.span_exporter = Some(crate::server_span::SpanRuntime::new(exporter));
+    pub fn with_span_exporter(mut self, exporter: Arc<dyn orion_contracts::observe::SpanExporter + Send + Sync>) -> Self {
+        self.span_exporter = Some(crate::server_span::SpanRuntime::all(exporter));
+        self
+    }
+
+    /// Exports server spans sampled at `rate` (deterministic by span id).
+    #[cfg(feature = "resilience")]
+    #[must_use]
+    pub fn with_span_exporter_sampled(mut self, exporter: Arc<dyn orion_contracts::observe::SpanExporter + Send + Sync>, rate: orion_contracts::SampleRate) -> Self {
+        self.span_exporter = Some(crate::server_span::SpanRuntime::new(exporter, rate));
         self
     }
 
@@ -352,6 +358,7 @@ impl AppBuilder {
             https_policy: self.https_policy,
             access_log: self.access_log.clone(),
             span_exporter: self.span_exporter.clone(),
+            metrics_registry: self.metrics_registry.clone(), route_status_metrics: self.route_status_metrics, slo_window: self.slo_window,
             cancellation: self.cancellation,
             shutdown_drain_ms: self.shutdown_drain_ms,
             hooks: self.hooks,

@@ -40,6 +40,9 @@ pub struct RoutePolicies {
     /// Span exporter receiving one automatic server span per dispatched request.
     #[cfg(feature = "resilience")]
     pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
+    /// Whether per-template route status counters are recorded (opt-in).
+    #[cfg(feature = "resilience")]
+    pub(crate) route_status_metrics: bool,
     /// Declarative redirects applied before REST dispatch.
     #[cfg(feature = "rest")]
     pub(crate) redirects: RedirectTable,

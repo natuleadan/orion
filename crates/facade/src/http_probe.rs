@@ -117,6 +117,63 @@ pub async fn readiness_report(
     (worst, parts.join(","))
 }
 
+/// Aggregates `readiness_verdict` verdicts with an individual timeout:
+/// `200` all ok, `207` any degraded, `503` on any unhealthy, failed,
+/// or timed-out indicator.
+pub async fn readiness_report_indicators(
+    indicators: &[(&str, &dyn orion_contracts::HealthProbe)],
+    timeout_ms: u64,
+) -> (u16, String) {
+    aggregate_verdicts(
+        indicators,
+        std::time::Duration::from_millis(timeout_ms.max(1)),
+        |indicator| indicator.readiness_verdict(),
+    )
+    .await
+}
+
+/// Aggregates `liveness_verdict` verdicts with an individual timeout.
+pub async fn liveness_report_indicators(
+    indicators: &[(&str, &dyn orion_contracts::HealthProbe)],
+    timeout_ms: u64,
+) -> (u16, String) {
+    aggregate_verdicts(
+        indicators,
+        std::time::Duration::from_millis(timeout_ms.max(1)),
+        |indicator| indicator.liveness_verdict(),
+    )
+    .await
+}
+
+async fn aggregate_verdicts<'a>(
+    indicators: &[(&str, &'a dyn orion_contracts::HealthProbe)],
+    deadline: std::time::Duration,
+    pick: impl Fn(&'a dyn orion_contracts::HealthProbe) -> orion_contracts::BoxFuture<'a, Result<orion_contracts::HealthVerdict, orion_contracts::DomainError>>,
+) -> (u16, String) {
+    use orion_contracts::HealthVerdict;
+
+    let mut worst = 200_u16;
+    let mut parts: Vec<String> = Vec::new();
+    let outcomes = join_with_timeout(indicators.iter().map(|(_, indicator)| pick(*indicator)), deadline).await;
+    for ((name, _), outcome) in indicators.iter().zip(outcomes) {
+        let (code, state) = match outcome {
+            Ok(Ok(verdict)) => match verdict {
+                HealthVerdict::Ok => (200_u16, "ok"),
+                HealthVerdict::Degraded => (207_u16, "degraded"),
+                _ => (503_u16, "unhealthy"),
+            },
+            Ok(Err(_)) | Err(()) => (503_u16, "unavailable"),
+        };
+        if code == 503 {
+            worst = 503;
+        } else if code == 207 && worst == 200 {
+            worst = 207;
+        }
+        parts.push(format!("{name}={state}"));
+    }
+    (worst, parts.join(","))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +200,32 @@ mod tests {
 
     async fn futures_never_resolves() {
         core::future::pending::<()>().await;
+    }
+
+    #[tokio::test]
+    async fn verdict_reports_aggregate_defaults_and_liveness() {
+        let healthy = StubHealth { state: orion_contracts::PoolHealthState::Healthy, fail: false, hang: false };
+        let degraded = StubHealth { state: orion_contracts::PoolHealthState::Degraded, fail: false, hang: false };
+        let (ready, _) = readiness_report_indicators(&[("db", &healthy)], 100).await;
+        assert_eq!(ready, 200, "default readiness derives from the healthy pool");
+        let (partial, report) = readiness_report_indicators(&[("db", &healthy), ("cache", &degraded)], 100).await;
+        assert_eq!(partial, 207, "default readiness derives degraded");
+        assert!(report.contains("cache=degraded"), "verdict names rendered: {report}");
+        let (live, _) = liveness_report_indicators(&[("db", &degraded)], 100).await;
+        assert_eq!(live, 200, "default liveness is always ok");
+    }
+
+    #[test]
+    fn version_json_wins_over_plain_metadata_only_on_admin() {
+        use crate::mux::{ProbeConfig, ProbeScope, ProbeState, ProtocolMux};
+
+        let config = ProbeConfig::new()
+            .with_version_metadata("plain-1.0")
+            .with_version_json("{\"app\":\"orion\",\"version\":\"1\"}");
+        let admin = ProtocolMux::handle_admin_probe_configured("/_version", ProbeState::Ready, ProbeScope::Admin, &config);
+        assert_eq!(admin, Some((200, "{\"app\":\"orion\",\"version\":\"1\"}")), "json wins on admin");
+        let public = ProtocolMux::handle_admin_probe_configured("/_version", ProbeState::Ready, ProbeScope::Public, &config);
+        assert_eq!(public, None, "version never answers on the public listener");
     }
 
     #[tokio::test]

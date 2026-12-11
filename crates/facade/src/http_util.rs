@@ -14,3 +14,27 @@ pub(crate) fn fnv_digest(method: &str, path: &str, body: &[u8]) -> u64 {
 pub(crate) fn bad_request(message: &'static str) -> DomainError {
     DomainError::new(ErrorKind::InvalidInput, "HTTP_BAD_REQUEST", message)
 }
+
+/// Decides whether a concrete request path satisfies a mux template.
+pub(crate) fn pattern_matches(pattern: &str, path: &str) -> bool {
+    let bare = path.split_once('?').map_or(path, |(head, _)| head);
+    if pattern == bare {
+        return true;
+    }
+    let mut pattern_segments = pattern.split('/');
+    let mut path_segments = bare.split('/');
+    loop {
+        match (pattern_segments.next(), path_segments.next()) {
+            (None, None) => return true,
+            (Some(segment), Some(value)) => {
+                let placeholder = segment.len() >= 2
+                    && segment.starts_with('{')
+                    && segment.ends_with('}');
+                if !placeholder && segment != value {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
