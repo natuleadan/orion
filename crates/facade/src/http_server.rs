@@ -267,6 +267,9 @@ pub async fn serve_http_with_drain_ms(
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|_err| internal("bind failed"))?;
+    if let Some(hooks) = &hooks {
+        let _ready_emitted = hooks.emit_server_ready_once();
+    }
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -283,6 +286,9 @@ pub async fn serve_http_with_drain_ms(
                 tokio::spawn(handle_connection(stream, peer, targets, HttpTransportVersion::Http1));
             }
             () = wait_cancelled(&cancellation) => {
+                if let Some(hooks) = &hooks {
+                    let _before_emitted = hooks.emit_before_shutdown_once();
+                }
                 http_drain::drain(
                     &mux,
                     #[cfg(feature = "wss")]

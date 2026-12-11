@@ -57,6 +57,9 @@ pub async fn serve_http_unix_with_drain_ms(
         UdsPeerPolicy::new([meta.uid()], [meta.gid()])
     };
     let peer: SocketAddr = "127.0.0.1:0".parse().expect("synthetic peer");
+    if let Some(hooks) = &hooks {
+        let _ready_emitted = hooks.emit_server_ready_once();
+    }
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -80,6 +83,9 @@ pub async fn serve_http_unix_with_drain_ms(
                 tokio::spawn(handle_connection(stream, peer, targets, crate::HttpTransportVersion::Http1));
             }
             () = wait_cancelled(&cancellation) => {
+                if let Some(hooks) = &hooks {
+                    let _before_emitted = hooks.emit_before_shutdown_once();
+                }
                 http_drain::drain(&mux,
                     #[cfg(feature = "wss")]
                     policies.wss.as_deref(),

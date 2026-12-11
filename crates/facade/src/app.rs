@@ -83,7 +83,11 @@ impl App {
     /// Returns [`DomainError`] when the listener or worker fails.
     pub async fn run(&self) -> Result<(), DomainError> {
         if let Some(hooks) = &self.hooks {
-            hooks.startup();
+            // Pre-ready startup hooks only: `ListenerReady` is emitted
+            // by the serving path after the listener is bound.
+            for hook in &orion_runtime::PRE_READY_STARTUP_HOOKS {
+                hooks.emit(hook);
+            }
         }
         #[cfg(all(feature = "resilience", feature = "toml-config"))]
         let reload_task = crate::app_reload::spawn(self.reload.as_ref(), &self.cancellation)
@@ -107,7 +111,12 @@ impl App {
         #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
         let _ = reload_task;
         if let Some(hooks) = &self.hooks {
-            hooks.shutdown();
+            // Isolated teardown: a panicking or timed-out observer
+            // never blocks the remaining hooks or the flush below.
+            let _report = hooks.shutdown_isolated(
+                hooks.shutdown_timeout_ms(),
+                &orion_runtime::SystemClock::new(),
+            );
         }
         if let Some(access_log) = &self.access_log {
             access_log.flush_sink();

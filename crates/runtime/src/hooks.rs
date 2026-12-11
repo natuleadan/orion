@@ -11,9 +11,17 @@ mod dynamic;
 mod isolation;
 
 pub use dynamic::DynamicModuleLoader;
-pub use isolation::{HookFailure, HookFault, IsolationReport};
+pub use isolation::{HookFailure, HookFault, IsolationReport, SystemClock};
 
 type Observer = Arc<dyn Fn(LifecycleHook) + Send + Sync>;
+
+/// Startup hooks emitted before the server is ready (all but `ListenerReady`).
+pub const PRE_READY_STARTUP_HOOKS: [LifecycleHook; 4] = [
+    LifecycleHook::OnModuleConfigure,
+    LifecycleHook::AsyncModuleInit,
+    LifecycleHook::OnModuleInit,
+    LifecycleHook::OnApplicationBootstrap,
+];
 
 /// Ordered hook sequence used during application startup.
 pub const STARTUP_HOOKS: [LifecycleHook; 5] = [
@@ -56,6 +64,10 @@ pub const ALL_HOOKS: [LifecycleHook; 15] = [
 pub struct HookRegistry {
     observers: Vec<(&'static str, LifecycleHook, Observer)>,
     emissions: core::sync::atomic::AtomicU64,
+    server_ready_emitted: core::sync::atomic::AtomicBool,
+    before_shutdown_emitted: core::sync::atomic::AtomicBool,
+    shutdown_timeout_ms: core::sync::atomic::AtomicU64,
+    last_shutdown_report: std::sync::Mutex<Option<IsolationReport>>,
 }
 
 impl core::fmt::Debug for HookRegistry {
@@ -63,6 +75,13 @@ impl core::fmt::Debug for HookRegistry {
         f.debug_struct("HookRegistry")
             .field("observers", &self.observers.len())
             .field("emissions", &self.emissions.load(core::sync::atomic::Ordering::Relaxed))
+            .field("server_ready_emitted", &self.server_ready_emitted.load(core::sync::atomic::Ordering::Relaxed))
+            .field("before_shutdown_emitted", &self.before_shutdown_emitted.load(core::sync::atomic::Ordering::Relaxed))
+            .field("shutdown_timeout_ms", &self.shutdown_timeout_ms.load(core::sync::atomic::Ordering::Relaxed))
+            .field(
+                "last_shutdown_report",
+                &self.last_shutdown_report.lock().is_ok_and(|slot| slot.is_some()),
+            )
             .finish()
     }
 }
@@ -107,16 +126,107 @@ impl HookRegistry {
             .collect()
     }
 
-    /// Total number of `emit` calls against this registry.
+    /// Total number of plain `emit` calls against this registry.
+    ///
+    /// Isolated dispatch (the once-only serving emissions and
+    /// isolated shutdown) does not increment this counter; its
+    /// outcomes live in [`Self::last_shutdown_report`] instead.
     #[must_use]
     pub fn emission_count(&self) -> u64 {
         self.emissions.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Claims the single `ListenerReady` emission, returning `true` once.
+    fn mark_server_ready(&self) -> bool {
+        !self.server_ready_emitted.swap(true, core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Claims the single `BeforeShutdown` emission, returning `true` once.
+    fn mark_before_shutdown(&self) -> bool {
+        !self.before_shutdown_emitted.swap(true, core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Emits `ListenerReady` if it has not fired yet on this registry.
+    ///
+    /// Returns `true` when this call claimed the emission. Serving
+    /// compositions call this after the listener is bound; the
+    /// startup sequence skips the hook once it has fired. Dispatch
+    /// is isolated: a panicking observer is contained and recorded
+    /// in [`Self::last_shutdown_report`] instead of aborting the
+    /// serving path.
+    #[must_use]
+    pub fn emit_server_ready_once(&self) -> bool {
+        if self.mark_server_ready() {
+            let report = self.emit_isolated(
+                &LifecycleHook::ListenerReady,
+                self.shutdown_timeout_ms(),
+                &SystemClock::new(),
+            );
+            self.merge_into_last_shutdown_report(report);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Emits `BeforeShutdown` if it has not fired yet on this registry.
+    ///
+    /// Returns `true` when this call claimed the emission. Serving
+    /// compositions call this when shutdown is signalled, before
+    /// draining; the shutdown sequences skip the hook afterwards.
+    /// Dispatch is isolated like `emit_server_ready_once`: a
+    /// panicking observer never skips the drain that follows.
+    #[must_use]
+    pub fn emit_before_shutdown_once(&self) -> bool {
+        if self.mark_before_shutdown() {
+            let report = self.emit_isolated(
+                &LifecycleHook::BeforeShutdown,
+                self.shutdown_timeout_ms(),
+                &SystemClock::new(),
+            );
+            self.merge_into_last_shutdown_report(report);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sets the cooperative per-hook deadline (milliseconds) for isolated dispatch.
+    ///
+    /// One deadline per hook emission, shared across its observers:
+    /// once it passes, observers that have not started are skipped
+    /// and recorded as timed out; a synchronous observer already
+    /// running is never interrupted. Zero (the default) means no
+    /// deadline: observers are only panic-contained. The registry
+    /// is shared by `Arc`, so the composition that owns it
+    /// configures it before running.
+    pub fn set_shutdown_timeout_ms(&self, timeout_ms: u64) {
+        self.shutdown_timeout_ms.store(timeout_ms, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Returns the configured isolated-dispatch per-hook deadline.
+    #[must_use]
+    pub fn shutdown_timeout_ms(&self) -> u64 {
+        self.shutdown_timeout_ms.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Returns the accumulated report of contained isolated faults.
+    ///
+    /// Isolated emissions (including the once-only serving hooks)
+    /// and isolated shutdown sequences merge their faults here, so
+    /// the report stays complete after `run()` finishes.
+    #[must_use]
+    pub fn last_shutdown_report(&self) -> Option<IsolationReport> {
+        self.last_shutdown_report.lock().ok().and_then(|slot| slot.clone())
     }
 
  /// Emits the canonical startup sequence.
     pub fn startup(&self) -> Vec<(&'static str, LifecycleHook)> {
         let mut fired = Vec::new();
         for hook in STARTUP_HOOKS {
+            if hook == LifecycleHook::ListenerReady && !self.mark_server_ready() {
+                continue;
+            }
             for id in self.emit(&hook) {
                 fired.push((id, hook.clone()));
             }
@@ -128,6 +238,9 @@ impl HookRegistry {
     pub fn shutdown(&self) -> Vec<(&'static str, LifecycleHook)> {
         let mut fired = Vec::new();
         for hook in SHUTDOWN_HOOKS {
+            if hook == LifecycleHook::BeforeShutdown && !self.mark_before_shutdown() {
+                continue;
+            }
             for id in self.emit(&hook) {
                 fired.push((id, hook.clone()));
             }
