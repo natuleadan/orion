@@ -8,7 +8,11 @@ use std::fmt;
 use std::io::Write;
 use std::path::PathBuf;
 
-use orion_gen::{CUSTOM_FILE_NAME, DomainSpec, GenError, generate_to_dir, regenerate_to_dir};
+use orion_gen::{
+    AppSpec, CUSTOM_FILE_NAME, DomainSpec, ScaffoldKind, GenError, ScaffoldBundleKind,
+    generate_artifact_to_dir, generate_app_to_dir, generate_ready_to_dir, generate_to_dir,
+    regenerate_to_dir,
+};
 
 pub use redact::redact_secret_literals;
 pub use render::{
@@ -86,6 +90,29 @@ pub enum CliCommand {
     Regen {
         /// Domain `snake_case` name.
         domain: String,
+        /// Target parent directory.
+        out_dir: PathBuf,
+    },
+    /// Generates a complete single-service application scaffold.
+    GenApp {
+        /// Application `snake_case` name.
+        name: String,
+        /// Target parent directory.
+        out_dir: PathBuf,
+    },
+    /// Generates one standalone artifact file.
+    GenArtifact {
+        /// Artifact kind.
+        kind: ScaffoldKind,
+        /// Artifact `snake_case` name.
+        name: String,
+        /// Target directory.
+        out_dir: PathBuf,
+    },
+    /// Generates a ready-made resource module tree.
+    GenReady {
+        /// Ready-resource kind.
+        kind: ScaffoldBundleKind,
         /// Target parent directory.
         out_dir: PathBuf,
     },
@@ -231,20 +258,52 @@ pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFa
         "metrics" => CliCommand::Metrics,
         "version" => CliCommand::Version,
         "gen" | "regen" => {
-            let Some(&domain) = positional.get(1) else {
+            let Some(&head) = positional.get(1) else {
                 return Err(CommandFailure::InvalidFlag("gen requires <domain>".to_owned()));
             };
-            let out_dir = PathBuf::from(positional.get(2).copied().unwrap_or("src/modules"));
-            if cmd == "regen" {
+            if cmd == "gen" && head == "app" {
+                let Some(&name) = positional.get(2) else {
+                    return Err(CommandFailure::InvalidFlag("gen app requires <name>".to_owned()));
+                };
+                CliCommand::GenApp {
+                    name: name.to_owned(),
+                    out_dir: PathBuf::from(positional.get(3).copied().unwrap_or(".")),
+                }
+            } else if cmd == "gen" && head == "ready-resource" {
+                let kind = positional
+                    .get(2)
+                    .and_then(|value| ScaffoldBundleKind::parse(value))
+                    .ok_or_else(|| CommandFailure::InvalidFlag("gen ready-resource requires <auth|file-upload|email>".to_owned()))?;
+                CliCommand::GenReady {
+                    kind,
+                    out_dir: PathBuf::from(positional.get(3).copied().unwrap_or("src/modules")),
+                }
+            } else if cmd == "gen" && head != "resource" {
+                if let Some(kind) = ScaffoldKind::parse(head) {
+                    let Some(&name) = positional.get(2) else {
+                        return Err(CommandFailure::InvalidFlag("gen artifact requires <name>".to_owned()));
+                    };
+                    CliCommand::GenArtifact {
+                        kind,
+                        name: name.to_owned(),
+                        out_dir: PathBuf::from(positional.get(3).copied().unwrap_or("src/modules")),
+                    }
+                } else {
+                    CliCommand::Gen { domain: head.to_owned(), out_dir: PathBuf::from(positional.get(2).copied().unwrap_or("src/modules")) }
+                }
+            } else if cmd == "regen" {
                 CliCommand::Regen {
-                    domain: domain.to_owned(),
-                    out_dir,
+                    domain: head.to_owned(),
+                    out_dir: PathBuf::from(positional.get(2).copied().unwrap_or("src/modules")),
                 }
             } else {
-                CliCommand::Gen {
-                    domain: domain.to_owned(),
-                    out_dir,
-                }
+                let domain = if head == "resource" {
+                    positional.get(2).copied().ok_or_else(|| CommandFailure::InvalidFlag("gen resource requires <domain>".to_owned()))?
+                } else {
+                    head
+                };
+                let out_dir = PathBuf::from(positional.get(3).copied().unwrap_or(positional.get(2).copied().unwrap_or("src/modules")));
+                CliCommand::Gen { domain: domain.to_owned(), out_dir }
             }
         }
         other => return Err(CommandFailure::UnknownCommand(other.to_owned())),
@@ -257,12 +316,108 @@ pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFa
 ///
 /// # Errors
 /// Returns [`CommandFailure`] if generation, writing, or `doctor` posture checks fail.
+fn execute_gen<W: Write>(
+    cmd: &CliCommand,
+    format: OutputFormat,
+    writer: &mut W,
+) -> Result<bool, CommandFailure> {
+    let handled = matches!(cmd, CliCommand::Gen { .. } | CliCommand::Regen { .. } | CliCommand::GenApp { .. } | CliCommand::GenArtifact { .. } | CliCommand::GenReady { .. });
+    if !handled {
+        return Ok(false);
+    }
+    match cmd {
+        CliCommand::Regen { domain, out_dir } => {
+            let written = regenerate_to_dir(&DomainSpec::new(domain), out_dir)?;
+            let custom_preserved =
+                !written.iter().any(|path| path.ends_with(CUSTOM_FILE_NAME));
+            let custom_note = if custom_preserved { "preserved" } else { "created" };
+            match format {
+                OutputFormat::Json => {
+                    let esc_domain = escape_json_str(domain);
+                    writeln!(
+                        writer,
+                        "{{\"domain\":\"{esc_domain}\",\"files\":{},\"custom_preserved\":{custom_preserved}}}",
+                        written.len()
+                    )?;
+                }
+                OutputFormat::Text | OutputFormat::Table | OutputFormat::Dot => {
+                    writeln!(
+                        writer,
+                        "regenerated {} files for '{domain}' (custom.rs {custom_note})",
+                        written.len()
+                    )?;
+                }
+            }
+        }
+        CliCommand::Gen { domain, out_dir } => {
+            let written = generate_to_dir(&DomainSpec::new(domain), out_dir)?;
+            match format {
+                OutputFormat::Json => {
+                    let esc_domain = escape_json_str(domain);
+                    writeln!(
+                        writer,
+                        "{{\"domain\":\"{esc_domain}\",\"files\":{}}}",
+                        written.len()
+                    )?;
+                }
+                OutputFormat::Text | OutputFormat::Table | OutputFormat::Dot => {
+                    writeln!(writer, "generated {} files for '{domain}'", written.len())?;
+                }
+            }
+        }
+        CliCommand::GenApp { name, out_dir } => {
+            let written = generate_app_to_dir(&AppSpec::new(name), out_dir)?;
+            match format {
+                OutputFormat::Json => {
+                    let esc_name = escape_json_str(name);
+                    writeln!(writer, "{{\"app\":\"{esc_name}\",\"files\":{}}}", written.len())?;
+                }
+                OutputFormat::Text | OutputFormat::Table | OutputFormat::Dot => {
+                    writeln!(writer, "generated app '{name}' with {} files", written.len())?;
+                }
+            }
+        }
+        CliCommand::GenArtifact { kind, name, out_dir } => {
+            let written = generate_artifact_to_dir(*kind, name, out_dir)?;
+            match format {
+                OutputFormat::Json => {
+                    let esc_name = escape_json_str(name);
+                    writeln!(writer, "{{\"artifact\":\"{}\",\"name\":\"{esc_name}\",\"files\":{}}}", kind.file_name(), written.len())?;
+                }
+                OutputFormat::Text | OutputFormat::Table | OutputFormat::Dot => {
+                    writeln!(writer, "generated artifact '{}' for '{name}'", kind.file_name())?;
+                }
+            }
+        }
+        CliCommand::GenReady { kind, out_dir } => {
+            let written = generate_ready_to_dir(*kind, out_dir)?;
+            match format {
+                OutputFormat::Json => {
+                    writeln!(writer, "{{\"scaffold_bundle\":\"{}\",\"files\":{}}}", kind.dir_name(), written.len())?;
+                }
+                OutputFormat::Text | OutputFormat::Table | OutputFormat::Dot => {
+                    writeln!(writer, "generated ready-resource '{}' with {} files", kind.dir_name(), written.len())?;
+                }
+            }
+        }        _ => {}
+    }
+    Ok(true)
+}
+
+/// Executes a parsed CLI command, writing formatted output to `writer`.
+///
+/// # Errors
+///
+/// Returns [`CommandFailure`] if generation, writing, or `doctor` posture checks fail.
 pub fn execute<W: Write>(
     cmd: &CliCommand,
     format: OutputFormat,
     snapshot: &InspectionSnapshot,
     writer: &mut W,
 ) -> Result<(), CommandFailure> {
+    if execute_gen(cmd, format, writer)? {
+        return Ok(());
+    }
     match cmd {
         CliCommand::Metrics => {
             render_metrics(orion_contracts::http_errors_total(), format, writer)?;
@@ -308,45 +463,7 @@ pub fn execute<W: Write>(
                 return Err(CommandFailure::DoctorFindings(findings.len()));
             }
         }
-        CliCommand::Regen { domain, out_dir } => {
-            let written = regenerate_to_dir(&DomainSpec::new(domain), out_dir)?;
-            let custom_preserved =
-                !written.iter().any(|path| path.ends_with(CUSTOM_FILE_NAME));
-            let custom_note = if custom_preserved { "preserved" } else { "created" };
-            match format {
-                OutputFormat::Json => {
-                    let esc_domain = escape_json_str(domain);
-                    writeln!(
-                        writer,
-                        "{{\"domain\":\"{esc_domain}\",\"files\":{},\"custom_preserved\":{custom_preserved}}}",
-                        written.len()
-                    )?;
-                }
-                OutputFormat::Text | OutputFormat::Table | OutputFormat::Dot => {
-                    writeln!(
-                        writer,
-                        "regenerated {} files for '{domain}' (custom.rs {custom_note})",
-                        written.len()
-                    )?;
-                }
-            }
-        }
-        CliCommand::Gen { domain, out_dir } => {
-            let written = generate_to_dir(&DomainSpec::new(domain), out_dir)?;
-            match format {
-                OutputFormat::Json => {
-                    let esc_domain = escape_json_str(domain);
-                    writeln!(
-                        writer,
-                        "{{\"domain\":\"{esc_domain}\",\"files\":{}}}",
-                        written.len()
-                    )?;
-                }
-                OutputFormat::Text | OutputFormat::Table | OutputFormat::Dot => {
-                    writeln!(writer, "generated {} files for '{domain}'", written.len())?;
-                }
-            }
-        }
+        _ => {}
     }
     Ok(())
 }

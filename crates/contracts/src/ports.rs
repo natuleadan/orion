@@ -416,6 +416,12 @@ pub trait IdempotencyStore: Send + Sync {
     ) -> BoxFuture<'a, Result<bool, DomainError>>;
 }
 
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+#[path = "ports_queue.rs"]
+mod queue;
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub use queue::{DistributedQueuePort, EmailMessage, EmailPort, QueueMessage};
+
 /// Background job queue port.
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub trait JobQueuePort: Send + Sync {

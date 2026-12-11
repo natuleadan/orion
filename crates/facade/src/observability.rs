@@ -5,11 +5,60 @@
 //! composing an application: a custom metrics registry rendered on the
 //! admin surface and per-template route status counters.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use orion_contracts::{BoxFuture, DomainError, EmailMessage, EmailPort, ErrorKind};
 
 pub use orion_contracts::metrics_registry::{
     MetricCounter, MetricGauge, MetricHistogram, InstrumentCatalog,
 };
+
+/// Reference in-memory email sink recording every sent message.
+///
+/// Development and test wiring only: messages stay in process memory
+/// in send order and are never delivered anywhere.
+pub struct InMemoryEmailSink {
+    sent: Arc<Mutex<Vec<EmailMessage>>>,
+}
+
+impl InMemoryEmailSink {
+    /// Creates an empty sink.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { sent: Arc::new(Mutex::new(Vec::new())) }
+    }
+
+    /// Returns a snapshot of every message sent so far, in send order.
+    #[must_use]
+    pub fn messages(&self) -> Vec<EmailMessage> {
+        self.sent.lock().map_or_else(|_| Vec::new(), |sent| sent.clone())
+    }
+}
+
+impl Default for InMemoryEmailSink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl core::fmt::Debug for InMemoryEmailSink {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let count = self.sent.lock().map_or(0, |sent| sent.len());
+        f.debug_struct("InMemoryEmailSink").field("count", &count).finish_non_exhaustive()
+    }
+}
+
+impl EmailPort for InMemoryEmailSink {
+    fn send(&self, message: EmailMessage) -> BoxFuture<'_, Result<(), DomainError>> {
+        Box::pin(async move {
+            let mut sent = self.sent.lock().map_err(|_poisoned| {
+                DomainError::new(ErrorKind::Internal, "EMAIL_SINK_LOCK", "email sink lock poisoned")
+            })?;
+            sent.push(message);
+            Ok(())
+        })
+    }
+}
 
 pub use crate::file_log_sink::FileLogSink;
 pub use crate::health_probes::{
@@ -26,6 +75,15 @@ impl crate::builder::AppBuilder {
     pub fn with_metrics_registry(mut self, registry: Arc<InstrumentCatalog>) -> Self {
         self.metrics_registry = Some(registry);
         self
+    }
+
+    /// Wires bearer JWT authentication around `issuer` in one call.
+    #[cfg(feature = "auth")]
+    #[must_use]
+    pub fn with_jwt_auth(self, issuer: orion_auth::TokenIssuer) -> Self {
+        let router = orion_auth::AuthRouter::new(vec![orion_auth::CredentialSource::Bearer])
+            .with_issuer(issuer);
+        self.with_auth_router(Arc::new(router))
     }
 
     /// Composes the SLO section in the admin exposition (opt-in).

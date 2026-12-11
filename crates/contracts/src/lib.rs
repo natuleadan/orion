@@ -81,7 +81,7 @@ pub use ports::BoxFuture;
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub use ports::{
     AssetStore, AsyncTimerPort, CacheStore, DistributedLockPort, ErrorTranslator, HealthProbe, HealthVerdict,
-    IdempotencyStore, JobQueuePort, OperationCall, OperationInvoker,
+    IdempotencyStore, EmailMessage, EmailPort, DistributedQueuePort, JobQueuePort, QueueMessage, OperationCall, OperationInvoker,
     OperationOutput,
     OutboundGrpcPort, OutboundHttpPort, OutboundSsePort, OutboundWssPort,
     RateLimitStore, TaskSpawnerPort, UnitOfWork,

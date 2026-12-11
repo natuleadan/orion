@@ -41,6 +41,54 @@ pub enum InterceptDecision {
     ShortCircuit(OperationOutput),
 }
 
+/// Builds a [`InvocationInterceptor`] from a `before` closure (the `intercept_fn` sugar).
+pub fn intercept_fn<F>(before: F) -> Arc<dyn InvocationInterceptor>
+where
+    F: Fn(
+            &CallContext,
+            &OperationCall,
+            &BTreeMap<String, String>,
+        ) -> Result<InterceptDecision, DomainError>
+        + Send
+        + Sync
+        + 'static,
+{
+    Arc::new(ClosureInterceptor { before: Arc::new(before) })
+}
+
+struct ClosureInterceptor<F>
+where
+    F: Fn(
+            &CallContext,
+            &OperationCall,
+            &BTreeMap<String, String>,
+        ) -> Result<InterceptDecision, DomainError>
+        + Send
+        + Sync,
+{
+    before: Arc<F>,
+}
+
+impl<F> InvocationInterceptor for ClosureInterceptor<F>
+where
+    F: Fn(
+            &CallContext,
+            &OperationCall,
+            &BTreeMap<String, String>,
+        ) -> Result<InterceptDecision, DomainError>
+        + Send
+        + Sync,
+{
+    fn before<'a>(
+        &'a self,
+        ctx: &'a CallContext,
+        call: &'a OperationCall,
+        headers: &'a BTreeMap<String, String>,
+    ) -> BoxFuture<'a, Result<InterceptDecision, DomainError>> {
+        Box::pin(async move { (self.before)(ctx, call, headers) })
+    }
+}
+
 /// Onion interceptor around handler invocation.
 ///
 /// Both phases default to pass-through, so an interceptor implements
@@ -218,7 +266,7 @@ mod tests {
         ProjectionRole, ReadConsistency, TenantScope, Uuid,
     };
 
-    use super::{InvocationInterceptor, InterceptDecision, run_after_chain, run_before_chain};
+    use super::{InvocationInterceptor, InterceptDecision, intercept_fn, run_after_chain, run_before_chain};
     use orion_contracts::{BoxFuture, OperationOutput};
 
     fn context() -> CallContext {
@@ -419,5 +467,22 @@ mod tests {
                 "outer a-after must not run after an inner after failure"
             );
         });
+    }
+
+    #[tokio::test]
+    async fn intercept_fn_short_circuits_and_propagates_errors() {
+        let short = intercept_fn(|_ctx, _call, _headers| {
+            Ok(InterceptDecision::ShortCircuit(output(299)))
+        });
+        let decision = short.before(&context(), &call(), &BTreeMap::new()).await.expect("decision");
+        assert_eq!(decision, InterceptDecision::ShortCircuit(output(299)), "closure decision returned");
+
+        let failing = intercept_fn(|_ctx, _call, _headers| {
+            Err(DomainError::new(ErrorKind::Forbidden, "STOP", "stop"))
+        });
+        assert!(
+            failing.before(&context(), &call(), &BTreeMap::new()).await.is_err(),
+            "closure error propagates"
+        );
     }
 }

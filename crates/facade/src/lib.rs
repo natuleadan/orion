@@ -356,8 +356,9 @@ pub use server_span::{SpanRuntime, export_user_span, user_span, with_user_span, 
 pub mod observability;
 #[cfg(feature = "resilience")]
 pub mod file_log_sink;
-#[cfg(feature = "resilience")]
-pub mod health_probes;
+#[cfg(feature = "resilience")] pub mod health_probes;
+#[cfg(feature = "serverless")]
+pub mod serverless;
 #[cfg(all(test, feature = "resilience"))]
 mod access_log_tests;
 #[cfg(all(test, feature = "resilience"))]
@@ -469,7 +470,7 @@ pub use remote_auth::{RemoteJwksProvider, RemoteOAuthIntrospector};
 #[cfg(feature = "resilience")]
 pub use pipeline::{AuthHook, RouteGuard, Pipeline};
 #[cfg(feature = "resilience")]
-pub use interceptor::{InvocationInterceptor, ErrorRecoverer, InterceptDecision};
+pub use interceptor::{InvocationInterceptor, ErrorRecoverer, InterceptDecision, intercept_fn};
 pub use job_routes::JobRoutes;
 #[cfg(feature = "resilience")]
 pub use body_encryption::{BodyEncryption, SealingErrorRecoverer};

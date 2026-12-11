@@ -113,7 +113,7 @@ pub fn render_domain(spec: &DomainSpec) -> Result<Vec<GeneratedFile>, GenError> 
     render_domain_with_limit(spec, MAX_GENERATED_LINES)
 }
 
-fn to_pascal_case(snake: &str) -> String {
+pub(super) fn to_pascal_case(snake: &str) -> String {
     let mut out = String::with_capacity(snake.len());
     for part in snake.split('_').filter(|p| !p.is_empty()) {
         let mut chars = part.chars();

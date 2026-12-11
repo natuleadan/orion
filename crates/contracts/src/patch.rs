@@ -79,6 +79,23 @@ impl<T> Patch<T> {
         }
     }
 
+ /// Applies this patch onto an existing optional field (`merge_into` idiom).
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_contracts::Patch;
+ ///
+ /// let mut title = Some(String::from("old"));
+ /// Patch::Value(String::from("new")).merge_into(&mut title);
+ /// assert_eq!(title.as_deref(), Some("new"));
+ /// Patch::<String>::Absent.merge_into(&mut title);
+ /// assert_eq!(title.as_deref(), Some("new"));
+ /// ```
+ pub fn merge_into(self, target: &mut Option<T>) {
+        self.apply_to(target);
+    }
+
  /// Converts `Patch<T>` into `Option<Option<T>>`.
     pub fn into_nested_option(self) -> Option<Option<T>> {
         match self {
@@ -95,5 +112,21 @@ impl<T> From<Option<T>> for Patch<T> {
             Some(v) => Self::Value(v),
             None => Self::Null,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Patch;
+
+    #[test]
+    fn merge_into_keeps_clears_and_sets() {
+        let mut target = Some(1_u32);
+        Patch::Absent.merge_into(&mut target);
+        assert_eq!(target, Some(1), "absent keeps the current value");
+        Patch::Value(2).merge_into(&mut target);
+        assert_eq!(target, Some(2), "value replaces the current value");
+        Patch::Null.merge_into(&mut target);
+        assert_eq!(target, None, "null clears the current value");
     }
 }

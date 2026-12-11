@@ -271,3 +271,44 @@ fn doctor_output_and_debug_never_leak_secret_literals() {
         assert!(text.contains("[REDACTED]"), "{format} must mark redaction");
     }
 }
+
+#[test]
+fn cli_generates_app_artifacts_and_ready_resources() {
+    fn temp_root(label: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir()
+            .join(format!("orion-cli-tmp-{}-{label}-{unique}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    let snap = sample_snapshot();
+    let base = temp_root("run");
+
+    let (cmd, fmt) = parse_args(&["gen", "app", "shop", base.to_str().expect("utf8 path")])
+        .expect("parse gen app");
+    let mut out = Vec::new();
+    execute(&cmd, fmt, &snap, &mut out).expect("exec gen app");
+    assert!(base.join("shop/src/main.rs").exists(), "app scaffold written");
+
+    let (cmd, fmt) = parse_args(&["gen", "access-guard", "admin_only", base.to_str().expect("utf8 path")])
+        .expect("parse gen guard");
+    let mut out = Vec::new();
+    execute(&cmd, fmt, &snap, &mut out).expect("exec gen guard");
+    assert!(base.join("guard.rs").exists(), "access-guard artifact written");
+
+    let (cmd, fmt) = parse_args(&["gen", "ready-resource", "email", base.to_str().expect("utf8 path")])
+        .expect("parse gen ready-resource");
+    let mut out = Vec::new();
+    execute(&cmd, fmt, &snap, &mut out).expect("exec gen ready-resource");
+    assert!(base.join("email/service.rs").exists(), "ready-resource tree written");
+
+    let (cmd, fmt) = parse_args(&["gen", "resource", "orders", base.to_str().expect("utf8 path")])
+        .expect("parse gen resource alias");
+    let mut out = Vec::new();
+    execute(&cmd, fmt, &snap, &mut out).expect("exec gen resource");
+    assert!(base.join("orders/mod.rs").exists(), "resource alias still generates domains");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -23,7 +23,7 @@ orion-resilience = { path = "../resilience", optional = true, features = ["std"]
 orion-security = { path = "../security", optional = true, features = ["std"] }
 
 [dev-dependencies]
-tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "time"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "time", "macros"] }
 orion-contracts = { path = "../contracts", features = ["std", "test-util"] }
 orion-crypto = { path = "../crypto", features = ["alloc"] }
 orion-runtime = { path = ".", features = ["work", "events", "scheduler", "cache", "parallel"] }

@@ -1,6 +1,7 @@
 //! Deterministic hexagonal domain module generator (`mod.rs`, `entity`, `dto`, `repository`, `service`, `controller`, `module`, `custom`).
 
 mod render;
+mod render_extra;
 
 use std::error::Error;
 use std::fmt;
@@ -9,6 +10,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub use render::{render_domain, render_domain_with_limit};
+pub use render_extra::{
+    render_app, render_app_with_limit, render_artifact, render_artifact_with_limit,
+    render_ready_resource, render_ready_resource_with_limit,
+};
 
 /// Recommended minimum lines per module file.
 pub const TARGET_MIN_LINES: usize = 120;
@@ -125,6 +130,115 @@ impl From<io::Error> for GenError {
     }
 }
 
+/// Specification for generating a complete single-service application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppSpec {
+    /// Snake-case application identifier (e.g. `shop`).
+    pub name: String,
+}
+
+impl AppSpec {
+    /// Creates a new application specification.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self { name: name.into() }
+    }
+}
+
+/// Standalone artifact kinds the generator can emit into a module directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ScaffoldKind {
+    /// Transport controller artifact.
+    Controller,
+    /// Application service artifact.
+    Service,
+    /// Named guard artifact.
+    Guard,
+    /// Exception filter artifact.
+    Filter,
+    /// Parameter pipe artifact.
+    Pipe,
+    /// Middleware artifact.
+    Middleware,
+    /// Injectable provider artifact.
+    Provider,
+    /// Parameter decorator artifact.
+    Decorator,
+    /// Module wiring artifact.
+    Module,
+}
+
+impl ScaffoldKind {
+    /// Parses a CLI kind name (`controller`, `service`, `guard`, ...).
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "controller" => Self::Controller,
+            "service" => Self::Service,
+            "guard" => Self::Guard,
+            "filter" => Self::Filter,
+            "pipe" => Self::Pipe,
+            "middleware" => Self::Middleware,
+            "provider" => Self::Provider,
+            "decorator" => Self::Decorator,
+            "module" => Self::Module,
+            _ => return None,
+        })
+    }
+
+    /// Returns the generated file name for this kind.
+    #[must_use]
+    pub const fn file_name(self) -> &'static str {
+        match self {
+            Self::Controller => "controller.rs",
+            Self::Service => "service.rs",
+            Self::Guard => "guard.rs",
+            Self::Filter => "filter.rs",
+            Self::Pipe => "pipe.rs",
+            Self::Middleware => "middleware.rs",
+            Self::Provider => "provider.rs",
+            Self::Decorator => "decorator.rs",
+            Self::Module => "module.rs",
+        }
+    }
+}
+
+/// Ready-made resource starting-point trees the generator can emit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ScaffoldBundleKind {
+    /// Bearer authentication module.
+    Auth,
+    /// Local file upload module.
+    FileUpload,
+    /// Email module over the email port.
+    Email,
+}
+
+impl ScaffoldBundleKind {
+    /// Parses a CLI kind name (`auth`, `file-upload`, `email`).
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "auth" => Self::Auth,
+            "file-upload" => Self::FileUpload,
+            "email" => Self::Email,
+            _ => return None,
+        })
+    }
+
+    /// Returns the output directory name for this kind.
+    #[must_use]
+    pub const fn dir_name(self) -> &'static str {
+        match self {
+            Self::Auth => "auth",
+            Self::FileUpload => "file-upload",
+            Self::Email => "email",
+        }
+    }
+}
+
 /// Validates that `name` is a safe non-keyword lowercase `snake_case` identifier.
 ///
 /// # Errors
@@ -201,6 +315,67 @@ pub fn generate_to_dir(spec: &DomainSpec, output_dir: &Path) -> Result<Vec<PathB
         }
     }
     Ok(written)
+}
+
+fn write_new_files(files: &[GeneratedFile], base_dir: &Path) -> Result<Vec<PathBuf>, GenError> {
+    let mut written = Vec::with_capacity(files.len());
+    for file in files {
+        let target = base_dir.join(file.file_name);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut handle = match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                cleanup_written(&written);
+                return Err(GenError::AlreadyExists(target));
+            }
+            Err(error) => {
+                cleanup_written(&written);
+                return Err(GenError::Io(error));
+            }
+        };
+        written.push(target);
+        if let Err(error) = handle.write_all(file.content.as_bytes()) {
+            cleanup_written(&written);
+            return Err(GenError::Io(error));
+        }
+    }
+    Ok(written)
+}
+
+/// Writes a complete application scaffold into `output_dir/<app>/`.
+///
+/// # Errors
+/// Returns [`GenError`] on invalid app name, existing target file, or I/O error.
+pub fn generate_app_to_dir(spec: &AppSpec, output_dir: &Path) -> Result<Vec<PathBuf>, GenError> {
+    let files = render_app(spec)?;
+    write_new_files(&files, &output_dir.join(&spec.name))
+}
+
+/// Writes one standalone artifact file into `output_dir/`.
+///
+/// # Errors
+/// Returns [`GenError`] on invalid artifact name, existing target file, or I/O error.
+pub fn generate_artifact_to_dir(
+    kind: ScaffoldKind,
+    name: &str,
+    output_dir: &Path,
+) -> Result<Vec<PathBuf>, GenError> {
+    let files = vec![render_artifact(kind, name)?];
+    write_new_files(&files, output_dir)
+}
+
+/// Writes a ready-resource tree into `output_dir/<kind>/`.
+///
+/// # Errors
+/// Returns [`GenError`] on existing target file or I/O error.
+pub fn generate_ready_to_dir(
+    kind: ScaffoldBundleKind,
+    output_dir: &Path,
+) -> Result<Vec<PathBuf>, GenError> {
+    let files = render_ready_resource(kind)?;
+    write_new_files(&files, &output_dir.join(kind.dir_name()))
 }
 
 /// Regenerates a domain module into `output_dir/<domain>/`.

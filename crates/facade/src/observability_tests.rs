@@ -404,3 +404,15 @@ fn admin_exposition_renders_dropped_spans_as_counter() {
         assert!(text.contains("orion_span_channel_dropped_total 0\n"), "zero drops before traffic: {text}");
     });
 }
+
+#[test]
+fn jwt_preset_wires_bearer_auth_in_one_call() {
+    let addr: std::net::SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
+    let app = AppBuilder::default()
+        .with_bind(crate::server_config::BindAddress::Tcp(addr))
+        .with_invoker(Arc::new(Echo))
+        .with_jwt_auth(orion_auth::TokenIssuer::new("k1", b"signing-secret-for-test".to_vec()))
+        .build()
+        .expect("build app with jwt preset");
+    assert!(app.auth.is_some(), "jwt preset reaches the built app auth router");
+}

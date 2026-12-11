@@ -1,0 +1,128 @@
+//! Scaffold, artifact, and ready-resource generation tests.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use orion_gen::{
+    AppSpec, ScaffoldKind, GenError, ScaffoldBundleKind, generate_app_to_dir,
+    generate_artifact_to_dir, generate_ready_to_dir, render_app, render_artifact,
+    render_ready_resource,
+};
+
+fn temp_dir(label: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let unique = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir()
+        .join(format!("orion-gen-output-{}-{label}-{unique}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn app_scaffold_renders_and_writes_a_servable_tree() {
+    let files = render_app(&AppSpec::new("shop")).expect("app renders");
+    let names: Vec<&str> = files.iter().map(|f| f.file_name).collect();
+    assert_eq!(names, ["Cargo.toml", "src/main.rs", "src/lib.rs", "src/app.rs", "README.md"]);
+    let main_rs = files.iter().find(|f| f.file_name == "src/main.rs").expect("main").content.clone();
+    assert!(main_rs.contains("build_app"), "main wires the generated app: {main_rs}");
+    assert!(main_rs.contains("#[tokio::main]"), "main runs on tokio: {main_rs}");
+    let app_rs = files.iter().find(|f| f.file_name == "src/app.rs").expect("app").content.clone();
+    assert!(app_rs.contains("AppBuilder::default()"), "app.rs uses the builder: {app_rs}");
+
+    let base = temp_dir("app");
+    let written = generate_app_to_dir(&AppSpec::new("shop"), &base).expect("app writes");
+    assert_eq!(written.len(), 5, "five scaffold files written");
+    assert!(base.join("shop/Cargo.toml").exists(), "manifest written");
+    assert!(matches!(
+        generate_app_to_dir(&AppSpec::new("shop"), &base),
+        Err(GenError::AlreadyExists(_))
+    ), "second generation refuses to overwrite");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn artifacts_render_one_file_per_kind_and_reject_bad_names() {
+    for kind in [
+        ScaffoldKind::Controller,
+        ScaffoldKind::Service,
+        ScaffoldKind::Guard,
+        ScaffoldKind::Filter,
+        ScaffoldKind::Pipe,
+        ScaffoldKind::Middleware,
+        ScaffoldKind::Provider,
+        ScaffoldKind::Decorator,
+        ScaffoldKind::Module,
+    ] {
+        let file = render_artifact(kind, "orders").expect("artifact renders");
+        assert_eq!(file.file_name, kind.file_name(), "kind {kind:?} names its file");
+        assert!(file.content.lines().count() > 3, "template for {kind:?} is substantive");
+    }
+    let guard = render_artifact(ScaffoldKind::Guard, "admin_only").expect("guard renders");
+    assert!(guard.content.contains("AdminOnlyGuard"), "pascal name applied: {}", guard.content);
+    assert!(matches!(
+        render_artifact(ScaffoldKind::Guard, "NotSnake"),
+        Err(GenError::InvalidDomainName(_))
+    ), "invalid artifact names are rejected");
+    assert_eq!(ScaffoldKind::parse("guard"), Some(ScaffoldKind::Guard));
+    assert_eq!(ScaffoldKind::parse("bogus"), None);
+
+    let out = temp_dir("artifact");
+    let written = generate_artifact_to_dir(ScaffoldKind::Pipe, "trimmed", &out).expect("artifact writes");
+    assert_eq!(written.len(), 1, "one artifact file written");
+    assert!(out.join("pipe.rs").exists(), "artifact lands in the output dir");
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn ready_resources_render_their_trees_and_write() {
+    let auth = render_ready_resource(ScaffoldBundleKind::Auth).expect("auth renders");
+    let auth_names: Vec<&str> = auth.iter().map(|f| f.file_name).collect();
+    assert_eq!(auth_names, ["mod.rs", "service.rs", "guard.rs", "dto.rs"]);
+    let service = auth.iter().find(|f| f.file_name == "service.rs").expect("service").content.clone();
+    assert!(service.contains("authenticate_bearer"), "auth service delegates to the router: {service}");
+
+    let email = render_ready_resource(ScaffoldBundleKind::Email).expect("email renders");
+    let email_service = email.iter().find(|f| f.file_name == "service.rs").expect("service").content.clone();
+    assert!(email_service.contains("EmailPort"), "email service uses the port: {email_service}");
+
+    let upload = render_ready_resource(ScaffoldBundleKind::FileUpload).expect("upload renders");
+    let upload_service = upload.iter().find(|f| f.file_name == "service.rs").expect("service").content.clone();
+    assert!(upload_service.contains("UPLOAD_NAME_INVALID"), "upload names are sanitized: {upload_service}");
+
+    let base = temp_dir("ready");
+    let written = generate_ready_to_dir(ScaffoldBundleKind::Auth, &base).expect("ready writes");
+    assert_eq!(written.len(), 4, "auth tree written");
+    assert!(base.join("auth/mod.rs").exists(), "ready tree lands under its kind directory");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn generated_app_compiles_against_the_workspace_crates() {
+    let base = temp_dir("appcompile");
+    generate_app_to_dir(&AppSpec::new("shop"), &base).expect("app writes");
+    let manifest = base.join("shop/Cargo.toml");
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("repo root resolves");
+    let mut text = std::fs::read_to_string(&manifest).expect("manifest reads");
+    text = text.replace(
+        "orion-facade = { version = \"0.2\", features = [\"rest\", \"resilience\"] }",
+        &format!("orion-facade = {{ path = \"{}/crates/facade\", features = [\"rest\", \"resilience\"] }}", repo.display()),
+    );
+    text = text.replace(
+        "orion-contracts = { version = \"0.2\" }",
+        &format!("orion-contracts = {{ path = \"{}/crates/contracts\" }}", repo.display()),
+    );
+    std::fs::write(&manifest, text).expect("manifest rewritten to path deps");
+    let target_dir = repo.join("target/gen-app-check");
+    let status = std::process::Command::new(env!("CARGO"))
+        .args(["check", "--quiet", "--manifest-path"])
+        .arg(&manifest)
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .status()
+        .expect("cargo check spawns");
+    assert!(status.success(), "generated app compiles against the workspace crates");
+    let _ = std::fs::remove_dir_all(&base);
+}

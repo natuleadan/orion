@@ -29,6 +29,7 @@ openapi = ["orion-codec/openapi"]
 crypto = []
 auth = ["dep:orion-auth", "orion-auth/std"]
 pq = ["dep:orion-pq", "dep:orion-wire", "orion-wire/alloc", "orion-wire/pq", "orion-auth?/pq"]
+serverless = ["resilience"]
 test-util = ["orion-contracts/test-util"]
 
 [dependencies]
@@ -56,7 +57,7 @@ orion-codec = { path = "../codec", features = ["std", "json", "compression", "op
 orion-runtime = { path = "../runtime", features = ["work", "events", "cache"] }
 orion-transport-rest = { path = "../transport-rest", features = ["assets"] }
 orion-wire = { path = "../wire" }
-orion-facade = { path = ".", features = ["rest", "wss", "grpc", "http3", "wire-gateway", "udp", "mcp", "uds", "outbound-http", "outbound-sse", "outbound-wss", "outbound-grpc", "data", "crypto", "auth", "resilience", "tls", "toml-config", "openapi", "rest-formats", "test-util"] }
+orion-facade = { path = ".", features = ["rest", "wss", "grpc", "http3", "wire-gateway", "udp", "mcp", "uds", "outbound-http", "outbound-sse", "outbound-wss", "outbound-grpc", "data", "crypto", "auth", "resilience", "tls", "toml-config", "openapi", "rest-formats", "test-util", "serverless"] }
 
 [lints]
 workspace = true

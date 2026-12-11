@@ -38,6 +38,9 @@ pub mod pipeline_chain;
 pub mod parallel;
 #[cfg(feature = "scheduler")]
 pub mod scheduler;
+pub mod saga;
+pub mod cqrs;
+pub mod distributed_queue;
 #[cfg(feature = "scheduler")]
 pub mod scheduler_publish;
 
@@ -91,5 +94,8 @@ pub use pipeline_chain::{
 pub use parallel::{MapReduceOutcome, ParallelExecutor};
 #[cfg(feature = "scheduler")]
 pub use scheduler::{OverlapPolicy, Scheduler, StdThreadTimer, cron_matches_utc};
+pub use cqrs::{Command, CommandBus, CommandHandler, Query, QueryBus, QueryHandler};
+pub use distributed_queue::InMemoryDistributedQueue;
+pub use saga::{Saga, SagaError, SagaStep};
 #[cfg(feature = "scheduler")]
 pub use scheduler_publish::CronPublisher;
