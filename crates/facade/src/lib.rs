@@ -407,8 +407,8 @@ pub use config_reload::{
 };
 #[cfg(feature = "toml-config")]
 pub use config_resolve::{
-    parse_operational_config_json_with, parse_operational_config_json_with_prefixes,
-    parse_operational_config_with, parse_operational_config_with_prefixes,
+    parse_operational_config_json_with, parse_operational_config_json_with_documents, parse_operational_config_json_with_documents_and_prefixes, parse_operational_config_json_with_prefixes,
+    parse_operational_config_with, parse_operational_config_with_documents, parse_operational_config_with_documents_and_prefixes, parse_operational_config_with_prefixes,
 };
 #[cfg(feature = "http3")]
 pub use h3_adapter::H3ProtocolAdapter;

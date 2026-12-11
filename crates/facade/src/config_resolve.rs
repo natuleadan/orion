@@ -108,13 +108,81 @@ pub fn parse_operational_config_with_prefixes(
     cli: &BTreeMap<String, TomlValue>,
     prefixes: &[&str],
 ) -> Result<OperationalConfig, DomainError> {
+    let profile = guarded_toml_profile(input, env)?;
+    operational_config_from_profile(&profile, env, cli, prefixes)
+}
+
+/// Parses and guards one TOML operational document.
+fn guarded_toml_profile(
+    input: &str,
+    env: &dyn orion_codec::toml::EnvSource,
+) -> Result<BTreeMap<String, TomlValue>, DomainError> {
     let raw = parse_toml(input).map_err(|_err| config_failure("CONFIG_PARSE"))?;
     check_plaintext_secrets(&raw).map_err(|_err| config_failure("CONFIG_PLAINTEXT_SECRET"))?;
     let expanded = expand_env_vars(input, env).map_err(|_err| config_failure("CONFIG_EXPAND"))?;
     let profile = parse_toml(&expanded).map_err(|_err| config_failure("CONFIG_PARSE"))?;
     reject_unknown_keys(&profile, OPERATIONAL_KEYS)
         .map_err(|_err| config_failure("CONFIG_UNKNOWN_KEY"))?;
-    operational_config_from_profile(&profile, env, cli, prefixes)
+    Ok(profile)
+}
+
+/// Parses a base TOML document plus an overlay, then layers env and CLI.
+///
+/// Each document passes the plaintext-secret guard and the
+/// unknown-key rejection on its own before merging; the overlay
+/// wins per key over the base, then environment and CLI layers
+/// apply exactly as for a single document.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] on syntax, secret, unknown-key, or limit failures.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use std::collections::BTreeMap;
+/// use orion_codec::MapEnvSource;
+/// use orion_facade::config_resolve::parse_operational_config_with_documents;
+///
+/// let env = MapEnvSource::new();
+/// let cli = BTreeMap::new();
+/// let config = parse_operational_config_with_documents(
+///     "max_connections = 16\nlog_level = \"debug\"\n",
+///     "max_connections = 32\n",
+///     &env,
+///     &cli,
+/// )?;
+/// assert_eq!(config.max_connections(), 32);
+/// assert_eq!(config.log_level(), "debug");
+/// # Ok(())
+/// # }
+/// ```
+pub fn parse_operational_config_with_documents(
+    base: &str,
+    overlay: &str,
+    env: &dyn orion_codec::toml::EnvSource,
+    cli: &BTreeMap<String, TomlValue>,
+) -> Result<OperationalConfig, DomainError> {
+    parse_operational_config_with_documents_and_prefixes(base, overlay, env, cli, &["ORION_"])
+}
+
+/// Parses base plus overlay TOML documents resolving env through
+/// ordered `prefixes` (first hit wins per key).
+///
+/// # Errors
+///
+/// Returns [`DomainError`] on syntax, secret, unknown-key, or limit failures.
+pub fn parse_operational_config_with_documents_and_prefixes(
+    base: &str,
+    overlay: &str,
+    env: &dyn orion_codec::toml::EnvSource,
+    cli: &BTreeMap<String, TomlValue>,
+    prefixes: &[&str],
+) -> Result<OperationalConfig, DomainError> {
+    let mut merged = guarded_toml_profile(base, env)?;
+    merged.extend(guarded_toml_profile(overlay, env)?);
+    operational_config_from_profile(&merged, env, cli, prefixes)
 }
 
 /// Parses an operational JSON document with the same layering and guards.
@@ -189,6 +257,15 @@ pub fn parse_operational_config_json_with_prefixes(
     cli: &BTreeMap<String, TomlValue>,
     prefixes: &[&str],
 ) -> Result<OperationalConfig, DomainError> {
+    let profile = guarded_json_profile(input, env)?;
+    operational_config_from_profile(&profile, env, cli, prefixes)
+}
+
+/// Parses and guards one JSON operational document.
+fn guarded_json_profile(
+    input: &str,
+    env: &dyn orion_codec::toml::EnvSource,
+) -> Result<BTreeMap<String, TomlValue>, DomainError> {
     let raw_json =
         orion_codec::parse_json(input).map_err(|_err| config_failure("CONFIG_PARSE"))?;
     let raw_table =
@@ -202,7 +279,65 @@ pub fn parse_operational_config_json_with_prefixes(
         json_object_table(&profile_json).ok_or_else(|| config_failure("CONFIG_PARSE"))?;
     reject_unknown_keys(&profile, OPERATIONAL_KEYS)
         .map_err(|_err| config_failure("CONFIG_UNKNOWN_KEY"))?;
-    operational_config_from_profile(&profile, env, cli, prefixes)
+    Ok(profile)
+}
+
+/// Parses a base JSON document plus an overlay, then layers env and CLI.
+///
+/// Each document passes the plaintext-secret guard and the
+/// unknown-key rejection on its own before merging; the overlay
+/// wins per key over the base.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] on syntax, secret, unknown-key, or limit failures.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use std::collections::BTreeMap;
+/// use orion_codec::MapEnvSource;
+/// use orion_facade::config_resolve::parse_operational_config_json_with_documents;
+///
+/// let env = MapEnvSource::new();
+/// let cli = BTreeMap::new();
+/// let config = parse_operational_config_json_with_documents(
+///     r#"{"max_connections": 16, "log_level": "debug"}"#,
+///     r#"{"max_connections": 32}"#,
+///     &env,
+///     &cli,
+/// )?;
+/// assert_eq!(config.max_connections(), 32);
+/// assert_eq!(config.log_level(), "debug");
+/// # Ok(())
+/// # }
+/// ```
+pub fn parse_operational_config_json_with_documents(
+    base: &str,
+    overlay: &str,
+    env: &dyn orion_codec::toml::EnvSource,
+    cli: &BTreeMap<String, TomlValue>,
+) -> Result<OperationalConfig, DomainError> {
+    parse_operational_config_json_with_documents_and_prefixes(base, overlay, env, cli, &["ORION_"])
+}
+
+/// Parses base plus overlay JSON documents resolving env through
+/// ordered `prefixes` (first hit wins per key).
+///
+/// # Errors
+///
+/// Returns [`DomainError`] on syntax, secret, unknown-key, or limit failures.
+pub fn parse_operational_config_json_with_documents_and_prefixes(
+    base: &str,
+    overlay: &str,
+    env: &dyn orion_codec::toml::EnvSource,
+    cli: &BTreeMap<String, TomlValue>,
+    prefixes: &[&str],
+) -> Result<OperationalConfig, DomainError> {
+    let mut merged = guarded_json_profile(base, env)?;
+    merged.extend(guarded_json_profile(overlay, env)?);
+    operational_config_from_profile(&merged, env, cli, prefixes)
 }
 
 fn json_object_table(
