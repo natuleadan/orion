@@ -21,35 +21,28 @@ use super::{IdempotencyContext, Pipeline, PipelineRequest, ResolvedRequest};
 
 impl Pipeline {    /// Skips one consumed quota permit per limiter after a server failure.
     pub(super)fn release_quotas(&mut self, req: &PipelineRequest<'_>, subject: Option<&str>) {
-        if let Some(shared) = self.pre_rate.as_mut() {
-            let mut limiter = shared.lock();
-            let scoped;
-            let key = match req.client_ip() {
-                Some(ip) => {
-                    scoped = RateLimitDimension::Ip.scoped_key(ip);
-                    scoped.as_str()
-                }
-                None => "global",
+        let pre_key = {
+            let fallback = match req.client_ip() {
+                Some(ip) => RateLimitDimension::Ip.scoped_key(ip),
+                None => String::from("global"),
             };
-            limiter.release(key);
+            self.resolved_rate_key(req, fallback)
+        };
+        if let Some(shared) = self.pre_rate.as_mut() {
+            shared.lock().release(&pre_key);
         }
-        if let Some(shared) = self.post_rate.as_mut() {
-            let mut limiter = shared.lock();
-            let scoped;
-            let key = match subject {
-                Some(sub) => {
-                    scoped = RateLimitDimension::Identity.scoped_key(sub);
-                    scoped.as_str()
-                }
+        let post_key = {
+            let fallback = match subject {
+                Some(sub) => RateLimitDimension::Identity.scoped_key(sub),
                 None => match req.client_ip() {
-                    Some(ip) => {
-                        scoped = RateLimitDimension::Ip.scoped_key(ip);
-                        scoped.as_str()
-                    }
-                    None => "global",
+                    Some(ip) => RateLimitDimension::Ip.scoped_key(ip),
+                    None => String::from("global"),
                 },
             };
-            limiter.release(key);
+            self.resolved_rate_key(req, fallback)
+        };
+        if let Some(shared) = self.post_rate.as_mut() {
+            shared.lock().release(&post_key);
         }
     }
 
@@ -154,17 +147,15 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
         now_ms: u64,
         route: Option<(&str, &RoutePolicy)>,
     ) -> Result<(), DomainError> {
-        if let Some(shared) = self.pre_rate.as_mut() {
-            let mut limiter = shared.lock();
-            let scoped;
-            let key = match req.client_ip() {
-                Some(ip) => {
-                    scoped = RateLimitDimension::Ip.scoped_key(ip);
-                    scoped.as_str()
-                }
-                None => "global",
+        let pre_key = {
+            let fallback = match req.client_ip() {
+                Some(ip) => RateLimitDimension::Ip.scoped_key(ip),
+                None => String::from("global"),
             };
-            limiter.check_and_consume(key, now_ms)?;
+            self.resolved_rate_key(req, fallback)
+        };
+        if let Some(shared) = self.pre_rate.as_mut() {
+            shared.lock().check_and_consume(&pre_key, now_ms)?;
         }
         let cap = route
             .as_ref()
@@ -304,13 +295,17 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
         }
         self.check_named_guards(req.ctx(), route, subject, &req.call().operation)?;
         // Anonymous routes have no authenticated subject and omit post-auth quotas.
-        if let Some(shared) = self.post_rate.as_mut()
-            && let Some(key) = post_auth_key(subject)
-        {
-            shared.lock().check_post_auth(key.as_str(), now_ms)?;
+        let resolved_post = match post_auth_key(subject) {
+            Some(fallback) => Some(self.resolved_rate_key(req, fallback)),
+            None => self.custom_rate_key(req),
+        };
+        if let Some(shared) = self.post_rate.as_mut() {
+            if let Some(key) = resolved_post {
+                shared.lock().check_post_auth(&key, now_ms)?;
+            }
         }
-        self.check_token_bucket(subject, now_ms)?;
-        self.check_sliding_window(subject, now_ms)?;
+        self.check_token_bucket(req, subject, now_ms)?;
+        self.check_sliding_window(req, subject, now_ms)?;
         Ok(())
     }
     #[expect(clippy::unused_self, reason = "kept as instance stage for composition")]
@@ -427,7 +422,11 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
             } else {
                 HeaderSanitize::sanitize_component(err.message())
             };
-            DomainError::with_owned_message(err.kind(), err.code(), message)
+            let translated = DomainError::with_owned_message(err.kind(), err.code(), message);
+            match err.backtrace() {
+                Some(trace) => translated.with_backtrace_text(trace.to_owned()),
+                None => translated,
+            }
         })
     }
     pub(super)fn complete_idempotency(

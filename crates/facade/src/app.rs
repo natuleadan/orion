@@ -46,7 +46,7 @@ pub struct App {
     pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>,
     pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
     pub(crate) metrics_registry: Option<Arc<orion_contracts::metrics_registry::InstrumentCatalog>>,
-    pub(crate) route_status_metrics: bool,
+    pub(crate) route_status_metrics: bool, pub(crate) response_compression: bool,
     pub(crate) slo_window: Option<(u64, u32)>,
     pub(crate) mux: Arc<ProtocolMux>,
     pub(crate) invoker: Option<Arc<dyn OperationInvoker>>,
@@ -148,7 +148,7 @@ impl App {
                         https_policy: self.https_policy,
                         access_log: self.access_log.clone(),
                         span_exporter: self.span_exporter.clone(),
-                        route_status_metrics: self.route_status_metrics,
+                        route_status_metrics: self.route_status_metrics, response_compression: self.response_compression,
                         #[cfg(all(feature = "resilience", feature = "toml-config"))]
                         trusted_proxies: self.trusted_proxies.clone(),
                         #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
@@ -194,7 +194,7 @@ impl App {
                         https_policy: self.https_policy,
                         access_log: self.access_log.clone(),
                         span_exporter: self.span_exporter.clone(),
-                        route_status_metrics: self.route_status_metrics,
+                        route_status_metrics: self.route_status_metrics, response_compression: self.response_compression,
                         // UDS peers use credentials; XFF is never trusted here.
                         ..crate::route_policies::RoutePolicies::default()
                     },

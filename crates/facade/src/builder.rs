@@ -34,11 +34,9 @@ impl std::fmt::Debug for AppBuilder {
 
 /// Explicit composition root for an Orion application.
 pub struct AppBuilder {
-    mode: StartMode,
-    bind: Option<BindAddress>,
+    mode: StartMode, bind: Option<BindAddress>,
     admin_bind: Option<SocketAddr>,
-    probe_config: Option<crate::mux::ProbeConfig>,
-    admission: Option<crate::admission::ConnectionAdmission>,
+    probe_config: Option<crate::mux::ProbeConfig>, admission: Option<crate::admission::ConnectionAdmission>,
     #[cfg(feature = "auth")]
     auth: Option<Arc<orion_auth::AuthRouter>>,
     #[cfg(feature = "wss")]
@@ -57,7 +55,7 @@ pub struct AppBuilder {
     shared_guards: crate::shared::SharedGuards,
     cancellation: CancellationToken, pub(crate) shutdown_drain_ms: u64,
     pub(crate) transport_family: Option<crate::transport_profile::TransportFamily>,
-    hooks: Option<Arc<orion_runtime::HookRegistry>>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>,
+    hooks: Option<Arc<orion_runtime::HookRegistry>>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, response_compression: bool,
     uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
     pub(crate) reload: Option<crate::app_reload::ReloadConfig>,
@@ -65,10 +63,8 @@ pub struct AppBuilder {
 impl Default for AppBuilder {
     fn default() -> Self {
         Self {
-            mode: StartMode::Serve,
-            bind: None,
-            admin_bind: None,
-            probe_config: None,
+            mode: StartMode::Serve, bind: None,
+            admin_bind: None, probe_config: None,
             admission: None,
             #[cfg(feature = "auth")]
             auth: None,
@@ -87,7 +83,7 @@ impl Default for AppBuilder {
             invoker: None, factory: Arc::new(Pipeline::new),
             shared_guards: crate::shared::SharedGuards::new(),
             cancellation: CancellationToken::new(), shutdown_drain_ms: crate::server_config::ServerTimeouts::default().shutdown_drain_ms,
-            transport_family: None, hooks: None, uds_peer_policy: None, request_scope: None,
+            transport_family: None, hooks: None, uds_peer_policy: None, request_scope: None, response_compression: false,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             reload: None,
         }
@@ -252,6 +248,10 @@ impl AppBuilder {
     #[must_use]
     pub fn with_request_scope(mut self, registry: Arc<crate::scoped_providers::ScopedProviderRegistry>) -> Self { self.request_scope = Some(registry); self }
 
+    /// Enables gzip response compression when clients accept it.
+    #[must_use]
+    pub fn with_response_compression(mut self) -> Self { self.response_compression = true; self }
+
     /// Shares a cancellation token with the composed application.
     #[must_use]
     pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
@@ -358,7 +358,7 @@ impl AppBuilder {
             https_policy: self.https_policy,
             access_log: self.access_log.clone(),
             span_exporter: self.span_exporter.clone(),
-            metrics_registry: self.metrics_registry.clone(), route_status_metrics: self.route_status_metrics, slo_window: self.slo_window,
+            metrics_registry: self.metrics_registry.clone(), route_status_metrics: self.route_status_metrics, response_compression: self.response_compression, slo_window: self.slo_window,
             cancellation: self.cancellation,
             shutdown_drain_ms: self.shutdown_drain_ms,
             hooks: self.hooks,

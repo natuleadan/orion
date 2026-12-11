@@ -158,18 +158,15 @@ impl Pipeline {
     /// Builds the terminal 429 output for a pre-auth rate-limit rejection,
     /// with the exact reset taken from the shared limiter that refused it.
     pub(super) fn rate_limited_output(&mut self, req: &PipelineRequest<'_>, now_ms: u64) -> OperationOutput {
+        let fallback = match req.client_ip() {
+            Some(ip) => RateLimitDimension::Ip.scoped_key(ip),
+            None => String::from("global"),
+        };
+        let key = self.resolved_rate_key(req, fallback);
         let (limit, window_ms, reset_ms) = match &mut self.pre_rate {
             Some(shared) => {
                 let limiter = shared.lock();
-                let scoped;
-                let key = match req.client_ip() {
-                    Some(ip) => {
-                        scoped = RateLimitDimension::Ip.scoped_key(ip);
-                        scoped.as_str()
-                    }
-                    None => "global",
-                };
-                (limiter.limit(), limiter.window_ms(), limiter.window_resets_in_ms(key, now_ms))
+                (limiter.limit(), limiter.window_ms(), limiter.window_resets_in_ms(&key, now_ms))
             }
             None => (0, 60_000, 0),
         };

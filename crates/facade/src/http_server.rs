@@ -197,6 +197,35 @@ pub(crate) async fn serve_admin_with_registry(
         }
     }
 }
+/// Minimum response size worth compressing (smaller bodies stay identity).
+const MIN_COMPRESS_BYTES: usize = 512;
+
+/// Compresses `body` with gzip when enabled, accepted, and worthwhile.
+pub(crate) fn maybe_compress_response(
+    policies: Option<&crate::route_policies::RoutePolicies>,
+    status: u16,
+    accept_encoding: Option<&str>,
+    extra: &mut BTreeMap<String, String>,
+    body: Vec<u8>,
+) -> Vec<u8> {
+    if !policies.is_some_and(|policies| policies.response_compression)
+        || !(200..300).contains(&status)
+        || body.len() < MIN_COMPRESS_BYTES
+    {
+        return body;
+    }
+    let accepts_gzip =
+        accept_encoding.is_some_and(|value| value.to_ascii_lowercase().contains("gzip"));
+    if !accepts_gzip {
+        return body;
+    }
+    if extra.keys().any(|name| name.eq_ignore_ascii_case("content-encoding")) {
+        return body;
+    }
+    extra.insert(String::from("content-encoding"), String::from("gzip"));
+    orion_codec::gzip_compress(&body)
+}
+
 /// Writes a canonical HTTP/1.1 response.
 ///
 /// # Errors

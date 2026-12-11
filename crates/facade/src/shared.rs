@@ -25,6 +25,10 @@ use orion_resilience::{
     TokenBucketLimiter,
 };
 
+/// Consumer rate-limit key resolver: maps a call to a custom bucket key.
+pub type RateKeyResolver =
+    Arc<dyn Fn(&orion_contracts::CallContext, &BTreeMap<String, String>) -> Option<String> + Send + Sync>;
+
 /// Policy state owned privately or borrowed from a shared listener bundle.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_enums, reason = "owned-or-shared is the complete sharing ontology")]
@@ -131,7 +135,7 @@ impl core::fmt::Display for DegradeNotice {
 ///
 /// All fields start empty (`None` = keep the pipeline's own guard), so a
 /// default bundle changes nothing; only configured entries override.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct SharedGuards {
     pre_rate: Option<Arc<Mutex<RateLimiter>>>,
     post_rate: Option<Arc<Mutex<RateLimiter>>>,
@@ -142,6 +146,24 @@ pub struct SharedGuards {
     bulkhead: Option<Arc<Mutex<Bulkhead>>>,
     bruteforce: Option<Arc<Mutex<BruteForceProtector>>>,
     kv_ref: Option<KvRef>,
+    rate_key_resolver: Option<RateKeyResolver>,
+}
+
+impl core::fmt::Debug for SharedGuards {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SharedGuards")
+            .field("pre_rate", &self.pre_rate.is_some())
+            .field("post_rate", &self.post_rate.is_some())
+            .field("token_bucket", &self.token_bucket.is_some())
+            .field("window_limiter", &self.window_limiter.is_some())
+            .field("idempotency", &self.idempotency.is_some())
+            .field("breaker", &self.breaker.is_some())
+            .field("bulkhead", &self.bulkhead.is_some())
+            .field("bruteforce", &self.bruteforce.is_some())
+            .field("kv_ref", &self.kv_ref.is_some())
+            .field("rate_key_resolver", &self.rate_key_resolver.is_some())
+            .finish()
+    }
 }
 
 impl SharedGuards {
@@ -204,6 +226,28 @@ impl SharedGuards {
         self.kv_ref = Some(kv);
         self
     }
+
+    /// Installs a consumer rate-limit key resolver for every pipeline using this bundle.
+    ///
+    /// When the resolver returns a non-empty key for a call, pre-auth
+    /// and post-auth quotas bucket by that key instead of the
+    /// dimension-derived one; returning `None` keeps the fallback.
+    #[must_use]
+    pub fn with_rate_key_resolver(
+        mut self,
+        resolver: impl Fn(&orion_contracts::CallContext, &BTreeMap<String, String>) -> Option<String>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.rate_key_resolver = Some(Arc::new(resolver));
+        self
+    }
+
+    /// Returns the shared rate-key resolver, if configured.
+    pub(crate) fn rate_key_resolver(&self) -> Option<RateKeyResolver> {
+        self.rate_key_resolver.as_ref().map(Arc::clone)
+    }
     /// Returns the bound external KV reference, if any.
     #[must_use]
     pub fn kv_ref(&self) -> Option<&KvRef> {
@@ -238,6 +282,9 @@ impl SharedGuards {
         }
         if self.kv_ref.is_none() {
             self.kv_ref = other.kv_ref;
+        }
+        if self.rate_key_resolver.is_none() {
+            self.rate_key_resolver = other.rate_key_resolver;
         }
     }
 

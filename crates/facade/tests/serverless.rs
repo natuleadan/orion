@@ -45,3 +45,70 @@ fn modelled_request_dispatches_without_sockets() {
         assert_eq!(response.body, b"ping", "echo payload round-trips without sockets");
     });
 }
+
+#[derive(Debug)]
+struct TracedFailure;
+
+impl OperationInvoker for TracedFailure {
+    fn invoke<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _call: OperationCall,
+    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+        Box::pin(async move {
+            Err(
+                DomainError::new(orion_contracts::ErrorKind::Internal, "TRACED_FAILURE", "boom")
+                    .with_backtrace(),
+            )
+        })
+    }
+}
+
+#[derive(Debug)]
+struct PlainFailure;
+
+impl OperationInvoker for PlainFailure {
+    fn invoke<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _call: OperationCall,
+    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+        Box::pin(async move {
+            Err(DomainError::new(
+                orion_contracts::ErrorKind::Internal,
+                "PLAIN_FAILURE",
+                "boom",
+            ))
+        })
+    }
+}
+
+#[test]
+fn attached_backtrace_serializes_in_debug_without_raw_newlines() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let traced = ServerlessApp::new(
+            ProtocolMux::new(),
+            Arc::new(TracedFailure),
+            Arc::new(Pipeline::new),
+        );
+        let response = traced
+            .handle(ServerlessRequest::new("POST", "/traced"))
+            .await;
+        let body = String::from_utf8_lossy(&response.body);
+        assert!(body.contains("\"backtrace\""), "debug body carries the trace: {body}");
+        assert!(!response.body.contains(&b'\n'), "trace newlines stay escaped in json");
+
+        let plain = ServerlessApp::new(
+            ProtocolMux::new(),
+            Arc::new(PlainFailure),
+            Arc::new(Pipeline::new),
+        );
+        let response = plain.handle(ServerlessRequest::new("POST", "/plain")).await;
+        let body = String::from_utf8_lossy(&response.body);
+        assert!(!body.contains("backtrace"), "no trace without explicit capture: {body}");
+    });
+}

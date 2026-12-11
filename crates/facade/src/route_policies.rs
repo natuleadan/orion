@@ -43,6 +43,8 @@ pub struct RoutePolicies {
     /// Whether per-template route status counters are recorded (opt-in).
     #[cfg(feature = "resilience")]
     pub(crate) route_status_metrics: bool,
+    /// Whether gzip response compression is negotiated (opt-in).
+    pub(crate) response_compression: bool,
     /// Declarative redirects applied before REST dispatch.
     #[cfg(feature = "rest")]
     pub(crate) redirects: RedirectTable,

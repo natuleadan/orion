@@ -95,6 +95,7 @@ impl ServerlessApp {
             body: request.body,
             is_http2: false,
         };
+        let accept_encoding = http_request.headers.get("accept-encoding").cloned();
         let policies = &self.policies;
         let cancellation = CancellationToken::new();
         let peer: SocketAddr = "127.0.0.1:0".parse().expect("loopback peer parses");
@@ -130,7 +131,16 @@ impl ServerlessApp {
             orion_contracts::record_unmatched();
         }
         match outcome {
-            Ok((status, body, headers)) => ServerlessResponse { status, headers, body },
+            Ok((status, body, mut headers)) => {
+                let body = crate::http_server::maybe_compress_response(
+                    Some(&self.policies),
+                    status,
+                    accept_encoding.as_deref(),
+                    &mut headers,
+                    body,
+                );
+                ServerlessResponse { status, headers, body }
+            }
             Err(error) => ServerlessResponse {
                 status: error.kind().http_status(),
                 headers: BTreeMap::from([(

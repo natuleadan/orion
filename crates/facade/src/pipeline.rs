@@ -71,18 +71,16 @@ pub struct Pipeline {
     #[cfg(feature = "resilience")]
     error_chain: crate::request_hooks::ErrorRecoveryChain,
     window_limiter: Option<Shared<SlidingWindowLimiter>>,
-    auth: Option<Box<dyn AuthHook>>,
-    guard: Option<Box<dyn RouteGuard>>,
+    auth: Option<Box<dyn AuthHook>>, guard: Option<Box<dyn RouteGuard>>,
     named_guards: BTreeMap<String, Arc<dyn RouteGuard>>,
     exception_filters: Vec<Arc<dyn crate::interceptor::ErrorRecoverer>>,
     idempotency: Option<Shared<IdempotencyGuard>>,
-    breaker: Option<Shared<TripGate>>,
-    bulkhead: Option<Shared<Bulkhead>>,
+    breaker: Option<Shared<TripGate>>, bulkhead: Option<Shared<Bulkhead>>,
     shedder: Option<LoadShedder>,
     bruteforce: Option<Shared<BruteForceProtector>>,
     retry: Option<RetryPolicy>,
     failure_policy: FailurePolicy,
-    timeout_ms: Option<u64>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>,
+    timeout_ms: Option<u64>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, rate_key_resolver: Option<crate::shared::RateKeyResolver>,
     route_table: Option<RouteTable>, features: BTreeSet<String>,
     chain: Option<StageChain>, chain_valid: bool,
     hooks: Vec<Box<dyn StageHook>>,
@@ -105,8 +103,7 @@ impl Default for Pipeline {
             #[cfg(feature = "resilience")]
             error_chain: crate::request_hooks::ErrorRecoveryChain::new(),
             window_limiter: None,
-            auth: None,
-            guard: None,
+            auth: None, guard: None,
             named_guards: BTreeMap::new(),
             exception_filters: Vec::new(),
             idempotency: None,
@@ -116,7 +113,7 @@ impl Default for Pipeline {
             bruteforce: None,
             retry: None,
             failure_policy: FailurePolicy::FailClosed,
-            timeout_ms: None, request_scope: None,
+            timeout_ms: None, request_scope: None, rate_key_resolver: None,
             route_table: None, features: BTreeSet::new(),
             chain: None, chain_valid: true,
             hooks: Vec::new(),
@@ -331,6 +328,9 @@ impl Pipeline {
         if let Some(shared) = bundle.concurrency_bulkhead() {
             self.bulkhead = Some(shared);
         }
+        if let Some(resolver) = bundle.rate_key_resolver() {
+            self.rate_key_resolver = Some(resolver);
+        }
         if let Some(shared) = bundle.brute_force_protector() {
             self.bruteforce = Some(shared);
         }
@@ -387,6 +387,9 @@ impl Pipeline {
         if let Some(registry) = registry { self.request_scope = Some(registry); }
         self
     }
+    /// Installs a consumer rate-limit key resolver for this pipeline.
+    #[must_use]
+    pub fn with_rate_key_resolver(mut self, resolver: impl Fn(&orion_contracts::CallContext, &std::collections::BTreeMap<String, String>) -> Option<String> + Send + Sync + 'static) -> Self { self.rate_key_resolver = Some(Arc::new(resolver)); self }
     /// Runs all seven stages and returns the operation output.
     ///
     /// # Errors

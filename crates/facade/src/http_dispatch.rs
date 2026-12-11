@@ -57,12 +57,7 @@ pub(crate) fn effective_client_ip(
         return peer.ip().to_string();
     }
     if let Some(forwarded) = request.headers.get("x-forwarded-for") {
-        if let Some(first) = forwarded
-            .split(',')
-            .next()
-            .map(str::trim)
-            .filter(|hop| !hop.is_empty())
-        {
+        if let Some(first) = forwarded.split(',').next().map(str::trim).filter(|hop| !hop.is_empty()) {
             return String::from(first);
         }
     }
@@ -74,8 +69,7 @@ pub(crate) fn effective_client_ip(
 /// Delegates to the contracts-owned parser so the header has a single owner;
 /// the span half is ignored on this path today.
 pub(crate) fn parse_traceparent(header: Option<&str>) -> Option<Uuid> {
-    let parsed = orion_contracts::TraceContext::parse_traceparent(header?)?;
-    Some(Uuid::from_bytes(parsed.trace_id))
+    Some(Uuid::from_bytes(orion_contracts::TraceContext::parse_traceparent(header?)?.trace_id))
 }
 
 /// Strips spoofable identity/proxy headers for untrusted peers. Trusted
@@ -226,7 +220,7 @@ async fn finish_connection<S>(
         captured.span_id = crate::access_log::hex_bytes(&span.context().span_id);
         if captured.trace_id.is_empty() { captured.trace_id = crate::access_log::hex_bytes(&span.context().trace_id); }
     }
-    let route_template = if targets.policies.route_status_metrics { crate::server_span::route_template(&targets.mux, &request.method, &request.path) } else { None };
+    let route_template = if targets.policies.route_status_metrics { crate::server_span::route_template(&targets.mux, &request.method, &request.path) } else { None }; let compression_policies = targets.policies.response_compression.then(|| targets.policies.clone()); let accept_encoding = request.headers.get("accept-encoding").cloned();
     let path_has_template = route_template.is_some() || targets.mux.has_route_template(&request.method, &request.path); let request_method = crate::server_span::static_method(&request.method);
     let response = dispatch_isolated(targets, request, peer).await;
     let status = match &response {
@@ -235,7 +229,7 @@ async fn finish_connection<S>(
     };
     let outcome_response_bytes: u64; let mut outcome_error_code: Option<String> = None;
     match response {
-        Ok((status, body, extra)) => {
+        Ok((status, body, mut extra)) => {
             if extra.contains_key("upgrade") && body.starts_with(b"HTTP/1.1 ") {
                 let _ = stream.write_all(&body).await;
                 if let Some(runtime) = &access_log {
@@ -251,6 +245,7 @@ async fn finish_connection<S>(
                 }
                 return;
             }
+            let body = crate::http_server::maybe_compress_response(compression_policies.as_ref(), status, accept_encoding.as_deref(), &mut extra, body);
             outcome_response_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
             let _ = write_response(stream, status, &body, &extra).await;
         }
@@ -490,8 +485,11 @@ pub(crate) fn error_body(err: &DomainError) -> Vec<u8> {
     let title = orion_security::escape_json_string(title);
     let detail = orion_security::escape_json_string(&HeaderSanitize::sanitize_component(detail));
     let code = orion_security::escape_json_string(&HeaderSanitize::sanitize_component(code));
+    let backtrace_part = if cfg!(debug_assertions) {
+        err.backtrace().map_or_else(String::new, |trace| format!(",\"backtrace\":\"{}\"", orion_security::escape_json_string(trace)))
+    } else { String::new() };
     format!(
-        "{{\"type\":\"about:blank\",\"title\":\"{title}\",\"status\":{status},\"detail\":\"{detail}\",\"code\":\"{code}\"}}"
+        "{{\"type\":\"about:blank\",\"title\":\"{title}\",\"status\":{status},\"detail\":\"{detail}\",\"code\":\"{code}\"{backtrace_part}}}"
     )
     .into_bytes()
 }
