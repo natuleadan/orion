@@ -41,53 +41,10 @@ pub enum InterceptDecision {
     ShortCircuit(OperationOutput),
 }
 
-/// Builds a [`InvocationInterceptor`] from a `before` closure (the `intercept_fn` sugar).
-pub fn intercept_fn<F>(before: F) -> Arc<dyn InvocationInterceptor>
-where
-    F: Fn(
-            &CallContext,
-            &OperationCall,
-            &BTreeMap<String, String>,
-        ) -> Result<InterceptDecision, DomainError>
-        + Send
-        + Sync
-        + 'static,
-{
-    Arc::new(ClosureInterceptor { before: Arc::new(before) })
-}
+#[path = "interceptor_closure.rs"]
+mod closure;
 
-struct ClosureInterceptor<F>
-where
-    F: Fn(
-            &CallContext,
-            &OperationCall,
-            &BTreeMap<String, String>,
-        ) -> Result<InterceptDecision, DomainError>
-        + Send
-        + Sync,
-{
-    before: Arc<F>,
-}
-
-impl<F> InvocationInterceptor for ClosureInterceptor<F>
-where
-    F: Fn(
-            &CallContext,
-            &OperationCall,
-            &BTreeMap<String, String>,
-        ) -> Result<InterceptDecision, DomainError>
-        + Send
-        + Sync,
-{
-    fn before<'a>(
-        &'a self,
-        ctx: &'a CallContext,
-        call: &'a OperationCall,
-        headers: &'a BTreeMap<String, String>,
-    ) -> BoxFuture<'a, Result<InterceptDecision, DomainError>> {
-        Box::pin(async move { (self.before)(ctx, call, headers) })
-    }
-}
+pub use closure::{intercept_both_fn, intercept_fn};
 
 /// Onion interceptor around handler invocation.
 ///

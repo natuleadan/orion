@@ -470,7 +470,7 @@ pub use remote_auth::{RemoteJwksProvider, RemoteOAuthIntrospector};
 #[cfg(feature = "resilience")]
 pub use pipeline::{AuthHook, RouteGuard, Pipeline};
 #[cfg(feature = "resilience")]
-pub use interceptor::{InvocationInterceptor, ErrorRecoverer, InterceptDecision, intercept_fn};
+pub use interceptor::{InvocationInterceptor, ErrorRecoverer, InterceptDecision, intercept_both_fn, intercept_fn};
 pub use job_routes::JobRoutes;
 #[cfg(feature = "resilience")]
 pub use body_encryption::{BodyEncryption, SealingErrorRecoverer};
