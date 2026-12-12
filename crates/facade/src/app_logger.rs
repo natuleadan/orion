@@ -5,6 +5,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use orion_contracts::{LogLevel, LogSink, TraceContext};
@@ -26,17 +27,37 @@ const RESERVED_KEYS: &[&str] = &[
 #[derive(Clone)]
 pub struct AppLogger {
     sink: Arc<dyn LogSink>,
-    min_level: LogLevel,
+    min_level: Arc<AtomicU8>,
     target: String,
     request_id: Option<String>,
     trace: Option<TraceContext>,
+}
+
+const fn level_to_u8(level: LogLevel) -> u8 {
+    match level {
+        LogLevel::Trace => 0,
+        LogLevel::Debug => 1,
+        LogLevel::Info => 2,
+        LogLevel::Warn => 3,
+        LogLevel::Error | _ => 4,
+    }
+}
+
+const fn u8_to_level(raw: u8) -> LogLevel {
+    match raw {
+        0 => LogLevel::Trace,
+        1 => LogLevel::Debug,
+        2 => LogLevel::Info,
+        3 => LogLevel::Warn,
+        _ => LogLevel::Error,
+    }
 }
 
 impl fmt::Debug for AppLogger {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AppLogger")
-            .field("min_level", &self.min_level)
+            .field("min_level", &self.min_level())
             .field("target", &self.target)
             .field("has_request_id", &self.request_id.is_some())
             .field("has_trace", &self.trace.is_some())
@@ -50,7 +71,7 @@ impl AppLogger {
     pub fn new(sink: Arc<dyn LogSink>, min_level: LogLevel) -> Self {
         Self {
             sink,
-            min_level,
+            min_level: Arc::new(AtomicU8::new(level_to_u8(min_level))),
             target: String::from("app"),
             request_id: None,
             trace: None,
@@ -81,15 +102,20 @@ impl AppLogger {
         next
     }
 
+    /// Updates the minimum severity across all cloned logger handles.
+    pub fn set_min_level(&self, min_level: LogLevel) {
+        self.min_level.store(level_to_u8(min_level), Ordering::Release);
+    }
+
     /// Returns the minimum severity admitted by this logger.
     #[must_use]
-    pub const fn min_level(&self) -> LogLevel {
-        self.min_level
+    pub fn min_level(&self) -> LogLevel {
+        u8_to_level(self.min_level.load(Ordering::Acquire))
     }
 
     /// Emits one structured record when `level` meets `min_level`.
     pub fn log(&self, level: LogLevel, message: &str, fields: &[(&str, LogValue)]) {
-        if level < self.min_level {
+        if level < self.min_level() {
             return;
         }
         let timestamp_ms = SystemTime::now()

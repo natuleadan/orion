@@ -87,7 +87,7 @@ pub async fn serve_https_with_drain_ms(
             }
             () = wait_cancelled(&cancellation) => {
                 if let Some(ref registry) = hooks {
-                    let _ = registry.emit_before_shutdown_once();
+                    let _ = registry.emit_before_shutdown_once_with_signal("cancellation");
                 }
                 http_drain::drain(
                     &mux,

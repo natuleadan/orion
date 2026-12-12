@@ -61,8 +61,12 @@ pub struct AppBuilder {
     pub(crate) transport_family: Option<crate::transport_profile::TransportFamily>,
     hooks: Option<Arc<orion_runtime::HookRegistry>>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, response_compression: bool,
     uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
+    timeouts: crate::server_config::ServerTimeouts,
+    container: Option<orion_runtime::ProviderCatalog>,
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
     pub(crate) reload: Option<crate::app_reload::ReloadConfig>,
+    #[cfg(all(feature = "resilience", feature = "toml-config"))]
+    pub(crate) live_config: Option<Arc<crate::config_reload::FlagGateGuard>>,
 }
 impl Default for AppBuilder {
     fn default() -> Self {
@@ -91,9 +95,13 @@ impl Default for AppBuilder {
             invoker: None, factory: Arc::new(Pipeline::new),
             shared_guards: crate::shared::SharedGuards::new(),
             cancellation: CancellationToken::new(), shutdown_drain_ms: crate::server_config::ServerTimeouts::default().shutdown_drain_ms,
+            timeouts: crate::server_config::ServerTimeouts::default(),
+            container: None,
             transport_family: None, hooks: None, uds_peer_policy: None, request_scope: None, response_compression: false,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             reload: None,
+            #[cfg(all(feature = "resilience", feature = "toml-config"))]
+            live_config: None,
         }
     }
 }
@@ -281,63 +289,38 @@ impl AppBuilder {
         self
     }
 
+    /// Installs explicit HTTP/read/write/request phase timeouts for serving paths.
+    #[must_use]
+    pub const fn with_timeouts(mut self, timeouts: crate::server_config::ServerTimeouts) -> Self {
+        self.timeouts = timeouts;
+        self.shutdown_drain_ms = timeouts.shutdown_drain_ms;
+        self
+    }
+
+    /// Registers a [`orion_runtime::ProviderCatalog`] validated and eagerly initialized on `build()`.
+    #[must_use]
+    pub fn with_service_container(mut self, container: orion_runtime::ProviderCatalog) -> Self {
+        self.container = Some(container);
+        self
+    }
+
     /// Validates the composition and produces a runnable [`App`].
     ///
     /// # Errors
-    /// Returns [`DomainError`] when the listener or invoker is missing.
-    pub fn build(self) -> Result<App, DomainError> {
+    /// Returns [`DomainError`] when the listener, invoker, or eager DI verification fails.
+    pub fn build(mut self) -> Result<App, DomainError> {
         if self.mode.serves() && self.bind.is_none() {
             return Err(missing("listener address"));
         }
         if self.mode != StartMode::Embedded && self.invoker.is_none() {
             return Err(missing("operation invoker"));
         }
-        #[cfg(all(feature = "resilience", feature = "toml-config"))]
-        let operational = self.operational;
-        #[cfg(all(feature = "resilience", feature = "toml-config"))]
-        let trusted_proxies = operational
-            .as_ref()
-            .map(|config| config.trusted_proxies().to_vec())
-            .unwrap_or_default();
-        #[cfg(all(feature = "resilience", feature = "toml-config"))]
-        let admission = self.admission.or_else(|| {
-            operational.as_ref().map(|config| {
-                crate::admission::ConnectionAdmission::new(
-                    config.max_connections(),
-                    config.max_concurrent_requests(),
-                )
-            })
-        });
-        #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
-        let admission = self.admission;
-        let base_factory = self.factory;
-        #[cfg(all(feature = "resilience", feature = "toml-config"))]
-        let toml_limiter_slot = operational.as_ref().map(|config| {
-            Arc::new(std::sync::Mutex::new(RateLimiter::new(config.rate_limit_per_minute(), 60_000)))
-        });
-        #[cfg(all(feature = "resilience", feature = "toml-config"))]
-        let unshared_factory: Arc<dyn Fn() -> Pipeline + Send + Sync> = match operational {
-            Some(config) => {
-                let origins = config.cors_origins().to_vec();
-                let limiter_slot = toml_limiter_slot.clone().map_or_else(
-                    || Arc::new(std::sync::Mutex::new(RateLimiter::new(config.rate_limit_per_minute(), 60_000))),
-                    |slot| Arc::clone(&slot),
-                );
-                Arc::new(move || {
-                    base_factory()
-                        .with_shared_pre_rate_limit(crate::shared::Shared::Shared(Arc::clone(&limiter_slot)))
-                        .with_allowed_origins(origins.clone())
-                })
-            }
-            None => base_factory,
-        };
-        #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
-        let unshared_factory = base_factory;
-        let mut shared_guards = self.shared_guards;
-        #[cfg(all(feature = "resilience", feature = "toml-config"))]
-        if let Some(slot) = &toml_limiter_slot {
-            shared_guards.fill_pre_rate_missing(Arc::clone(slot));
+        if let Some(mut container) = self.container.take() {
+            container.build_eager().map_err(DomainError::from)?;
         }
+        let base_factory = Arc::clone(&self.factory);
+        let (unshared_factory, admission, trusted_proxies, live_trusted_proxies, mut shared_guards) =
+            self.compose_guards_and_config(base_factory);
         if let Some(family) = self.transport_family {
             let profile = crate::transport_profile::TransportProfile::for_family(family);
             shared_guards.fill_missing(profile.shared_guards());
@@ -371,15 +354,113 @@ impl AppBuilder {
             metrics_registry: self.metrics_registry.clone(), route_status_metrics: self.route_status_metrics, response_compression: self.response_compression, slo_window: self.slo_window,
             cancellation: self.cancellation,
             shutdown_drain_ms: self.shutdown_drain_ms,
+            timeouts: self.timeouts,
             hooks: self.hooks,
             uds_peer_policy: self.uds_peer_policy,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             reload: self.reload,
-            #[cfg(all(feature = "resilience", feature = "toml-config"))]
             trusted_proxies,
-            #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
-            trusted_proxies: Vec::new(),
+            live_trusted_proxies,
         })
+    }
+
+    #[expect(clippy::type_complexity, reason = "internal composition tuple")]
+    fn compose_guards_and_config(
+        &self,
+        base_factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
+    ) -> (
+        Arc<dyn Fn() -> Pipeline + Send + Sync>,
+        Option<crate::admission::ConnectionAdmission>,
+        Vec<String>,
+        Option<Arc<std::sync::RwLock<Vec<String>>>>,
+        crate::shared::SharedGuards,
+    ) {
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        let live_gate = self.live_config.clone().or_else(|| {
+            self.reload
+                .as_ref()
+                .and_then(|cfg| cfg.config.as_ref().map(|(_, gate)| Arc::clone(gate)))
+        });
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        let operational = self
+            .operational
+            .clone()
+            .or_else(|| live_gate.as_ref().map(|gate| gate.config()));
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        let trusted_proxies = operational
+            .as_ref()
+            .map(|config| config.trusted_proxies().to_vec())
+            .unwrap_or_default();
+        #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
+        let trusted_proxies = Vec::new();
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        let live_trusted_proxies = live_gate
+            .as_ref()
+            .map(|_| Arc::new(std::sync::RwLock::new(trusted_proxies.clone())));
+        #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
+        let live_trusted_proxies: Option<Arc<std::sync::RwLock<Vec<String>>>> = None;
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        let admission = self.admission.clone().or_else(|| {
+            operational.as_ref().map(|config| {
+                crate::admission::ConnectionAdmission::new(
+                    config.max_connections(),
+                    config.max_concurrent_requests(),
+                )
+            })
+        });
+        #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
+        let admission = self.admission.clone();
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        let toml_limiter_slot = operational.as_ref().map(|config| {
+            Arc::new(std::sync::Mutex::new(RateLimiter::new(config.rate_limit_per_minute(), 60_000)))
+        });
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        if let Some(ref gate) = live_gate {
+            crate::app_reload::bind_live_config(
+                gate,
+                admission.clone(),
+                toml_limiter_slot.clone(),
+                live_trusted_proxies.clone(),
+                self.logger.clone(),
+            );
+        }
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        let unshared_factory: Arc<dyn Fn() -> Pipeline + Send + Sync> = match (&live_gate, &operational) {
+            (Some(gate), _) => {
+                let gate = Arc::clone(gate);
+                let limiter_slot = toml_limiter_slot.clone();
+                Arc::new(move || {
+                    let mut p = base_factory()
+                        .with_allowed_origins(gate.config().cors_origins().to_vec())
+                        .with_flag_gate_guard(Arc::clone(&gate));
+                    if let Some(ref slot) = limiter_slot {
+                        p = p.with_shared_pre_rate_limit(crate::shared::Shared::Shared(Arc::clone(slot)));
+                    }
+                    p
+                })
+            }
+            (None, Some(config)) => {
+                let origins = config.cors_origins().to_vec();
+                let limiter_slot = toml_limiter_slot.clone().map_or_else(
+                    || Arc::new(std::sync::Mutex::new(RateLimiter::new(config.rate_limit_per_minute(), 60_000))),
+                    |slot| Arc::clone(&slot),
+                );
+                Arc::new(move || {
+                    base_factory()
+                        .with_shared_pre_rate_limit(crate::shared::Shared::Shared(Arc::clone(&limiter_slot)))
+                        .with_allowed_origins(origins.clone())
+                })
+            }
+            (None, None) => base_factory,
+        };
+        #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
+        let unshared_factory = base_factory;
+        let mut shared_guards = self.shared_guards.clone();
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        if let Some(slot) = &toml_limiter_slot {
+            shared_guards.fill_pre_rate_missing(Arc::clone(slot));
+        }
+        (unshared_factory, admission, trusted_proxies, live_trusted_proxies, shared_guards)
     }
 }
 

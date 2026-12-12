@@ -57,6 +57,12 @@ pub(crate) mod http_targets;
 pub(crate) mod http_redirect;
 pub mod http_probe;
 #[cfg(feature = "resilience")]
+pub(crate) mod http_io;
+#[cfg(feature = "resilience")]
+pub mod http_envelopes;
+#[cfg(feature = "resilience")]
+pub use http_envelopes::{cursor_page_response, page_response};
+#[cfg(feature = "resilience")]
 pub mod http_server;
 #[cfg(all(feature = "resilience", feature = "rest", feature = "tls"))]
 pub mod https_server;
@@ -89,7 +95,8 @@ pub mod transport_quotas;
 #[cfg(feature = "resilience")]
 pub mod pipeline;
 #[cfg(feature = "resilience")] pub mod scoped_providers;
-#[cfg(feature = "resilience")] pub use scoped_providers::ScopedProviderRegistry;
+#[cfg(feature = "resilience")] mod durable_scope;
+#[cfg(feature = "resilience")] pub use scoped_providers::{DurableScopeId, MAX_DURABLE_SCOPES, ScopedProviderRegistry};
 #[cfg(feature = "resilience")]
 pub mod pipeline_edge;
 #[cfg(all(test, feature = "resilience"))]
@@ -276,6 +283,7 @@ pub use reload::{
     ReloadSource, Reloadable, SignalReceiver,
 };
 pub use server_config::{HostSettings, ServerListener, ServerTimeouts, TlsPaths};
+pub use orion_runtime::HookEvent;
 pub use deterministic::order_jobs_for_tick;
 pub use test_client::TestClient;
 pub use harness_stub::{RecordedCall, StubInvoker};

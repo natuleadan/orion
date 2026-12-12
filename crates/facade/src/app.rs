@@ -55,12 +55,14 @@ pub struct App {
     pub(crate) factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
     pub(crate) cancellation: CancellationToken,
     pub(crate) shutdown_drain_ms: u64,
+    pub(crate) timeouts: crate::server_config::ServerTimeouts,
     pub(crate) hooks: Option<Arc<orion_runtime::HookRegistry>>,
     pub(crate) uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
     pub(crate) reload: Option<crate::app_reload::ReloadConfig>,
     /// Trusted proxy CIDRs allowed to set `X-Forwarded-For` (from operational config).
     pub(crate) trusted_proxies: Vec<String>,
+    pub(crate) live_trusted_proxies: Option<Arc<std::sync::RwLock<Vec<String>>>>,
 }
 
 impl App {
@@ -161,6 +163,8 @@ impl App {
                         trusted_proxies: self.trusted_proxies.clone(),
                         #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
                         trusted_proxies: Vec::new(),
+                        live_trusted_proxies: self.live_trusted_proxies.clone(),
+                        timeouts: self.timeouts,
                         ..crate::route_policies::RoutePolicies::default()
                     },
                     self.cancellation.clone(),
@@ -176,6 +180,11 @@ impl App {
                             slo: self.slo_window,
                             span_runtime: self.span_exporter.clone(),
                             health_probes: self.health_probes.clone(),
+                            admission: self.admission.clone(),
+                            access_log: self.access_log.clone(),
+                            trusted_proxies: self.trusted_proxies.clone(),
+                            live_trusted_proxies: self.live_trusted_proxies.clone(),
+                            timeouts: Some(self.timeouts),
                         };
                         tokio::select! {
                             result = http => result,
@@ -208,6 +217,7 @@ impl App {
                         span_exporter: self.span_exporter.clone(),
                         route_status_metrics: self.route_status_metrics, response_compression: self.response_compression,
                         health_probes: self.health_probes.clone(),
+                        timeouts: self.timeouts,
                         // UDS peers use credentials; XFF is never trusted here.
                         ..crate::route_policies::RoutePolicies::default()
                     },

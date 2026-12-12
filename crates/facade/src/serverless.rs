@@ -15,13 +15,17 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use orion_contracts::{CancellationToken, OperationInvoker};
+use orion_contracts::{CancellationToken, DomainError, OperationInvoker};
 
-use crate::http_dispatch::error_body;
+use crate::access_log::{capture_log_fields, elapsed_ms, record_http_outcome, unix_ms_u64};
+use crate::admission::ConnectionAdmission;
+use crate::http_dispatch::{correlation_headers, error_body_correlated, sanitize_inbound};
 use crate::http_server::HttpRequest;
 use crate::mux::ProtocolMux;
 use crate::pipeline::Pipeline;
+use crate::request_hooks::{emit_pre_dispatch_rejection, request_id_from};
 use crate::route_policies::RoutePolicies;
+use crate::server_span::ServerSpanCapture;
 
 /// One modelled inbound request for [`ServerlessApp::handle`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -61,6 +65,8 @@ pub struct ServerlessApp {
     invoker: Arc<dyn OperationInvoker>,
     factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
     policies: RoutePolicies,
+    hooks: Option<Arc<orion_runtime::HookRegistry>>,
+    admission: Option<ConnectionAdmission>,
 }
 
 impl ServerlessApp {
@@ -71,13 +77,71 @@ impl ServerlessApp {
         invoker: Arc<dyn OperationInvoker>,
         factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
     ) -> Self {
-        Self { mux: Arc::new(mux), invoker, factory, policies: RoutePolicies::default() }
+        Self {
+            mux: Arc::new(mux),
+            invoker,
+            factory,
+            policies: RoutePolicies::default(),
+            hooks: None,
+            admission: None,
+        }
     }
 
     /// Sets the route policies evaluated for modelled requests.
     #[must_use]
     pub fn with_policies(mut self, policies: RoutePolicies) -> Self {
         self.policies = policies;
+        self
+    }
+
+    /// Registers lifecycle hooks emitted around modelled serverless invocations.
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: Arc<orion_runtime::HookRegistry>) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
+
+    /// Installs orthogonal request admission control for modelled invocations.
+    #[must_use]
+    pub fn with_admission(mut self, admission: ConnectionAdmission) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+
+    /// Emits an access-log line for every modelled serverless invocation.
+    #[cfg(feature = "resilience")]
+    #[must_use]
+    pub fn with_access_log(
+        mut self,
+        sink: Arc<dyn orion_contracts::LogSink>,
+        mode: orion_contracts::AccessLogMode,
+    ) -> Self {
+        self.policies.access_log = Some(crate::access_log::AccessLogRuntime::new(sink, mode, 1_000));
+        self
+    }
+
+    /// Exports one automatic server span per modelled serverless invocation.
+    #[cfg(feature = "resilience")]
+    #[must_use]
+    pub fn with_span_exporter(
+        mut self,
+        exporter: Arc<dyn orion_contracts::observe::SpanExporter + Send + Sync>,
+    ) -> Self {
+        self.policies.span_exporter = Some(crate::server_span::SpanRuntime::all(exporter));
+        self
+    }
+
+    /// Sets trusted proxy CIDRs evaluated for `X-Forwarded-For` sanitization.
+    #[must_use]
+    pub fn with_trusted_proxies(mut self, proxies: Vec<String>) -> Self {
+        self.policies.trusted_proxies = proxies;
+        self
+    }
+
+    /// Sets phase timeouts stored on the modelled route policies.
+    #[must_use]
+    pub const fn with_timeouts(mut self, timeouts: crate::server_config::ServerTimeouts) -> Self {
+        self.policies.timeouts = timeouts;
         self
     }
 
@@ -88,7 +152,9 @@ impl ServerlessApp {
     /// Panics when the static loopback peer address fails to parse,
     /// which cannot happen for the constant.
     pub async fn handle(&self, request: ServerlessRequest) -> ServerlessResponse {
-        let http_request = HttpRequest {
+        let started = std::time::Instant::now();
+        let ts_ms = unix_ms_u64();
+        let mut http_request = HttpRequest {
             method: request.method.to_ascii_uppercase(),
             path: request.path,
             headers: request
@@ -103,6 +169,18 @@ impl ServerlessApp {
         let policies = &self.policies;
         let cancellation = CancellationToken::new();
         let peer: SocketAddr = "127.0.0.1:0".parse().expect("loopback peer parses");
+        let request_id = request_id_from(&http_request);
+        let mut log_capture = policies.access_log.as_ref().map(|_| capture_log_fields(&http_request));
+        let span_capture = policies
+            .span_exporter
+            .as_ref()
+            .map(|runtime| ServerSpanCapture::capture(&http_request, &self.mux, runtime.clone()));
+        if let (Some(captured), Some(span)) = (&mut log_capture, &span_capture) {
+            captured.span_id = crate::access_log::hex_bytes(&span.context().span_id);
+            if captured.trace_id.is_empty() {
+                captured.trace_id = crate::access_log::hex_bytes(&span.context().trace_id);
+            }
+        }
         let template = if policies.route_status_metrics {
             crate::server_span::route_template(&self.mux, &http_request.method, &http_request.path)
         } else {
@@ -111,6 +189,30 @@ impl ServerlessApp {
         let path_has_template =
             template.is_some() || self.mux.has_route_template(&http_request.method, &http_request.path);
         let method_label = crate::server_span::static_method(&http_request.method);
+        let _req_guard = match self.admission.as_ref().map(ConnectionAdmission::start_request) {
+            Some(Ok(guard)) => Some(guard),
+            Some(Err(err)) => {
+                return self.reject_early(
+                    &err,
+                    &request_id,
+                    ts_ms,
+                    started,
+                    log_capture.as_ref(),
+                    span_capture.as_ref(),
+                );
+            }
+            None => None,
+        };
+        if let Err(err) = sanitize_inbound(&mut http_request, peer, policies) {
+            return self.reject_early(
+                &err,
+                &request_id,
+                ts_ms,
+                started,
+                log_capture.as_ref(),
+                span_capture.as_ref(),
+            );
+        }
         let outcome = crate::request_hooks::dispatch_with_hooks(
             &self.mux,
             self.invoker.as_ref(),
@@ -119,7 +221,7 @@ impl ServerlessApp {
             peer,
             policies,
             &cancellation,
-            None,
+            self.hooks.clone(),
         )
         .await;
         // Mirror the socket path's route-status recording (templates
@@ -134,26 +236,92 @@ impl ServerlessApp {
         } else if status == 404 && !path_has_template {
             orion_contracts::record_unmatched();
         }
+        let (response, response_bytes, error_code) =
+            self.finish_response(outcome, accept_encoding.as_deref(), &request_id, ts_ms);
+        if let Some(runtime) = &policies.access_log {
+            runtime.emit_captured(
+                log_capture.as_ref(),
+                status,
+                elapsed_ms(started),
+                response_bytes,
+                error_code.as_deref(),
+            );
+        }
+        if let Some(span) = &span_capture {
+            span.finish(status);
+        }
+        response
+    }
+
+    fn finish_response(
+        &self,
+        outcome: crate::http_dispatch::DispatchResult,
+        accept_encoding: Option<&str>,
+        request_id: &str,
+        ts_ms: u64,
+    ) -> (ServerlessResponse, u64, Option<String>) {
         match outcome {
             Ok((status, body, mut headers)) => {
+                for (name, value) in correlation_headers(request_id, ts_ms) {
+                    headers.entry(name).or_insert(value);
+                }
                 let body = crate::http_server::maybe_compress_response(
                     Some(&self.policies),
                     status,
-                    accept_encoding.as_deref(),
+                    accept_encoding,
                     &mut headers,
                     body,
                 );
-                ServerlessResponse { status, headers, body }
+                let bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
+                (ServerlessResponse { status, headers, body }, bytes, None)
             }
-            Err(error) => ServerlessResponse {
-                status: error.kind().http_status(),
-                headers: BTreeMap::from([(
-                    String::from("content-type"),
-                    String::from("application/problem+json"),
-                )]),
-                body: error_body(&error),
-            },
+            Err(error) => {
+                let code = Some(error.code().to_owned());
+                let body = error_body_correlated(&error, request_id, ts_ms);
+                let bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
+                let mut headers = correlation_headers(request_id, ts_ms);
+                headers.insert(String::from("content-type"), String::from("application/problem+json"));
+                (
+                    ServerlessResponse {
+                        status: error.kind().http_status(),
+                        headers,
+                        body,
+                    },
+                    bytes,
+                    code,
+                )
+            }
         }
+    }
+
+    fn reject_early(
+        &self,
+        error: &DomainError,
+        request_id: &str,
+        ts_ms: u64,
+        started: std::time::Instant,
+        log_capture: Option<&crate::access_log::LogCapture>,
+        span_capture: Option<&ServerSpanCapture>,
+    ) -> ServerlessResponse {
+        let status = error.kind().http_status();
+        record_http_outcome(status, started);
+        emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(request_id), status, error);
+        let body = error_body_correlated(error, request_id, ts_ms);
+        if let Some(runtime) = &self.policies.access_log {
+            runtime.emit_captured(
+                log_capture,
+                status,
+                elapsed_ms(started),
+                u64::try_from(body.len()).unwrap_or(u64::MAX),
+                Some(error.code()),
+            );
+        }
+        if let Some(span) = span_capture {
+            span.finish(status);
+        }
+        let mut headers = correlation_headers(request_id, ts_ms);
+        headers.insert(String::from("content-type"), String::from("application/problem+json"));
+        ServerlessResponse { status, headers, body }
     }
 }
 

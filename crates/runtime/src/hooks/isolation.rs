@@ -83,6 +83,18 @@ impl HookRegistry {
         timeout_ms: u64,
         clock: &dyn MonotonicClockPort,
     ) -> IsolationReport {
+        self.emit_event_isolated(&super::HookEvent::new(hook.clone()), timeout_ms, clock)
+    }
+
+    /// Emits one [`super::HookEvent`] with deadline and panic containment per observer.
+    #[must_use]
+    pub fn emit_event_isolated(
+        &self,
+        event: &super::HookEvent,
+        timeout_ms: u64,
+        clock: &dyn MonotonicClockPort,
+    ) -> IsolationReport {
+        let hook = event.hook();
         let deadline = clock.now_ms().saturating_add(timeout_ms);
         let mut report = IsolationReport::default();
         let mut timed_out = false;
@@ -96,6 +108,21 @@ impl HookRegistry {
                 continue;
             }
             let outcome = catch_unwind(AssertUnwindSafe(|| observer(hook.clone())));
+            match outcome {
+                Ok(()) => report.fired.push((*id, hook.clone())),
+                Err(_) => report.failures.push(HookFailure { hook: hook.clone(), fault: HookFault::Panic }),
+            }
+        }
+        for (id, subscribed, observer) in &self.event_observers {
+            if !super::same_hook(subscribed, hook) {
+                continue;
+            }
+            if timed_out || (timeout_ms > 0 && clock.now_ms() >= deadline) {
+                report.failures.push(HookFailure { hook: hook.clone(), fault: HookFault::Timeout });
+                timed_out = true;
+                continue;
+            }
+            let outcome = catch_unwind(AssertUnwindSafe(|| observer(event)));
             match outcome {
                 Ok(()) => report.fired.push((*id, hook.clone())),
                 Err(_) => report.failures.push(HookFailure { hook: hook.clone(), fault: HookFault::Panic }),

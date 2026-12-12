@@ -4,22 +4,19 @@
 //! and body limits, runs it through the operation pipeline and writes a
 //! canonical response. Administrative probes are served without dispatch.
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use crate::HttpTransportVersion;
 use orion_contracts::{CancellationToken, DomainError, OperationInvoker};
 use orion_runtime::HookRegistry;
-use orion_security::HeaderSanitize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use crate::http_dispatch::{handle_connection_guarded, internal};
 use crate::http_drain;
-use crate::http_util::bad_request;
 use crate::http_targets::ConnectionTargets;
 use crate::mux::ProtocolMux;
 use crate::route_policies::RoutePolicies;
 use crate::pipeline::Pipeline;
+use crate::server_config::ServerTimeouts;
 #[path = "admin_server.rs"]
 mod admin_server;
 pub use admin_server::{serve_admin, serve_admin_with_config};
@@ -32,7 +29,7 @@ pub(crate) use admin_server::serve_admin_with_registry;
 mod compression;
 pub(crate) use compression::maybe_compress_response;
 pub use crate::http_version::TransportSecurity;
-const MAX_HEADER_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_HEADER_BYTES: usize = 8 * 1024;
 pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024;
 /// Parsed HTTP request head and bounded body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,13 +52,14 @@ pub struct HttpRequest {
 pub async fn read_request<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
 ) -> Result<HttpRequest, DomainError> {
-    read_request_with_cap(stream, |_| MAX_BODY_BYTES).await
+    crate::http_io::read_request_default(stream, |_| MAX_BODY_BYTES).await
 }
 
 /// Parses one HTTP/1.1 request resolving the maximum body cap from its path.
 ///
 /// # Errors
 /// Returns [`DomainError`] (`PayloadTooLarge` `413` on oversized bodies).
+#[cfg(test)]
 pub(crate) async fn read_request_with_cap<S, F>(
     stream: &mut S,
     max_body_for: F,
@@ -70,92 +68,7 @@ where
     S: tokio::io::AsyncRead + Unpin,
     F: FnOnce(&str) -> usize,
 {
-    let mut buffer = Vec::with_capacity(1024);
-    let head_end = loop {
-        let mut chunk = [0_u8; 1024];
-        let read = stream.read(&mut chunk).await.map_err(|_err| bad_request("read failed"))?;
-        if read == 0 {
-            return Err(bad_request("empty request"));
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-        if buffer.len() > MAX_HEADER_BYTES {
-            return Err(bad_request("header block too large"));
-        }
-        if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-    };
-    let head = std::str::from_utf8(&buffer[..head_end]).map_err(|_err| bad_request("invalid head"))?;
-    let mut lines = head.split("\r\n");
-    let request_line = lines.next().ok_or_else(|| bad_request("missing request line"))?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().ok_or_else(|| bad_request("missing method"))?;
-    let path = parts.next().ok_or_else(|| bad_request("missing path"))?;
-    let version = parts.next().unwrap_or("HTTP/1.1");
-    if version != "HTTP/1.1" {
-        return Err(bad_request("unsupported version"));
-    }
-    let mut headers: BTreeMap<String, String> = BTreeMap::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let (name, value) = line.split_once(':').ok_or_else(|| bad_request("invalid header"))?;
-        let trimmed_name = name.trim();
-        if trimmed_name.is_empty() || trimmed_name.bytes().any(|b| b.is_ascii_whitespace()) {
-            return Err(bad_request("invalid header"));
-        }
-        let key = trimmed_name.to_ascii_lowercase();
-        let val = value.trim();
-        match headers.get_mut(&key) {
-            Some(existing) if key == "content-length" => {
-                if existing != val {
-                    return Err(bad_request("conflicting content-length"));
-                }
-            }
-            Some(existing) if key == "cookie" => {
-                existing.push_str("; ");
-                existing.push_str(val);
-            }
-            Some(existing) => {
-                existing.push_str(", ");
-                existing.push_str(val);
-            }
-            None => {
-                headers.insert(key, val.to_owned());
-            }
-        }
-    }
-    let max_body = max_body_for(path);
-    let body_len = headers
-        .get("content-length")
-        .map(|value| value.parse::<usize>().map_err(|_err| bad_request("invalid length")))
-        .transpose()?
-        .unwrap_or(0);
-    if body_len > max_body {
-        return Err(DomainError::new(
-            orion_contracts::ErrorKind::PayloadTooLarge,
-            "HTTP_BODY_TOO_LARGE",
-            "request body exceeds maximum size",
-        ));
-    }
-    let mut body = buffer[head_end..].to_vec();
-    while body.len() < body_len {
-        let mut chunk = [0_u8; 1024];
-        let read = stream.read(&mut chunk).await.map_err(|_err| bad_request("read failed"))?;
-        if read == 0 {
-            break;
-        }
-        body.extend_from_slice(&chunk[..read]);
-    }
-    body.truncate(body_len);
-    Ok(HttpRequest {
-        method: method.to_ascii_uppercase(),
-        path: path.to_owned(),
-        headers,
-        body,
-        is_http2: false,
-    })
+    crate::http_io::read_request_default(stream, max_body_for).await
 }
 
 /// Writes a canonical HTTP/1.1 response with default plaintext security posture.
@@ -182,52 +95,15 @@ pub(crate) async fn write_response_with_security<S: tokio::io::AsyncWrite + Unpi
     extra: &BTreeMap<String, String>,
     security: TransportSecurity,
 ) -> Result<(), DomainError> {
-    let reason = reason_phrase(status);
-    let content_type = extra
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        .map_or_else(
-            || String::from("application/json"),
-            |(_, value)| HeaderSanitize::sanitize_component(value),
-        );
-    let content_type = if content_type.is_empty() {
-        String::from("application/json")
-    } else {
-        content_type
-    };
-    let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n",
-        body.len()
-    );
-    let defaults = orion_security::SecurityHeadersPolicy {
-        hsts_max_age_secs: matches!(security, TransportSecurity::Tls).then_some(31_536_000),
-        ..orion_security::SecurityHeadersPolicy::default()
-    };
-    for (sec_name, sec_value) in defaults.render_headers() {
-        if extra.keys().any(|name| name.eq_ignore_ascii_case(&sec_name)) {
-            continue;
-        }
-        let _ = write!(head, "{}: {}\r\n", sec_name.to_ascii_lowercase(), HeaderSanitize::sanitize_component(&sec_value));
-    }
-    for (name, value) in extra {
-        if name.eq_ignore_ascii_case("content-type") {
-            continue;
-        }
-        let safe_name = HeaderSanitize::sanitize_component(name);
-        let safe_value = HeaderSanitize::sanitize_component(value);
-        let _ = write!(head, "{safe_name}: {safe_value}\r\n");
-    }
-    head.push_str("\r\n");
-    stream
-        .write_all(head.as_bytes())
-        .await
-        .map_err(|_err| internal("write failed"))?;
-    stream
-        .write_all(body)
-        .await
-        .map_err(|_err| internal("write failed"))?;
-    stream.shutdown().await.map_err(|_err| internal("shutdown failed"))?;
-    Ok(())
+    crate::http_io::write_response_with_timeouts(
+        stream,
+        status,
+        body,
+        extra,
+        security,
+        ServerTimeouts::default(),
+    )
+    .await
 }
 #[cfg(feature = "h2c")] #[path = "h2c_server.rs"] mod h2c;
 
@@ -263,7 +139,11 @@ pub async fn serve_http_with_drain_ms(
                 let (mut stream, peer) = accepted.map_err(|_err| internal("accept failed"))?;
                 let conn_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
                     Some(Ok(guard)) => Some(guard),
-                    Some(Err(err)) => { crate::access_log::reject_observed(&mut stream, policies.access_log.as_ref(), None, std::time::Instant::now(), 503, &err).await; continue; }
+                    Some(Err(err)) => {
+                        crate::request_hooks::emit_pre_dispatch_rejection(hooks.as_ref(), None, 503, &err);
+                        crate::access_log::reject_observed(&mut stream, policies.access_log.as_ref(), None, std::time::Instant::now(), 503, &err).await;
+                        continue;
+                    }
                     None => None,
                 };
                 let targets = ConnectionTargets {
@@ -289,7 +169,7 @@ pub async fn serve_http_with_drain_ms(
             }
             () = wait_cancelled(&cancellation) => {
                 if let Some(hooks) = &hooks {
-                    let _before_emitted = hooks.emit_before_shutdown_once();
+                    let _before_emitted = hooks.emit_before_shutdown_once_with_signal("cancellation");
                 }
                 http_drain::drain(
                     &mux,
@@ -327,7 +207,7 @@ pub(crate) async fn wait_cancelled(token: &CancellationToken) {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 }
-fn reason_phrase(status: u16) -> &'static str {
+pub(crate) fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
         202 => "Accepted",
@@ -337,6 +217,7 @@ fn reason_phrase(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         406 => "Not Acceptable",
+        408 => "Request Timeout",
         414 => "URI Too Long",
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",

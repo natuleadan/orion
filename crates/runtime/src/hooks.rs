@@ -3,69 +3,85 @@
 use std::sync::Arc;
 
 use crate::error::RuntimeError;
-use crate::lifecycle::{LifecycleHook, OrionPlugin, ExtensionFault};
+use crate::lifecycle::{GuardRef, LifecycleEvent, OrionPlugin, ExtensionFault};
 
 #[path = "hooks/dynamic.rs"]
 mod dynamic;
+#[path = "hooks/event.rs"]
+mod event;
 #[path = "hooks/isolation.rs"]
 mod isolation;
 
 pub use dynamic::DynamicModuleLoader;
+pub use event::HookEvent;
 pub use isolation::{HookFailure, HookFault, IsolationReport, SystemClock};
 
-type Observer = Arc<dyn Fn(LifecycleHook) + Send + Sync>;
+type Observer = Arc<dyn Fn(LifecycleEvent) + Send + Sync>;
+type EventObserver = Arc<dyn Fn(&HookEvent) + Send + Sync>;
 
 /// Startup hooks emitted before the server is ready (all but `ListenerReady`).
-pub const PRE_READY_STARTUP_HOOKS: [LifecycleHook; 4] = [
-    LifecycleHook::OnModuleConfigure,
-    LifecycleHook::AsyncModuleInit,
-    LifecycleHook::OnModuleInit,
-    LifecycleHook::OnApplicationBootstrap,
+pub const PRE_READY_STARTUP_HOOKS: [LifecycleEvent; 4] = [
+    LifecycleEvent::ModuleConfigured,
+    LifecycleEvent::ModulesAsyncInitialized,
+    LifecycleEvent::ModuleInitialized,
+    LifecycleEvent::ApplicationBooted,
 ];
 
 /// Ordered hook sequence used during application startup.
-pub const STARTUP_HOOKS: [LifecycleHook; 5] = [
-    LifecycleHook::OnModuleConfigure,
-    LifecycleHook::AsyncModuleInit,
-    LifecycleHook::OnModuleInit,
-    LifecycleHook::OnApplicationBootstrap,
-    LifecycleHook::ListenerReady,
+pub const STARTUP_HOOKS: [LifecycleEvent; 5] = [
+    LifecycleEvent::ModuleConfigured,
+    LifecycleEvent::ModulesAsyncInitialized,
+    LifecycleEvent::ModuleInitialized,
+    LifecycleEvent::ApplicationBooted,
+    LifecycleEvent::ListenerReady,
 ];
 
 /// Ordered hook sequence used during application shutdown.
-pub const SHUTDOWN_HOOKS: [LifecycleHook; 4] = [
-    LifecycleHook::BeforeShutdown,
-    LifecycleHook::OnModuleDestroy,
-    LifecycleHook::OnAppShutdown,
-    LifecycleHook::AfterShutdown,
+pub const SHUTDOWN_HOOKS: [LifecycleEvent; 4] = [
+    LifecycleEvent::PreShutdown,
+    LifecycleEvent::ModuleTeardown,
+    LifecycleEvent::ApplicationStopped,
+    LifecycleEvent::ShutdownComplete,
 ];
 
-/// Canonical order of all 15 lifecycle hooks.
-pub const ALL_HOOKS: [LifecycleHook; 15] = [
-    LifecycleHook::OnModuleConfigure,
-    LifecycleHook::AsyncModuleInit,
-    LifecycleHook::OnModuleInit,
-    LifecycleHook::OnApplicationBootstrap,
-    LifecycleHook::ListenerReady,
-    LifecycleHook::OnRequestInit,
-    LifecycleHook::OnError,
-    LifecycleHook::OnGuardDenied { guard: String::new() },
-    LifecycleHook::OnRequestDestroy,
-    LifecycleHook::BeforeShutdown,
-    LifecycleHook::OnModuleDestroy,
-    LifecycleHook::OnAppShutdown,
-    LifecycleHook::AfterShutdown,
-    LifecycleHook::OnModuleLoad,
-    LifecycleHook::OnModuleUnload,
+/// Emission order of the full lifecycle over one application run.
+///
+/// Startup and shutdown moments keep their runtime sequence here; the
+/// declaration order of [`LifecycleEvent`] only groups variants by
+/// announcer and carries no timing meaning of its own. Named-route
+/// declarations ride `RouteDeclared`'s sibling `RouteNamed`, whose
+/// payload travels on the event (template, name, method).
+pub const ALL_HOOKS: [LifecycleEvent; 19] = [
+    LifecycleEvent::ModuleConfigured,
+    LifecycleEvent::ModulesAsyncInitialized,
+    LifecycleEvent::ModuleInitialized,
+    LifecycleEvent::ApplicationBooted,
+    LifecycleEvent::ListenerReady,
+    LifecycleEvent::RequestOpened,
+    LifecycleEvent::RequestFaulted,
+    LifecycleEvent::AccessRefused { guard: GuardRef::Named(String::new()) },
+    LifecycleEvent::RequestClosed,
+    LifecycleEvent::PreShutdown,
+    LifecycleEvent::ModuleTeardown,
+    LifecycleEvent::ApplicationStopped,
+    LifecycleEvent::ShutdownComplete,
+    LifecycleEvent::ModuleLoaded,
+    LifecycleEvent::ModuleUnloaded,
+    LifecycleEvent::RouteDeclared,
+    LifecycleEvent::RouteNamed,
+    LifecycleEvent::GroupDeclared,
+    LifecycleEvent::MountDeclared,
 ];
 
-/// No-op-by-default observer registry for all 15 lifecycle hooks.
+/// No-op-by-default observer registry for all 19 lifecycle hooks.
 #[derive(Default)]
 pub struct HookRegistry {
-    observers: Vec<(&'static str, LifecycleHook, Observer)>,
+    observers: Vec<(&'static str, LifecycleEvent, Observer)>,
+    event_observers: Vec<(&'static str, LifecycleEvent, EventObserver)>,
     emissions: core::sync::atomic::AtomicU64,
-    server_ready_emitted: core::sync::atomic::AtomicBool,
-    before_shutdown_emitted: core::sync::atomic::AtomicBool,
+    listener_ready_emitted: core::sync::atomic::AtomicBool,
+    pre_shutdown_emitted: core::sync::atomic::AtomicBool,
+    shutdown_complete_error_emitted: core::sync::atomic::AtomicBool,
     shutdown_timeout_ms: core::sync::atomic::AtomicU64,
     last_shutdown_report: std::sync::Mutex<Option<IsolationReport>>,
 }
@@ -73,10 +89,11 @@ pub struct HookRegistry {
 impl core::fmt::Debug for HookRegistry {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("HookRegistry")
-            .field("observers", &self.observers.len())
+            .field("observers", &(self.observers.len() + self.event_observers.len()))
             .field("emissions", &self.emissions.load(core::sync::atomic::Ordering::Relaxed))
-            .field("server_ready_emitted", &self.server_ready_emitted.load(core::sync::atomic::Ordering::Relaxed))
-            .field("before_shutdown_emitted", &self.before_shutdown_emitted.load(core::sync::atomic::Ordering::Relaxed))
+            .field("shutdown_complete_error_emitted", &self.shutdown_complete_error_emitted.load(core::sync::atomic::Ordering::Relaxed))
+            .field("listener_ready_emitted", &self.listener_ready_emitted.load(core::sync::atomic::Ordering::Relaxed))
+            .field("pre_shutdown_emitted", &self.pre_shutdown_emitted.load(core::sync::atomic::Ordering::Relaxed))
             .field("shutdown_timeout_ms", &self.shutdown_timeout_ms.load(core::sync::atomic::Ordering::Relaxed))
             .field(
                 "last_shutdown_report",
@@ -86,9 +103,9 @@ impl core::fmt::Debug for HookRegistry {
     }
 }
 
-fn same_hook(subscribed: &LifecycleHook, emitted: &LifecycleHook) -> bool {
+fn same_hook(subscribed: &LifecycleEvent, emitted: &LifecycleEvent) -> bool {
     match (subscribed, emitted) {
-        (LifecycleHook::OnGuardDenied { .. }, LifecycleHook::OnGuardDenied { .. }) => true,
+        (LifecycleEvent::AccessRefused { .. }, LifecycleEvent::AccessRefused { .. }) => true,
         _ => subscribed == emitted,
     }
 }
@@ -103,27 +120,51 @@ impl HookRegistry {
     pub fn subscribe(
         &mut self,
         id: &'static str,
-        hook: LifecycleHook,
-        observer: impl Fn(LifecycleHook) + Send + Sync + 'static,
+        hook: LifecycleEvent,
+        observer: impl Fn(LifecycleEvent) + Send + Sync + 'static,
     ) {
         self.observers.push((id, hook, Arc::new(observer)));
     }
 
+    /// Subscribes a rich payload observer to `hook` under a stable identifier.
+    pub fn subscribe_event(
+        &mut self,
+        id: &'static str,
+        hook: LifecycleEvent,
+        observer: impl Fn(&HookEvent) + Send + Sync + 'static,
+    ) {
+        self.event_observers.push((id, hook, Arc::new(observer)));
+    }
+
  /// Emits a hook to its subscribers in registration order and returns their identifiers.
     ///
-    /// `OnGuardDenied` matches by discriminant: a subscriber
+    /// `AccessRefused` matches by discriminant: a subscriber
     /// registered for any guard name observes every guard denial
     /// (the delivered value carries the actual denying guard).
-    pub fn emit(&self, hook: &LifecycleHook) -> Vec<&'static str> {
+    pub fn emit(&self, hook: &LifecycleEvent) -> Vec<&'static str> {
+        self.emit_event(&HookEvent::new(hook.clone()))
+    }
+
+    /// Emits a structured [`HookEvent`] to legacy and event observers in registration order.
+    pub fn emit_event(&self, event: &HookEvent) -> Vec<&'static str> {
+        let hook = event.hook();
         self.emissions.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        self.observers
+        let mut fired: Vec<&'static str> = self
+            .observers
             .iter()
             .filter(|(_, subscribed, _)| same_hook(subscribed, hook))
             .map(|(id, _, observer)| {
                 observer(hook.clone());
                 *id
             })
-            .collect()
+            .collect();
+        for (id, subscribed, observer) in &self.event_observers {
+            if same_hook(subscribed, hook) {
+                observer(event);
+                fired.push(*id);
+            }
+        }
+        fired
     }
 
     /// Total number of plain `emit` calls against this registry.
@@ -137,13 +178,13 @@ impl HookRegistry {
     }
 
     /// Claims the single `ListenerReady` emission, returning `true` once.
-    fn mark_server_ready(&self) -> bool {
-        !self.server_ready_emitted.swap(true, core::sync::atomic::Ordering::Relaxed)
+    fn mark_listener_ready(&self) -> bool {
+        !self.listener_ready_emitted.swap(true, core::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Claims the single `BeforeShutdown` emission, returning `true` once.
-    fn mark_before_shutdown(&self) -> bool {
-        !self.before_shutdown_emitted.swap(true, core::sync::atomic::Ordering::Relaxed)
+    /// Claims the single `PreShutdown` emission, returning `true` once.
+    fn mark_pre_shutdown(&self) -> bool {
+        !self.pre_shutdown_emitted.swap(true, core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Emits `ListenerReady` if it has not fired yet on this registry.
@@ -155,10 +196,10 @@ impl HookRegistry {
     /// in [`Self::last_shutdown_report`] instead of aborting the
     /// serving path.
     #[must_use]
-    pub fn emit_server_ready_once(&self) -> bool {
-        if self.mark_server_ready() {
+    pub fn emit_listener_ready_once(&self) -> bool {
+        if self.mark_listener_ready() {
             let report = self.emit_isolated(
-                &LifecycleHook::ListenerReady,
+                &LifecycleEvent::ListenerReady,
                 self.shutdown_timeout_ms(),
                 &SystemClock::new(),
             );
@@ -169,18 +210,39 @@ impl HookRegistry {
         }
     }
 
-    /// Emits `BeforeShutdown` if it has not fired yet on this registry.
+    /// Like [`Self::emit_listener_ready_once`], carrying the bound listen
+    /// address in the event payload.
+    #[must_use]
+    pub fn emit_listener_ready_once_with_addr(&self, addr: &str) -> bool {
+        if self.mark_listener_ready() {
+            let event = HookEvent::new(LifecycleEvent::ListenerReady).with_bound_addr(addr);
+            let report = self.emit_event_isolated(&event, self.shutdown_timeout_ms(), &SystemClock::new());
+            self.merge_into_last_shutdown_report(report);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Emits `PreShutdown` if it has not fired yet on this registry.
     ///
     /// Returns `true` when this call claimed the emission. Serving
     /// compositions call this when shutdown is signalled, before
     /// draining; the shutdown sequences skip the hook afterwards.
-    /// Dispatch is isolated like `emit_server_ready_once`: a
+    /// Dispatch is isolated like `emit_listener_ready_once`: a
     /// panicking observer never skips the drain that follows.
     #[must_use]
-    pub fn emit_before_shutdown_once(&self) -> bool {
-        if self.mark_before_shutdown() {
-            let report = self.emit_isolated(
-                &LifecycleHook::BeforeShutdown,
+    pub fn emit_pre_shutdown_once(&self) -> bool {
+        self.emit_pre_shutdown_once_with_signal("shutdown")
+    }
+
+    /// Emits `PreShutdown` carrying `signal` if it has not fired yet.
+    #[must_use]
+    pub fn emit_pre_shutdown_once_with_signal(&self, signal: &str) -> bool {
+        if self.mark_pre_shutdown() {
+            let event = HookEvent::new(LifecycleEvent::PreShutdown).with_signal(signal);
+            let report = self.emit_event_isolated(
+                &event,
                 self.shutdown_timeout_ms(),
                 &SystemClock::new(),
             );
@@ -221,10 +283,10 @@ impl HookRegistry {
     }
 
  /// Emits the canonical startup sequence.
-    pub fn startup(&self) -> Vec<(&'static str, LifecycleHook)> {
+    pub fn startup(&self) -> Vec<(&'static str, LifecycleEvent)> {
         let mut fired = Vec::new();
         for hook in STARTUP_HOOKS {
-            if hook == LifecycleHook::ListenerReady && !self.mark_server_ready() {
+            if hook == LifecycleEvent::ListenerReady && !self.mark_listener_ready() {
                 continue;
             }
             for id in self.emit(&hook) {
@@ -235,10 +297,10 @@ impl HookRegistry {
     }
 
  /// Emits the canonical shutdown sequence.
-    pub fn shutdown(&self) -> Vec<(&'static str, LifecycleHook)> {
+    pub fn shutdown(&self) -> Vec<(&'static str, LifecycleEvent)> {
         let mut fired = Vec::new();
         for hook in SHUTDOWN_HOOKS {
-            if hook == LifecycleHook::BeforeShutdown && !self.mark_before_shutdown() {
+            if hook == LifecycleEvent::PreShutdown && !self.mark_pre_shutdown() {
                 continue;
             }
             for id in self.emit(&hook) {
@@ -263,17 +325,26 @@ enum PluginState {
     Shutdown,
 }
 
+/// Immutable view of a configured extension's identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtensionDescriptor {
+    /// Stable extension name.
+    pub name: &'static str,
+    /// Declared extension version.
+    pub version: &'static str,
+}
+
 /// Registers plugins, boots them in order, and rolls back initialized plugins in reverse.
 #[derive(Default)]
-pub struct ExtensionDescriptor {
+pub struct ExtensionCatalog {
     plugins: Vec<Arc<dyn OrionPlugin>>,
     initialized: Vec<usize>,
     state: PluginState,
 }
 
-impl core::fmt::Debug for ExtensionDescriptor {
+impl core::fmt::Debug for ExtensionCatalog {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ExtensionDescriptor")
+        f.debug_struct("ExtensionCatalog")
             .field("plugins", &self.plugins.len())
             .field("initialized", &self.initialized.len())
             .field("state", &self.state)
@@ -281,8 +352,8 @@ impl core::fmt::Debug for ExtensionDescriptor {
     }
 }
 
-impl ExtensionDescriptor {
- /// Creates an empty registry.
+impl ExtensionCatalog {
+ /// Creates a registry with no extensions configured.
     pub fn new() -> Self {
         Self::default()
     }
@@ -313,10 +384,13 @@ impl ExtensionDescriptor {
         Ok(self)
     }
 
- /// Returns registered plugin names and versions in registration order.
+ /// Snapshots the stable name and version of every configured extension.
  #[must_use]
-    pub fn inventory(&self) -> Vec<(&'static str, &'static str)> {
-        self.plugins.iter().map(|plugin| (plugin.name(), plugin.version())).collect()
+    pub fn plugin_descriptors(&self) -> Vec<ExtensionDescriptor> {
+        self.plugins
+            .iter()
+            .map(|plugin| ExtensionDescriptor { name: plugin.name(), version: plugin.version() })
+            .collect()
     }
 
  /// Configures and registers every plugin, rolling back on fatal failure.

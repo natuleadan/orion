@@ -1,23 +1,24 @@
 //! Dedicated bounded concurrent HTTP listener for admin probes and metrics.
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use orion_contracts::{CancellationToken, DomainError};
 use tokio::net::TcpListener;
 
+use crate::access_log::{AccessLogRuntime, capture_log_fields, elapsed_ms, record_http_outcome, reject_observed, unix_ms_u64};
 use crate::admission::ConnectionAdmission;
-use crate::http_dispatch::{error_body, internal};
+use crate::http_dispatch::{correlation_headers, internal, sanitize_inbound};
+use crate::http_io::{read_request_with_timeouts, write_response_with_timeouts};
 use crate::http_metrics::metrics_body;
 use crate::http_probe::{liveness_report_indicators, probe_state, readiness_report_indicators};
-use crate::http_server::{read_request, wait_cancelled, write_response};
+use crate::http_server::wait_cancelled;
+use crate::http_version::TransportSecurity;
 use crate::mux::ProtocolMux;
-use crate::route_policies::RegisteredHealthProbes;
+use crate::route_policies::{RegisteredHealthProbes, RoutePolicies};
+use crate::server_config::ServerTimeouts;
 
 const ADMIN_MAX_CONNECTIONS: usize = 64;
-const ADMIN_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Serves admin probes on a dedicated listener.
 ///
@@ -53,6 +54,11 @@ pub(crate) struct AdminRuntimeConfig {
     pub(crate) slo: Option<crate::http_metrics::SloWindow>,
     pub(crate) span_runtime: Option<crate::server_span::SpanRuntime>,
     pub(crate) health_probes: RegisteredHealthProbes,
+    pub(crate) admission: Option<ConnectionAdmission>,
+    pub(crate) access_log: Option<AccessLogRuntime>,
+    pub(crate) trusted_proxies: Vec<String>,
+    pub(crate) live_trusted_proxies: Option<Arc<std::sync::RwLock<Vec<String>>>>,
+    pub(crate) timeouts: Option<ServerTimeouts>,
 }
 
 /// Evaluates registered health indicators on `/_live`, `/_ready`, `/_health`,
@@ -124,7 +130,7 @@ pub(crate) async fn serve_admin_with_registry(
             registry,
             slo,
             span_runtime,
-            health_probes: RegisteredHealthProbes::default(),
+            ..AdminRuntimeConfig::default()
         },
     )
     .await
@@ -139,41 +145,34 @@ pub(crate) async fn serve_admin_runtime(
     cancellation: CancellationToken,
     runtime: AdminRuntimeConfig,
 ) -> Result<(), DomainError> {
-    let config = Arc::new(runtime.probe_config.unwrap_or_default());
-    let admission = ConnectionAdmission::new(ADMIN_MAX_CONNECTIONS, ADMIN_MAX_CONNECTIONS);
+    let config = Arc::new(runtime.probe_config.clone().unwrap_or_default());
+    let admission = runtime
+        .admission
+        .clone()
+        .unwrap_or_else(|| ConnectionAdmission::new(ADMIN_MAX_CONNECTIONS, ADMIN_MAX_CONNECTIONS));
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|_err| internal("admin bind failed"))?;
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (mut stream, _) = accepted.map_err(|_err| internal("admin accept failed"))?;
+                let (mut stream, peer) = accepted.map_err(|_err| internal("admin accept failed"))?;
                 let conn_guard = match admission.accept() {
                     Ok(guard) => guard,
                     Err(err) => {
-                        let body = error_body(&err);
-                        let _ = write_response(&mut stream, err.kind().http_status(), &body, &BTreeMap::from([(String::from("content-type"), String::from("application/problem+json"))])).await;
+                        reject_observed(&mut stream, runtime.access_log.as_ref(), None, std::time::Instant::now(), err.kind().http_status(), &err).await;
                         continue;
                     }
                 };
-                let metrics = runtime.metrics.clone();
-                let config = Arc::clone(&config);
-                let registry = runtime.registry.clone();
-                let slo = runtime.slo;
-                let span_runtime = runtime.span_runtime.clone();
-                let indicators = runtime.health_probes.clone();
+                let per_conn = AdminRuntimeConfig {
+                    probe_config: Some((*config).clone()),
+                    admission: Some(admission.clone()),
+                    ..runtime.clone()
+                };
                 let cancellation = cancellation.clone();
                 tokio::spawn(async move {
                     let _guard = conn_guard;
-                    let per_conn = AdminRuntimeConfig {
-                        metrics,
-                        probe_config: Some((*config).clone()),
-                        registry,
-                        slo,
-                        span_runtime,
-                        health_probes: indicators,
-                    };
-                    handle_admin_connection(stream, &per_conn, &cancellation).await;
+                    handle_admin_connection(stream, peer, &per_conn, &cancellation).await;
                 });
             }
             () = wait_cancelled(&cancellation) => return Ok(()),
@@ -183,26 +182,95 @@ pub(crate) async fn serve_admin_runtime(
 
 async fn handle_admin_connection(
     mut stream: tokio::net::TcpStream,
+    peer: SocketAddr,
     runtime: &AdminRuntimeConfig,
     cancellation: &CancellationToken,
 ) {
-    let config = runtime.probe_config.as_ref();
-    let request = match tokio::time::timeout(ADMIN_READ_TIMEOUT, read_request(&mut stream)).await {
-        Ok(Ok(request)) => request,
-        Ok(Err(err)) => {
-            let body = error_body(&err);
-            let _ = write_response(&mut stream, err.kind().http_status(), &body, &BTreeMap::from([(String::from("content-type"), String::from("application/problem+json"))])).await;
-            return;
-        }
-        Err(_) => {
-            let err = internal("admin read timeout");
-            let body = error_body(&err);
-            let _ = write_response(&mut stream, 504, &body, &BTreeMap::from([(String::from("content-type"), String::from("application/problem+json"))])).await;
+    let started = std::time::Instant::now();
+    let timeouts = runtime.timeouts.unwrap_or_default();
+    let mut request = match read_request_with_timeouts(
+        &mut stream,
+        |_| crate::http_server::MAX_BODY_BYTES,
+        timeouts,
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(err) => {
+            reject_observed(&mut stream, runtime.access_log.as_ref(), None, started, err.kind().http_status(), &err).await;
             return;
         }
     };
-    let response = if request.path == "/metrics" && request.method == "GET" {
-        let (status, mut body) = crate::http_metrics::prometheus_body_with(runtime.registry.as_deref(), runtime.slo);
+    let mut capture = runtime.access_log.as_ref().map(|_| capture_log_fields(&request));
+    let span_capture = runtime.span_runtime.as_ref().map(|sr| {
+        crate::server_span::ServerSpanCapture::capture(&request, &ProtocolMux::new(), sr.clone())
+    });
+    if let (Some(log_cap), Some(span)) = (&mut capture, &span_capture) {
+        log_cap.span_id = crate::access_log::hex_bytes(&span.context().span_id);
+        if log_cap.trace_id.is_empty() {
+            log_cap.trace_id = crate::access_log::hex_bytes(&span.context().trace_id);
+        }
+    }
+    let _req_guard = match runtime.admission.as_ref().map(ConnectionAdmission::start_request) {
+        Some(Ok(guard)) => Some(guard),
+        Some(Err(err)) => {
+            let status = err.kind().http_status();
+            reject_observed(&mut stream, runtime.access_log.as_ref(), capture.as_ref(), started, status, &err).await;
+            if let Some(span) = &span_capture { span.finish(status); }
+            return;
+        }
+        None => None,
+    };
+    let admin_policies = RoutePolicies {
+        trusted_proxies: runtime.trusted_proxies.clone(),
+        live_trusted_proxies: runtime.live_trusted_proxies.clone(),
+        timeouts,
+        ..RoutePolicies::default()
+    };
+    if let Err(err) = sanitize_inbound(&mut request, peer, &admin_policies) {
+        let status = err.kind().http_status();
+        reject_observed(&mut stream, runtime.access_log.as_ref(), capture.as_ref(), started, status, &err).await;
+        if let Some(span) = &span_capture { span.finish(status); }
+        return;
+    }
+    let request_id = crate::request_hooks::request_id_from(&request);
+    let ts_ms = unix_ms_u64();
+    let response = render_admin_response(&request, runtime, cancellation).await;
+    record_http_outcome(response.0, started);
+    if let Some(access_log) = &runtime.access_log {
+        let err_code = (response.0 >= 400).then_some("ADMIN_HTTP_ERROR");
+        access_log.emit_captured(
+            capture.as_ref(),
+            response.0,
+            elapsed_ms(started),
+            u64::try_from(response.1.len()).unwrap_or(u64::MAX),
+            err_code,
+        );
+    }
+    if let Some(span) = &span_capture {
+        span.finish(response.0);
+    }
+    let mut extra = correlation_headers(&request_id, ts_ms);
+    if request.path == "/metrics" && request.method == "GET" {
+        extra.insert(
+            String::from("content-type"),
+            String::from("text/plain; version=0.0.4; charset=utf-8"),
+        );
+    } else if request.path == "/metrics" {
+        extra.insert(String::from("allow"), String::from("GET"));
+    }
+    let _ = write_response_with_timeouts(&mut stream, response.0, &response.1, &extra, TransportSecurity::Plain, timeouts).await;
+}
+
+async fn render_admin_response(
+    request: &crate::http_server::HttpRequest,
+    runtime: &AdminRuntimeConfig,
+    cancellation: &CancellationToken,
+) -> (u16, Vec<u8>) {
+    let config = runtime.probe_config.as_ref();
+    if request.path == "/metrics" && request.method == "GET" {
+        let (status, mut body) =
+            crate::http_metrics::prometheus_body_with(runtime.registry.as_deref(), runtime.slo);
         if let Some(span_rt) = runtime.span_runtime.as_ref() {
             let dropped_name = orion_contracts::observe::SPAN_CHANNEL_DROPPED_TOTAL;
             let failures_name = orion_contracts::observe::SPAN_EXPORT_FAILURES_TOTAL;
@@ -215,37 +283,28 @@ async fn handle_admin_connection(
                 .as_bytes(),
             );
         }
-        (status, body)
-    } else if request.path == "/metrics" {
-        (405, b"{\"error\":\"method not allowed\"}".to_vec())
-    } else if let Some((status, text)) =
+        return (status, body);
+    }
+    if request.path == "/metrics" {
+        return (405, b"{\"error\":\"method not allowed\"}".to_vec());
+    }
+    if let Some((status, text)) =
         evaluate_registered_probe(&request.path, cancellation, &runtime.health_probes).await
     {
-        (status, text.into_bytes())
-    } else {
-        match runtime.metrics.as_ref() {
-            Some(health) if request.path == "/_metrics" => metrics_body(health).await,
-            _ => ProtocolMux::handle_admin_probe_configured(
-                &request.path,
-                probe_state(cancellation),
-                crate::mux::ProbeScope::Admin,
-                config.unwrap_or(&crate::mux::ProbeConfig::default()),
-            )
-            .map_or((404, b"{\"error\":\"not found\"}".to_vec()), |(status, text)| {
-                (status, text.as_bytes().to_vec())
-            }),
-        }
-    };
-    let mut extra = BTreeMap::new();
-    if request.path == "/metrics" && request.method == "GET" {
-        extra.insert(
-            String::from("content-type"),
-            String::from("text/plain; version=0.0.4; charset=utf-8"),
-        );
-    } else if request.path == "/metrics" {
-        extra.insert(String::from("allow"), String::from("GET"));
+        return (status, text.into_bytes());
     }
-    let _ = write_response(&mut stream, response.0, &response.1, &extra).await;
+    match runtime.metrics.as_ref() {
+        Some(health) if request.path == "/_metrics" => metrics_body(health).await,
+        _ => ProtocolMux::handle_admin_probe_configured(
+            &request.path,
+            probe_state(cancellation),
+            crate::mux::ProbeScope::Admin,
+            config.unwrap_or(&crate::mux::ProbeConfig::default()),
+        )
+        .map_or((404, b"{\"error\":\"not found\"}".to_vec()), |(status, text)| {
+            (status, text.as_bytes().to_vec())
+        }),
+    }
 }
 
 #[cfg(test)]

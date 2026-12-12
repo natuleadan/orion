@@ -6,7 +6,7 @@
 //! application dispatch, and error translation with safe output.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use self::stages::{cancelled, denied, now_millis};
+use self::stages::{cancelled, now_millis};
 use orion_contracts::{CallContext, DomainError, ErrorKind, OperationOutput};
 use orion_resilience::{
     BruteForceProtector, Bulkhead, TripGate, FailurePolicy, IdempotencyGuard, LoadShedder,
@@ -14,7 +14,6 @@ use orion_resilience::{
 };
 use orion_runtime::{HookRegistry, PipelineStage, StageChain};
 use orion_security::AllowedHosts;
-use crate::pipeline_edge::validate_edge as validate_edge_request;
 use crate::pipeline_hooks::{StageHook, run_hooks_before, run_remaining_hooks};
 use crate::route_policies::{RoutePolicy, RouteTable};
 use crate::shared::{Shared, SharedGuards};
@@ -25,6 +24,7 @@ mod stages;
 mod quotas;
 mod error_chain;
 mod invoke;
+mod pre_filter;
 pub(crate) mod panic_guard;
 mod guards;
 pub use guards::RouteGuard;
@@ -34,7 +34,6 @@ pub use keepalive::{HttpKeepAliveBuffer, KeepAliveView};
 mod response_policies;
 mod identity;
 pub use identity::AuthIdentity;
-use identity::{AuthPresence, effective_call_context};
 /// Authentication hook used by stage 3.
 pub trait AuthHook: Send + Sync {
     /// Resolves a subject from headers, returning `None` for public calls.
@@ -164,16 +163,6 @@ type ResolvedRequest = (
     Option<(String, RoutePolicy)>,
     Option<OperationOutput>,
 );
-/// Runs stage hooks before a stage; short-circuits the pipeline on `Some` output.
-macro_rules! early {
-    ($stage:expr, $pipeline:ident, $request:ident, $executed:ident) => {
-        if let Some(output) =
-            $pipeline.run_stage_hooks($stage, $request.ctx(), &mut $executed)?
-        {
-            return Ok(output);
-        }
-    };
-}
 /// Precomputed idempotency identity: body fingerprint plus canonical key.
 struct IdempotencyContext {
     fingerprint: [u8; 32],
@@ -206,12 +195,12 @@ impl Pipeline {
     /// Pre-handler failures become outcomes flowing through `after` phases and egress hooks like handler errors.
     #[must_use]
     pub fn with_interceptor(mut self, interceptor: Arc<dyn crate::interceptor::InvocationInterceptor>) -> Self { self.interceptors.push(interceptor); self }
-    fn allows(&self, stage: &str) -> bool {
+    pub(super) fn allows(&self, stage: &str) -> bool {
         self.chain
             .as_ref()
             .is_none_or(|chain| chain.contains(stage))
     }
-    fn run_stage_hooks(
+    pub(super) fn run_stage_hooks(
         &self,
         stage: &str,
         ctx: &CallContext,
@@ -404,62 +393,34 @@ impl Pipeline {
         let now_ms = now_millis();
         if req.ctx().cancellation().is_cancelled() { return Err(cancelled()); }
         let mut executed_hooks = BTreeSet::new();
-        let (_canonical, skip, route, preflight) = self.resolve_request(&req)?;
+        let (_canonical, skip, route, preflight) = match self.resolve_request(&req) {
+            Ok(resolved) => resolved,
+            Err(err) => return self.recover_pre_handler(&req, None, now_ms, err).await,
+        };
         if let Some(output) = preflight { return Ok(output); }
         let rv = route.as_ref().map(|(pattern, policy)| (pattern.as_ref(), policy));
-        let auth_presence = if self.auth.is_some() { AuthPresence::Configured } else { AuthPresence::Absent };
-        let mut identity: Option<AuthIdentity> = None;
-        if self.allows("ingress") {
-            early!("ingress", self, req, executed_hooks);
-            self.stages.push(PipelineStage::Ingress);
-            validate_edge_request(
-                &req,
-                self.allowed_hosts.as_ref(),
-                self.allowed_origins.as_deref(),
-            )?;
-        }
-        if self.allows("security") {
-            early!("security", self, req, executed_hooks);
-            self.stages.push(PipelineStage::Security);
-        }
-        if self.allows("auth") {
-            early!("auth", self, req, executed_hooks);
-            self.stages.push(PipelineStage::Auth);
-            identity = if skip {
-                None
-            } else {
-                match self.authenticate_stage(&req, now_ms, rv) {
-                    Ok(resolved) => resolved,
-                    Err(err) if err.code() == "RES_RATE_LIMITED" && err.kind() == ErrorKind::RateLimited && self.pre_rate.is_some() => {
-                        return Ok(self.rate_limited_output(&req, now_ms));
-                    }
-                    Err(err) => return Err(err),
+        let auth_skip = if skip {
+            pre_filter::AuthSkip::Bypass
+        } else {
+            pre_filter::AuthSkip::Enforce
+        };
+        let (subject_owned, effective_ctx, idem, mut lease_guard) =
+            match self.run_pre_handler(&req, rv, auth_skip, now_ms, &mut executed_hooks) {
+                Ok(pre_filter::PreHandlerOutcome::Early(output)) => return Ok(output),
+                Ok(pre_filter::PreHandlerOutcome::PostAuthErr { effective_ctx, error }) => {
+                    let eff_req = req.with_ctx(&effective_ctx);
+                    return self.recover_pre_handler(&eff_req, rv, now_ms, error).await;
                 }
+                Ok(pre_filter::PreHandlerOutcome::Proceed {
+                    subject_owned,
+                    effective_ctx,
+                    idem,
+                    lease_guard,
+                }) => (subject_owned, effective_ctx, idem, lease_guard),
+                Err(err) => return self.recover_pre_handler(&req, rv, now_ms, err).await,
             };
-        }
-        let subject = identity.as_ref().map(|id| id.subject.as_str());
-        let effective_ctx = effective_call_context(req.ctx(), auth_presence, identity.as_ref());
         let eff_req = req.with_ctx(&effective_ctx);
-        if self.allows("guard") {
-            early!("guard", self, eff_req, executed_hooks);
-            self.stages.push(PipelineStage::AccessGate);
-            if !skip {
-                self.authorize_and_quota(&eff_req, subject, now_ms, rv)?;
-            }
-        }
-        // Validation precedes the idempotency claim and short-circuit hooks.
-        Self::validate_route_body(&eff_req, rv)?;
-        Self::validate_route_query_form(&eff_req, rv)?;
-        let idem = IdempotencyContext { fingerprint: self.fingerprint(&eff_req), key: self.idem_key(&eff_req, subject) };
-        let (replayed, mut lease_guard) = self.resilience_stage(&eff_req, &idem, now_ms, &mut executed_hooks)?;
-        if let Some(replayed) = replayed {
-            self.release_uniform_ingress(eff_req.call().payload.len());
-            return self.finish_early(&eff_req, rv, replayed, now_ms);
-        }
-        if !self.allows("handler") {
-            return Err(denied(ErrorKind::Unavailable));
-        }
-        early!("handler", self, eff_req, executed_hooks);
+        let subject = subject_owned.as_deref();
         let budget = invoke::dispatch_budget(rv, self.failure_policy, self.timeout_ms);
         let outcome = self
             .run_intercepted_handler(&eff_req, subject, now_ms, budget)

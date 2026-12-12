@@ -62,6 +62,36 @@ pub(crate) fn abort(
 }
 
 #[cfg(all(feature = "resilience", feature = "toml-config"))]
+pub(crate) fn bind_live_config(
+    gate: &Arc<crate::config_reload::FlagGateGuard>,
+    admission: Option<crate::admission::ConnectionAdmission>,
+    limiter: Option<Arc<std::sync::Mutex<orion_resilience::RateLimiter>>>,
+    trusted: Option<Arc<std::sync::RwLock<Vec<String>>>>,
+    logger: Option<crate::app_logger::AppLogger>,
+) {
+    gate.subscribe(move |cfg| {
+        if let Some(ref adm) = admission {
+            adm.reconfigure(cfg.max_connections(), cfg.max_concurrent_requests());
+        }
+        if let Some(ref lim) = limiter
+            && let Ok(mut guard) = lim.lock()
+        {
+            guard.set_limit(cfg.rate_limit_per_minute());
+        }
+        if let Some(ref slot) = trusted
+            && let Ok(mut guard) = slot.write()
+        {
+            *guard = cfg.trusted_proxies().to_vec();
+        }
+        if let Some(ref app_log) = logger
+            && let Ok(level) = cfg.log_level().parse::<orion_contracts::LogLevel>()
+        {
+            app_log.set_min_level(level);
+        }
+    });
+}
+
+#[cfg(all(feature = "resilience", feature = "toml-config"))]
 impl crate::builder::AppBuilder {
     /// Enables the SIGHUP reload loop driven by `source` and `gate`.
     #[must_use]
@@ -71,6 +101,16 @@ impl crate::builder::AppBuilder {
         gate: Arc<crate::config_reload::FlagGateGuard>,
     ) -> Self {
         self.reload.get_or_insert_with(ReloadConfig::default).config = Some((source, gate));
+        self
+    }
+
+    /// Binds a live [`crate::config_reload::FlagGateGuard`] without spawning a SIGHUP task.
+    #[must_use]
+    pub fn with_live_config(
+        mut self,
+        gate: Arc<crate::config_reload::FlagGateGuard>,
+    ) -> Self {
+        self.live_config = Some(gate);
         self
     }
 }

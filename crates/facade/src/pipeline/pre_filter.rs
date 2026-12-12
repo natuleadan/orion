@@ -1,0 +1,159 @@
+//! Pre-handler invocation phases and exception-filter recovery.
+
+use std::collections::BTreeSet;
+
+use orion_contracts::{DomainError, ErrorKind, OperationOutput};
+use orion_runtime::PipelineStage;
+
+use crate::pipeline_edge::validate_edge as validate_edge_request;
+use crate::route_policies::RoutePolicy;
+
+use super::identity::{AuthIdentity, AuthPresence, effective_call_context};
+use super::panic_guard::IdempotencyLeaseGuard;
+use super::stages::denied;
+use super::{IdempotencyContext, Pipeline, PipelineRequest};
+
+#[derive(Clone, Copy)]
+pub(super) enum AuthSkip {
+    Bypass,
+    Enforce,
+}
+
+pub(super) enum PreHandlerOutcome {
+    Early(OperationOutput),
+    PostAuthErr {
+        effective_ctx: orion_contracts::CallContext,
+        error: DomainError,
+    },
+    Proceed {
+        subject_owned: Option<String>,
+        effective_ctx: orion_contracts::CallContext,
+        idem: IdempotencyContext,
+        lease_guard: Option<IdempotencyLeaseGuard>,
+    },
+}
+
+impl Pipeline {
+    pub(super) fn run_pre_handler(
+        &mut self,
+        req: &PipelineRequest<'_>,
+        route: Option<(&str, &RoutePolicy)>,
+        auth_skip: AuthSkip,
+        now_ms: u64,
+        executed_hooks: &mut BTreeSet<String>,
+    ) -> Result<PreHandlerOutcome, DomainError> {
+        let auth_presence = if self.auth.is_some() { AuthPresence::Configured } else { AuthPresence::Absent };
+        let mut identity: Option<AuthIdentity> = None;
+        if self.allows("ingress") {
+            if let Some(output) = self.run_stage_hooks("ingress", req.ctx(), executed_hooks)? {
+                return Ok(PreHandlerOutcome::Early(output));
+            }
+            self.stages.push(PipelineStage::Ingress);
+            validate_edge_request(req, self.allowed_hosts.as_ref(), self.allowed_origins.as_deref())?;
+        }
+        if self.allows("security") {
+            if let Some(output) = self.run_stage_hooks("security", req.ctx(), executed_hooks)? {
+                return Ok(PreHandlerOutcome::Early(output));
+            }
+            self.stages.push(PipelineStage::Security);
+        }
+        if self.allows("auth") {
+            if let Some(output) = self.run_stage_hooks("auth", req.ctx(), executed_hooks)? {
+                return Ok(PreHandlerOutcome::Early(output));
+            }
+            self.stages.push(PipelineStage::Auth);
+            identity = if matches!(auth_skip, AuthSkip::Bypass) {
+                None
+            } else {
+                match self.authenticate_stage(req, now_ms, route) {
+                    Ok(resolved) => resolved,
+                    Err(err) if err.code() == "RES_RATE_LIMITED" && err.kind() == ErrorKind::RateLimited && self.pre_rate.is_some() => {
+                        return Ok(PreHandlerOutcome::Early(self.rate_limited_output(req, now_ms)));
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+        }
+        let subject_owned = identity.as_ref().map(|id| id.subject.clone());
+        let effective_ctx = effective_call_context(req.ctx(), auth_presence, identity.as_ref());
+        let eff_req = req.with_ctx(&effective_ctx);
+        match self.post_auth_pre_handler(
+            &eff_req,
+            route,
+            auth_skip,
+            now_ms,
+            subject_owned.as_deref(),
+            executed_hooks,
+        ) {
+            Ok((idem, lease_guard, None)) => Ok(PreHandlerOutcome::Proceed {
+                subject_owned,
+                effective_ctx,
+                idem,
+                lease_guard,
+            }),
+            Ok((_, _, Some(early))) => Ok(PreHandlerOutcome::Early(early)),
+            Err(error) => Ok(PreHandlerOutcome::PostAuthErr {
+                effective_ctx,
+                error,
+            }),
+        }
+    }
+
+    fn post_auth_pre_handler(
+        &mut self,
+        eff_req: &PipelineRequest<'_>,
+        route: Option<(&str, &RoutePolicy)>,
+        auth_skip: AuthSkip,
+        now_ms: u64,
+        subject: Option<&str>,
+        executed_hooks: &mut BTreeSet<String>,
+    ) -> Result<(IdempotencyContext, Option<IdempotencyLeaseGuard>, Option<OperationOutput>), DomainError> {
+        let dummy_idem = || IdempotencyContext { fingerprint: [0_u8; 32], key: String::new() };
+        if self.allows("guard") {
+            if let Some(output) = self.run_stage_hooks("guard", eff_req.ctx(), executed_hooks)? {
+                return Ok((dummy_idem(), None, Some(output)));
+            }
+            self.stages.push(PipelineStage::AccessGate);
+            if matches!(auth_skip, AuthSkip::Enforce) {
+                self.authorize_and_quota(eff_req, subject, now_ms, route)?;
+            }
+        }
+        Self::validate_route_body(eff_req, route)?;
+        Self::validate_route_query_form(eff_req, route)?;
+        let idem = IdempotencyContext {
+            fingerprint: self.fingerprint(eff_req),
+            key: self.idem_key(eff_req, subject),
+        };
+        let (replayed, lease_guard) = self.resilience_stage(eff_req, &idem, now_ms, executed_hooks)?;
+        if let Some(replayed) = replayed {
+            self.release_uniform_ingress(eff_req.call().payload.len());
+            let early = self.finish_early(eff_req, route, replayed, now_ms)?;
+            return Ok((dummy_idem(), None, Some(early)));
+        }
+        if !self.allows("handler") {
+            return Err(denied(ErrorKind::Unavailable));
+        }
+        if let Some(output) = self.run_stage_hooks("handler", eff_req.ctx(), executed_hooks)? {
+            return Ok((dummy_idem(), None, Some(output)));
+        }
+        Ok((idem, lease_guard, None))
+    }
+
+    pub(super) async fn recover_pre_handler(
+        &mut self,
+        req: &PipelineRequest<'_>,
+        route: Option<(&str, &RoutePolicy)>,
+        now_ms: u64,
+        error: DomainError,
+    ) -> Result<OperationOutput, DomainError> {
+        if self.exception_filters.is_empty() || req.ctx().cancellation().is_cancelled() {
+            return Err(error);
+        }
+        let mut outcome = self.translate(Err(error));
+        self.apply_exception_filters(req, &mut outcome).await;
+        match outcome {
+            Ok(output) => self.finish_early(req, route, output, now_ms),
+            Err(filtered) => Err(filtered),
+        }
+    }
+}

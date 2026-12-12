@@ -12,10 +12,12 @@
 //! never evict or rebuild a sibling still in flight.
 
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use orion_contracts::{CallContext, CancellationToken, CorrelationId, DomainError, ErrorKind};
+
+pub use crate::durable_scope::{DurableScopeId, MAX_DURABLE_SCOPES};
 
 type AnyFactoryCell = Arc<dyn Fn(&CallContext) -> Arc<dyn Any + Send + Sync> + Send + Sync>;
 struct ScopedEntry {
@@ -24,6 +26,7 @@ struct ScopedEntry {
     values: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
 }
 type ScopedInstances = HashMap<CorrelationId, Vec<ScopedEntry>>;
+type DurableInstances = BTreeMap<DurableScopeId, HashMap<TypeId, Arc<dyn Any + Send + Sync>>>;
 
 fn find_or_create_entry<'a>(
     entries: &'a mut Vec<ScopedEntry>,
@@ -41,6 +44,7 @@ fn find_or_create_entry<'a>(
 pub struct ScopedProviderRegistry {
     factories: Mutex<HashMap<TypeId, AnyFactoryCell>>,
     instances: Mutex<ScopedInstances>,
+    durable: Mutex<DurableInstances>,
 }
 
 impl ScopedProviderRegistry {
@@ -182,6 +186,73 @@ impl ScopedProviderRegistry {
         self.instances
             .lock()
             .map_or(0, |instances| instances.values().map(Vec::len).sum())
+    }
+
+    /// Resolves or constructs a shared durable-scope instance across requests sharing `group`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] (`Unavailable`) when creating a new group
+    /// exceeds [`MAX_DURABLE_SCOPES`], or (`Internal`) when a lock is poisoned.
+    pub fn get_durable<T>(
+        &self,
+        group: &DurableScopeId,
+        ctx: &CallContext,
+    ) -> Result<Option<Arc<T>>, DomainError>
+    where
+        T: Any + Send + Sync + 'static,
+    {
+        {
+            let durable = self.durable.lock().map_err(|_poisoned| {
+                DomainError::new(ErrorKind::Internal, "DURABLE_SCOPE_LOCK", "durable scope lock poisoned")
+            })?;
+            if let Some(bucket) = durable.get(group)
+                && let Some(existing) = bucket.get(&TypeId::of::<T>())
+            {
+                return Ok(Arc::clone(existing).downcast::<T>().ok());
+            }
+        }
+        let factory = {
+            let factories = self.factories.lock().map_err(|_poisoned| {
+                DomainError::new(ErrorKind::Internal, "REQUEST_SCOPE_LOCK", "request scope lock poisoned")
+            })?;
+            let Some(factory) = factories.get(&TypeId::of::<T>()) else {
+                return Ok(None);
+            };
+            Arc::clone(factory)
+        };
+        let created = factory(ctx);
+        let mut durable = self.durable.lock().map_err(|_poisoned| {
+            DomainError::new(ErrorKind::Internal, "DURABLE_SCOPE_LOCK", "durable scope lock poisoned")
+        })?;
+        if !durable.contains_key(group) && durable.len() >= MAX_DURABLE_SCOPES {
+            return Err(DomainError::new(
+                ErrorKind::Unavailable,
+                "DURABLE_SCOPE_CAPACITY",
+                "durable scope group limit reached",
+            ));
+        }
+        let bucket = durable.entry(group.clone()).or_default();
+        if let Some(existing) = bucket.get(&TypeId::of::<T>()) {
+            return Ok(Arc::clone(existing).downcast::<T>().ok());
+        }
+        let stored = Arc::clone(&created);
+        bucket.insert(TypeId::of::<T>(), created);
+        Ok(stored.downcast::<T>().ok())
+    }
+
+    /// Evicts a durable scope group and all cached instances bound to it.
+    #[must_use]
+    pub fn evict_durable(&self, group: &DurableScopeId) -> bool {
+        self.durable
+            .lock()
+            .is_ok_and(|mut durable| durable.remove(group).is_some())
+    }
+
+    /// Returns the number of active durable scope groups.
+    #[must_use]
+    pub fn durable_scope_count(&self) -> usize {
+        self.durable.lock().map_or(0, |durable| durable.len())
     }
 }
 

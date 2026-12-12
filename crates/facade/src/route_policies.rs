@@ -72,6 +72,10 @@ pub struct RoutePolicies {
     /// Registered health indicators evaluated on public probe endpoints when non-empty.
     #[cfg(feature = "resilience")]
     pub(crate) health_probes: RegisteredHealthProbes,
+    /// Optional live-reloaded trusted proxy CIDR override shared with `FlagGateGuard`.
+    pub(crate) live_trusted_proxies: Option<std::sync::Arc<std::sync::RwLock<Vec<String>>>>,
+    /// Configured phase timeouts enforced by socket read/write and request execution.
+    pub(crate) timeouts: crate::server_config::ServerTimeouts,
     /// Declarative redirects applied before REST dispatch.
     #[cfg(feature = "rest")]
     pub(crate) redirects: RedirectTable,

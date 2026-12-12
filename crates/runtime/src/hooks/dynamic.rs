@@ -3,9 +3,9 @@
 use std::collections::BTreeSet;
 
 use crate::error::RuntimeError;
-use crate::lifecycle::{LifecycleHook, ModuleGraph};
+use crate::lifecycle::{LifecycleEvent, ModuleGraph};
 
-use super::HookRegistry;
+use super::{HookEvent, HookRegistry};
 
 /// Tracks lazy modules that have already fired their load hook.
 #[derive(Debug)]
@@ -24,7 +24,7 @@ impl DynamicModuleLoader {
         }
     }
 
-    /// Activates a lazy module and emits `OnModuleLoad` exactly once.
+    /// Activates a lazy module and emits `ModuleLoaded` exactly once.
     ///
     /// # Errors
     ///
@@ -39,17 +39,17 @@ impl DynamicModuleLoader {
         }
         self.graph.activate_lazy(name)?;
         self.loaded.insert(name);
-        hooks.emit(&LifecycleHook::OnModuleLoad);
+        hooks.emit_event(&HookEvent::new(LifecycleEvent::ModuleLoaded).with_module(name));
         Ok(true)
     }
 
-    /// Deactivates a loaded module and emits `OnModuleUnload` exactly once.
+    /// Deactivates a loaded module and emits `ModuleUnloaded` exactly once.
     pub fn unload_once(&mut self, name: &'static str, hooks: &HookRegistry) -> bool {
         if !self.loaded.remove(name) {
             return false;
         }
         self.graph.deactivate_lazy(name);
-        hooks.emit(&LifecycleHook::OnModuleUnload);
+        hooks.emit_event(&HookEvent::new(LifecycleEvent::ModuleUnloaded).with_module(name));
         true
     }
 }
@@ -69,11 +69,11 @@ mod tests {
         let mut hooks = HookRegistry::new();
         let fired = Arc::new(AtomicUsize::new(0));
         let on_load = Arc::clone(&fired);
-        hooks.subscribe("load", LifecycleHook::OnModuleLoad, move |_| {
+        hooks.subscribe("load", LifecycleEvent::ModuleLoaded, move |_| {
             on_load.fetch_add(1, Ordering::SeqCst);
         });
         let on_unload = Arc::clone(&fired);
-        hooks.subscribe("unload", LifecycleHook::OnModuleUnload, move |_| {
+        hooks.subscribe("unload", LifecycleEvent::ModuleUnloaded, move |_| {
             on_unload.fetch_add(1, Ordering::SeqCst);
         });
         let mut loader = DynamicModuleLoader::new(graph);

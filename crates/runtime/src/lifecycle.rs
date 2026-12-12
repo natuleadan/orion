@@ -8,12 +8,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::error::RuntimeError;
 use orion_contracts::BoxFuture;
 
+#[path = "lifecycle/container_ext.rs"]
+mod container_ext;
+#[path = "lifecycle/discovery.rs"]
+mod discovery;
 #[path = "lifecycle/deferred_ref.rs"]
 mod deferred_ref;
 #[path = "lifecycle/isolated.rs"]
 mod isolated;
-#[path = "lifecycle/discovery.rs"]
-mod discovery;
 #[cfg(feature = "parallel")]
 #[path = "lifecycle/parallel_boot.rs"]
 mod parallel_boot;
@@ -171,6 +173,7 @@ struct ProviderEntry {
     deps: Vec<TypeId>,
     factory: Factory,
     cached: Option<Arc<dyn Any + Send + Sync>>,
+    eager: bool,
 }
 
 type AsyncFactory =
@@ -178,6 +181,7 @@ type AsyncFactory =
 
 struct AsyncProviderEntry {
     scope: Scope,
+    deps: Vec<TypeId>,
     factory: AsyncFactory,
     cached: Option<Arc<dyn Any + Send + Sync>>,
 }
@@ -222,6 +226,7 @@ impl ProviderCatalog {
                 deps,
                 factory: Box::new(move || Arc::new(factory())),
                 cached: None,
+                eager: false,
             },
         );
     }
@@ -246,6 +251,7 @@ impl ProviderCatalog {
             TypeId::of::<T>(),
             AsyncProviderEntry {
                 scope,
+                deps: Vec::new(),
                 factory: erased,
                 cached: None,
             },
@@ -326,27 +332,7 @@ impl ProviderCatalog {
         self.request_cache.len()
     }
 
- /// Validates that no `Singleton` depends on a `RequestScope` provider.
- ///
- /// # Errors
- ///
- /// Returns [`RuntimeError::SingletonRequestCapture`] on invalid scope capture.
-    pub fn validate_scopes(&self) -> Result<(), RuntimeError> {
-        for entry in self.entries.values() {
-            if entry.scope == Scope::Singleton {
-                for dep_id in &entry.deps {
-                    if let Some(dep) = self.entries.get(dep_id)
-                        && dep.scope == Scope::RequestScope
-                    {
-                        return Err(RuntimeError::SingletonRequestCapture);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
- /// Optionally resolves a provider (`None` if not registered).
+ /// Optionally resolves a non-request-scoped provider (`None` if absent or request-scoped).
     pub fn try_resolve<T: Any + Send + Sync + 'static>(&mut self) -> Option<Arc<T>> {
         let id = TypeId::of::<T>();
         let entry = self.entries.get_mut(&id)?;
@@ -361,7 +347,8 @@ impl ProviderCatalog {
                     built
                 }
             }
-            Scope::Transient | Scope::RequestScope => (entry.factory)(),
+            Scope::Transient => (entry.factory)(),
+            Scope::RequestScope => return None,
         };
         if scope == Scope::Singleton {
             self.publish_forward(id, &raw);

@@ -1,6 +1,5 @@
 //! Unix domain socket HTTP listener reusing the TCP connection pipeline.
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::Arc;
@@ -9,8 +8,8 @@ use orion_contracts::{CancellationToken, DomainError, OperationInvoker};
 
 use crate::http_drain;
 use crate::client::extract_unix_peer_credentials;
-use crate::http_dispatch::{error_body, handle_connection_guarded, internal};
-use crate::http_server::{wait_cancelled, write_response};
+use crate::http_dispatch::{handle_connection_guarded, internal};
+use crate::http_server::wait_cancelled;
 use crate::http_targets::ConnectionTargets;
 use crate::mux::ProtocolMux;
 use crate::peer_auth::UdsPeerPolicy;
@@ -67,8 +66,15 @@ pub async fn serve_http_unix_with_drain_ms(
                 let authorized = extract_unix_peer_credentials(&stream)
                     .and_then(|creds| policy.authorize(&creds));
                 if let Err(err) = authorized {
-                    let body = error_body(&err);
-                    let _ = write_response(&mut stream, err.kind().http_status(), &body, &BTreeMap::from([(String::from("content-type"), String::from("application/problem+json"))])).await;
+                    crate::access_log::reject_observed(
+                        &mut stream,
+                        policies.access_log.as_ref(),
+                        None,
+                        std::time::Instant::now(),
+                        err.kind().http_status(),
+                        &err,
+                    )
+                    .await;
                     continue;
                 }
                 let conn_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
@@ -93,7 +99,7 @@ pub async fn serve_http_unix_with_drain_ms(
             }
             () = wait_cancelled(&cancellation) => {
                 if let Some(hooks) = &hooks {
-                    let _before_emitted = hooks.emit_before_shutdown_once();
+                    let _before_emitted = hooks.emit_before_shutdown_once_with_signal("cancellation");
                 }
                 http_drain::drain(&mux,
                     #[cfg(feature = "wss")]

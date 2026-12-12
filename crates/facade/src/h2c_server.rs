@@ -25,7 +25,7 @@ use tokio::net::TcpStream;
 use orion_contracts::{BoxFuture, CancellationToken, DomainError, OperationInvoker};
 
 use crate::admission::ConnectionAdmission;
-use crate::http_dispatch::error_body;
+use crate::http_dispatch::{correlation_headers, error_body_correlated};
 use crate::http_server::HttpRequest;
 use crate::mux::ProtocolMux;
 use crate::pipeline::Pipeline;
@@ -152,7 +152,7 @@ impl Body for OwnedBody {
     }
 }
 
-async fn collect_body_capped(body: Incoming, max_bytes: usize) -> Result<Vec<u8>, DomainError> {
+async fn collect_body_capped(body: Incoming, max_bytes: usize, read_body_ms: u64) -> Result<Vec<u8>, DomainError> {
     let mut pinned = Box::pin(body);
     let mut out = Vec::new();
     let collecting = std::future::poll_fn(|cx| loop {
@@ -173,11 +173,11 @@ async fn collect_body_capped(body: Incoming, max_bytes: usize) -> Result<Vec<u8>
             Poll::Pending => return Poll::Pending,
         }
     });
-    match tokio::time::timeout(Duration::from_secs(5), collecting).await {
+    match tokio::time::timeout(Duration::from_millis(read_body_ms.max(1)), collecting).await {
         Ok(Ok(())) => Ok(out),
         Ok(Err(error)) => Err(error),
         Err(_) => Err(DomainError::new(
-            orion_contracts::ErrorKind::Timeout,
+            orion_contracts::ErrorKind::RequestTimeout,
             "H2C_BODY_TIMEOUT",
             "request body reading timed out",
         )),
@@ -200,17 +200,22 @@ fn apply_h2c_security_headers(mut builder: hyper::http::response::Builder, exist
     builder
 }
 
-fn problem_response(status: u16, error: &DomainError) -> hyper::Response<OwnedBody> {
+fn problem_response(status: u16, error: &DomainError, request_id: &str, ts_ms: u64) -> hyper::Response<OwnedBody> {
     let status = hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     let empty = BTreeMap::new();
-    let builder = apply_h2c_security_headers(
+    let mut builder = apply_h2c_security_headers(
         hyper::Response::builder()
             .status(status)
             .header(hyper::header::CONTENT_TYPE, "application/problem+json"),
         &empty,
     );
+    for (k, v) in correlation_headers(request_id, ts_ms) {
+        if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+            builder = builder.header(name, val);
+        }
+    }
     builder
-        .body(OwnedBody::new(error_body(error)))
+        .body(OwnedBody::new(error_body_correlated(error, request_id, ts_ms)))
         .expect("static response parts are valid")
 }
 
@@ -325,13 +330,16 @@ impl H2Service {
 
     async fn handle(&self, request: hyper::Request<Incoming>) -> hyper::Response<OwnedBody> {
         let started = std::time::Instant::now();
+        let ts_ms = crate::access_log::unix_ms_u64();
         let _in_flight = crate::http_metrics::InFlightGuard::new();
         let _request_guard = match self.admission.as_ref().map(ConnectionAdmission::start_request) {
             Some(Ok(guard)) => Some(guard),
             Some(Err(error)) => {
                 let status = error.kind().http_status();
+                let req_id = format!("req-{ts_ms:016x}");
                 crate::access_log::record_http_outcome(status, started);
-                return problem_response(status, &error);
+                crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(&req_id), status, &error);
+                return problem_response(status, &error, &req_id, ts_ms);
             }
             None => None,
         };
@@ -343,13 +351,16 @@ impl H2Service {
             .path_and_query()
             .map_or("/", |p| p.as_str())
             .to_owned();
+        let req_id_probe = HttpRequest { method: parts.method.as_str().to_owned(), path: path.clone(), headers: headers.clone(), body: Vec::new(), is_http2: true };
+        let req_id = crate::request_hooks::request_id_from(&req_id_probe);
         let max_bytes = (self.factory)().effective_max_body_bytes(&path);
-        let body = match collect_body_capped(body, max_bytes).await {
+        let body = match collect_body_capped(body, max_bytes, self.policies.timeouts.read_body_ms).await {
             Ok(body) => body,
             Err(error) => {
                 let status = error.kind().http_status();
                 crate::access_log::record_http_outcome(status, started);
-                return problem_response(status, &error);
+                crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(&req_id), status, &error);
+                return problem_response(status, &error, &req_id, ts_ms);
             }
         };
         let mut http_request = HttpRequest {
@@ -359,29 +370,58 @@ impl H2Service {
             body,
             is_http2: true,
         };
+        let req_id = crate::request_hooks::request_id_from(&http_request);
         if let Err(error) = crate::http_dispatch::sanitize_inbound(&mut http_request, self.peer, &self.policies) {
             let status = error.kind().http_status();
             crate::access_log::record_http_outcome(status, started);
-            return problem_response(status, &error);
+            crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(&req_id), status, &error);
+            return problem_response(status, &error, &req_id, ts_ms);
         }
         let observability = self.begin_observability(&http_request);
-        let outcome = crate::request_hooks::dispatch_with_hooks(
-            &self.mux,
-            self.invoker.as_ref(),
-            self.factory.as_ref(),
-            &http_request,
-            self.peer,
-            &self.policies,
-            &self.cancellation,
-            self.hooks.clone(),
+        let req_budget = Duration::from_millis(self.policies.timeouts.request_ms.max(1));
+        let outcome = if let Ok(res) = tokio::time::timeout(
+            req_budget,
+            crate::request_hooks::dispatch_with_hooks(
+                &self.mux,
+                self.invoker.as_ref(),
+                self.factory.as_ref(),
+                &http_request,
+                self.peer,
+                &self.policies,
+                &self.cancellation,
+                self.hooks.clone(),
+            ),
         )
-        .await;
-        let (response, status, response_bytes, error_code) = match outcome {
+        .await
+        {
+            res
+        } else {
+            crate::access_log::record_http_outcome(504, started);
+            crate::request_hooks::emit_panicked_dispatch(self.hooks.as_ref(), &req_id, 504, "H2C_REQUEST_TIMEOUT");
+            Err(DomainError::new(orion_contracts::ErrorKind::Timeout, "H2C_REQUEST_TIMEOUT", "request timed out"))
+        };
+        let (response, status, response_bytes, error_code) =
+            self.finish_h2c_response(outcome, accept_encoding.as_deref(), &req_id, ts_ms);
+        self.finish_observability(&observability, started, status, response_bytes, error_code.as_deref());
+        response
+    }
+
+    fn finish_h2c_response(
+        &self,
+        outcome: crate::http_dispatch::DispatchResult,
+        accept_encoding: Option<&str>,
+        req_id: &str,
+        ts_ms: u64,
+    ) -> (hyper::Response<OwnedBody>, u16, u64, Option<String>) {
+        match outcome {
             Ok((status, body, mut response_headers)) => {
+                for (k, v) in correlation_headers(req_id, ts_ms) {
+                    response_headers.entry(k).or_insert(v);
+                }
                 let body = crate::http_server::maybe_compress_response(
                     Some(&self.policies),
                     status,
-                    accept_encoding.as_deref(),
+                    accept_encoding,
                     &mut response_headers,
                     body,
                 );
@@ -408,12 +448,11 @@ impl H2Service {
             }
             Err(error) => {
                 let status = error.kind().http_status();
-                let bytes = u64::try_from(error_body(&error).len()).unwrap_or(u64::MAX);
-                (problem_response(status, &error), status, bytes, Some(error.code().to_owned()))
+                let resp_body = error_body_correlated(&error, req_id, ts_ms);
+                let bytes = u64::try_from(resp_body.len()).unwrap_or(u64::MAX);
+                (problem_response(status, &error, req_id, ts_ms), status, bytes, Some(error.code().to_owned()))
             }
-        };
-        self.finish_observability(&observability, started, status, response_bytes, error_code.as_deref());
-        response
+        }
     }
 }
 

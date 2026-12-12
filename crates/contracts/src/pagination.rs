@@ -163,6 +163,19 @@ impl<'a, T> PageEnvelope<'a, T> {
         )
     }
 
+    /// Renders a complete paginated JSON document around `items_json_array`.
+    #[cfg(feature = "alloc")]
+    #[must_use]
+    pub fn to_json_with_items(&self, items_json_array: &str) -> alloc::string::String {
+        alloc::format!(
+            "{{\"items\":{items_json_array},\"meta\":{{\"total\":{},\"offset\":{},\"limit\":{},\"has_more\":{}}}}}",
+            self.total,
+            self.offset,
+            self.limit,
+            self.has_more()
+        )
+    }
+
     /// Returns the offset of the next page, or `None` on the last page.
     #[must_use]
     pub fn next_offset(&self) -> Option<u64> {
@@ -270,6 +283,21 @@ impl<'a, T> CursorEnvelope<'a, T> {
             None => alloc::string::String::from("null"),
         };
         alloc::format!("{{\"next_cursor\":{cursor},\"limit\":{}}}", self.limit)
+    }
+
+    /// Renders a complete cursor-paginated JSON document around `items_json_array`.
+    #[cfg(feature = "alloc")]
+    #[must_use]
+    pub fn to_json_with_items(&self, items_json_array: &str) -> alloc::string::String {
+        let cursor = match self.next_cursor {
+            Some(token) => alloc::format!("\"{}\"", escape_json_token(token)),
+            None => alloc::string::String::from("null"),
+        };
+        alloc::format!(
+            "{{\"items\":{items_json_array},\"meta\":{{\"limit\":{},\"next_cursor\":{cursor},\"has_more\":{}}}}}",
+            self.limit,
+            self.has_more()
+        )
     }
 
     /// Returns the opaque continuation token, when another page exists.

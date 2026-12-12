@@ -67,8 +67,8 @@ pub use orion_contracts::{
 #[cfg(feature = "events")]
 pub use events::{BusEvent, TopicBus, SlowConsumerPolicy};
 pub use hooks::{
-    ALL_HOOKS, HookFailure, HookFault, HookRegistry, IsolationReport, PRE_READY_STARTUP_HOOKS,
-    ExtensionDescriptor, STARTUP_HOOKS,
+    ALL_HOOKS, DynamicModuleLoader, HookEvent, HookFailure, HookFault, HookRegistry,
+    IsolationReport, PRE_READY_STARTUP_HOOKS, ExtensionDescriptor, STARTUP_HOOKS,
     SHUTDOWN_HOOKS, SystemClock,
 };
 #[cfg(feature = "work")]

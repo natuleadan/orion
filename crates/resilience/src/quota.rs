@@ -221,9 +221,10 @@ impl RateLimiter {
 
     /// Returns the per-window permit limit.
     #[must_use] pub const fn limit(&self) -> u32 { self.limit }
+    /// Updates the per-window permit limit in place (clamped to at least 1).
+    pub fn set_limit(&mut self, limit: u32) { self.limit = limit.max(1); }
     /// Returns the window length in milliseconds.
     #[must_use] pub const fn window_ms(&self) -> u64 { self.window_ms }
-
     /// Attaches a dynamic cap evaluated per bucket key.
     #[must_use]
     pub fn with_ceiling_resolver(mut self, ceiling_resolver: QuotaCeilingResolver) -> Self { self.ceiling_resolver = Some(ceiling_resolver); self }

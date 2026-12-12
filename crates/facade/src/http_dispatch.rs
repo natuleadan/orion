@@ -19,7 +19,7 @@ use crate::access_log::{LogCapture, capture_log_fields, elapsed_ms, reject_obser
 use crate::server_span::ServerSpanCapture;
 use crate::header_sanitize::sanitize_inbound_headers;
 use crate::http_probe::probe_state;
-use crate::http_server::{HttpRequest, read_request_with_cap, write_response_with_security};
+use crate::http_server::HttpRequest;
 use crate::http_targets::ConnectionTargets;
 use crate::http_util::fnv_digest;
 use crate::mux::{DetectedProtocol, ProtocolMux, sniff_preface};
@@ -57,11 +57,21 @@ pub(crate) fn parse_traceparent(header: Option<&str>) -> Option<Uuid> {
     Some(Uuid::from_bytes(orion_contracts::TraceContext::parse_traceparent(header?)?.trace_id))
 }
 
+fn effective_proxies(policies: &RoutePolicies) -> Vec<String> {
+    if let Some(live) = &policies.live_trusted_proxies
+        && let Ok(guard) = live.read()
+    {
+        return guard.clone();
+    }
+    policies.trusted_proxies.clone()
+}
+
 /// Strips spoofable identity/proxy headers for untrusted peers. Trusted
 /// proxies keep their headers so `X-Forwarded-For` survives for client-IP
 /// resolution downstream.
 pub(crate) fn sanitize_inbound(request: &mut HttpRequest, peer: SocketAddr, policies: &RoutePolicies) -> Result<(), DomainError> {
-    let trust = if is_trusted_proxy(peer.ip(), &policies.trusted_proxies) { ProxyTrust::Trusted } else { ProxyTrust::Untrusted };
+    let proxies = effective_proxies(policies);
+    let trust = if is_trusted_proxy(peer.ip(), &proxies) { ProxyTrust::Trusted } else { ProxyTrust::Untrusted };
     let mut raw: Vec<(String, String)> = std::mem::take(&mut request.headers).into_iter().collect();
     sanitize_inbound_headers(&mut raw, trust)?;
     request.headers = raw.into_iter().collect();
@@ -74,10 +84,13 @@ async fn dispatch_isolated(
     targets: ConnectionTargets,
     request: HttpRequest,
     peer: SocketAddr,
+    request_id: &str,
 ) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
     let ConnectionTargets { mux, invoker, factory, admission: _, policies, cancellation, hooks, transport_security: _ } = targets;
     let started = std::time::Instant::now();
-    let joined = tokio::spawn(async move {
+    let timeout_ms = policies.timeouts.request_ms.max(1);
+    let hooks_ref = hooks.clone();
+    let joined_fut = tokio::spawn(async move {
         dispatch_with_hooks(
             mux.as_ref(),
             invoker.as_ref(),
@@ -86,24 +99,30 @@ async fn dispatch_isolated(
             peer,
             &policies,
             &cancellation,
-            hooks.clone(),
+            hooks,
         )
         .await
-    })
-    .await;
-    match joined {
-        Ok(output) => output,
-        Err(join) if join.is_panic() => {
+    });
+    match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), joined_fut).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(join)) if join.is_panic() => {
             crate::access_log::record_http_outcome(500, started);
+            crate::request_hooks::emit_panicked_dispatch(hooks_ref.as_ref(), request_id, 500, "HTTP_SERVER");
             Err(DomainError::new(
                 ErrorKind::Internal,
                 "HTTP_SERVER",
                 "request handler panicked",
             ))
         }
-        Err(_) => {
+        Ok(Err(_)) => {
             crate::access_log::record_http_outcome(503, started);
+            crate::request_hooks::emit_panicked_dispatch(hooks_ref.as_ref(), request_id, 503, "HTTP_SERVER");
             Err(internal("request cancelled"))
+        }
+        Err(_) => {
+            crate::access_log::record_http_outcome(504, started);
+            crate::request_hooks::emit_panicked_dispatch(hooks_ref.as_ref(), request_id, 504, "HTTP_REQUEST_TIMEOUT");
+            Err(DomainError::new(ErrorKind::Timeout, "HTTP_REQUEST_TIMEOUT", "request timed out"))
         }
     }
 }
@@ -136,25 +155,23 @@ pub(crate) async fn handle_connection_guarded<S>(
     let started = std::time::Instant::now();
     let mut log_capture: Option<LogCapture> = None;
     let socket_guard = conn_guard;
-    let mut request = match tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        read_request_with_cap(&mut stream, |path| factory().effective_max_body_bytes(path)),
+    let mut request = match crate::http_io::read_request_with_timeouts(
+        &mut stream,
+        |path| factory().effective_max_body_bytes(path),
+        policies.timeouts,
     )
     .await
     {
-        Ok(Ok(request)) => request,
-        Ok(Err(err)) => {
+        Ok(request) => request,
+        Err(err) => {
             let status = err.kind().http_status();
+            crate::request_hooks::emit_pre_dispatch_rejection(hooks.as_ref(), None, status, &err);
             reject_observed_with_security(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, status, &err, transport_security).await;
-            return;
-        }
-        Err(_) => {
-            let err = internal("request timeout");
-            reject_observed_with_security(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, 504, &err, transport_security).await;
             return;
         }
     };
     request.is_http2 = version == crate::HttpTransportVersion::Http2;
+    let req_id = crate::request_hooks::request_id_from(&request);
     if policies.access_log.is_some() {
         log_capture = Some(capture_log_fields(&request));
     }
@@ -162,6 +179,7 @@ pub(crate) async fn handle_connection_guarded<S>(
         Some(Ok(guard)) => Some(guard),
         Some(Err(err)) => {
             let status = err.kind().http_status();
+            crate::request_hooks::emit_pre_dispatch_rejection(hooks.as_ref(), Some(&req_id), status, &err);
             reject_observed_with_security(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, status, &err, transport_security).await;
             return;
         }
@@ -169,6 +187,7 @@ pub(crate) async fn handle_connection_guarded<S>(
     };
     if let Err(error) = sanitize_inbound(&mut request, peer, &policies) {
         let status = error.kind().http_status();
+        crate::request_hooks::emit_pre_dispatch_rejection(hooks.as_ref(), Some(&req_id), status, &error);
         reject_observed_with_security(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, status, &error, transport_security).await;
         return;
     }
@@ -192,6 +211,9 @@ async fn finish_connection<S>(
     S: tokio::io::AsyncWrite + Unpin,
 {
     let transport_security = targets.transport_security;
+    let timeouts = targets.policies.timeouts;
+    let request_id = crate::request_hooks::request_id_from(&request);
+    let ts_ms = crate::access_log::unix_ms_u64();
     let started = std::time::Instant::now();
     let _in_flight = crate::http_metrics::InFlightGuard::new();
     let access_log = targets.policies.access_log.clone();
@@ -203,7 +225,7 @@ async fn finish_connection<S>(
     }
     let route_template = if targets.policies.route_status_metrics { crate::server_span::route_template(&targets.mux, &request.method, &request.path) } else { None }; let compression_policies = targets.policies.response_compression.then(|| targets.policies.clone()); let accept_encoding = request.headers.get("accept-encoding").cloned();
     let path_has_template = route_template.is_some() || targets.mux.has_route_template(&request.method, &request.path); let request_method = crate::server_span::static_method(&request.method);
-    let response = dispatch_isolated(targets, request, peer).await;
+    let response = dispatch_isolated(targets, request, peer, &request_id).await;
     let status = match &response {
         Ok((status, _, _)) => *status,
         Err(error) => error.kind().http_status(),
@@ -226,14 +248,19 @@ async fn finish_connection<S>(
                 }
                 return;
             }
+            for (name, value) in correlation_headers(&request_id, ts_ms) {
+                extra.entry(name).or_insert(value);
+            }
             let body = crate::http_server::maybe_compress_response(compression_policies.as_ref(), status, accept_encoding.as_deref(), &mut extra, body);
             outcome_response_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
-            let _ = write_response_with_security(stream, status, &body, &extra, transport_security).await;
+            let _ = crate::http_io::write_response_with_timeouts(stream, status, &body, &extra, transport_security, timeouts).await;
         }
         Err(err) => {
             outcome_error_code = Some(err.code().to_owned());
-            let body = error_body(&err); outcome_response_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
-            let _ = write_response_with_security(stream, err.kind().http_status(), &body, &BTreeMap::from([(String::from("content-type"), String::from("application/problem+json"))]), transport_security).await;
+            let body = error_body_correlated(&err, &request_id, ts_ms); outcome_response_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
+            let mut headers = correlation_headers(&request_id, ts_ms);
+            headers.insert(String::from("content-type"), String::from("application/problem+json"));
+            let _ = crate::http_io::write_response_with_timeouts(stream, err.kind().http_status(), &body, &headers, transport_security, timeouts).await;
         }
     }
     if let Some(runtime) = &access_log {
@@ -310,7 +337,8 @@ async fn dispatch_inner(
         payload: request.body.clone(),
         metadata: crate::server_span::ambient_trace_metadata(&request.headers),
     };
-    let ip = effective_client_ip(peer, request, &policies.trusted_proxies);
+    let proxies = effective_proxies(policies);
+    let ip = effective_client_ip(peer, request, &proxies);
     let view = pipeline_view(&ctx, &call, invoker, request, &ip);
     let output = factory().invoke(view).await?;
     Ok((output.status, output.payload, output.metadata))
@@ -407,7 +435,16 @@ fn pipeline_view<'a>(
     }
 }
 
-pub(crate) fn error_body(err: &DomainError) -> Vec<u8> {
+pub(crate) type DispatchResult = Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError>;
+
+pub(crate) fn correlation_headers(request_id: &str, timestamp_ms: u64) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    headers.insert(String::from("x-request-id"), HeaderSanitize::sanitize_component(request_id));
+    headers.insert(String::from("x-request-timestamp"), timestamp_ms.to_string());
+    headers
+}
+
+fn format_error_json(err: &DomainError, correlation: Option<(&str, u64)>) -> Vec<u8> {
     let status = err.kind().http_status();
     let (title, detail, code) = if status >= 500 {
         ("Internal Server Error", "internal server error", "internal_error")
@@ -417,10 +454,31 @@ pub(crate) fn error_body(err: &DomainError) -> Vec<u8> {
     let title = orion_security::escape_json_string(title);
     let detail = orion_security::escape_json_string(&HeaderSanitize::sanitize_component(detail));
     let code = orion_security::escape_json_string(&HeaderSanitize::sanitize_component(code));
-    let backtrace_part = if cfg!(debug_assertions) { err.backtrace().map_or_else(String::new, |trace| format!(",\"backtrace\":\"{}\"", orion_security::escape_json_string(trace))) } else { String::new() };
+    let corr_part = match correlation {
+        Some((request_id, ts_ms)) => {
+            let req_id = orion_security::escape_json_string(&HeaderSanitize::sanitize_component(request_id));
+            format!(",\"request_id\":\"{req_id}\",\"timestamp_ms\":{ts_ms}")
+        }
+        None => String::new(),
+    };
+    let backtrace_part = if cfg!(debug_assertions) {
+        err.backtrace().map_or_else(String::new, |trace| {
+            format!(",\"backtrace\":\"{}\"", orion_security::escape_json_string(trace))
+        })
+    } else {
+        String::new()
+    };
     format!(
-        "{{\"type\":\"about:blank\",\"title\":\"{title}\",\"status\":{status},\"detail\":\"{detail}\",\"code\":\"{code}\"{backtrace_part}}}"
+        "{{\"type\":\"about:blank\",\"title\":\"{title}\",\"status\":{status},\"detail\":\"{detail}\",\"code\":\"{code}\"{corr_part}{backtrace_part}}}"
     )
     .into_bytes()
+}
+
+pub(crate) fn error_body_correlated(err: &DomainError, request_id: &str, timestamp_ms: u64) -> Vec<u8> {
+    format_error_json(err, Some((request_id, timestamp_ms)))
+}
+
+pub(crate) fn error_body(err: &DomainError) -> Vec<u8> {
+    format_error_json(err, None)
 }
 pub(crate) fn internal(message: &'static str) -> DomainError { DomainError::new(ErrorKind::Unavailable, "HTTP_SERVER", message) }

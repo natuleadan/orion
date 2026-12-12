@@ -289,9 +289,9 @@ fn job_delete_reports_pending_terminal_and_missing() {
     let next = orion_facade::order_jobs_for_tick(&clock, &mut Xoshiro256StarStar::from_seed(7), 20, &jobs);
     assert_eq!(next.len(), first.len(), "resume never duplicates skipped slots"); }
 
-#[test] fn start_modes_and_fifteen_lifecycle_hooks() {
+#[test] fn start_modes_and_nineteen_lifecycle_hooks() {
  assert!(StartMode::Serve.serves() && !StartMode::Serve.works(), "serve owns listener only");
- assert!(StartMode::WorkOnly.works() && !StartMode::WorkOnly.serves(), "work only runs worker"); assert!(StartMode::All.serves() && StartMode::All.works(), "all does both"); assert_eq!(ALL_HOOKS.len(), 15, "canonical hook set is fifteen");
+ assert!(StartMode::WorkOnly.works() && !StartMode::WorkOnly.serves(), "work only runs worker"); assert!(StartMode::All.serves() && StartMode::All.works(), "all does both"); assert_eq!(ALL_HOOKS.len(), 19, "canonical hook set is nineteen");
 }
 
 #[test] fn breaker_observer_timeout_classes_and_waves() {

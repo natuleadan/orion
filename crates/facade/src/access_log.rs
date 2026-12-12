@@ -11,7 +11,6 @@
 //! before the rejection, with empty fields where no request head
 //! was parsed yet.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +19,6 @@ use std::time::Instant;
 use orion_contracts::{AccessLogMode, DomainError, LogSink};
 use orion_security::log::LogValue;
 
-use crate::http_dispatch::error_body;
 use crate::http_server::{HttpRequest, TransportSecurity, write_response_with_security};
 
 /// Runtime access-log configuration shared across connections.
@@ -197,9 +195,16 @@ pub(crate) fn elapsed_us(started: Instant) -> u64 {
 }
 
 fn unix_ms_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+    i64::try_from(unix_ms_u64()).unwrap_or(i64::MAX)
+}
+
+pub(crate) fn unix_ms_u64() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis()),
+    )
+    .unwrap_or(u64::MAX)
 }
 
 /// Records one HTTP outcome in RED microsecond counters and unified error total.
@@ -251,19 +256,19 @@ pub(crate) async fn reject_observed_with_security<S>(
 {
     let duration_ms = elapsed_ms(started);
     record_http_outcome(status, started);
-    let body = error_body(err);
+    let ts = unix_ms_u64();
+    let request_id = capture
+        .map(|cap| cap.request_id.as_str())
+        .filter(|id| !id.is_empty())
+        .map_or_else(|| format!("req-{ts:016x}"), str::to_owned);
+    let body = crate::http_dispatch::error_body_correlated(err, &request_id, ts);
     if let Some(runtime) = runtime {
         let response_body_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
         runtime.emit_captured(capture, status, duration_ms, response_body_bytes, Some(err.code()));
     }
-    let _ = write_response_with_security(
-        stream,
-        status,
-        &body,
-        &BTreeMap::from([(String::from("content-type"), String::from("application/problem+json"))]),
-        security,
-    )
-    .await;
+    let mut headers = crate::http_dispatch::correlation_headers(&request_id, ts);
+    headers.insert(String::from("content-type"), String::from("application/problem+json"));
+    let _ = write_response_with_security(stream, status, &body, &headers, security).await;
 }
 
 #[cfg(test)]

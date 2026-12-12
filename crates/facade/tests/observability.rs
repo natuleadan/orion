@@ -2,7 +2,7 @@
 
 use orion_auth::{AsymmetricSignatureVerifier, SignatureVerifier};
 use orion_contracts::{DomainError, ErrorKind, SampleRate, ShardedRedMetrics, StatusClass, TraceContext, UNMATCHED_TOTAL, UnmatchedCounter, TraceContext as SpanTraceContext, AccessLogMode};
-use orion_runtime::{OrionPlugin, ExtensionFault, ExtensionDescriptor};
+use orion_runtime::{OrionPlugin, ExtensionFault, ExtensionCatalog};
 use orion_contracts::observe::{ExportOutcome, FinishedSpan, SpanExporter, TraceState, DurationBuckets, FlushOutcome, PushOutcome, SpanBatchChannel, SPAN_CHANNEL_CAPACITY, SPAN_CHANNEL_DROPPED_TOTAL};
 use orion_security::log::redact_pii;
 use orion_transport_rest::https_redirect_location;
@@ -110,7 +110,7 @@ fn red_metrics_count_status_classes_without_panics() {
 }
 
 #[test] fn plugin_registry_and_metrics_snapshot() {
- let mut registry = ExtensionDescriptor::new(); registry.add(Arc::new(DemoPlugin)); registry.boot().expect("boot"); registry.shutdown(); assert!(registry.boot().is_err(), "registry rejects boot after shutdown"); orion_contracts::record_http_error();
+ let mut registry = ExtensionCatalog::new(); registry.add(Arc::new(DemoPlugin)); registry.boot().expect("boot"); registry.shutdown(); assert!(registry.boot().is_err(), "registry rejects boot after shutdown"); orion_contracts::record_http_error();
  assert!(orion_contracts::http_errors_total() >= 1, "public metric recorded");
- // Limit: CLI graph/metrics renderers are not linked; runtime plugins and contracts metrics are linked.
+ // Exercises the linked public surface.
 }
