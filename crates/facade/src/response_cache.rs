@@ -16,7 +16,9 @@
 //! innermost (last): outer interceptors then re-run on hits and
 //! transform the cached base output, while registering it outermost
 //! stores outer-transformed output and skips outer phases on hits.
-//! TTL is sliding: a hit refreshes the entry expiry. Prefixes must
+//! Per-operation lifetimes override the interceptor-wide TTL via
+//! [`ResponseCache::with_route_ttl`] (longest prefix
+//! wins). Prefixes must
 //! not contain `|` (invalidation is prefix-based). `CacheStore`
 //! implementations must not panic; the interceptor does not isolate
 //! store panics. Consumers needing jitter or single-flight stampede
@@ -37,6 +39,7 @@ pub struct ResponseCache {
     store: Arc<dyn CacheStore>,
     ttl_ms: u64,
     prefix: String,
+    route_ttls: Vec<(String, u64)>,
 }
 
 impl std::fmt::Debug for ResponseCache {
@@ -44,6 +47,7 @@ impl std::fmt::Debug for ResponseCache {
         f.debug_struct("ResponseCache")
             .field("ttl_ms", &self.ttl_ms)
             .field("prefix", &self.prefix)
+            .field("route_ttls", &self.route_ttls.len())
             .finish_non_exhaustive()
     }
 }
@@ -70,7 +74,35 @@ impl ResponseCache {
     /// ```
     #[must_use]
     pub fn new(store: Arc<dyn CacheStore>, ttl_ms: u64, prefix: String) -> Self {
-        Self { store, ttl_ms, prefix }
+        Self { store, ttl_ms, prefix, route_ttls: Vec::new() }
+    }
+
+    /// Overrides the entry lifetime for operations whose name starts
+    /// with `operation_prefix`, over the interceptor-wide `ttl_ms`.
+    ///
+    /// The longest matching non-empty prefix wins (on a tie, the
+    /// last registered override wins), so a broad override and a
+    /// narrower one can coexist. Matching is a literal string
+    /// prefix with no segment boundary: an `orders` override also
+    /// matches `ordersXYZ`. Overrides are
+    /// additive and opt-in: without any, every operation uses the
+    /// interceptor-wide lifetime exactly as before.
+    #[must_use]
+    pub fn with_route_ttl(mut self, operation_prefix: impl Into<String>, ttl_ms: u64) -> Self {
+        self.route_ttls.push((operation_prefix.into(), ttl_ms));
+        self
+    }
+
+    /// Returns the lifetime that applies to `operation`: the
+    /// longest matching route override, else the interceptor-wide
+    /// `ttl_ms`.
+    #[must_use]
+    pub fn route_ttl_ms(&self, operation: &str) -> u64 {
+        self.route_ttls
+            .iter()
+            .filter(|(prefix, _)| !prefix.is_empty() && operation.starts_with(prefix.as_str()))
+            .max_by_key(|(prefix, _)| prefix.len())
+            .map_or(self.ttl_ms, |(_, ttl_ms)| *ttl_ms)
     }
 
     /// Returns the configured entry lifetime in milliseconds.
@@ -282,7 +314,8 @@ impl InvocationInterceptor for ResponseCache {
                 if is_http_response_cacheable(meta) {
                     if let Some(encoded) = encode_output(output) {
                         let key = self.key(ctx, call, headers);
-                        let _ = self.store.set(&key, &encoded, self.ttl_ms).await;
+                        let ttl_ms = self.route_ttl_ms(&call.operation);
+                        let _ = self.store.set(&key, &encoded, ttl_ms).await;
                     }
                 }
             }

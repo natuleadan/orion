@@ -43,6 +43,8 @@ pub mod cqrs;
 pub mod distributed_queue;
 #[cfg(feature = "scheduler")]
 pub mod scheduler_publish;
+#[cfg(feature = "scheduler")]
+pub mod scheduler_interval;
 
 #[cfg(feature = "cache")]
 pub use cache::{
@@ -103,3 +105,5 @@ pub use distributed_queue::InMemoryDistributedQueue;
 pub use saga::{Saga, SagaError, SagaStep};
 #[cfg(feature = "scheduler")]
 pub use scheduler_publish::CronPublisher;
+#[cfg(feature = "scheduler")]
+pub use scheduler_interval::IntervalJob;

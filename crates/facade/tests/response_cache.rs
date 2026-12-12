@@ -368,3 +368,73 @@ run(async {
     assert_eq!(err.code(), "CACHE_DOWN");
 });
 }
+
+#[derive(Debug, Default)]
+struct RecordingStore {
+    ttls: Mutex<Vec<u64>>,
+}
+
+impl CacheStore for RecordingStore {
+    fn get<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, DomainError>> {
+        Box::pin(async move { Ok(None) })
+    }
+
+    fn set<'a>(
+        &'a self,
+        _key: &'a str,
+        _value: &'a [u8],
+        ttl_ms: u64,
+    ) -> BoxFuture<'a, Result<(), DomainError>> {
+        Box::pin(async move {
+            self.ttls.lock().expect("ttls lock").push(ttl_ms);
+            Ok(())
+        })
+    }
+
+    fn remove_by_prefix<'a>(
+        &'a self,
+        _prefix: &'a str,
+    ) -> BoxFuture<'a, Result<u64, DomainError>> {
+        Box::pin(async move { Ok(0) })
+    }
+}
+
+#[test]
+fn route_ttl_resolution_prefers_the_longest_matching_prefix() {
+    let store: std::sync::Arc<dyn CacheStore> = std::sync::Arc::new(RecordingStore::default());
+    let cache = ResponseCache::new(store, 60_000, String::from("orders"))
+        .with_route_ttl("orders.", 30_000)
+        .with_route_ttl("orders.list", 5_000)
+        .with_route_ttl("", 1_000);
+
+    assert_eq!(cache.route_ttl_ms("orders.list"), 5_000, "narrow override wins");
+    assert_eq!(cache.route_ttl_ms("orders.get"), 30_000, "broad override applies");
+    assert_eq!(cache.route_ttl_ms("users.list"), 60_000, "default applies without match");
+}
+
+#[test]
+fn route_ttl_override_reaches_the_store_per_operation() {
+    run(async {
+        let headers = BTreeMap::new();
+        let recording = std::sync::Arc::new(RecordingStore::default());
+        let store: std::sync::Arc<dyn CacheStore> =
+            std::sync::Arc::<RecordingStore>::clone(&recording);
+        let cache = ResponseCache::new(store, 60_000, String::from("ops"))
+            .with_route_ttl("orders.", 30_000)
+            .with_route_ttl("orders.list", 5_000);
+        let admin = context(ProjectionRole::Admin, TenantScope::Global);
+
+        for operation in ["orders.list", "orders.get", "users.list"] {
+            let request = call(operation, b"page=1");
+            let mut outcome = Ok(OperationOutput {
+                status: 200,
+                payload: b"rows".to_vec(),
+                metadata: BTreeMap::new(),
+            });
+            cache.after(&admin, &request, &headers, &mut outcome).await.expect("store write");
+        }
+
+        let recorded = recording.ttls.lock().expect("ttls lock").clone();
+        assert_eq!(recorded, vec![5_000, 30_000, 60_000]);
+    });
+}

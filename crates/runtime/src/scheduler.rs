@@ -58,6 +58,12 @@ impl Scheduler {
         self.paused = true;
     }
 
+ /// Marks `job_name` as running so [`OverlapPolicy::SkipIfRunning`] skips
+ /// its ticks until [`Self::mark_finished`] is called.
+    pub fn mark_running(&mut self, job_name: &str) {
+        self.running_jobs.insert(String::from(job_name));
+    }
+
  /// Marks `job_name` as finished so [`OverlapPolicy::SkipIfRunning`] can admit future ticks.
     pub fn mark_finished(&mut self, job_name: &str) {
         self.running_jobs.remove(job_name);
@@ -78,7 +84,7 @@ impl Scheduler {
             .await
     }
 
-    async fn trigger_no_catchup_with(
+    pub(crate) async fn trigger_no_catchup_with(
         &mut self,
         job_name: &str,
         current_slot: u64,
