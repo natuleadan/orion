@@ -21,7 +21,11 @@ use crate::query::{CrudOperation, FilterOp, QuerySpec, SortDirection, TableContr
 
 #[path = "driver/types.rs"]
 mod types;
-pub use types::{DataValue, DialectMarker, DriverRow};
+pub use types::{
+    DataValue, DialectMarker, DriverRow, row_bool, row_bytes, row_i64, row_text, row_timestamp_ms,
+    row_uuid,
+};
+
 
 
 use crate::outbox::OutboxRecord;
@@ -447,7 +451,11 @@ fn compare_rows(a: &DriverRow, b: &DriverRow, sorts: &[crate::query::SortSpec]) 
     Ordering::Equal
 }
 
-fn project_row(
+/// Projects one row through the spec selection and per-role schema visibility.
+///
+/// External drivers that fetch full rows use this shared helper so
+/// projection semantics stay identical across engines.
+pub fn project_row(
     row: DriverRow,
     ctx: &CallContext,
     table: &TableContract,

@@ -12,10 +12,13 @@ use orion_contracts::{
     ErrorTranslator, FieldDescriptor, Presence, PrimitiveKind, ProjectionRole, SchemaDescriptor,
     SchemaNode, Sensitivity, UnknownFieldsPolicy,
 };
+use orion_data::driver::{
+    DriverRow, row_bool, row_bytes, row_i64, row_text, row_timestamp_ms, row_uuid,
+};
 use orion_data::{
-    CrudOperation, CrudPolicy, CursorRequest, FilterOp, GenericInMemoryUnitOfWork, OutboxRecord,
-    OutboxStatus, QuerySpec, StandardErrorTranslator, TableContract, assert_crud_operations,
-    purge_by_id, resolve_page, sign_cursor,
+    CrudOperation, CrudPolicy, CursorRequest, DataValue, FilterOp, GenericInMemoryUnitOfWork,
+    OutboxRecord, OutboxStatus, QuerySpec, StandardErrorTranslator, TableContract,
+    assert_crud_operations, purge_by_id, resolve_page, sign_cursor,
 };
 
 static STR_NODE: SchemaNode = SchemaNode::Primitive(PrimitiveKind::Str);
@@ -131,4 +134,37 @@ fn gated_access_helpers_are_observable() {
     let mut rows = vec![(1_u64, "a"), (2, "b")];
     assert!(purge_by_id(&mut rows, 1));
     assert_eq!(rows, vec![(2, "b")]);
+}
+
+#[test]
+fn typed_row_accessors_return_values_and_reject_mismatches() {
+    let uuid_bytes = [7_u8; 16];
+    let row: DriverRow = [
+        (String::from("name"), DataValue::Text(String::from("ada"))),
+        (String::from("age"), DataValue::I64(36)),
+        (String::from("active"), DataValue::Bool(true)),
+        (String::from("blob"), DataValue::Bytes(vec![1, 2, 3])),
+        (String::from("ref"), DataValue::Uuid(uuid_bytes)),
+        (String::from("seen_at"), DataValue::Timestamp(1_700_000_000_000)),
+        (String::from("deleted_at"), DataValue::Null),
+    ]
+    .into_iter()
+    .collect();
+
+    assert_eq!(row_text(&row, "name"), Some("ada"));
+    assert_eq!(row_i64(&row, "age"), Some(36));
+    assert_eq!(row_bool(&row, "active"), Some(true));
+    assert_eq!(row_bytes(&row, "blob"), Some(&[1_u8, 2, 3][..]));
+    assert_eq!(row_uuid(&row, "ref"), Some(uuid_bytes));
+    assert_eq!(row_timestamp_ms(&row, "seen_at"), Some(1_700_000_000_000));
+
+    // Typed accessors never coerce across kinds and never invent values.
+    assert_eq!(row_bool(&row, "age"), None);
+    assert_eq!(row_i64(&row, "active"), None);
+    assert_eq!(row_text(&row, "age"), None);
+    assert_eq!(row_uuid(&row, "name"), None);
+    // Millisecond timestamps stored as plain integers read back as-is.
+    assert_eq!(row_timestamp_ms(&row, "age"), Some(36));
+    assert_eq!(row_text(&row, "deleted_at"), None);
+    assert_eq!(row_i64(&row, "missing"), None);
 }

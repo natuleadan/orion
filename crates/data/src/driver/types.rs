@@ -29,6 +29,63 @@ pub enum DataValue {
 /// A single row returned by [`super::DriverPort::execute_query`].
 pub type DriverRow = BTreeMap<String, DataValue>;
 
+
+/// Returns the text value of `column`, if present and textual.
+#[must_use]
+pub fn row_text<'a>(row: &'a DriverRow, column: &str) -> Option<&'a str> {
+    match row.get(column) {
+        Some(DataValue::Text(text)) => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+/// Returns the integer value of `column`, if present and integral.
+#[must_use]
+pub fn row_i64(row: &DriverRow, column: &str) -> Option<i64> {
+    match row.get(column) {
+        Some(DataValue::I64(number)) => Some(*number),
+        _ => None,
+    }
+}
+
+/// Returns the boolean value of `column`, if present and boolean.
+#[must_use]
+pub fn row_bool(row: &DriverRow, column: &str) -> Option<bool> {
+    match row.get(column) {
+        Some(DataValue::Bool(flag)) => Some(*flag),
+        _ => None,
+    }
+}
+
+/// Returns the byte value of `column`, if present and textual or binary.
+#[must_use]
+pub fn row_bytes<'a>(row: &'a DriverRow, column: &str) -> Option<&'a [u8]> {
+    match row.get(column) {
+        Some(DataValue::Bytes(bytes)) => Some(bytes.as_slice()),
+        Some(DataValue::Text(text)) => Some(text.as_bytes()),
+        _ => None,
+    }
+}
+
+/// Returns the UUID bytes of `column`, if present and a UUID value.
+#[must_use]
+pub fn row_uuid(row: &DriverRow, column: &str) -> Option<[u8; 16]> {
+    match row.get(column) {
+        Some(DataValue::Uuid(bytes)) => Some(*bytes),
+        _ => None,
+    }
+}
+
+/// Returns the millisecond timestamp of `column`, if present and temporal.
+#[must_use]
+pub fn row_timestamp_ms(row: &DriverRow, column: &str) -> Option<i64> {
+    match row.get(column) {
+        Some(DataValue::Timestamp(ms)) => Some(*ms),
+        Some(DataValue::I64(number)) => Some(*number),
+        _ => None,
+    }
+}
+
 /// SQL dialect placeholder style a driver binds parameters with.
 ///
 /// The typed helper never renders SQL; the marker is a capability

@@ -34,6 +34,7 @@ pub mod uow;
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub use driver::{
     DataValue, DialectMarker, DriverKind, DriverPort, DriverRow, GenericInMemoryDriver,
+    project_row,
 };
 #[cfg(feature = "std")]
 pub use driver::InMemoryDriver;
