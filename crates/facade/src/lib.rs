@@ -430,7 +430,7 @@ pub use https_server::serve_https;
 pub use request_hooks::{ErrorRecoveryChain, GuardOutcome, dispatch_with_hooks};
 pub use route_policies::RoutePolicies;
 #[cfg(feature = "resilience")]
-pub use route_policies::{CsrfEnforcement, RoutePolicy, RouteTable};
+pub use route_policies::{CsrfEnforcement, RouteInventoryEntry, RoutePolicy, RouteTable};
 pub use mcp::{
     JsonRpcErrorCode, McpOriginGuard, ToolAccess, ToolCallKind, ToolPolicy,
     is_jsonrpc_notification,

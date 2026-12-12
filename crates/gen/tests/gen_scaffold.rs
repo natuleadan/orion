@@ -88,6 +88,17 @@ fn ready_resources_render_their_trees_and_write() {
     let upload = render_ready_resource(ScaffoldBundleKind::FileUpload).expect("upload renders");
     let upload_service = upload.iter().find(|f| f.file_name == "service.rs").expect("service").content.clone();
     assert!(upload_service.contains("UPLOAD_NAME_INVALID"), "upload names are sanitized: {upload_service}");
+    let upload_names: Vec<&str> = upload.iter().map(|f| f.file_name).collect();
+    assert_eq!(
+        upload_names,
+        ["mod.rs", "service.rs", "storage/mod.rs", "storage/local.rs", "storage/cloud.rs"],
+        "storage adapter files render beside the upload service"
+    );
+    let storage_mod = upload.iter().find(|f| f.file_name == "storage/mod.rs").expect("storage mod").content.clone();
+    assert!(storage_mod.contains("trait BlobStorePort"), "generic storage trait renders: {storage_mod}");
+    assert!(storage_mod.contains("BLOB_BACKEND"), "adapter selector renders: {storage_mod}");
+    let cloud = upload.iter().find(|f| f.file_name == "storage/cloud.rs").expect("cloud adapter").content.clone();
+    assert!(cloud.contains("STORAGE_CLOUD_TEMPLATE"), "cloud adapter is an honest starting point: {cloud}");
 
     let base = temp_dir("ready");
     let written = generate_ready_to_dir(ScaffoldBundleKind::Auth, &base).expect("ready writes");

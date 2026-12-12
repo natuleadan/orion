@@ -270,6 +270,15 @@ impl RoutePolicy {
     }
 }
 
+/// One registered route binding in a [`RouteTable`] inventory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteInventoryEntry {
+    /// URL prefix the binding applies to.
+    pub prefix: String,
+    /// Policy group name the prefix resolves to.
+    pub group: String,
+}
+
 /// Route table mapping URL prefixes to named policy groups.
 #[derive(Debug, Clone, Default)]
 pub struct RouteTable {
@@ -300,6 +309,30 @@ impl RouteTable {
         self
     }
 
+    /// Returns every registered `(prefix, group)` binding in registration order.
+    #[must_use]
+    pub fn routes(&self) -> &[(String, String)] {
+        &self.routes
+    }
+
+    /// Returns the registered group names in sorted order.
+    #[must_use]
+    pub fn group_names(&self) -> Vec<&str> {
+        self.groups.keys().map(String::as_str).collect()
+    }
+
+    /// Returns the full route inventory as structured entries.
+    #[must_use]
+    pub fn inventory(&self) -> Vec<RouteInventoryEntry> {
+        self.routes
+            .iter()
+            .map(|(prefix, group)| RouteInventoryEntry {
+                prefix: prefix.clone(),
+                group: group.clone(),
+            })
+            .collect()
+    }
+
     /// Returns the longest matching `(prefix, policy)` for `canonical`, if any.
     #[must_use]
     pub fn policy_for<'a>(&'a self, canonical: &str) -> Option<(&'a str, &'a RoutePolicy)> {
@@ -322,6 +355,24 @@ impl RouteTable {
     }
 }
 
+
+#[cfg(feature = "resilience")]
+impl crate::pipeline::Pipeline {
+    /// Returns the policy-binding inventory registered via `with_route_table`.
+    ///
+    /// Each entry binds a URL prefix to its policy group name.
+    /// This inventory covers policy bindings only, not the mux
+    /// route declarations: method and path template per declared
+    /// HTTP route lives on `ProtocolMux::route_inventory`. Empty
+    /// when no route table was attached. The inventory is data
+    /// only: serving it (for example as a diagnostics endpoint)
+    /// is the composition's decision.
+    #[must_use]
+    pub fn route_inventory(&self) -> Vec<RouteInventoryEntry> {
+        self.route_table.as_ref().map_or_else(Vec::new, RouteTable::inventory)
+    }
+}
+
 #[cfg(all(test, feature = "rest"))]
 mod tests {
     use super::{RoutePolicy, RouteTable, TimeoutStatus};
@@ -341,5 +392,47 @@ mod tests {
             .route("/price", "price");
         let (_, policy) = table.policy_for("/price/current").expect("group");
         assert_eq!(policy.timeout_error().status_code(), 408);
+    }
+
+    #[test]
+    fn route_table_lists_routes_groups_and_inventory() {
+        let table = RouteTable::new()
+            .group("api", RoutePolicy::new())
+            .group("web", RoutePolicy::new())
+            .route("/api/orders", "api")
+            .route("/web/home", "web")
+            .route("/api/users", "api");
+
+        assert_eq!(
+            table.routes(),
+            [
+                (String::from("/api/orders"), String::from("api")),
+                (String::from("/web/home"), String::from("web")),
+                (String::from("/api/users"), String::from("api")),
+            ]
+        );
+        assert_eq!(table.group_names(), vec!["api", "web"]);
+        assert_eq!(
+            table.inventory(),
+            vec![
+                super::RouteInventoryEntry { prefix: String::from("/api/orders"), group: String::from("api") },
+                super::RouteInventoryEntry { prefix: String::from("/web/home"), group: String::from("web") },
+                super::RouteInventoryEntry { prefix: String::from("/api/users"), group: String::from("api") },
+            ]
+        );
+
+    }
+
+    #[cfg(feature = "resilience")]
+    #[test]
+    fn pipeline_route_inventory_reflects_the_attached_table() {
+        let table = RouteTable::new()
+            .group("api", RoutePolicy::new())
+            .route("/api/orders", "api")
+            .route("/api/users", "api")
+            .route("/web/home", "api");
+        let pipeline = crate::pipeline::Pipeline::new().with_route_table(table);
+        assert_eq!(pipeline.route_inventory().len(), 3);
+        assert_eq!(crate::pipeline::Pipeline::new().route_inventory().len(), 0);
     }
 }

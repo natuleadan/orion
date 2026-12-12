@@ -6,6 +6,15 @@ use crate::mux::{
     MatchPriority, ProtocolMux, SniffDecision, StreamResponse,
 };
 
+/// One declared HTTP route in a mux inventory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuxRouteEntry {
+    /// Declared HTTP method of the route.
+    pub method: String,
+    /// Declared path template of the route.
+    pub path: String,
+}
+
 impl ProtocolMux {
     /// Dispatches a stream preface to the first adapter that owns it.
     pub fn dispatch_stream(&self, prefix: &[u8]) -> Option<Result<StreamResponse, DomainError>> {
@@ -75,6 +84,23 @@ impl ProtocolMux {
             .iter()
             .flat_map(|adapter| adapter.routes_metadata().iter().copied())
             .any(|(candidate, pattern)| candidate == method && crate::http_util::pattern_matches(pattern, path))
+    }
+
+    /// Returns the declared HTTP route inventory as structured entries.
+    ///
+    /// This is the mux half of application inspection: method and
+    /// path template per declared route, in adapter registration
+    /// order. Policy bindings live on the pipeline route table
+    /// instead (see `Pipeline::route_inventory`).
+    #[must_use]
+    pub fn route_inventory(&self) -> Vec<MuxRouteEntry> {
+        self.routes_metadata()
+            .into_iter()
+            .map(|(method, path)| MuxRouteEntry {
+                method: String::from(method),
+                path: String::from(path),
+            })
+            .collect()
     }
 
     /// Collects declared `(method, path)` metadata from all HTTP adapters.
@@ -170,6 +196,17 @@ mod tests {
         assert!(mux.dispatch_datagram(b"DG-ok").is_some());
         let oversized = vec![b'D'; 65];
         assert!(mux.dispatch_datagram(&oversized).is_none());
+    }
+
+    #[test]
+    fn route_inventory_structures_mux_metadata() {
+        let mut mux = ProtocolMux::new();
+        mux.register_http(Box::new(MetaHttp));
+        assert_eq!(
+            mux.route_inventory(),
+            vec![MuxRouteEntry { method: String::from("POST"), path: String::from("/meta") }]
+        );
+        assert_eq!(ProtocolMux::new().route_inventory().len(), 0);
     }
 
     #[test]

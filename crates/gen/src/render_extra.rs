@@ -7,7 +7,8 @@ mod ready;
 
 use ready::{
     AUTH_DTO_RS, AUTH_ACCESS_GUARD_RS, AUTH_MOD_RS, AUTH_SERVICE_RS, MAIL_DISPATCH_RS, MAIL_DELIVERY_RS,
-    FILE_UPLOAD_MOD_RS, FILE_UPLOAD_SERVICE_RS,
+    FILE_UPLOAD_MOD_RS, FILE_UPLOAD_SERVICE_RS, STORAGE_CLOUD_RS, STORAGE_LOCAL_RS,
+    STORAGE_MOD_RS,
 };
 use crate::{
     AppSpec, GENERATED_FILE_MARKER, ScaffoldKind, GenError, GeneratedFile, MAX_GENERATED_LINES,
@@ -159,6 +160,9 @@ pub fn render_ready_resource_with_limit(
         ScaffoldBundleKind::FileUpload => vec![
             GeneratedFile { file_name: "mod.rs", content: FILE_UPLOAD_MOD_RS.to_owned() },
             GeneratedFile { file_name: "service.rs", content: FILE_UPLOAD_SERVICE_RS.to_owned() },
+            GeneratedFile { file_name: "storage/mod.rs", content: STORAGE_MOD_RS.to_owned() },
+            GeneratedFile { file_name: "storage/local.rs", content: STORAGE_LOCAL_RS.to_owned() },
+            GeneratedFile { file_name: "storage/cloud.rs", content: STORAGE_CLOUD_RS.to_owned() },
         ],
         ScaffoldBundleKind::Email => vec![
             GeneratedFile { file_name: "mod.rs", content: MAIL_DISPATCH_RS.to_owned() },

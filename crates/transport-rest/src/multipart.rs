@@ -45,6 +45,68 @@ pub struct MultipartPart {
     pub bytes: Vec<u8>,
 }
 
+/// Form view over parsed parts, split into fields and files.
+///
+/// Parts carrying a `filename` are files; the rest are fields.
+/// Original relative order is preserved within each side.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MultipartFields {
+    fields: Vec<MultipartPart>,
+    files: Vec<MultipartPart>,
+}
+
+impl MultipartFields {
+    /// Splits parsed `parts` into fields and files by filename presence.
+    #[must_use]
+    pub fn from_parts(parts: Vec<MultipartPart>) -> Self {
+        let mut form = Self::default();
+        for part in parts {
+            if part.filename.is_some() {
+                form.files.push(part);
+            } else {
+                form.fields.push(part);
+            }
+        }
+        form
+    }
+
+    /// Returns the non-file parts in submission order.
+    #[must_use]
+    pub fn fields(&self) -> &[MultipartPart] {
+        &self.fields
+    }
+
+    /// Returns the file parts in submission order.
+    #[must_use]
+    pub fn files(&self) -> &[MultipartPart] {
+        &self.files
+    }
+
+    /// Returns the first field part named `name`, if any.
+    #[must_use]
+    pub fn field(&self, name: &str) -> Option<&MultipartPart> {
+        self.fields.iter().find(|part| part.name == name)
+    }
+
+    /// Returns the first file part named `name`, if any.
+    #[must_use]
+    pub fn file(&self, name: &str) -> Option<&MultipartPart> {
+        self.files.iter().find(|part| part.name == name)
+    }
+
+    /// Returns field `name` decoded as UTF-8 text, if present and valid.
+    #[must_use]
+    pub fn text(&self, name: &str) -> Option<&str> {
+        self.field(name).and_then(|part| std::str::from_utf8(&part.bytes).ok())
+    }
+
+    /// Whether the form carries neither fields nor files.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.files.is_empty()
+    }
+}
+
 /// Parses a bounded `multipart/form-data` body.
 ///
 /// # Errors
@@ -289,5 +351,20 @@ mod tests {
         let parts = parse_multipart(&file_body(), content_type, limits).expect("file allowed");
         assert_eq!(parts[0].filename.as_deref(), Some("a.bin"));
         assert_eq!(parts[0].bytes, b"12345");
+    }
+
+    #[test]
+    fn form_view_splits_fields_and_files_in_order() {
+        let parts = parse_multipart(&body(), "multipart/form-data; boundary=b", MultipartLimits::default())
+            .expect("parsed");
+        let form = MultipartFields::from_parts(parts);
+        assert_eq!(form.fields().len(), 1);
+        assert_eq!(form.files().len(), 1);
+        assert_eq!(form.text("field"), Some("value"));
+        assert_eq!(form.file("file").and_then(|part| part.filename.as_deref()), Some("a.txt"));
+        assert_eq!(form.field("absent"), None);
+        assert_eq!(form.file("field"), None, "fields are not files");
+        assert!(!form.is_empty());
+        assert!(MultipartFields::default().is_empty());
     }
 }

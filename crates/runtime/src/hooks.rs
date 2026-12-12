@@ -288,8 +288,35 @@ impl ExtensionDescriptor {
     }
 
  /// Registers a plugin without initializing it.
+ ///
+ /// Does not validate duplicate names: registering two plugins
+ /// with the same `name()` is accepted here. Use
+ /// [`Self::try_add`] when duplicate rejection matters.
     pub fn add(&mut self, plugin: Arc<dyn OrionPlugin>) {
         self.plugins.push(plugin);
+    }
+
+ /// Registers a plugin, rejecting a second plugin with the same name.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ExtensionFault::Duplicate`] when a plugin with the same
+ /// stable `name()` is already registered.
+    pub fn try_add(
+        &mut self,
+        plugin: Arc<dyn OrionPlugin>,
+    ) -> Result<&mut Self, crate::lifecycle::ExtensionFault> {
+        if self.plugins.iter().any(|registered| registered.name() == plugin.name()) {
+            return Err(crate::lifecycle::ExtensionFault::Duplicate);
+        }
+        self.plugins.push(plugin);
+        Ok(self)
+    }
+
+ /// Returns registered plugin names and versions in registration order.
+ #[must_use]
+    pub fn inventory(&self) -> Vec<(&'static str, &'static str)> {
+        self.plugins.iter().map(|plugin| (plugin.name(), plugin.version())).collect()
     }
 
  /// Configures and registers every plugin, rolling back on fatal failure.
@@ -309,7 +336,7 @@ impl ExtensionDescriptor {
         for (index, plugin) in self.plugins.iter().enumerate() {
             let configured = match plugin.configure() {
                 Ok(()) => true,
-                Err(ExtensionFault::Fatal) => {
+                Err(ExtensionFault::Fatal | ExtensionFault::Duplicate) => {
                     self.rollback();
                     self.state = PluginState::Failed;
                     return Err(RuntimeError::PluginFatal);
@@ -321,7 +348,7 @@ impl ExtensionDescriptor {
             }
             match plugin.register() {
                 Ok(()) => self.initialized.push(index),
-                Err(ExtensionFault::Fatal) => {
+                Err(ExtensionFault::Fatal | ExtensionFault::Duplicate) => {
                     self.rollback();
                     self.state = PluginState::Failed;
                     return Err(RuntimeError::PluginFatal);

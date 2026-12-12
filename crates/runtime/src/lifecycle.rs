@@ -101,6 +101,8 @@ pub enum ExtensionFault {
     Fatal,
  /// Logged/degraded without aborting startup.
     Degradable,
+ /// A plugin with the same stable name is already registered.
+    Duplicate,
 }
 
 impl core::fmt::Display for ExtensionFault {
@@ -108,6 +110,7 @@ impl core::fmt::Display for ExtensionFault {
         match self {
             Self::Fatal => f.write_str("fatal plugin failure"),
             Self::Degradable => f.write_str("degradable plugin failure"),
+            Self::Duplicate => f.write_str("duplicate plugin name"),
         }
     }
 }
@@ -118,6 +121,10 @@ impl std::error::Error for ExtensionFault {}
 pub trait OrionPlugin: Send + Sync {
  /// Plugin identifier.
     fn name(&self) -> &'static str;
+ /// Plugin version for diagnostics and compatibility checks.
+    fn version(&self) -> &'static str {
+        "0.0.0"
+    }
  /// Configures plugin state prior to registration.
  ///
  /// # Errors

@@ -43,6 +43,11 @@ const EXTRA_REGISTERED: &[&str] = &[
     "ORION_PQ_SEED",
     "ORION_PROP_SEED",
     "XTASK_SLOW_LOG",
+    // Generated consumer-side storage templates (gen ready-resources),
+    // not product environment reads: the selector and cloud starting
+    // point emitted into consumer projects.
+    "STORAGE_BUCKET",
+    "STORAGE_ENDPOINT",
 ];
 
 fn operational_keys(root: &Path) -> Vec<String> {

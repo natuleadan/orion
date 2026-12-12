@@ -492,3 +492,4 @@ fn audit_events_are_neutral_chained_and_atomically_emitted() {
     assert!(log.record(&mut unrelated, &event, "ok").is_ok());
     assert_eq!(log.len(), 3);
 }
+

@@ -81,7 +81,9 @@ pub use presign::{
     PresignedUrl, fuzz_parse_presign, presign_asset_url, verify_asset_signature,
 };
 #[cfg(feature = "multipart")]
-pub use multipart::{MultipartLimits, MultipartPart, fuzz_parse_multipart, parse_multipart};
+pub use multipart::{
+    MultipartFields, MultipartLimits, MultipartPart, fuzz_parse_multipart, parse_multipart,
+};
 #[cfg(feature = "sse")]
 pub use sse::{
     SSE_PING, PostSseBody, PostSseStream, SseEvent, EventFanout, fuzz_parse_post_sse, is_ping_due,

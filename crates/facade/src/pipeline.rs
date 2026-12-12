@@ -81,7 +81,7 @@ pub struct Pipeline {
     retry: Option<RetryPolicy>,
     failure_policy: FailurePolicy,
     timeout_ms: Option<u64>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, rate_key_resolver: Option<crate::shared::RateKeyResolver>,
-    route_table: Option<RouteTable>, features: BTreeSet<String>,
+    pub(crate) route_table: Option<RouteTable>, features: BTreeSet<String>,
     chain: Option<StageChain>, chain_valid: bool,
     hooks: Vec<Box<dyn StageHook>>,
     lifecycle_hooks: Option<std::sync::Arc<HookRegistry>>,
