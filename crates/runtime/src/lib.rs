@@ -65,7 +65,7 @@ pub use orion_contracts::{
     red_snapshot,
 };
 #[cfg(feature = "events")]
-pub use events::{BusEvent, TopicBus, SlowConsumerPolicy};
+pub use events::{BusEvent, TopicBus, SlowConsumerPolicy, SubscriptionId};
 pub use hooks::{
     ALL_HOOKS, DynamicModuleLoader, HookEvent, HookFailure, HookFault, HookRegistry,
     IsolationReport, PRE_READY_STARTUP_HOOKS, ExtensionDescriptor, STARTUP_HOOKS,

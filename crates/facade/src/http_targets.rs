@@ -9,6 +9,7 @@ use crate::pipeline::Pipeline;
 use crate::mux::ProtocolMux;
 use crate::route_policies::RoutePolicies;
 
+#[derive(Clone)]
 pub(crate) struct ConnectionTargets {
     pub(crate) mux: Arc<ProtocolMux>,
     pub(crate) invoker: Arc<dyn OperationInvoker>,

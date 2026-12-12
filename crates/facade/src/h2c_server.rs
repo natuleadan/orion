@@ -17,7 +17,6 @@ use std::time::Duration;
 
 use http_body::{Body, Frame};
 use hyper::body::{Bytes, Incoming};
-use hyper::rt::{Executor, Read, ReadBufCursor, Write};
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::service::Service;
 use tokio::net::TcpStream;
@@ -27,83 +26,14 @@ use orion_contracts::{BoxFuture, CancellationToken, DomainError, OperationInvoke
 use crate::admission::ConnectionAdmission;
 use crate::http_dispatch::{correlation_headers, error_body_correlated};
 use crate::http_server::HttpRequest;
+use crate::http_targets::ConnectionTargets;
+use crate::http_version::TransportSecurity;
 use crate::mux::ProtocolMux;
 use crate::pipeline::Pipeline;
 use crate::route_policies::RoutePolicies;
 use orion_runtime::HookRegistry;
 
 const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-
-/// Spawn-on-tokio executor for hyper connections and streams.
-#[derive(Clone, Default)]
-struct TokioExecutor;
-
-impl<Fut> Executor<Fut> for TokioExecutor
-where
-    Fut: std::future::Future + Send + 'static,
-    Fut::Output: Send + 'static,
-{
-    fn execute(&self, future: Fut) {
-        tokio::spawn(future);
-    }
-}
-
-/// Tokio IO adapter for hyper connections.
-struct TokioIo<T>(T);
-
-impl<T> Read for TokioIo<T>
-where
-    T: tokio::io::AsyncRead + Unpin,
-{
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: ReadBufCursor<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        // Safe copy-out: the cursor advance is unsafe (forbidden
-        // in this workspace), so stage through a bounded stack
-        // buffer and hand the filled prefix over with put_slice.
-        let limit = buf.remaining().min(4096);
-        let mut tmp = [0u8; 4096];
-        let mut read_buf = tokio::io::ReadBuf::new(&mut tmp[..limit]);
-        match Pin::new(&mut self.0).poll_read(cx, &mut read_buf) {
-            Poll::Ready(Ok(())) => {
-                let filled = read_buf.filled().len();
-                buf.put_slice(&tmp[..filled]);
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-impl<T> Write for TokioIo<T>
-where
-    T: tokio::io::AsyncWrite + Unpin,
-{
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<Result<usize, std::io::Error>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        Pin::new(&mut self.0).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
-    }
-}
 
 /// Returns `true` when the stream begins with the HTTP/2 client preface.
 ///
@@ -130,7 +60,7 @@ pub(crate) async fn is_http2_preface(stream: &TcpStream) -> bool {
 }
 
 /// Owned response body for hyper (single in-memory chunk).
-struct OwnedBody {
+pub(crate) struct OwnedBody {
     chunks: VecDeque<Bytes>,
 }
 
@@ -184,9 +114,13 @@ async fn collect_body_capped(body: Incoming, max_bytes: usize, read_body_ms: u64
     }
 }
 
-fn apply_h2c_security_headers(mut builder: hyper::http::response::Builder, existing: &BTreeMap<String, String>) -> hyper::http::response::Builder {
+fn apply_h2c_security_headers(
+    mut builder: hyper::http::response::Builder,
+    existing: &BTreeMap<String, String>,
+    security: TransportSecurity,
+) -> hyper::http::response::Builder {
     let defaults = orion_security::SecurityHeadersPolicy {
-        hsts_max_age_secs: None,
+        hsts_max_age_secs: matches!(security, TransportSecurity::Tls).then_some(31_536_000),
         ..orion_security::SecurityHeadersPolicy::default()
     };
     for (sec_name, sec_value) in defaults.render_headers() {
@@ -200,7 +134,13 @@ fn apply_h2c_security_headers(mut builder: hyper::http::response::Builder, exist
     builder
 }
 
-fn problem_response(status: u16, error: &DomainError, request_id: &str, ts_ms: u64) -> hyper::Response<OwnedBody> {
+fn problem_response(
+    status: u16,
+    error: &DomainError,
+    request_id: &str,
+    ts_ms: u64,
+    security: TransportSecurity,
+) -> hyper::Response<OwnedBody> {
     let status = hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     let empty = BTreeMap::new();
     let mut builder = apply_h2c_security_headers(
@@ -208,6 +148,7 @@ fn problem_response(status: u16, error: &DomainError, request_id: &str, ts_ms: u
             .status(status)
             .header(hyper::header::CONTENT_TYPE, "application/problem+json"),
         &empty,
+        security,
     );
     for (k, v) in correlation_headers(request_id, ts_ms) {
         if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
@@ -221,7 +162,7 @@ fn problem_response(status: u16, error: &DomainError, request_id: &str, ts_ms: u
 
 /// HTTP/2 service over the same dispatch the socket path uses.
 #[derive(Clone)]
-struct H2Service {
+pub(crate) struct H2Service {
     peer: SocketAddr,
     mux: Arc<ProtocolMux>,
     invoker: Arc<dyn OperationInvoker>,
@@ -230,6 +171,23 @@ struct H2Service {
     policies: RoutePolicies,
     cancellation: CancellationToken,
     hooks: Option<Arc<HookRegistry>>,
+    transport_security: TransportSecurity,
+}
+
+impl H2Service {
+    pub(crate) fn new(peer: SocketAddr, targets: ConnectionTargets) -> Self {
+        Self {
+            peer,
+            mux: targets.mux,
+            invoker: targets.invoker,
+            factory: targets.factory,
+            admission: targets.admission,
+            policies: targets.policies,
+            cancellation: targets.cancellation,
+            hooks: targets.hooks,
+            transport_security: targets.transport_security,
+        }
+    }
 }
 
 impl Service<hyper::Request<Incoming>> for H2Service {
@@ -339,7 +297,7 @@ impl H2Service {
                 let req_id = format!("req-{ts_ms:016x}");
                 crate::access_log::record_http_outcome(status, started);
                 crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(&req_id), status, &error);
-                return problem_response(status, &error, &req_id, ts_ms);
+                return problem_response(status, &error, &req_id, ts_ms, self.transport_security);
             }
             None => None,
         };
@@ -360,7 +318,7 @@ impl H2Service {
                 let status = error.kind().http_status();
                 crate::access_log::record_http_outcome(status, started);
                 crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(&req_id), status, &error);
-                return problem_response(status, &error, &req_id, ts_ms);
+                return problem_response(status, &error, &req_id, ts_ms, self.transport_security);
             }
         };
         let mut http_request = HttpRequest {
@@ -375,7 +333,7 @@ impl H2Service {
             let status = error.kind().http_status();
             crate::access_log::record_http_outcome(status, started);
             crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(&req_id), status, &error);
-            return problem_response(status, &error, &req_id, ts_ms);
+            return problem_response(status, &error, &req_id, ts_ms, self.transport_security);
         }
         let observability = self.begin_observability(&http_request);
         let req_budget = Duration::from_millis(self.policies.timeouts.request_ms.max(1));
@@ -431,6 +389,7 @@ impl H2Service {
                 let mut builder = apply_h2c_security_headers(
                     hyper::Response::builder().status(status_code),
                     &response_headers,
+                    self.transport_security,
                 );
                 for (name, value) in &response_headers {
                     if let (Ok(name), Ok(value)) =
@@ -450,43 +409,8 @@ impl H2Service {
                 let status = error.kind().http_status();
                 let resp_body = error_body_correlated(&error, req_id, ts_ms);
                 let bytes = u64::try_from(resp_body.len()).unwrap_or(u64::MAX);
-                (problem_response(status, &error, req_id, ts_ms), status, bytes, Some(error.code().to_owned()))
+                (problem_response(status, &error, req_id, ts_ms, self.transport_security), status, bytes, Some(error.code().to_owned()))
             }
         }
-    }
-}
-
-/// Serves one prior-knowledge HTTP/2 connection until it ends or cancels.
-pub(crate) async fn serve_h2c_connection(
-    stream: TcpStream,
-    peer: SocketAddr,
-    targets: crate::http_targets::ConnectionTargets,
-) {
-    let crate::http_targets::ConnectionTargets {
-        mux,
-        invoker,
-        factory,
-        admission,
-        policies,
-        cancellation,
-        hooks,
-        transport_security: _,
-    } = targets;
-    // The connection admission guard is held by the calling task.
-    let service = H2Service {
-        peer,
-        mux,
-        invoker,
-        factory,
-        admission,
-        policies,
-        cancellation: cancellation.clone(),
-        hooks,
-    };
-    let conn = hyper::server::conn::http2::Builder::new(TokioExecutor)
-        .serve_connection(TokioIo(stream), service);
-    tokio::select! {
-        _ = conn => {}
-        () = super::wait_cancelled(&cancellation) => {}
     }
 }

@@ -76,6 +76,11 @@ pub struct RoutePolicies {
     pub(crate) live_trusted_proxies: Option<std::sync::Arc<std::sync::RwLock<Vec<String>>>>,
     /// Configured phase timeouts enforced by socket read/write and request execution.
     pub(crate) timeouts: crate::server_config::ServerTimeouts,
+    /// Explicit HTTP/2 frame, flow-control and keep-alive settings (`h2c` and TLS `h2`).
+    pub(crate) h2_settings: crate::h2_settings::H2Settings,
+    /// Shared live Server-Sent Events hub (`GET` streaming + replay + channel caps).
+    #[cfg(feature = "rest-formats")]
+    pub(crate) sse_hub: Option<std::sync::Arc<crate::sse_hub::SseHub>>,
     /// Declarative redirects applied before REST dispatch.
     #[cfg(feature = "rest")]
     pub(crate) redirects: RedirectTable,

@@ -107,6 +107,53 @@ pub fn verify_csrf_request(
     Ok(())
 }
 
+/// Cookie attributes applied when issuing or rotating a double-submit CSRF cookie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CsrfCookieMode {
+    /// Append `Secure` flag alongside `Path=/; SameSite=Strict`.
+    Secure,
+    /// Omit `Secure` flag (`Path=/; SameSite=Strict`) for plaintext local testing.
+    Plain,
+}
+
+/// Encodes 16 entropy bytes into a 32-character lowercase hex CSRF token.
+#[must_use]
+pub fn generate_csrf_token(entropy: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &byte in entropy {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+/// Builds a double-submit `Set-Cookie` header value with explicit transport security mode.
+///
+/// The cookie intentionally remains readable by client scripts (no `HttpOnly`) so
+/// browser code can mirror it into the `x-csrf-token` request header.
+///
+/// # Errors
+///
+/// Returns [`SecurityError::CrlfInjection`] when `token` contains control bytes,
+/// or [`SecurityError::CsrfRejected`] when `token` is shorter than 16 bytes.
+pub fn issue_csrf_cookie_with_mode(
+    token: &str,
+    mode: CsrfCookieMode,
+) -> Result<String, SecurityError> {
+    if has_crlf_or_nul(token) {
+        return Err(SecurityError::CrlfInjection);
+    }
+    if token.len() < 16 {
+        return Err(SecurityError::CsrfRejected);
+    }
+    Ok(match mode {
+        CsrfCookieMode::Secure => format!("csrf_token={token}; Path=/; SameSite=Strict; Secure"),
+        CsrfCookieMode::Plain => format!("csrf_token={token}; Path=/; SameSite=Strict"),
+    })
+}
+
 /// Builds a `Set-Cookie` value for a double-submit CSRF token.
 ///
 /// # Errors

@@ -212,7 +212,7 @@ async fn h2c_preface_serves_plain_http2_and_unary_grpc() {
     assert_eq!(collect(response.into_body()).await, framed, "grpc frame echoes over h2c");
 
     let mut raw = tokio::net::TcpStream::connect(addr).await.expect("connect http1");
-    raw.write_all(b"GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    raw.write_all(b"GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await
         .expect("write http1");
     let mut buf = Vec::new();

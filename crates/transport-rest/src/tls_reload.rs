@@ -78,6 +78,61 @@ impl ReloadableTlsAcceptor {
     }
 }
 
+/// Builds a `tokio_rustls::TlsConnector` trusting `ca_pem` and advertising `alpn_protocols`.
+///
+/// # Errors
+///
+/// Returns [`RestError::TlsConfigError`] if any CA certificate fails to parse.
+#[cfg(feature = "tls")]
+pub fn build_tls_connector(
+    ca_pem: &[u8],
+    alpn_protocols: &[&[u8]],
+) -> Result<tokio_rustls::TlsConnector, RestError> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+
+    let mut roots = rustls::RootCertStore::empty();
+    for ca in CertificateDer::pem_slice_iter(ca_pem) {
+        let der = ca.map_err(|_e| RestError::TlsConfigError)?;
+        roots.add(der).map_err(|_e| RestError::TlsConfigError)?;
+    }
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_e| RestError::TlsConfigError)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    cfg.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(cfg)))
+}
+
+/// Connects to `addr` over TCP and completes a client TLS handshake advertising `alpn_protocols`.
+///
+/// # Errors
+///
+/// Returns [`RestError::TlsConfigError`] if certificate verification, TCP connect, or TLS handshake fails.
+#[cfg(feature = "tls")]
+pub async fn connect_tls(
+    addr: std::net::SocketAddr,
+    server_name: &str,
+    ca_pem: &[u8],
+    alpn_protocols: &[&[u8]],
+) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, RestError> {
+    use rustls::pki_types::ServerName;
+
+    let connector = build_tls_connector(ca_pem, alpn_protocols)?;
+    let name = ServerName::try_from(server_name.to_owned())
+        .map_err(|_e| RestError::TlsConfigError)?;
+    let stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .map_err(|_e| RestError::TlsConfigError)?;
+    connector
+        .connect(name, stream)
+        .await
+        .map_err(|_e| RestError::TlsConfigError)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -371,7 +371,7 @@ fn guard_error_type_is_domain_error() {
 
 fn post(addr: SocketAddr, target: &str, origin: Option<&str>, payload: &str) -> String {
     let mut request = format!(
-        "POST {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        "POST {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         payload.len()
     );
     if let Some(origin) = origin {

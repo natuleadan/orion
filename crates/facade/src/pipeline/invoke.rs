@@ -246,7 +246,7 @@ impl Pipeline {
     ) -> Result<OperationOutput, DomainError> {
         let tail = (|| -> Result<OperationOutput, DomainError> {
             let mut output = Self::project_route_output(req, route, output)?;
-            Self::attach_response_policies(req, route, &mut output)?;
+            self.attach_response_policies(req, route, &mut output)?;
             self.check_uniform_egress(output.payload.len())?;
             self.check_parity()?;
             Ok(output)

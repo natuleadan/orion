@@ -135,19 +135,19 @@ fn redirect_table_is_applied_on_the_real_listener() {
             .expect("308 rule");
         let (addr, token) = spawn_listener(RoutePolicies::new().with_redirects(table)).await;
 
-        let moved = raw_request(addr, "GET /old HTTP/1.1\r\nHost: api.example.test\r\n\r\n").await;
+        let moved = raw_request(addr, "GET /old HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n").await;
         assert!(moved.starts_with("HTTP/1.1 301"), "301 reply: {moved}");
         assert!(moved.contains("Location: /new"), "301 target: {moved}");
 
-        let found = raw_request(addr, "GET /found HTTP/1.1\r\nHost: api.example.test\r\n\r\n").await;
+        let found = raw_request(addr, "GET /found HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n").await;
         assert!(found.starts_with("HTTP/1.1 302"), "302 reply: {found}");
         assert!(found.contains("Location: /target"), "302 target: {found}");
 
-        let permanent = raw_request(addr, "GET /gone HTTP/1.1\r\nHost: api.example.test\r\n\r\n").await;
+        let permanent = raw_request(addr, "GET /gone HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n").await;
         assert!(permanent.starts_with("HTTP/1.1 308"), "308 reply: {permanent}");
         assert!(permanent.contains("Location: /stable"), "308 target: {permanent}");
 
-        let unmatched = raw_request(addr, "GET /health HTTP/1.1\r\nHost: api.example.test\r\n\r\n").await;
+        let unmatched = raw_request(addr, "GET /health HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n").await;
         assert!(unmatched.starts_with("HTTP/1.1 200"), "mapped route: {unmatched}");
         token.cancel();
     });
@@ -158,13 +158,13 @@ fn head_fallback_and_method_not_allowed_flow_through_the_wire() {
     runtime().block_on(async {
         let (addr, token) = spawn_listener(RoutePolicies::new()).await;
 
-        let head = raw_request(addr, "HEAD /health HTTP/1.1\r\nHost: api.example.test\r\n\r\n").await;
+        let head = raw_request(addr, "HEAD /health HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n").await;
         assert!(head.starts_with("HTTP/1.1 200"), "HEAD fallback status: {head}");
         assert!(!head.contains("ok"), "HEAD body stays empty: {head}");
 
         let post = raw_request(
             addr,
-            "POST /health HTTP/1.1\r\nHost: api.example.test\r\nContent-Length: 0\r\n\r\n",
+            "POST /health HTTP/1.1\r\nHost: api.example.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         )
         .await;
         assert!(post.starts_with("HTTP/1.1 405"), "disallowed method: {post}");

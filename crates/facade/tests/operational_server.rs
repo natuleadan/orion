@@ -159,14 +159,14 @@ fn https_redirect_is_canonical_and_rejects_hostile_hosts() {
 
         let ok = request(
             addr,
-            "GET /orders?a=1 HTTP/1.1\r\nHost: api.example.test\r\n\r\n",
+            "GET /orders?a=1 HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n",
         )
         .await;
         assert!(ok.starts_with("HTTP/1.1 308"));
         assert!(ok.contains("Strict-Transport-Security: max-age=31536000"));
         assert!(ok.contains("Location: https://api.example.test/orders?a=1"));
 
-        let hostile = request(addr, "GET /orders HTTP/1.1\r\nHost: invalid/path\r\n\r\n").await;
+        let hostile = request(addr, "GET /orders HTTP/1.1\r\nHost: invalid/path\r\nConnection: close\r\n\r\n").await;
         assert!(hostile.contains("FACADE_HOST_INVALID"), "{hostile}");
 
         token.cancel();
@@ -198,7 +198,7 @@ fn operational_config_limits_concurrent_connections() {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
 
         let _held = TcpStream::connect(addr).await.expect("first connection");
-        let rejected = request(addr, "GET /orders HTTP/1.1\r\nHost: a.test\r\n\r\n").await;
+        let rejected = request(addr, "GET /orders HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").await;
         assert!(rejected.starts_with("HTTP/1.1 503"), "{rejected}");
 
         token.cancel();
@@ -249,7 +249,7 @@ fn versioned_request_invokes_real_handler_and_attaches_version_and_deprecation_h
 
         let res_v2 = request(
             addr,
-            "GET /orders HTTP/1.1\r\nHost: api.example.test\r\nAccept-Version: v2\r\n\r\n",
+            "GET /orders HTTP/1.1\r\nHost: api.example.test\r\nAccept-Version: v2\r\nConnection: close\r\n\r\n",
         )
         .await;
         assert!(res_v2.starts_with("HTTP/1.1 200 OK"), "{res_v2}");
@@ -259,7 +259,7 @@ fn versioned_request_invokes_real_handler_and_attaches_version_and_deprecation_h
 
         let res_gone = request(
             addr,
-            "GET /orders HTTP/1.1\r\nHost: api.example.test\r\nAccept-Version: 1\r\n\r\n",
+            "GET /orders HTTP/1.1\r\nHost: api.example.test\r\nAccept-Version: 1\r\nConnection: close\r\n\r\n",
         )
         .await;
         assert!(res_gone.starts_with("HTTP/1.1 410"), "{res_gone}");

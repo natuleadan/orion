@@ -15,7 +15,7 @@ use orion_contracts::{
 use orion_security::{HeaderSanitize, ProxyTrust, TrustedCidrs};
 use tokio::io::AsyncWriteExt;
 
-use crate::access_log::{LogCapture, capture_log_fields, elapsed_ms, reject_observed_with_security};
+use crate::access_log::{capture_log_fields, elapsed_ms};
 use crate::server_span::ServerSpanCapture;
 use crate::header_sanitize::sanitize_inbound_headers;
 use crate::http_probe::probe_state;
@@ -134,7 +134,7 @@ pub(crate) async fn handle_connection<S>(mut stream: S, peer: SocketAddr, target
     let conn_guard = match targets.admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
         Some(Ok(guard)) => Some(guard),
         Some(Err(err)) => {
-            reject_observed_with_security(&mut stream, targets.policies.access_log.as_ref(), None, started, 503, &err, targets.transport_security).await;
+            crate::access_log::reject_observed_with_security(&mut stream, targets.policies.access_log.as_ref(), None, started, 503, &err, targets.transport_security).await;
             return;
         }
         None => None,
@@ -143,7 +143,7 @@ pub(crate) async fn handle_connection<S>(mut stream: S, peer: SocketAddr, target
 }
 
 pub(crate) async fn handle_connection_guarded<S>(
-    mut stream: S,
+    stream: S,
     peer: SocketAddr,
     targets: ConnectionTargets,
     version: crate::HttpTransportVersion,
@@ -151,63 +151,16 @@ pub(crate) async fn handle_connection_guarded<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let ConnectionTargets { mux, invoker, factory, admission, policies, cancellation, hooks, transport_security } = targets;
-    let started = std::time::Instant::now();
-    let mut log_capture: Option<LogCapture> = None;
-    let socket_guard = conn_guard;
-    let mut request = match crate::http_io::read_request_with_timeouts(
-        &mut stream,
-        |path| factory().effective_max_body_bytes(path),
-        policies.timeouts,
-    )
-    .await
-    {
-        Ok(request) => request,
-        Err(err) => {
-            let status = err.kind().http_status();
-            crate::request_hooks::emit_pre_dispatch_rejection(hooks.as_ref(), None, status, &err);
-            reject_observed_with_security(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, status, &err, transport_security).await;
-            return;
-        }
-    };
-    request.is_http2 = version == crate::HttpTransportVersion::Http2;
-    let req_id = crate::request_hooks::request_id_from(&request);
-    if policies.access_log.is_some() {
-        log_capture = Some(capture_log_fields(&request));
-    }
-    let request_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::start_request) {
-        Some(Ok(guard)) => Some(guard),
-        Some(Err(err)) => {
-            let status = err.kind().http_status();
-            crate::request_hooks::emit_pre_dispatch_rejection(hooks.as_ref(), Some(&req_id), status, &err);
-            reject_observed_with_security(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, status, &err, transport_security).await;
-            return;
-        }
-        None => None,
-    };
-    if let Err(error) = sanitize_inbound(&mut request, peer, &policies) {
-        let status = error.kind().http_status();
-        crate::request_hooks::emit_pre_dispatch_rejection(hooks.as_ref(), Some(&req_id), status, &error);
-        reject_observed_with_security(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, status, &error, transport_security).await;
-        return;
-    }
-    finish_connection(
-        &mut stream,
-        ConnectionTargets { mux, invoker, factory, admission, policies, cancellation, hooks, transport_security },
-        request,
-        peer,
-    )
-    .await;
-    drop(request_guard);
-    drop(socket_guard);
+    crate::http_conn::handle_connection_loop(stream, peer, targets, version, conn_guard).await;
 }
 
-async fn finish_connection<S>(
+pub(crate) async fn finish_connection<S>(
     stream: &mut S,
     targets: ConnectionTargets,
     request: HttpRequest,
     peer: SocketAddr,
-) where
+    requested: crate::http_io::ConnectionDisposition,
+) -> crate::http_io::ConnectionDisposition where
     S: tokio::io::AsyncWrite + Unpin,
 {
     let transport_security = targets.transport_security;
@@ -230,6 +183,7 @@ async fn finish_connection<S>(
         Ok((status, _, _)) => *status,
         Err(error) => error.kind().http_status(),
     };
+    let mut actual = requested;
     let outcome_response_bytes: u64; let mut outcome_error_code: Option<String> = None;
     match response {
         Ok((status, body, mut extra)) => {
@@ -246,21 +200,34 @@ async fn finish_connection<S>(
                 } else if status == 404 && !path_has_template {
                     orion_contracts::record_unmatched();
                 }
-                return;
+                return crate::http_io::ConnectionDisposition::Close;
+            }
+            if extra.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("connection")
+                    && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))
+            }) {
+                actual = crate::http_io::ConnectionDisposition::Close;
             }
             for (name, value) in correlation_headers(&request_id, ts_ms) {
                 extra.entry(name).or_insert(value);
             }
             let body = crate::http_server::maybe_compress_response(compression_policies.as_ref(), status, accept_encoding.as_deref(), &mut extra, body);
             outcome_response_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
-            let _ = crate::http_io::write_response_with_timeouts(stream, status, &body, &extra, transport_security, timeouts).await;
+            if crate::http_io::write_response_with_disposition(stream, status, &body, &extra, transport_security, timeouts, actual).await.is_err() {
+                actual = crate::http_io::ConnectionDisposition::Close;
+            }
         }
         Err(err) => {
             outcome_error_code = Some(err.code().to_owned());
             let body = error_body_correlated(&err, &request_id, ts_ms); outcome_response_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
             let mut headers = correlation_headers(&request_id, ts_ms);
             headers.insert(String::from("content-type"), String::from("application/problem+json"));
-            let _ = crate::http_io::write_response_with_timeouts(stream, err.kind().http_status(), &body, &headers, transport_security, timeouts).await;
+            if err.kind().http_status() >= 500 {
+                actual = crate::http_io::ConnectionDisposition::Close;
+            }
+            if crate::http_io::write_response_with_disposition(stream, err.kind().http_status(), &body, &headers, transport_security, timeouts, actual).await.is_err() {
+                actual = crate::http_io::ConnectionDisposition::Close;
+            }
         }
     }
     if let Some(runtime) = &access_log {
@@ -274,6 +241,7 @@ async fn finish_connection<S>(
     } else if status == 404 && !path_has_template {
         orion_contracts::record_unmatched();
     }
+    actual
 }
 
 

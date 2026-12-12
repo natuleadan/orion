@@ -56,6 +56,11 @@ pub struct App {
     pub(crate) cancellation: CancellationToken,
     pub(crate) shutdown_drain_ms: u64,
     pub(crate) timeouts: crate::server_config::ServerTimeouts,
+    pub(crate) h2_settings: crate::h2_settings::H2Settings,
+    #[cfg(all(feature = "rest", feature = "tls"))]
+    pub(crate) tls: Option<orion_transport_rest::ReloadableTlsAcceptor>,
+    #[cfg(feature = "rest-formats")]
+    pub(crate) sse_hub: Option<Arc<crate::sse_hub::SseHub>>,
     pub(crate) hooks: Option<Arc<orion_runtime::HookRegistry>>,
     pub(crate) uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
@@ -142,62 +147,7 @@ impl App {
             return Err(missing("listener address"));
         };
         match bind {
-            BindAddress::Tcp(addr) => {
-                let http = serve_http_with_drain_ms(
-                    *addr,
-                    Arc::clone(&self.mux),
-                    Arc::clone(self.invoker.as_ref().ok_or_else(|| missing("operation invoker"))?),
-                    Arc::clone(&self.factory),
-                    self.admission.clone(),
-                    crate::route_policies::RoutePolicies {
-                        #[cfg(feature = "auth")]
-                        auth: self.auth.clone(),
-                        #[cfg(feature = "wss")]
-                        wss: self.wss.clone(),
-                        https_policy: self.https_policy,
-                        access_log: self.access_log.clone(),
-                        span_exporter: self.span_exporter.clone(),
-                        route_status_metrics: self.route_status_metrics, response_compression: self.response_compression,
-                        health_probes: self.health_probes.clone(),
-                        #[cfg(all(feature = "resilience", feature = "toml-config"))]
-                        trusted_proxies: self.trusted_proxies.clone(),
-                        #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
-                        trusted_proxies: Vec::new(),
-                        live_trusted_proxies: self.live_trusted_proxies.clone(),
-                        timeouts: self.timeouts,
-                        ..crate::route_policies::RoutePolicies::default()
-                    },
-                    self.cancellation.clone(),
-                    self.hooks.clone(),
-                    self.shutdown_drain_ms,
-                );
-                match self.admin_bind {
-                    Some(admin) => {
-                        let admin_runtime = crate::http_server::AdminRuntimeConfig {
-                            metrics: self.metrics.clone(),
-                            probe_config: self.probe_config.clone(),
-                            registry: self.metrics_registry.clone(),
-                            slo: self.slo_window,
-                            span_runtime: self.span_exporter.clone(),
-                            health_probes: self.health_probes.clone(),
-                            admission: self.admission.clone(),
-                            access_log: self.access_log.clone(),
-                            trusted_proxies: self.trusted_proxies.clone(),
-                            live_trusted_proxies: self.live_trusted_proxies.clone(),
-                            timeouts: Some(self.timeouts),
-                        };
-                        tokio::select! {
-                            result = http => result,
-                            result = crate::http_server::serve_admin_runtime(
-                                admin,
-                                self.cancellation.clone(),
-                                admin_runtime,
-                            ) => result,
-                        }
-                    }
-                    None => http.await,
-                }
-            }
+            BindAddress::Tcp(addr) => self.serve_tcp(*addr).await,
             BindAddress::Udp(_) => Err(unsupported("udp listener")),
             #[cfg(all(feature = "uds", unix))]
             BindAddress::Unix(path) => {
@@ -218,6 +168,9 @@ impl App {
                         route_status_metrics: self.route_status_metrics, response_compression: self.response_compression,
                         health_probes: self.health_probes.clone(),
                         timeouts: self.timeouts,
+                        h2_settings: self.h2_settings,
+                        #[cfg(feature = "rest-formats")]
+                        sse_hub: self.sse_hub.clone(),
                         // UDS peers use credentials; XFF is never trusted here.
                         ..crate::route_policies::RoutePolicies::default()
                     },
@@ -230,6 +183,96 @@ impl App {
             }
             #[cfg(all(unix, not(feature = "uds")))]
             BindAddress::Unix(_) => Err(unsupported("uds feature disabled")),
+        }
+    }
+
+    async fn serve_tcp(&self, addr: SocketAddr) -> Result<(), DomainError> {
+        let policies = crate::route_policies::RoutePolicies {
+            #[cfg(feature = "auth")]
+            auth: self.auth.clone(),
+            #[cfg(feature = "wss")]
+            wss: self.wss.clone(),
+            https_policy: self.https_policy,
+            access_log: self.access_log.clone(),
+            span_exporter: self.span_exporter.clone(),
+            route_status_metrics: self.route_status_metrics, response_compression: self.response_compression,
+            health_probes: self.health_probes.clone(),
+            #[cfg(all(feature = "resilience", feature = "toml-config"))]
+            trusted_proxies: self.trusted_proxies.clone(),
+            #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
+            trusted_proxies: Vec::new(),
+            live_trusted_proxies: self.live_trusted_proxies.clone(),
+            timeouts: self.timeouts,
+            h2_settings: self.h2_settings,
+            #[cfg(feature = "rest-formats")]
+            sse_hub: self.sse_hub.clone(),
+            ..crate::route_policies::RoutePolicies::default()
+        };
+        let invoker = Arc::clone(self.invoker.as_ref().ok_or_else(|| missing("operation invoker"))?);
+        #[cfg(all(feature = "rest", feature = "tls"))]
+        let serve_fut: orion_contracts::BoxFuture<'_, Result<(), DomainError>> = if let Some(tls) = &self.tls {
+            Box::pin(crate::https_server::serve_https_with_drain_ms(
+                addr,
+                tls.clone(),
+                Arc::clone(&self.mux),
+                invoker,
+                Arc::clone(&self.factory),
+                self.admission.clone(),
+                policies,
+                self.cancellation.clone(),
+                self.hooks.clone(),
+                self.shutdown_drain_ms,
+            ))
+        } else {
+            Box::pin(serve_http_with_drain_ms(
+                addr,
+                Arc::clone(&self.mux),
+                invoker,
+                Arc::clone(&self.factory),
+                self.admission.clone(),
+                policies,
+                self.cancellation.clone(),
+                self.hooks.clone(),
+                self.shutdown_drain_ms,
+            ))
+        };
+        #[cfg(not(all(feature = "rest", feature = "tls")))]
+        let serve_fut = serve_http_with_drain_ms(
+            addr,
+            Arc::clone(&self.mux),
+            invoker,
+            Arc::clone(&self.factory),
+            self.admission.clone(),
+            policies,
+            self.cancellation.clone(),
+            self.hooks.clone(),
+            self.shutdown_drain_ms,
+        );
+        match self.admin_bind {
+            Some(admin) => {
+                let admin_runtime = crate::http_server::AdminRuntimeConfig {
+                    metrics: self.metrics.clone(),
+                    probe_config: self.probe_config.clone(),
+                    registry: self.metrics_registry.clone(),
+                    slo: self.slo_window,
+                    span_runtime: self.span_exporter.clone(),
+                    health_probes: self.health_probes.clone(),
+                    admission: self.admission.clone(),
+                    access_log: self.access_log.clone(),
+                    trusted_proxies: self.trusted_proxies.clone(),
+                    live_trusted_proxies: self.live_trusted_proxies.clone(),
+                    timeouts: Some(self.timeouts),
+                };
+                tokio::select! {
+                    result = serve_fut => result,
+                    result = crate::http_server::serve_admin_runtime(
+                        admin,
+                        self.cancellation.clone(),
+                        admin_runtime,
+                    ) => result,
+                }
+            }
+            None => serve_fut.await,
         }
     }
 

@@ -106,6 +106,9 @@ pub(crate) async fn write_response_with_security<S: tokio::io::AsyncWrite + Unpi
     .await
 }
 #[cfg(feature = "h2c")] #[path = "h2c_server.rs"] mod h2c;
+#[cfg(feature = "h2c")] #[path = "h2_conn.rs"] mod h2_conn;
+#[cfg(feature = "h2c")]
+pub(crate) use h2_conn::serve_h2_stream;
 
 /// Serves the TCP accept loop until cancellation.
 ///
@@ -159,7 +162,7 @@ pub async fn serve_http_with_drain_ms(
                 #[cfg(feature = "h2c")]
                 tokio::spawn(async move {
                     if h2c::is_http2_preface(&stream).await {
-                        h2c::serve_h2c_connection(stream, peer, targets).await;
+                        h2_conn::serve_h2_stream(stream, peer, targets, conn_guard).await;
                     } else {
                         handle_connection_guarded(stream, peer, targets, HttpTransportVersion::Http1, conn_guard).await;
                     }

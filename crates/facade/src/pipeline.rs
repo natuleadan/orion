@@ -109,6 +109,7 @@ pub struct Pipeline {
     interceptors: Vec<Arc<dyn crate::interceptor::InvocationInterceptor>>,
     stages: Vec<PipelineStage>,
     keepalive: HttpKeepAliveBuffer,
+    csrf_cookie_mode: Option<orion_security::CsrfCookieMode>,
 }
 impl Default for Pipeline {
     fn default() -> Self {
@@ -145,6 +146,7 @@ impl Default for Pipeline {
             interceptors: Vec::new(),
             stages: Vec::new(),
             keepalive: HttpKeepAliveBuffer::new(),
+            csrf_cookie_mode: None,
         }
     }
 }
@@ -362,6 +364,12 @@ impl Pipeline {
     /// Installs a preconfigured keep-alive buffer on the pipeline.
     #[must_use]
     pub fn with_keepalive(mut self, buffer: HttpKeepAliveBuffer) -> Self { self.keepalive = buffer; self }
+    /// Enables opt-in CSRF double-submit cookie issuance on safe requests and rotation on mutations.
+    #[must_use]
+    pub const fn with_csrf_cookie_issuance(mut self, mode: orion_security::CsrfCookieMode) -> Self {
+        self.csrf_cookie_mode = Some(mode);
+        self
+    }
     /// Attaches request-scoped providers resolved once per call correlation.
     #[must_use]
     pub fn with_request_scope(mut self, registry: Arc<crate::scoped_providers::ScopedProviderRegistry>) -> Self { self.request_scope = Some(registry); self }

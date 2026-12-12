@@ -100,6 +100,33 @@ impl HttpKeepAliveBuffer {
         self.raw.capacity()
     }
 
+    /// Ensures capacity in the reusable raw connection read buffer.
+    #[cfg(feature = "resilience")]
+    pub(crate) fn reserve_raw_capacity(&mut self, min_cap: usize) {
+        if self.raw.capacity() < min_cap {
+            self.raw.reserve(min_cap - self.raw.capacity());
+        }
+    }
+
+    /// Exposes buffered socket bytes retained across keep-alive requests.
+    #[cfg(feature = "resilience")]
+    pub(crate) fn raw_buf(&self) -> &[u8] {
+        &self.raw
+    }
+
+    /// Exposes the mutable raw socket read buffer retained across requests.
+    #[cfg(feature = "resilience")]
+    pub(crate) fn raw_buf_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.raw
+    }
+
+    /// Consumes `count` bytes from the front of the raw socket buffer.
+    #[cfg(feature = "resilience")]
+    pub(crate) fn drain_raw(&mut self, count: usize) {
+        let bounded = count.min(self.raw.len());
+        self.raw.drain(..bounded);
+    }
+
     /// Returns `true` when no per-request value has been captured.
     #[must_use]
     pub fn is_view_empty(&self) -> bool {

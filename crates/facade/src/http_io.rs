@@ -12,38 +12,103 @@ use crate::http_dispatch::internal;
 use crate::http_server::{HttpRequest, MAX_BODY_BYTES, MAX_HEADER_BYTES, reason_phrase};
 use crate::http_util::bad_request;
 use crate::http_version::TransportSecurity;
+use crate::pipeline::HttpKeepAliveBuffer;
 use crate::server_config::ServerTimeouts;
 
-/// Parses one HTTP/1.1 request using explicit header and body timeout bounds.
-///
-/// # Errors
-///
-/// Returns [`DomainError`] (`RequestTimeout` `408`) when reading headers or
-/// body exceeds `timeouts`, or [`ErrorKind::PayloadTooLarge`] (`413`) on overflow.
-pub(crate) async fn read_request_with_timeouts<S, F>(
+/// Socket disposition after writing an HTTP/1.1 response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectionDisposition {
+    /// Keep the socket open for subsequent requests.
+    KeepAlive,
+    /// Emit `connection: close` and half-close the write stream.
+    Close,
+}
+
+/// Request position on a persistent HTTP/1.1 socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestSlot {
+    /// First request on the accepted socket (`read_header_ms` idle budget).
+    Initial,
+    /// Subsequent keep-alive request (`idle_keepalive_ms` idle budget).
+    Subsequent,
+}
+
+/// Outcome of reading the next request from a persistent socket buffer.
+#[derive(Debug)]
+pub(crate) enum ReadRequestOutcome {
+    /// Parsed request head and bounded body.
+    Request(HttpRequest),
+    /// Clean EOF or idle keep-alive expiration on a subsequent request slot.
+    Eof,
+}
+
+/// Reads at least one chunk into `buffer.raw_buf_mut()`, returning `0` on EOF.
+pub(crate) async fn read_into_buffer<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
-    max_body_for: F,
+    buffer: &mut HttpKeepAliveBuffer,
+) -> Result<usize, DomainError> {
+    let mut chunk = [0_u8; 2_048];
+    let read = stream.read(&mut chunk).await.map_err(|_err| bad_request("read failed"))?;
+    if read > 0 {
+        buffer.raw_buf_mut().extend_from_slice(&chunk[..read]);
+    }
+    Ok(read)
+}
+
+async fn wait_first_byte_or_eof<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    buffer: &mut HttpKeepAliveBuffer,
     timeouts: ServerTimeouts,
-) -> Result<HttpRequest, DomainError>
-where
-    S: tokio::io::AsyncRead + Unpin,
-    F: FnOnce(&str) -> usize,
-{
-    let mut buffer = Vec::with_capacity(1024);
-    let head_budget = Duration::from_millis(timeouts.read_header_ms.max(1));
-    let head_end = tokio::time::timeout(head_budget, async {
+    slot: RequestSlot,
+) -> Result<bool, DomainError> {
+    if !buffer.raw_buf().is_empty() {
+        return Ok(true);
+    }
+    let budget_ms = match slot {
+        RequestSlot::Initial => timeouts.read_header_ms.max(1),
+        RequestSlot::Subsequent => timeouts.idle_keepalive_ms.max(1),
+    };
+    let read_res = tokio::time::timeout(
+        Duration::from_millis(budget_ms),
+        read_into_buffer(stream, buffer),
+    )
+    .await;
+    match read_res {
+        Ok(Ok(0)) => match slot {
+            RequestSlot::Initial => Err(bad_request("empty request")),
+            RequestSlot::Subsequent => Ok(false),
+        },
+        Ok(Ok(_)) => Ok(true),
+        Ok(Err(err)) => Err(err),
+        Err(_elapsed) => match slot {
+            RequestSlot::Initial => Err(DomainError::new(
+                ErrorKind::RequestTimeout,
+                "HTTP_READ_HEADER_TIMEOUT",
+                "request header read timed out",
+            )),
+            RequestSlot::Subsequent => Ok(false),
+        },
+    }
+}
+
+async fn read_header_end<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    buffer: &mut HttpKeepAliveBuffer,
+    head_budget: Duration,
+) -> Result<usize, DomainError> {
+    tokio::time::timeout(head_budget, async {
         loop {
-            let mut chunk = [0_u8; 1024];
-            let read = stream.read(&mut chunk).await.map_err(|_err| bad_request("read failed"))?;
-            if read == 0 {
-                return Err(bad_request("empty request"));
+            if let Some(pos) = buffer.raw_buf().windows(4).position(|w| w == b"\r\n\r\n") {
+                if pos + 4 > MAX_HEADER_BYTES {
+                    return Err(bad_request("header block too large"));
+                }
+                break Ok(pos + 4);
             }
-            buffer.extend_from_slice(&chunk[..read]);
-            if buffer.len() > MAX_HEADER_BYTES {
+            if buffer.raw_buf().len() > MAX_HEADER_BYTES {
                 return Err(bad_request("header block too large"));
             }
-            if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-                break Ok(pos + 4);
+            if read_into_buffer(stream, buffer).await? == 0 {
+                return Err(bad_request("incomplete request"));
             }
         }
     })
@@ -54,33 +119,20 @@ where
             "HTTP_READ_HEADER_TIMEOUT",
             "request header read timed out",
         )
-    })??;
-    let head =
-        std::str::from_utf8(&buffer[..head_end]).map_err(|_err| bad_request("invalid head"))?;
-    let (method, path, headers) = parse_head_lines(head)?;
-    let max_body = max_body_for(&path);
-    let body_len = headers
-        .get("content-length")
-        .map(|value| value.parse::<usize>().map_err(|_err| bad_request("invalid length")))
-        .transpose()?
-        .unwrap_or(0);
-    if body_len > max_body {
-        return Err(DomainError::new(
-            ErrorKind::PayloadTooLarge,
-            "HTTP_BODY_TOO_LARGE",
-            "request body exceeds maximum size",
-        ));
-    }
-    let mut body = buffer[head_end..].to_vec();
-    let body_budget = Duration::from_millis(timeouts.read_body_ms.max(1));
+    })?
+}
+
+async fn read_fixed_body<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    buffer: &mut HttpKeepAliveBuffer,
+    body_len: usize,
+    body_budget: Duration,
+) -> Result<Vec<u8>, DomainError> {
     tokio::time::timeout(body_budget, async {
-        while body.len() < body_len {
-            let mut chunk = [0_u8; 1024];
-            let read = stream.read(&mut chunk).await.map_err(|_err| bad_request("read failed"))?;
-            if read == 0 {
+        while buffer.raw_buf().len() < body_len {
+            if read_into_buffer(stream, buffer).await? == 0 {
                 break;
             }
-            body.extend_from_slice(&chunk[..read]);
         }
         Ok::<(), DomainError>(())
     })
@@ -92,14 +144,82 @@ where
             "request body read timed out",
         )
     })??;
-    body.truncate(body_len);
-    Ok(HttpRequest {
+    let available = body_len.min(buffer.raw_buf().len());
+    let body = buffer.raw_buf()[..available].to_vec();
+    buffer.drain_raw(available);
+    Ok(body)
+}
+
+/// Parses the next HTTP/1.1 request from a reusable socket buffer.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] (`RequestTimeout` `408`, `PayloadTooLarge` `413`, or `400`).
+pub(crate) async fn read_request_buffered<S, F>(
+    stream: &mut S,
+    buffer: &mut HttpKeepAliveBuffer,
+    max_body_for: F,
+    timeouts: ServerTimeouts,
+    slot: RequestSlot,
+) -> Result<ReadRequestOutcome, DomainError>
+where
+    S: tokio::io::AsyncRead + Unpin,
+    F: FnOnce(&str) -> usize,
+{
+    buffer.reserve_raw_capacity(2_048);
+    if !wait_first_byte_or_eof(stream, buffer, timeouts, slot).await? {
+        return Ok(ReadRequestOutcome::Eof);
+    }
+    let head_budget = Duration::from_millis(timeouts.read_header_ms.max(1));
+    let head_end = read_header_end(stream, buffer, head_budget).await?;
+    let head = std::str::from_utf8(&buffer.raw_buf()[..head_end])
+        .map_err(|_err| bad_request("invalid head"))?
+        .to_owned();
+    buffer.drain_raw(head_end);
+    let (method, path, headers) = parse_head_lines(&head)?;
+    let max_body = max_body_for(&path);
+    let has_te = headers.contains_key("transfer-encoding");
+    let has_cl = headers.contains_key("content-length");
+    if has_te && has_cl {
+        return Err(DomainError::new(
+            ErrorKind::InvalidInput,
+            "HTTP_SMUGGLING_CONFLICT",
+            "conflicting transfer-encoding and content-length headers",
+        ));
+    }
+    let body_budget = Duration::from_millis(timeouts.read_body_ms.max(1));
+    let body = if let Some(te) = headers.get("transfer-encoding") {
+        let codings: Vec<String> = te
+            .split(',')
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| !c.is_empty())
+            .collect();
+        if codings.as_slice() != ["chunked"] {
+            return Err(bad_request("unsupported transfer-encoding"));
+        }
+        crate::http_chunked::decode_chunked_body(stream, buffer, max_body, body_budget).await?
+    } else {
+        let body_len = headers
+            .get("content-length")
+            .map(|value| value.parse::<usize>().map_err(|_err| bad_request("invalid length")))
+            .transpose()?
+            .unwrap_or(0);
+        if body_len > max_body {
+            return Err(DomainError::new(
+                ErrorKind::PayloadTooLarge,
+                "HTTP_BODY_TOO_LARGE",
+                "request body exceeds maximum size",
+            ));
+        }
+        read_fixed_body(stream, buffer, body_len, body_budget).await?
+    };
+    Ok(ReadRequestOutcome::Request(HttpRequest {
         method,
         path,
         headers,
         body,
         is_http2: false,
-    })
+    }))
 }
 
 fn parse_head_lines(head: &str) -> Result<(String, String, BTreeMap<String, String>), DomainError> {
@@ -146,18 +266,19 @@ fn parse_head_lines(head: &str) -> Result<(String, String, BTreeMap<String, Stri
     Ok((method.to_ascii_uppercase(), path.to_owned(), headers))
 }
 
-/// Writes an HTTP/1.1 response enforcing `timeouts.write_chunk_ms` per write stage.
+/// Writes an HTTP/1.1 response enforcing `timeouts.write_chunk_ms` and socket disposition.
 ///
 /// # Errors
 ///
-/// Returns [`DomainError`] when writing or shutting down the stream fails or times out.
-pub(crate) async fn write_response_with_timeouts<S: tokio::io::AsyncWrite + Unpin>(
+/// Returns [`DomainError`] when writing, flushing, or shutting down fails or times out.
+pub(crate) async fn write_response_with_disposition<S: tokio::io::AsyncWrite + Unpin>(
     stream: &mut S,
     status: u16,
     body: &[u8],
     extra: &BTreeMap<String, String>,
     security: TransportSecurity,
     timeouts: ServerTimeouts,
+    disposition: ConnectionDisposition,
 ) -> Result<(), DomainError> {
     let reason = reason_phrase(status);
     let content_type = extra
@@ -172,8 +293,12 @@ pub(crate) async fn write_response_with_timeouts<S: tokio::io::AsyncWrite + Unpi
     } else {
         content_type
     };
+    let conn_val = match disposition {
+        ConnectionDisposition::KeepAlive => "keep-alive",
+        ConnectionDisposition::Close => "close",
+    };
     let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n",
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: {conn_val}\r\n",
         body.len()
     );
     let defaults = orion_security::SecurityHeadersPolicy {
@@ -192,7 +317,7 @@ pub(crate) async fn write_response_with_timeouts<S: tokio::io::AsyncWrite + Unpi
         );
     }
     for (name, value) in extra {
-        if name.eq_ignore_ascii_case("content-type") {
+        if name.eq_ignore_ascii_case("content-type") || name.eq_ignore_ascii_case("connection") {
             continue;
         }
         let safe_name = HeaderSanitize::sanitize_component(name);
@@ -209,11 +334,46 @@ pub(crate) async fn write_response_with_timeouts<S: tokio::io::AsyncWrite + Unpi
         .await
         .map_err(|_elapsed| internal("write timeout"))?
         .map_err(|_err| internal("write failed"))?;
-    tokio::time::timeout(write_budget, stream.shutdown())
-        .await
-        .map_err(|_elapsed| internal("shutdown timeout"))?
-        .map_err(|_err| internal("shutdown failed"))?;
+    match disposition {
+        ConnectionDisposition::KeepAlive => {
+            tokio::time::timeout(write_budget, stream.flush())
+                .await
+                .map_err(|_elapsed| internal("flush timeout"))?
+                .map_err(|_err| internal("flush failed"))?;
+        }
+        ConnectionDisposition::Close => {
+            tokio::time::timeout(write_budget, stream.shutdown())
+                .await
+                .map_err(|_elapsed| internal("shutdown timeout"))?
+                .map_err(|_err| internal("shutdown failed"))?;
+        }
+    }
     Ok(())
+}
+
+/// Writes an HTTP/1.1 response closing the socket after writing.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] when writing or shutting down fails or times out.
+pub(crate) async fn write_response_with_timeouts<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: u16,
+    body: &[u8],
+    extra: &BTreeMap<String, String>,
+    security: TransportSecurity,
+    timeouts: ServerTimeouts,
+) -> Result<(), DomainError> {
+    write_response_with_disposition(
+        stream,
+        status,
+        body,
+        extra,
+        security,
+        timeouts,
+        ConnectionDisposition::Close,
+    )
+    .await
 }
 
 /// Default cap adapter preserving existing `read_request` bounds.
@@ -227,4 +387,34 @@ where
 {
     let _ = MAX_BODY_BYTES;
     read_request_with_timeouts(stream, max_body_for, ServerTimeouts::default()).await
+}
+
+/// Parses one HTTP/1.1 request using explicit header and body timeout bounds.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] (`RequestTimeout` `408`) when reading headers or
+/// body exceeds `timeouts`, or [`ErrorKind::PayloadTooLarge`] (`413`) on overflow.
+pub(crate) async fn read_request_with_timeouts<S, F>(
+    stream: &mut S,
+    max_body_for: F,
+    timeouts: ServerTimeouts,
+) -> Result<HttpRequest, DomainError>
+where
+    S: tokio::io::AsyncRead + Unpin,
+    F: FnOnce(&str) -> usize,
+{
+    let mut buffer = HttpKeepAliveBuffer::new();
+    match read_request_buffered(
+        stream,
+        &mut buffer,
+        max_body_for,
+        timeouts,
+        RequestSlot::Initial,
+    )
+    .await?
+    {
+        ReadRequestOutcome::Request(request) => Ok(request),
+        ReadRequestOutcome::Eof => Err(bad_request("empty request")),
+    }
 }

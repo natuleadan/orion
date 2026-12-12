@@ -1,0 +1,58 @@
+//! TLS, HTTP/2 settings and streaming-hub extensions on [`AppBuilder`].
+
+#[cfg(all(feature = "rest", feature = "tls"))]
+use orion_contracts::{DomainError, ErrorKind};
+
+use crate::builder::AppBuilder;
+use crate::h2_settings::H2Settings;
+
+impl AppBuilder {
+    /// Configures explicit HTTP/2 frame, flow-control and keep-alive settings
+    /// for both cleartext `h2c` and TLS ALPN `h2` connections.
+    #[must_use]
+    pub const fn with_h2_settings(mut self, settings: H2Settings) -> Self {
+        self.h2_settings = settings;
+        self
+    }
+
+    /// Attaches a live-reloadable TLS acceptor so `BindAddress::Tcp` terminates TLS
+    /// and dispatches ALPN `h2` or HTTP/1.1 accordingly.
+    #[cfg(all(feature = "rest", feature = "tls"))]
+    #[must_use]
+    pub fn with_tls_acceptor(
+        mut self,
+        acceptor: orion_transport_rest::ReloadableTlsAcceptor,
+    ) -> Self {
+        self.tls = Some(acceptor);
+        self
+    }
+
+    /// Installs a live [`crate::sse_hub::SseHub`] serving `GET` event streams, replay and channel limits.
+    #[cfg(feature = "rest-formats")]
+    #[must_use]
+    pub fn with_sse_hub(mut self, hub: std::sync::Arc<crate::sse_hub::SseHub>) -> Self {
+        self.sse_hub = Some(hub);
+        self
+    }
+
+    /// Validates `config` and attaches a TLS acceptor to the composition root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] (`InvalidInput`) when certificate or key PEM parsing fails.
+    #[cfg(all(feature = "rest", feature = "tls"))]
+    pub fn with_tls_config(
+        mut self,
+        config: &orion_transport_rest::ServerTlsConfig,
+    ) -> Result<Self, DomainError> {
+        let acceptor = orion_transport_rest::ReloadableTlsAcceptor::new(config).map_err(|_err| {
+            DomainError::new(
+                ErrorKind::InvalidInput,
+                "TLS_CONFIG_INVALID",
+                "invalid TLS server configuration",
+            )
+        })?;
+        self.tls = Some(acceptor);
+        Ok(self)
+    }
+}

@@ -76,12 +76,22 @@ pub async fn serve_https_with_drain_ms(
                 };
                 tokio::spawn(async move {
                     if let Ok(tls_stream) = acceptor.accept(stream).await {
-                        let version = if tls_stream.get_ref().1.alpn_protocol() == Some(b"h2") {
-                            crate::HttpTransportVersion::Http2
+                        let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                        if is_h2 {
+                            #[cfg(feature = "h2c")]
+                            crate::http_server::serve_h2_stream(tls_stream, peer, targets, conn_guard).await;
+                            #[cfg(not(feature = "h2c"))]
+                            drop((tls_stream, conn_guard));
                         } else {
-                            crate::HttpTransportVersion::Http1
-                        };
-                        handle_connection_guarded(tls_stream, peer, targets, version, conn_guard).await;
+                            handle_connection_guarded(
+                                tls_stream,
+                                peer,
+                                targets,
+                                crate::HttpTransportVersion::Http1,
+                                conn_guard,
+                            )
+                            .await;
+                        }
                     }
                 });
             }

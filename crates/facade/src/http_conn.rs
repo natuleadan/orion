@@ -1,0 +1,477 @@
+//! Persistent HTTP/1.1 connection loop, live WebSocket sessions, and live SSE streaming.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+
+use orion_contracts::CancellationToken;
+
+use crate::access_log::{
+    LogCapture, capture_log_fields, elapsed_ms, reject_observed_with_security, unix_ms_u64,
+};
+use crate::admission::ConnectionGuard;
+use crate::http_dispatch::{
+    correlation_headers, error_body_correlated, finish_connection, sanitize_inbound,
+};
+use crate::http_io::{
+    ConnectionDisposition, ReadRequestOutcome, RequestSlot, read_request_buffered,
+    write_response_with_disposition,
+};
+use crate::http_server::HttpRequest;
+use crate::http_targets::ConnectionTargets;
+use crate::pipeline::HttpKeepAliveBuffer;
+
+/// Upper bound on sequential HTTP/1.1 requests served on one persistent socket.
+pub(crate) const MAX_KEEPALIVE_REQUESTS: usize = 100;
+
+fn header_requests_close(headers: &BTreeMap<String, String>) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("connection")
+            && value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("close"))
+    })
+}
+
+/// Computes whether the persistent socket may remain open after this exchange.
+pub(crate) fn compute_disposition(
+    request: &HttpRequest,
+    request_count: usize,
+    cancellation: &CancellationToken,
+) -> ConnectionDisposition {
+    if cancellation.is_cancelled()
+        || request_count.saturating_add(1) >= MAX_KEEPALIVE_REQUESTS
+        || header_requests_close(&request.headers)
+    {
+        ConnectionDisposition::Close
+    } else {
+        ConnectionDisposition::KeepAlive
+    }
+}
+
+async fn write_correlated_error<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: u16,
+    error: &orion_contracts::DomainError,
+    req_id: &str,
+    log_capture: Option<&LogCapture>,
+    started: std::time::Instant,
+    targets: &ConnectionTargets,
+) {
+    let ts_ms = unix_ms_u64();
+    let body = error_body_correlated(error, req_id, ts_ms);
+    let mut headers = correlation_headers(req_id, ts_ms);
+    headers.insert(String::from("content-type"), String::from("application/problem+json"));
+    let _ = write_response_with_disposition(
+        stream,
+        status,
+        &body,
+        &headers,
+        targets.transport_security,
+        targets.policies.timeouts,
+        ConnectionDisposition::Close,
+    )
+    .await;
+    if let Some(runtime) = &targets.policies.access_log {
+        runtime.emit_captured(
+            log_capture,
+            status,
+            elapsed_ms(started),
+            u64::try_from(body.len()).unwrap_or(u64::MAX),
+            Some(error.code()),
+        );
+    }
+}
+
+#[cfg(feature = "wss")]
+enum LiveProtocol {
+    Handled,
+    PassThrough,
+}
+
+#[cfg(feature = "wss")]
+async fn try_handle_live_wss<S>(
+    stream: &mut S,
+    request: &HttpRequest,
+    req_id: &str,
+    log_capture: Option<&LogCapture>,
+    started: std::time::Instant,
+    targets: &ConnectionTargets,
+) -> LiveProtocol
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt as _;
+
+    let Some(gateway) = targets.policies.wss.as_ref() else {
+        return LiveProtocol::PassThrough;
+    };
+    #[cfg(feature = "auth")]
+    let subject_res =
+        crate::wss_session::resolve_upgrade_subject(request, targets.policies.auth.as_deref());
+    #[cfg(not(feature = "auth"))]
+    let subject_res = crate::wss_session::resolve_upgrade_subject(request);
+    let subject = match subject_res {
+        Ok(sub) => sub,
+        Err(err) => {
+            let status = err.kind().http_status();
+            crate::request_hooks::emit_pre_dispatch_rejection(
+                targets.hooks.as_ref(),
+                Some(req_id),
+                status,
+                &err,
+            );
+            write_correlated_error(stream, status, &err, req_id, log_capture, started, targets)
+                .await;
+            return LiveProtocol::Handled;
+        }
+    };
+    let Some(res) = gateway.dispatch_upgrade_with_client(
+        request,
+        &subject,
+        crate::wss_session::unix_now_ms(),
+    ) else {
+        return LiveProtocol::PassThrough;
+    };
+    match res {
+        Ok((upgrade, client_id)) => {
+            if stream.write_all(&upgrade.body).await.is_err() || stream.flush().await.is_err() {
+                return LiveProtocol::Handled;
+            }
+            if let Some(runtime) = &targets.policies.access_log {
+                runtime.emit_captured(
+                    log_capture,
+                    upgrade.status,
+                    elapsed_ms(started),
+                    u64::try_from(upgrade.body.len()).unwrap_or(u64::MAX),
+                    None,
+                );
+            }
+            crate::wss_session::run_wss_session(
+                stream,
+                std::sync::Arc::clone(gateway),
+                client_id,
+                targets.cancellation.clone(),
+            )
+            .await;
+            LiveProtocol::Handled
+        }
+        Err(err) => {
+            let status = err.kind().http_status();
+            crate::request_hooks::emit_pre_dispatch_rejection(
+                targets.hooks.as_ref(),
+                Some(req_id),
+                status,
+                &err,
+            );
+            reject_observed_with_security(
+                stream,
+                targets.policies.access_log.as_ref(),
+                log_capture,
+                started,
+                status,
+                &err,
+                targets.transport_security,
+            )
+            .await;
+            LiveProtocol::Handled
+        }
+    }
+}
+
+#[cfg(feature = "rest-formats")]
+async fn try_handle_live_sse<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    request: &HttpRequest,
+    req_id: &str,
+    mut log_capture: Option<LogCapture>,
+    started: std::time::Instant,
+    targets: &ConnectionTargets,
+) -> bool {
+    if request.method != "GET" {
+        return false;
+    }
+    let Some(hub) = targets.policies.sse_hub.as_ref() else {
+        return false;
+    };
+    let path_only = request.path.split('?').next().unwrap_or(&request.path);
+    if !hub.has_channel(path_only) {
+        return false;
+    }
+    #[cfg(feature = "auth")]
+    if let Some(router) = targets.policies.auth.as_deref() {
+        let bearer = request
+            .headers
+            .get("authorization")
+            .and_then(|value| value.strip_prefix("Bearer "));
+        let api_key = request.headers.get("x-api-key").map(String::as_str);
+        let internal = request.headers.get("x-internal-token").map(String::as_str);
+        if let Err(auth_err) = router.authenticate(bearer, None, api_key, internal, None, 0) {
+            let err = orion_contracts::DomainError::from(auth_err);
+            let status = err.kind().http_status();
+            crate::request_hooks::emit_pre_dispatch_rejection(
+                targets.hooks.as_ref(),
+                Some(req_id),
+                status,
+                &err,
+            );
+            write_correlated_error(
+                stream,
+                status,
+                &err,
+                req_id,
+                log_capture.as_ref(),
+                started,
+                targets,
+            )
+            .await;
+            return true;
+        }
+    }
+    let last_event_id = request.headers.get("last-event-id").map(String::as_str);
+    match hub.subscribe(path_only, last_event_id) {
+        Ok(sub) => {
+            let ts_ms = unix_ms_u64();
+            let corr = correlation_headers(req_id, ts_ms);
+            let span_capture = targets.policies.span_exporter.as_ref().map(|rt| {
+                crate::server_span::ServerSpanCapture::capture(request, &targets.mux, rt.clone())
+            });
+            if let (Some(captured), Some(span)) = (&mut log_capture, &span_capture) {
+                captured.span_id = crate::access_log::hex_bytes(&span.context().span_id);
+                if captured.trace_id.is_empty() {
+                    captured.trace_id = crate::access_log::hex_bytes(&span.context().trace_id);
+                }
+            }
+            let written = crate::sse_stream::serve_sse_stream(
+                stream,
+                sub,
+                &corr,
+                targets.transport_security,
+                targets.policies.timeouts,
+                targets.cancellation.clone(),
+            )
+            .await
+            .unwrap_or(0);
+            if let Some(runtime) = &targets.policies.access_log {
+                runtime.emit_captured(log_capture.as_ref(), 200, elapsed_ms(started), written, None);
+            }
+            if let Some(span) = &span_capture {
+                span.finish(200);
+            }
+            true
+        }
+        Err(rej) => {
+            crate::request_hooks::emit_pre_dispatch_rejection(
+                targets.hooks.as_ref(),
+                Some(req_id),
+                rej.status,
+                &rej.error,
+            );
+            write_correlated_error(
+                stream,
+                rej.status,
+                &rej.error,
+                req_id,
+                log_capture.as_ref(),
+                started,
+                targets,
+            )
+            .await;
+            true
+        }
+    }
+}
+
+async fn admit_and_sanitize<S>(
+    stream: &mut S,
+    request: &mut HttpRequest,
+    req_id: &str,
+    log_capture: Option<&LogCapture>,
+    started: std::time::Instant,
+    peer: SocketAddr,
+    targets: &ConnectionTargets,
+) -> Result<Option<crate::admission::RequestGuard>, ()>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    let guard = match targets
+        .admission
+        .as_ref()
+        .map(crate::admission::ConnectionAdmission::start_request)
+    {
+        Some(Ok(guard)) => Some(guard),
+        Some(Err(err)) => {
+            let status = err.kind().http_status();
+            crate::request_hooks::emit_pre_dispatch_rejection(
+                targets.hooks.as_ref(),
+                Some(req_id),
+                status,
+                &err,
+            );
+            reject_observed_with_security(
+                stream,
+                targets.policies.access_log.as_ref(),
+                log_capture,
+                started,
+                status,
+                &err,
+                targets.transport_security,
+            )
+            .await;
+            return Err(());
+        }
+        None => None,
+    };
+    if let Err(error) = sanitize_inbound(request, peer, &targets.policies) {
+        let status = error.kind().http_status();
+        crate::request_hooks::emit_pre_dispatch_rejection(
+            targets.hooks.as_ref(),
+            Some(req_id),
+            status,
+            &error,
+        );
+        reject_observed_with_security(
+            stream,
+            targets.policies.access_log.as_ref(),
+            log_capture,
+            started,
+            status,
+            &error,
+            targets.transport_security,
+        )
+        .await;
+        drop(guard);
+        return Err(());
+    }
+    Ok(guard)
+}
+
+async fn run_one_http_request<S>(
+    stream: &mut S,
+    peer: SocketAddr,
+    targets: &ConnectionTargets,
+    version: crate::HttpTransportVersion,
+    keepalive_buffer: &mut HttpKeepAliveBuffer,
+    request_count: usize,
+) -> ConnectionDisposition
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let started = std::time::Instant::now();
+    let slot = if request_count == 0 {
+        RequestSlot::Initial
+    } else {
+        RequestSlot::Subsequent
+    };
+    let factory = std::sync::Arc::clone(&targets.factory);
+    let read_outcome = read_request_buffered(
+        stream,
+        keepalive_buffer,
+        |path| factory().effective_max_body_bytes(path),
+        targets.policies.timeouts,
+        slot,
+    )
+    .await;
+    let mut request = match read_outcome {
+        Ok(ReadRequestOutcome::Request(req)) => req,
+        Ok(ReadRequestOutcome::Eof) => return ConnectionDisposition::Close,
+        Err(err) => {
+            let status = err.kind().http_status();
+            crate::request_hooks::emit_pre_dispatch_rejection(
+                targets.hooks.as_ref(),
+                None,
+                status,
+                &err,
+            );
+            reject_observed_with_security(
+                stream,
+                targets.policies.access_log.as_ref(),
+                None,
+                started,
+                status,
+                &err,
+                targets.transport_security,
+            )
+            .await;
+            return ConnectionDisposition::Close;
+        }
+    };
+    request.is_http2 = version == crate::HttpTransportVersion::Http2;
+    let req_id = crate::request_hooks::request_id_from(&request);
+    let log_capture = targets
+        .policies
+        .access_log
+        .as_ref()
+        .map(|_| capture_log_fields(&request));
+
+    let Ok(request_guard) = admit_and_sanitize(
+        stream,
+        &mut request,
+        &req_id,
+        log_capture.as_ref(),
+        started,
+        peer,
+        targets,
+    )
+    .await
+    else {
+        return ConnectionDisposition::Close;
+    };
+
+    #[cfg(feature = "wss")]
+    if matches!(
+        try_handle_live_wss(
+            stream,
+            &request,
+            &req_id,
+            log_capture.as_ref(),
+            started,
+            targets,
+        )
+        .await,
+        LiveProtocol::Handled
+    ) {
+        drop(request_guard);
+        return ConnectionDisposition::Close;
+    }
+
+    #[cfg(feature = "rest-formats")]
+    if try_handle_live_sse(stream, &request, &req_id, log_capture, started, targets).await {
+        drop(request_guard);
+        return ConnectionDisposition::Close;
+    }
+
+    let requested = compute_disposition(&request, request_count, &targets.cancellation);
+    let actual = finish_connection(stream, targets.clone(), request, peer, requested).await;
+    drop(request_guard);
+    actual
+}
+
+/// Runs the bounded sequential HTTP/1.1 loop over one accepted stream.
+pub(crate) async fn handle_connection_loop<S>(
+    mut stream: S,
+    peer: SocketAddr,
+    targets: ConnectionTargets,
+    version: crate::HttpTransportVersion,
+    conn_guard: Option<ConnectionGuard>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let socket_guard = conn_guard;
+    let mut keepalive_buffer = HttpKeepAliveBuffer::new();
+    for request_count in 0..MAX_KEEPALIVE_REQUESTS {
+        if run_one_http_request(
+            &mut stream,
+            peer,
+            &targets,
+            version,
+            &mut keepalive_buffer,
+            request_count,
+        )
+        .await
+            == ConnectionDisposition::Close
+        {
+            break;
+        }
+    }
+    drop(socket_guard);
+}

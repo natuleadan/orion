@@ -62,6 +62,11 @@ pub struct AppBuilder {
     hooks: Option<Arc<orion_runtime::HookRegistry>>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, response_compression: bool,
     uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
     timeouts: crate::server_config::ServerTimeouts,
+    pub(crate) h2_settings: crate::h2_settings::H2Settings,
+    #[cfg(all(feature = "rest", feature = "tls"))]
+    pub(crate) tls: Option<orion_transport_rest::ReloadableTlsAcceptor>,
+    #[cfg(feature = "rest-formats")]
+    pub(crate) sse_hub: Option<Arc<crate::sse_hub::SseHub>>,
     container: Option<orion_runtime::ProviderCatalog>,
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
     pub(crate) reload: Option<crate::app_reload::ReloadConfig>,
@@ -96,6 +101,11 @@ impl Default for AppBuilder {
             shared_guards: crate::shared::SharedGuards::new(),
             cancellation: CancellationToken::new(), shutdown_drain_ms: crate::server_config::ServerTimeouts::default().shutdown_drain_ms,
             timeouts: crate::server_config::ServerTimeouts::default(),
+            h2_settings: crate::h2_settings::H2Settings::default(),
+            #[cfg(all(feature = "rest", feature = "tls"))]
+            tls: None,
+            #[cfg(feature = "rest-formats")]
+            sse_hub: None,
             container: None,
             transport_family: None, hooks: None, uds_peer_policy: None, request_scope: None, response_compression: false,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
@@ -355,6 +365,11 @@ impl AppBuilder {
             cancellation: self.cancellation,
             shutdown_drain_ms: self.shutdown_drain_ms,
             timeouts: self.timeouts,
+            h2_settings: self.h2_settings,
+            #[cfg(all(feature = "rest", feature = "tls"))]
+            tls: self.tls,
+            #[cfg(feature = "rest-formats")]
+            sse_hub: self.sse_hub,
             hooks: self.hooks,
             uds_peer_policy: self.uds_peer_policy,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
@@ -467,19 +482,11 @@ impl AppBuilder {
 pub use crate::app::App;
 
 pub(crate) fn missing(what: &'static str) -> DomainError {
-    DomainError::new(
-        ErrorKind::InvalidInput,
-        "APP_MISSING_DEPENDENCY",
-        what,
-    )
+    DomainError::new(ErrorKind::InvalidInput, "APP_MISSING_DEPENDENCY", what)
 }
 
 pub(crate) fn unsupported(what: &'static str) -> DomainError {
-    DomainError::new(
-        ErrorKind::Unavailable,
-        "APP_UNSUPPORTED_BIND",
-        what,
-    )
+    DomainError::new(ErrorKind::Unavailable, "APP_UNSUPPORTED_BIND", what)
 }
 
 /// Type alias for a boxed invoker future used by custom work loops.

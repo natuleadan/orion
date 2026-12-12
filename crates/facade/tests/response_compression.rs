@@ -52,7 +52,7 @@ async fn request(addr: std::net::SocketAddr, path: &str, accept_encoding: Option
         Some(value) => format!("Accept-Encoding: {value}\r\n"),
         None => String::new(),
     };
-    let raw = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{accept}\r\n");
+    let raw = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{accept}Connection: close\r\n\r\n");
     stream.write_all(raw.as_bytes()).await.expect("write");
     let mut buf = Vec::new();
     tokio::time::timeout(std::time::Duration::from_secs(3), stream.read_to_end(&mut buf))

@@ -4,12 +4,46 @@
 //! root so the split stays under the repository module size.
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use orion_contracts::{DomainError, ErrorKind, OperationOutput};
+use orion_security::{CsrfCookieMode, generate_csrf_token, issue_csrf_cookie_with_mode};
 
-use super::stages::denied;
+use super::stages::{csrf_cookie, denied};
 use super::{Pipeline, PipelineRequest};
-use crate::route_policies::RoutePolicy;
+use crate::route_policies::{CsrfEnforcement, RoutePolicy};
+
+static CSRF_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn mint_csrf_token(previous: Option<&str>) -> String {
+    let mut seed = Vec::with_capacity(64);
+    seed.extend_from_slice(&CSRF_SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    let h1 = RandomState::new().build_hasher().finish();
+    seed.extend_from_slice(&h1.to_le_bytes());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    seed.extend_from_slice(&nanos.to_le_bytes());
+    if let Some(prev) = previous {
+        seed.extend_from_slice(prev.as_bytes());
+    }
+    let digest = orion_crypto::sha256(&seed);
+    let mut entropy = [0_u8; 16];
+    entropy.copy_from_slice(&digest[..16]);
+    let mut candidate = generate_csrf_token(&entropy);
+    if previous == Some(candidate.as_str()) {
+        entropy[0] ^= 0xff;
+        candidate = generate_csrf_token(&entropy);
+    }
+    candidate
+}
+
+fn is_safe_http_method(method: &str) -> bool {
+    matches!(method, "GET" | "HEAD" | "OPTIONS")
+}
 
 impl Pipeline {
     /// Short-circuits CORS preflight requests (`Origin` + `Access-Control-Request-Method`).
@@ -66,17 +100,17 @@ impl Pipeline {
             metadata,
         }))
     }
-    /// Attaches route CORS headers and the CSP header to a successful output.
-    pub(super)fn attach_response_policies(
+    /// Attaches route CORS/CSP headers and optional CSRF cookie issuance/rotation.
+    pub(super) fn attach_response_policies(
+        &self,
         req: &PipelineRequest<'_>,
         route: Option<(&str, &RoutePolicy)>,
         output: &mut OperationOutput,
     ) -> Result<(), DomainError> {
-        let Some((_, policy)) = route else {
-            return Ok(());
-        };
-        if let Some(ref cors) = policy.cors {
-            if let Some(origin) = req.headers().get("origin") {
+        if let Some((_, policy)) = route {
+            if let Some(ref cors) = policy.cors
+                && let Some(origin) = req.headers().get("origin")
+            {
                 match cors.evaluate_origin_rules(req.method(), Some(origin), &[]) {
                     orion_security::CorsOutcome::Allowed { origin: validated, .. } => {
                         for (name, value) in cors.response_headers(&validated) {
@@ -86,13 +120,45 @@ impl Pipeline {
                     _ => return Err(denied(ErrorKind::Forbidden)),
                 }
             }
+            if let Some(ref csp) = policy.csp {
+                output.metadata.insert(
+                    String::from("content-security-policy"),
+                    csp.clone(),
+                );
+            }
         }
-        if let Some(ref csp) = policy.csp {
-            output.metadata.insert(
-                String::from("content-security-policy"),
-                csp.clone(),
-            );
+        if let Some(mode) = self.csrf_cookie_mode {
+            Self::apply_csrf_cookie(mode, req, route, output);
         }
         Ok(())
+    }
+
+    fn apply_csrf_cookie(
+        mode: CsrfCookieMode,
+        req: &PipelineRequest<'_>,
+        route: Option<(&str, &RoutePolicy)>,
+        output: &mut OperationOutput,
+    ) {
+        let enforced = !matches!(
+            route.map(|(_, policy)| policy.csrf),
+            Some(CsrfEnforcement::Disabled)
+        );
+        if !enforced {
+            return;
+        }
+        let existing = csrf_cookie(req.headers());
+        let needs_token = if is_safe_http_method(req.method()) {
+            existing.is_none_or(|tok| tok.len() < 16 || orion_security::has_crlf_or_nul(tok))
+        } else {
+            true
+        };
+        if !needs_token {
+            return;
+        }
+        let token = mint_csrf_token(existing);
+        if let Ok(cookie) = issue_csrf_cookie_with_mode(&token, mode) {
+            output.metadata.entry(String::from("set-cookie")).or_insert(cookie);
+            output.metadata.entry(String::from("x-csrf-token")).or_insert(token);
+        }
     }
 }

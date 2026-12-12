@@ -184,7 +184,7 @@ async fn request_hooks_fire_on_success_and_error_paths() {
 
 async fn send(addr: std::net::SocketAddr, host: &str) -> Vec<u8> {
     let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
-    let request = format!("GET /_ready HTTP/1.1\r\nHost: {host}\r\n\r\n");
+    let request = format!("GET /_ready HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await.expect("write");
     let mut buf = vec![0_u8; 2048];
     let read = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))

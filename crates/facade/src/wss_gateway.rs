@@ -7,10 +7,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orion_contracts::{CancellationToken, DomainError, ErrorKind};
 use orion_transport_wss::{
-    HandshakePolicy, RoomHub, parse_h1_upgrade_request, parse_h2_connect_request,
+    HandshakePolicy, RoomHub, WssFrame, WssOpcode,
+    parse_h1_upgrade_request, parse_h2_connect_request,
 };
 
 use crate::http_server::HttpRequest;
+use crate::wss_session::{WssMessageHandler, WssOutbound};
 
 const MAX_OUTBOX_FRAMES: usize = 64;
 const KEEPALIVE_INTERVAL_MS: u64 = 23_000;
@@ -29,21 +31,74 @@ pub struct WssUpgrade {
 }
 
 /// Fail-closed WSS upgrade dispatch and production `RoomHub` lifecycle bridge.
-#[derive(Debug)]
 pub struct WssGateway {
     policy: HandshakePolicy,
     hub: Arc<Mutex<RoomHub>>,
     outbox: Mutex<VecDeque<(String, Vec<u8>)>>,
+    live: Mutex<BTreeMap<String, tokio::sync::mpsc::Sender<WssOutbound>>>,
+    default_room: Option<String>,
+    on_message: Option<WssMessageHandler>,
 }
 
+impl std::fmt::Debug for WssGateway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WssGateway").field("policy", &self.policy).field("default_room", &self.default_room).finish_non_exhaustive()
+    }
+}
 impl WssGateway {
     /// Creates a gateway over a shared room hub with an explicit origin policy.
     #[must_use]
     pub fn new(policy: HandshakePolicy, hub: Arc<Mutex<RoomHub>>) -> Self {
-        Self {
-            policy,
-            hub,
-            outbox: Mutex::new(VecDeque::new()),
+        Self { policy, hub, outbox: Mutex::new(VecDeque::new()), live: Mutex::new(BTreeMap::new()), default_room: None, on_message: None }
+    }
+
+    /// Joins every newly upgraded WebSocket client into `room`.
+    #[must_use]
+    pub fn with_default_room(mut self, room: impl Into<String>) -> Self {
+        self.default_room = Some(room.into());
+        self
+    }
+
+    /// Attaches an inbound message callback for live WebSocket sessions.
+    #[must_use]
+    pub fn with_on_message<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(&str, WssOpcode, &[u8]) -> Option<WssFrame> + Send + Sync + 'static,
+    {
+        self.on_message = Some(Arc::new(handler));
+        self
+    }
+
+    /// Joins `client_id` to `room` in the shared hub.
+    pub fn join_room(&self, room: &str, client_id: &str) {
+        if let Ok(mut hub) = self.hub.lock() {
+            hub.join(room, client_id);
+        }
+    }
+
+    /// Returns the number of live socket-backed WebSocket sessions currently attached.
+    pub fn active_live_sessions(&self) -> usize {
+        self.live.lock().map_or(0, |map| map.len())
+    }
+
+    pub(crate) fn on_message(&self) -> Option<WssMessageHandler> {
+        self.on_message.clone()
+    }
+
+    pub(crate) fn register_live(
+        &self,
+        client_id: &str,
+    ) -> tokio::sync::mpsc::Receiver<WssOutbound> {
+        let (tx, rx) = tokio::sync::mpsc::channel(MAX_OUTBOX_FRAMES);
+        if let Ok(mut live) = self.live.lock() {
+            live.insert(String::from(client_id), tx);
+        }
+        rx
+    }
+
+    pub(crate) fn unregister_live(&self, client_id: &str) {
+        if let Ok(mut live) = self.live.lock() {
+            live.remove(client_id);
         }
     }
 
@@ -63,28 +118,27 @@ impl WssGateway {
         request: &HttpRequest,
         now_ms: u64,
     ) -> Option<Result<WssUpgrade, DomainError>> {
+        self.dispatch_upgrade_with_client(request, "", now_ms)
+            .map(|res| res.map(|(upgrade, _)| upgrade))
+    }
+
+    pub(crate) fn dispatch_upgrade_with_client(
+        &self,
+        request: &HttpRequest,
+        subject: &str,
+        now_ms: u64,
+    ) -> Option<Result<(WssUpgrade, String), DomainError>> {
         let upgrade = request.headers.get("upgrade").map_or("", String::as_str);
-        let connection = request
-            .headers
-            .get("connection")
-            .map_or("", String::as_str);
+        let connection = request.headers.get("connection").map_or("", String::as_str);
         let h1 = request.method == "GET"
             && upgrade.eq_ignore_ascii_case("websocket")
-            && connection
-                .split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+            && connection.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"));
         let protocol = request.headers.get(":protocol").map_or("", String::as_str);
         let h2 = request.method == "CONNECT" && protocol.eq_ignore_ascii_case("websocket");
         if !h1 && !h2 {
             return None;
         }
-        let rejected = || {
-            DomainError::new(
-                ErrorKind::Forbidden,
-                "WSS_HANDSHAKE_REJECTED",
-                "websocket handshake rejected",
-            )
-        };
+        let rejected = || DomainError::new(ErrorKind::Forbidden, "WSS_HANDSHAKE_REJECTED", "websocket handshake rejected");
         let headers = BTreeMap::from([(String::from("upgrade"), String::from("websocket"))]);
         if h1 {
             let mut raw = format!("{} {} HTTP/1.1\r\n", request.method, request.path);
@@ -96,34 +150,17 @@ impl WssGateway {
                 return Some(Err(rejected()));
             };
             let client_id: String = response.accept_key.chars().take(12).collect();
-            self.bind(&client_id, now_ms);
-            Some(Ok(WssUpgrade {
-                status: 101,
-                body: response.to_http_bytes(),
-                headers,
-            }))
+            self.bind_subject(&client_id, subject, now_ms);
+            Some(Ok((WssUpgrade { status: 101, body: response.to_http_bytes(), headers }, client_id)))
         } else {
-            let offered = request
-                .headers
-                .get("sec-websocket-protocol")
-                .map(String::as_str);
+            let offered = request.headers.get("sec-websocket-protocol").map(String::as_str);
             let origin = request.headers.get("origin").map(String::as_str);
-            let Ok(response) = parse_h2_connect_request(
-                "CONNECT",
-                protocol,
-                origin,
-                offered,
-                &self.policy,
-            ) else {
+            let Ok(response) = parse_h2_connect_request("CONNECT", protocol, origin, offered, &self.policy) else {
                 return Some(Err(rejected()));
             };
             let client_id: String = request.path.chars().take(12).collect();
-            self.bind(&client_id, now_ms);
-            Some(Ok(WssUpgrade {
-                status: response.status,
-                body: response.to_http_bytes(),
-                headers,
-            }))
+            self.bind_subject(&client_id, subject, now_ms);
+            Some(Ok((WssUpgrade { status: response.status, body: response.to_http_bytes(), headers }, client_id)))
         }
     }
 
@@ -133,7 +170,7 @@ impl WssGateway {
             Ok(mut hub) => hub.keepalive_tick(now_ms, KEEPALIVE_INTERVAL_MS, KEEPALIVE_TIMEOUT_MS),
             Err(_) => Vec::new(),
         };
-        self.push_frames(frames);
+        self.push_frames(&frames);
     }
 
     /// Spawns the production keepalive ticker until cancellation is requested.
@@ -146,12 +183,21 @@ impl WssGateway {
         });
     }
 
-    /// Broadcasts a payload into a room through the shared hub.
+    /// Broadcasts a payload into a room through the shared hub and delivers to live sockets.
     pub fn broadcast(&self, room: &str, payload: &[u8]) -> usize {
-        match self.hub.lock() {
-            Ok(mut hub) => hub.broadcast(room, payload),
-            Err(_) => 0,
-        }
+        let mut delivered = 0_usize;
+        let targets: Vec<String> = if let Ok(mut hub) = self.hub.lock() {
+            delivered = hub.broadcast(room, payload);
+            self.live
+                .lock()
+                .ok()
+                .map(|live| live.keys().filter(|cid| !hub.drain_client(cid).is_empty()).cloned().collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        crate::wss_session::deliver_live_broadcast(&self.live, targets, payload);
+        delivered
     }
 
     /// Revokes sessions for `subject` issued before `valid_after_unix`.
@@ -160,7 +206,7 @@ impl WssGateway {
             Ok(mut hub) => hub.revoke_subject(subject, valid_after_unix),
             Err(_) => Vec::new(),
         };
-        self.push_frames(frames);
+        self.push_frames(&frames);
     }
 
     /// Emits `1001 Going Away` frames for every active session.
@@ -169,7 +215,7 @@ impl WssGateway {
             Ok(mut hub) => hub.shutdown_drain(),
             Err(_) => Vec::new(),
         };
-        self.push_frames(frames);
+        self.push_frames(&frames);
     }
 
     /// Returns a snapshot of the bounded frame outbox for delivery and tests.
@@ -232,31 +278,28 @@ impl WssGateway {
         }
     }
 
-    fn bind(&self, client_id: &str, now_ms: u64) {
+    fn bind_subject(&self, client_id: &str, subject: &str, now_ms: u64) {
         if let Ok(mut hub) = self.hub.lock() {
-            hub.bind_session(client_id, "", now_ms);
-        }
-    }
-
-    fn push_frames(&self, frames: Vec<(String, Vec<u8>)>) {
-        if frames.is_empty() {
-            return;
-        }
-        if let Ok(mut outbox) = self.outbox.lock() {
-            for frame in frames {
-                if outbox.len() >= MAX_OUTBOX_FRAMES {
-                    outbox.pop_front();
-                }
-                outbox.push_back(frame);
+            hub.bind_session(client_id, subject, now_ms);
+            if let Some(room) = &self.default_room {
+                hub.join(room, client_id);
             }
         }
     }
-}
 
+    fn push_frames(&self, frames: &[(String, Vec<u8>)]) {
+        if frames.is_empty() { return; }
+        if let Ok(mut outbox) = self.outbox.lock() {
+            for frame in frames {
+                if outbox.len() >= MAX_OUTBOX_FRAMES { outbox.pop_front(); }
+                outbox.push_back(frame.clone());
+            }
+        }
+        crate::wss_session::forward_live_frames(&self.live, frames);
+    }
+}
 fn unix_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]

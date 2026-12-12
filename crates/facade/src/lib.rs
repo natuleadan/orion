@@ -15,6 +15,8 @@ pub mod auth_audit;
 pub mod app_signal; pub mod audit_bridge; pub mod bidi_session;
 #[cfg(feature = "resilience")]
 pub mod builder;
+#[cfg(feature = "resilience")]
+mod builder_transports;
 pub mod client;
 pub(crate) mod client_fetch;
 pub mod request_descriptor;
@@ -48,9 +50,15 @@ pub mod harness;
 mod harness_redirect;
 mod harness_response;
 #[cfg(feature = "resilience")]
+pub(crate) mod http_chunked;
+#[cfg(feature = "resilience")]
+pub(crate) mod http_conn;
+#[cfg(feature = "resilience")]
 pub(crate) mod http_drain;
 #[cfg(feature = "resilience")]
 pub(crate) mod http_dispatch;
+pub mod h2_settings;
+pub use h2_settings::H2Settings;
 #[cfg(feature = "resilience")]
 pub(crate) mod http_targets;
 #[cfg(all(feature = "resilience", feature = "rest"))]
@@ -139,6 +147,12 @@ pub mod webhook_dispatch;
 pub mod wire_session;
 #[cfg(feature = "wss")]
 pub mod wss_gateway;
+#[cfg(feature = "wss")]
+mod wss_session;
+#[cfg(feature = "rest-formats")]
+pub mod sse_hub;
+#[cfg(feature = "rest-formats")]
+mod sse_stream;
 #[cfg(all(test, feature = "wss"))]
 mod wss_upgrade_tests;
 #[cfg(feature = "resilience")]
@@ -190,6 +204,11 @@ pub use webhook_dispatch::{Backoff, DispatchOutcome, RetryClass, WebhookDispatch
 pub use peer_auth::UdsPeerPolicy;
 #[cfg(feature = "wss")]
 pub use wss_gateway::{WssGateway, WssUpgrade};
+#[cfg(feature = "wss")]
+pub use wss_session::WssMessageHandler;
+#[cfg(feature = "rest-formats")]
+pub use sse_hub::{SseHub, SseHubConfig};
+pub use orion_security::CsrfCookieMode;
 #[cfg(all(unix, feature = "uds"))]
 pub use client::extract_unix_peer_credentials;
 #[cfg(feature = "outbound-sse")]
@@ -258,7 +277,7 @@ pub use uds::{UnixBindingSupport, binding_support};
 #[cfg(all(feature = "rest", feature = "tls"))]
 pub use tls_wiring::{PemReloadSource, TlsReloadBridge, run_tls_reload_loop};
 #[cfg(all(feature = "rest", feature = "tls"))]
-pub use orion_transport_rest::{ServerTlsConfig, TlsMinVersion};
+pub use orion_transport_rest::{ReloadableTlsAcceptor, ServerTlsConfig, TlsMinVersion};
 #[cfg(all(feature = "resilience", feature = "auth"))]
 pub use pipeline_auth::{RoleRouteGuard, RouterAuthHook};
 #[cfg(feature = "auth")]

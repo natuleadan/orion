@@ -31,7 +31,8 @@ pub use canonical::canonicalize_path;
 pub use csp_nonce::{nonce_from_entropy, render_with_nonce};
 #[cfg(feature = "alloc")]
 pub use csrf_rules::{
-    CsrfBody, CsrfRoute, is_exempt_path, issue_csrf_cookie, verify_csrf_request,
+    CsrfBody, CsrfCookieMode, CsrfRoute, generate_csrf_token, is_exempt_path, issue_csrf_cookie,
+    issue_csrf_cookie_with_mode, verify_csrf_request,
 };
 pub use log::{escape_json_string, escape_log_value, format_structured_log};
 pub use outbound::HeaderSanitize;

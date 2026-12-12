@@ -168,7 +168,7 @@ fn real_listener_serves_admin_probe() {
         let task = tokio::spawn(async move { app.run().await });
         tokio::time::sleep(Duration::from_millis(60)).await;
         let response = tokio::task::spawn_blocking(move || {
-            roundtrip(addr, "GET /_ready HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            roundtrip(addr, "GET /_ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         })
         .await
         .expect("join");
@@ -194,7 +194,7 @@ fn real_listener_dispatches_through_the_pipeline() {
         let response = tokio::task::spawn_blocking(move || {
             roundtrip(
                 addr,
-                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello",
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
             )
         })
         .await
@@ -245,10 +245,10 @@ fn admission_limits_are_enforced_by_the_listener() {
         tokio::time::sleep(Duration::from_millis(60)).await;
         let (first, second) = tokio::join!(
             tokio::task::spawn_blocking(move || {
-                roundtrip(addr, "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\na")
+                roundtrip(addr, "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nConnection: close\r\n\r\na")
             }),
             tokio::task::spawn_blocking(move || {
-                roundtrip(addr, "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\nb")
+                roundtrip(addr, "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nConnection: close\r\n\r\nb")
             })
         );
         let first = first.expect("join");
@@ -345,7 +345,7 @@ fn listener_integrates_multipart_versioning_and_post_sse() {
         let multipart = tokio::task::spawn_blocking(move || {
             roundtrip(
                 addr,
-                "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 59\r\n\r\n--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b--\r\n",
+                "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 59\r\nConnection: close\r\n\r\n--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b--\r\n",
             )
         })
         .await
@@ -354,7 +354,7 @@ fn listener_integrates_multipart_versioning_and_post_sse() {
         assert!(multipart.contains("\"parts\":1"), "{multipart}");
 
         let retired = tokio::task::spawn_blocking(move || {
-            roundtrip(addr, "GET /orders HTTP/1.1\r\nHost: localhost\r\nAccept-Version: 1\r\n\r\n")
+            roundtrip(addr, "GET /orders HTTP/1.1\r\nHost: localhost\r\nAccept-Version: 1\r\nConnection: close\r\n\r\n")
         })
         .await
         .expect("join");
@@ -363,7 +363,7 @@ fn listener_integrates_multipart_versioning_and_post_sse() {
         let sse = tokio::task::spawn_blocking(move || {
             roundtrip(
                 addr,
-                "POST /stream HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: 7\r\n\r\n{\"x\":1}",
+                "POST /stream HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{\"x\":1}",
             )
         })
         .await
