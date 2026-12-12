@@ -105,6 +105,48 @@ impl MultipartFields {
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty() && self.files.is_empty()
     }
+
+    /// Parses field `name` via [`core::str::FromStr`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::BadRequest`] when `name` is absent, invalid UTF-8 or fails to parse as `T`.
+    pub fn field_as<T: core::str::FromStr>(&self, name: &str) -> Result<T, RestError> {
+        let raw = self
+            .text(name)
+            .ok_or(RestError::BadRequest("missing or non-utf8 multipart field"))?;
+        raw.parse::<T>()
+            .map_err(|_err| RestError::BadRequest("invalid multipart field value"))
+    }
+
+    /// Parses optional field `name` via [`core::str::FromStr`], returning `Ok(None)` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::BadRequest`] when `name` is present with invalid UTF-8 or fails to parse as `T`.
+    pub fn optional_field_as<T: core::str::FromStr>(&self, name: &str) -> Result<Option<T>, RestError> {
+        let Some(part) = self.field(name) else {
+            return Ok(None);
+        };
+        let raw = std::str::from_utf8(&part.bytes)
+            .map_err(|_err| RestError::BadRequest("invalid multipart field value"))?;
+        raw.parse::<T>()
+            .map(Some)
+            .map_err(|_err| RestError::BadRequest("invalid multipart field value"))
+    }
+
+    /// Parses field `name` as strict JSON without external deserializers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::BadRequest`] when `name` is absent, invalid UTF-8 or invalid JSON.
+    pub fn field_json(&self, name: &str) -> Result<orion_codec::JsonValue, RestError> {
+        let raw = self
+            .text(name)
+            .ok_or(RestError::BadRequest("missing or non-utf8 multipart field"))?;
+        orion_codec::parse_json(raw)
+            .map_err(|_err| RestError::BadRequest("invalid multipart json field"))
+    }
 }
 
 /// Parses a bounded `multipart/form-data` body.
@@ -366,5 +408,38 @@ mod tests {
         assert_eq!(form.file("field"), None, "fields are not files");
         assert!(!form.is_empty());
         assert!(MultipartFields::default().is_empty());
+    }
+
+    #[test]
+    fn typed_field_helpers_parse_and_reject_invalid_values() {
+        let payload = b"--b\r\nContent-Disposition: form-data; name=\"count\"\r\n\r\n42\r\n--b\r\nContent-Disposition: form-data; name=\"flag\"\r\n\r\ntrue\r\n--b\r\nContent-Disposition: form-data; name=\"meta\"\r\n\r\n{\"tier\":2}\r\n--b\r\nContent-Disposition: form-data; name=\"bad\"\r\n\r\n{broken\r\n--b\r\nContent-Disposition: form-data; name=\"raw\"\r\n\r\n\xff\xfe\r\n--b--\r\n";
+        let parts = parse_multipart(payload, "multipart/form-data; boundary=b", MultipartLimits::default())
+            .expect("parsed");
+        let form = MultipartFields::from_parts(parts);
+        assert_eq!(form.field_as::<u32>("count").expect("count"), 42);
+        assert_eq!(form.optional_field_as::<bool>("flag").expect("flag"), Some(true));
+        assert_eq!(form.optional_field_as::<bool>("missing").expect("missing"), None);
+        let meta = form.field_json("meta").expect("json");
+        assert!(matches!(meta, orion_codec::JsonValue::Object(_)));
+        assert_eq!(
+            form.field_as::<u32>("missing").expect_err("absent"),
+            RestError::BadRequest("missing or non-utf8 multipart field")
+        );
+        assert_eq!(
+            form.field_as::<u32>("flag").expect_err("bad u32"),
+            RestError::BadRequest("invalid multipart field value")
+        );
+        assert_eq!(
+            form.field_json("bad").expect_err("malformed json"),
+            RestError::BadRequest("invalid multipart json field")
+        );
+        assert_eq!(
+            form.optional_field_as::<u32>("raw").expect_err("non-utf8 optional field"),
+            RestError::BadRequest("invalid multipart field value")
+        );
+        assert_eq!(
+            form.field_json("raw").expect_err("non-utf8 json field"),
+            RestError::BadRequest("missing or non-utf8 multipart field")
+        );
     }
 }

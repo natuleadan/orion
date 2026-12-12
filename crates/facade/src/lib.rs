@@ -145,6 +145,7 @@ pub mod shared;
 pub mod test_client;
 pub mod harness_stub;
 pub mod harness_request;
+pub mod harness_module;
 pub mod udp;
 pub mod webhook_ingress;
 #[cfg(feature = "resilience")]
@@ -323,7 +324,13 @@ pub use orion_runtime::HookEvent;
 pub use deterministic::order_jobs_for_tick;
 pub use test_client::TestClient;
 pub use harness_stub::{RecordedCall, StubInvoker};
-pub use harness_request::HarnessRequest;
+pub use harness_response::FromJsonValue;
+pub use harness_request::{HarnessRequest, ToJsonValue};
+pub use harness_module::{BuiltHarnessModule, HarnessModulePlan};
+#[cfg(feature = "auth")]
+pub use orion_auth::{
+    CookieScriptAccess, CookieTransport, SameSitePolicy, SessionCookieBuilder, SessionId,
+};
 #[cfg(feature = "udp")]
 pub use mux_udp::UdpGuardedAdapter;
 pub use udp::UdpAntiAmplificationGuard;

@@ -358,7 +358,6 @@ fn admin_exposition_renders_dropped_spans_as_counter() {
         .build()
         .expect("runtime");
     runtime.block_on(async {
-        let token = CancellationToken::new();
         // The probe-bind-then-rebind dance can lose the port to a
         // parallel test between drop and serve bind, leaving the
         // server task finished before it ever listens. Retry the
@@ -366,6 +365,7 @@ fn admin_exposition_renders_dropped_spans_as_counter() {
         // without accepting, instead of burning the connect budget.
         let mut stream = None;
         let mut server = None;
+        let mut active_token = None;
         for _attempt in 0..20 {
             let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("probe listener");
             let addr = probe.local_addr().expect("local addr");
@@ -374,9 +374,10 @@ fn admin_exposition_renders_dropped_spans_as_counter() {
                 Arc::new(crate::access_log_tests::NullExporter),
                 orion_contracts::SampleRate::new(orion_contracts::SampleRate::MAX).expect("max rate"),
             );
+            let attempt_token = CancellationToken::new();
             let task = tokio::spawn(crate::http_server::serve_admin_with_registry(
                 addr,
-                token.clone(),
+                attempt_token.clone(),
                 None,
                 None,
                 None,
@@ -394,11 +395,14 @@ fn admin_exposition_renders_dropped_spans_as_counter() {
                 }
             }
             if stream.is_some() {
+                active_token = Some(attempt_token);
                 server = Some(task);
                 break;
             }
-            let _ = task.await;
+            attempt_token.cancel();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
         }
+        let server_token = active_token.expect("admin token bound");
         let server = server.expect("admin server spawned within bounded retries");
         let mut stream = stream.expect("admin listener accepts");
         stream
@@ -410,8 +414,8 @@ fn admin_exposition_renders_dropped_spans_as_counter() {
             .await
             .expect("scrape completes")
             .expect("read scrape");
-        token.cancel();
-        let _ = server.await;
+        server_token.cancel();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server).await;
         let text = String::from_utf8_lossy(&body);
         assert!(
             text.contains("# TYPE orion_span_channel_dropped_total counter"),

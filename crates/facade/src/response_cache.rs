@@ -21,10 +21,15 @@
 //! wins). Prefixes must
 //! not contain `|` (invalidation is prefix-based). `CacheStore`
 //! implementations must not panic; the interceptor does not isolate
-//! store panics. Consumers needing jitter or single-flight stampede
-//! protection wrap their store accordingly.
+//! store panics. In-process single-flight coalescing ensures concurrent
+//! cold-cache misses for the same key invoke the downstream handler
+//! once and share the stored result across waiting callers.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
 
 use orion_contracts::{
     BoxFuture, CacheStore, CallContext, DomainError, OperationCall, OperationOutput, TenantScope,
@@ -33,6 +38,14 @@ use orion_runtime::{HttpCacheKey, HttpCacheMetadata, is_http_response_cacheable}
 
 use crate::interceptor::{InvocationInterceptor, InterceptDecision};
 
+#[derive(Clone)]
+struct InFlightLeader {
+    tx: Arc<watch::Sender<bool>>,
+    started_at: Instant,
+}
+
+type ShortCircuitKey = (String, [u8; 16]);
+
 /// Response cache interceptor bound to one route prefix.
 #[derive(Clone)]
 pub struct ResponseCache {
@@ -40,6 +53,9 @@ pub struct ResponseCache {
     ttl_ms: u64,
     prefix: String,
     route_ttls: Vec<(String, u64)>,
+    in_flight: Arc<Mutex<BTreeMap<String, InFlightLeader>>>,
+    short_circuit_hits: Arc<Mutex<BTreeMap<ShortCircuitKey, usize>>>,
+    coalesce_timeout_ms: u64,
 }
 
 impl std::fmt::Debug for ResponseCache {
@@ -53,7 +69,7 @@ impl std::fmt::Debug for ResponseCache {
 }
 
 impl ResponseCache {
-    /// Creates an interceptor storing entries under `{prefix}|…`.
+    /// Creates an interceptor storing entries under `{prefix}|...`.
     ///
     /// A `ttl_ms` of zero expires entries immediately (store
     /// semantics), effectively disabling hits.
@@ -74,7 +90,52 @@ impl ResponseCache {
     /// ```
     #[must_use]
     pub fn new(store: Arc<dyn CacheStore>, ttl_ms: u64, prefix: String) -> Self {
-        Self { store, ttl_ms, prefix, route_ttls: Vec::new() }
+        Self {
+            store,
+            ttl_ms,
+            prefix,
+            route_ttls: Vec::new(),
+            in_flight: Arc::new(Mutex::new(BTreeMap::new())),
+            short_circuit_hits: Arc::new(Mutex::new(BTreeMap::new())),
+            coalesce_timeout_ms: 5_000,
+        }
+    }
+
+    fn record_short_circuit(&self, cache_key: String, ctx: &CallContext) {
+        let mut hits = self
+            .short_circuit_hits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let count = hits
+            .entry((cache_key, *ctx.correlation_id().get().as_bytes()))
+            .or_insert(0);
+        *count += 1;
+    }
+
+    fn consume_short_circuit(&self, cache_key: &str, ctx: &CallContext) -> bool {
+        let mut hits = self
+            .short_circuit_hits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key = (cache_key.to_owned(), *ctx.correlation_id().get().as_bytes());
+        match hits.get_mut(&key) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                true
+            }
+            Some(_) => {
+                hits.remove(&key);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Sets the maximum time in milliseconds a follower waits on an in-flight cache fill.
+    #[must_use]
+    pub const fn with_coalesce_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.coalesce_timeout_ms = timeout_ms;
+        self
     }
 
     /// Overrides the entry lifetime for operations whose name starts
@@ -284,13 +345,64 @@ impl InvocationInterceptor for ResponseCache {
                 return Ok(InterceptDecision::Continue);
             }
             let key = self.key(ctx, call, headers);
-            match self.store.get(&key).await {
-                Ok(Some(bytes)) => match decode_output(&bytes) {
-                    Some(output) => Ok(InterceptDecision::ShortCircuit(output)),
-                    None => Ok(InterceptDecision::Continue),
-                },
-                _ => Ok(InterceptDecision::Continue),
+            if let Ok(Some(bytes)) = self.store.get(&key).await
+                && let Some(output) = decode_output(&bytes)
+            {
+                self.record_short_circuit(key, ctx);
+                return Ok(InterceptDecision::ShortCircuit(output));
             }
+            let wait_rx = {
+                let mut guard = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+                let stale = guard.get(&key).is_some_and(|entry| {
+                    entry.started_at.elapsed() >= Duration::from_millis(self.coalesce_timeout_ms)
+                });
+                if stale && let Some(old) = guard.remove(&key) {
+                    let _ = old.tx.send(true);
+                }
+                if let Some(entry) = guard.get(&key) {
+                    Some(entry.tx.subscribe())
+                } else {
+                    let (tx, _rx) = watch::channel(false);
+                    guard.insert(
+                        key.clone(),
+                        InFlightLeader {
+                            tx: Arc::new(tx),
+                            started_at: Instant::now(),
+                        },
+                    );
+                    None
+                }
+            };
+            if let Some(mut rx) = wait_rx {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(self.coalesce_timeout_ms),
+                    rx.changed(),
+                )
+                .await;
+                if let Ok(Some(bytes)) = self.store.get(&key).await
+                    && let Some(output) = decode_output(&bytes)
+                {
+                    self.record_short_circuit(key, ctx);
+                    return Ok(InterceptDecision::ShortCircuit(output));
+                }
+                // Previous leader exited without storing (e.g. error/uncacheable/drop):
+                // claim leadership cleanly if the slot is empty or expired.
+                let mut guard = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+                let stale = guard.get(&key).is_some_and(|entry| {
+                    entry.started_at.elapsed() >= Duration::from_millis(self.coalesce_timeout_ms)
+                });
+                if stale && let Some(old) = guard.remove(&key) {
+                    let _ = old.tx.send(true);
+                }
+                guard.entry(key).or_insert_with(|| {
+                    let (tx, _rx) = watch::channel(false);
+                    InFlightLeader {
+                        tx: Arc::new(tx),
+                        started_at: Instant::now(),
+                    }
+                });
+            }
+            Ok(InterceptDecision::Continue)
         })
     }
 
@@ -302,22 +414,39 @@ impl InvocationInterceptor for ResponseCache {
         outcome: &'a mut Result<OperationOutput, DomainError>,
     ) -> BoxFuture<'a, Result<(), DomainError>> {
         Box::pin(async move {
-            if let Ok(output) = outcome {
+            let has_key = !has_credential(headers, &call.metadata);
+            let key = has_key.then(|| self.key(ctx, call, headers));
+            let from_short_circuit = key
+                .as_deref()
+                .is_some_and(|cache_key| self.consume_short_circuit(cache_key, ctx));
+            if !from_short_circuit
+                && let Ok(output) = outcome
+                && let Some(cache_key) = key.as_deref()
+            {
                 let joined_cache_control =
                     joined_header_values(&output.metadata, "cache-control");
                 let meta = HttpCacheMetadata {
-                    has_authorization: has_credential(headers, &call.metadata),
+                    has_authorization: false,
                     has_set_cookie: has_header(&output.metadata, "set-cookie"),
                     cache_control: &joined_cache_control,
                     status: output.status,
                 };
-                if is_http_response_cacheable(meta) {
-                    if let Some(encoded) = encode_output(output) {
-                        let key = self.key(ctx, call, headers);
-                        let ttl_ms = self.route_ttl_ms(&call.operation);
-                        let _ = self.store.set(&key, &encoded, ttl_ms).await;
-                    }
+                if is_http_response_cacheable(meta)
+                    && let Some(encoded) = encode_output(output)
+                {
+                    let ttl_ms = self.route_ttl_ms(&call.operation);
+                    let _ = self.store.set(cache_key, &encoded, ttl_ms).await;
                 }
+            }
+            if !from_short_circuit
+                && let Some(cache_key) = key
+                && let Some(entry) = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&cache_key)
+            {
+                let _ = entry.tx.send(true);
             }
             Ok(())
         })

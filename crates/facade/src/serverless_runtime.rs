@@ -14,10 +14,10 @@
 //!
 //! The runtime endpoint answers `/next` with a `Content-Length` body; this
 //! client reads to EOF under `Connection: close` and does not decode chunked
-//! transfer encoding. The event query string (`rawQueryString` /
-//! `queryStringParameters`) is not appended to the mapped path: templates
-//! match on the bare path, so query handling stays with the modelled
-//! request surface.
+//! transfer encoding. Event query strings (`rawQueryString` or sorted
+//! `queryStringParameters`) are appended onto the mapped path when the
+//! target carries no explicit query, forwarding parameters into pipeline
+//! matching and validation.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -332,12 +332,25 @@ fn event_to_request(
         .or_else(|| nested("requestContext", "method"))
         .or_else(|| nested("requestContext", "httpMethod"))
         .unwrap_or_else(|| String::from("POST"));
-    let path = http_string("path")
+    let mut path = http_string("path")
         .or_else(|| match fields.get("rawPath") {
             Some(JsonValue::String(value)) => Some(value.clone()),
             _ => None,
         })
         .unwrap_or_else(|| String::from("/"));
+    if !path.contains('?') {
+        let query = extract_event_query(fields).map_err(|reason| {
+            orion_contracts::DomainError::new(
+                orion_contracts::ErrorKind::InvalidInput,
+                "SERVERLESS_EVENT_INVALID",
+                reason,
+            )
+        })?;
+        if let Some(query) = query {
+            path.push('?');
+            path.push_str(&query);
+        }
+    }
     let mut headers = BTreeMap::new();
     if let Some(JsonValue::Object(map)) = fields.get("headers") {
         for (name, value) in map {
@@ -386,6 +399,56 @@ fn response_to_payload(response: &ServerlessResponse) -> Vec<u8> {
         encoded
     );
     out.into_bytes()
+}
+
+/// Resolves non-empty query strings from `rawQueryString` or `queryStringParameters`.
+fn extract_event_query(
+    fields: &BTreeMap<String, orion_codec::json::JsonValue>,
+) -> Result<Option<String>, &'static str> {
+    use orion_codec::json::JsonValue;
+    if let Some(JsonValue::String(raw)) = fields.get("rawQueryString")
+        && !raw.is_empty()
+    {
+        if raw.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+            return Err("rawQueryString contains invalid control characters");
+        }
+        return Ok(Some(raw.clone()));
+    }
+    let Some(JsonValue::Object(params)) = fields.get("queryStringParameters") else {
+        return Ok(None);
+    };
+    let mut parts = Vec::new();
+    for (name, value) in params {
+        if name.is_empty() {
+            continue;
+        }
+        if let JsonValue::String(val) = value {
+            parts.push(format!(
+                "{}={}",
+                percent_encode_query(name),
+                percent_encode_query(val)
+            ));
+        }
+    }
+    Ok((!parts.is_empty()).then(|| parts.join("&")))
+}
+
+fn percent_encode_query(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(char::from(byte));
+            }
+            _ => {
+                out.push('%');
+                out.push(char::from(HEX[usize::from(byte >> 4)]));
+                out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+            }
+        }
+    }
+    out
 }
 
 fn invocation_error_payload(error: &orion_contracts::DomainError) -> Vec<u8> {

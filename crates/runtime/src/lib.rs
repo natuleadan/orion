@@ -30,6 +30,7 @@ pub mod job_store;
 pub mod kv;
 pub mod pubsub_inmemory;
 pub mod stores;
+pub mod startup_metrics;
 pub mod typed_bus;
 pub mod typed_kv;
 pub mod lifecycle;
@@ -89,6 +90,7 @@ pub use typed_kv::TypedKv;
 #[cfg(feature = "cache")]
 pub use kv::KvCacheAdapter;
 pub use stores::{InMemoryIdempotencyStore, InMemoryRateLimitStore, SingleNodeLock};
+pub use startup_metrics::{StartupCostReport, measure_startup_costs};
 pub use lifecycle::{
     LifecycleHook, ModuleCondition, ModuleGraph, OrionPlugin, PipelineStage, ExtensionFault,
     RequestId, ProviderCatalog, MAX_REQUEST_CACHE, Scope,

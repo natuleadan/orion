@@ -202,9 +202,9 @@ impl PolicyMatrix {
 pub struct TestHarness {
     overrides: BTreeMap<String, String>,
     port_overrides: BTreeMap<String, u16>,
-    shutdown_tx: watch::Sender<bool>,
-    shut_down: Arc<AtomicBool>,
-    tasks: Vec<JoinHandle<()>>,
+    pub(crate) shutdown_tx: watch::Sender<bool>,
+    pub(crate) shut_down: Arc<AtomicBool>,
+    pub(crate) tasks: Vec<JoinHandle<()>>,
     redirect_policy: HarnessRedirectPolicy,
     clock: HarnessClock,
     entropy: HarnessEntropy,

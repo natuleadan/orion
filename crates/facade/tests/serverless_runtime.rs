@@ -270,3 +270,53 @@ fn runtime_loop_supports_custom_protocol_config() {
         seen[1].1
     );
 }
+
+#[derive(Debug)]
+struct OperationEcho;
+
+impl OperationInvoker for OperationEcho {
+    fn invoke<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        call: OperationCall,
+    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+        Box::pin(async move {
+            Ok(OperationOutput {
+                status: 200,
+                payload: call.operation.into_bytes(),
+                metadata: BTreeMap::new(),
+            })
+        })
+    }
+}
+
+#[test]
+fn runtime_loop_forwards_raw_query_and_query_string_parameters() {
+    let raw_event = br#"{"rawPath":"/srv/widget","rawQueryString":"page=2&sort=desc","requestContext":{"http":{"method":"GET","path":"/srv/widget"}},"headers":{},"body":"","isBase64Encoded":false}"#;
+    let map_event = br#"{"rawPath":"/srv/widget","queryStringParameters":{"":"ignored","filter":"a&b","limit":"10"},"requestContext":{"http":{"method":"GET","path":"/srv/widget"}},"headers":{},"body":"","isBase64Encoded":false}"#;
+    let bad_query_event = br#"{"rawPath":"/srv/widget","rawQueryString":"page=1\r\nbad=2","requestContext":{"http":{"method":"GET","path":"/srv/widget"}},"headers":{},"body":"","isBase64Encoded":false}"#;
+    let (endpoint, captured, server) = fake_runtime(vec![
+        (200, vec![(String::from("x-runtime-request-id"), String::from("q-1"))], raw_event.to_vec()),
+        (202, Vec::new(), Vec::new()),
+        (200, vec![(String::from("x-runtime-request-id"), String::from("q-2"))], map_event.to_vec()),
+        (202, Vec::new(), Vec::new()),
+        (200, vec![(String::from("x-runtime-request-id"), String::from("q-bad"))], bad_query_event.to_vec()),
+        (202, Vec::new(), Vec::new()),
+    ]);
+    let mut mux = ProtocolMux::new();
+    mux.register_http(Box::new(SrvMeta));
+    let app = ServerlessApp::new(mux, Arc::new(OperationEcho), Arc::new(orion_facade::Pipeline::new));
+    run(async {
+        app.run_runtime_loop(&endpoint, 3).await.expect("query loop succeeds");
+    });
+    server.join().expect("fake runtime thread");
+    let seen = captured.lock().expect("captured lock").clone();
+    assert_eq!(seen.len(), 6, "three polls and three reports");
+    let first = String::from_utf8_lossy(&seen[1].2);
+    let second = String::from_utf8_lossy(&seen[3].2);
+    let err_path = &seen[5].0;
+    assert!(first.contains("GET /srv/widget?page=2&sort=desc"), "rawQueryString forwarded: {first}");
+    assert!(second.contains("GET /srv/widget?filter=a%26b&limit=10"), "queryStringParameters forwarded without empty key: {second}");
+    assert!(!second.contains("=ignored"), "empty query key dropped: {second}");
+    assert!(err_path.contains("/invocation/q-bad/error"), "control bytes in rawQueryString report error: {err_path}");
+}
