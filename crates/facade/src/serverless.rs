@@ -6,6 +6,10 @@
 //! serve the modelled request through the same dispatch path; caller
 //! route policies (defaults unless configured via
 //! [`ServerlessApp::with_policies`]) decide the serving policies.
+//!
+//! [`ServerlessApp::run_runtime_loop`] (module `serverless_runtime`)
+//! additionally drives a generic serverless HTTP polling runtime
+//! directly over plain blocking HTTP, with no external runtime SDK.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;

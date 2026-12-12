@@ -357,33 +357,48 @@ fn admin_exposition_renders_dropped_spans_as_counter() {
         .build()
         .expect("runtime");
     runtime.block_on(async {
-        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("probe listener");
-        let addr = probe.local_addr().expect("local addr");
-        drop(probe);
         let token = CancellationToken::new();
-        let span_runtime = SpanRuntime::new_batched(
-            Arc::new(crate::access_log_tests::NullExporter),
-            orion_contracts::SampleRate::new(orion_contracts::SampleRate::MAX).expect("max rate"),
-        );
-        let server = tokio::spawn(crate::http_server::serve_admin_with_registry(
-            addr,
-            token.clone(),
-            None,
-            None,
-            None,
-            None,
-            Some(span_runtime),
-        ));
+        // The probe-bind-then-rebind dance can lose the port to a
+        // parallel test between drop and serve bind, leaving the
+        // server task finished before it ever listens. Retry the
+        // whole spawn on a fresh ephemeral port when the task ends
+        // without accepting, instead of burning the connect budget.
         let mut stream = None;
-        for _ in 0..50 {
-            match tokio::net::TcpStream::connect(addr).await {
-                Ok(connected) => {
-                    stream = Some(connected);
-                    break;
+        let mut server = None;
+        for _attempt in 0..20 {
+            let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("probe listener");
+            let addr = probe.local_addr().expect("local addr");
+            drop(probe);
+            let span_runtime = SpanRuntime::new_batched(
+                Arc::new(crate::access_log_tests::NullExporter),
+                orion_contracts::SampleRate::new(orion_contracts::SampleRate::MAX).expect("max rate"),
+            );
+            let task = tokio::spawn(crate::http_server::serve_admin_with_registry(
+                addr,
+                token.clone(),
+                None,
+                None,
+                None,
+                None,
+                Some(span_runtime),
+            ));
+            for _ in 0..50 {
+                match tokio::net::TcpStream::connect(addr).await {
+                    Ok(connected) => {
+                        stream = Some(connected);
+                        break;
+                    }
+                    Err(_) if task.is_finished() => break,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
                 }
-                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
             }
+            if stream.is_some() {
+                server = Some(task);
+                break;
+            }
+            let _ = task.await;
         }
+        let server = server.expect("admin server spawned within bounded retries");
         let mut stream = stream.expect("admin listener accepts");
         stream
             .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")

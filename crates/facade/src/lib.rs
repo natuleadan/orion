@@ -362,6 +362,8 @@ pub mod file_log_sink;
 #[cfg(feature = "resilience")] pub mod health_probes;
 #[cfg(feature = "serverless")]
 pub mod serverless;
+#[cfg(feature = "serverless")]
+pub mod serverless_runtime;
 #[cfg(all(test, feature = "resilience"))]
 mod access_log_tests;
 #[cfg(all(test, feature = "resilience"))]
@@ -415,9 +417,7 @@ pub use h3_adapter::H3ProtocolAdapter;
 pub use gateway::{GatewayOperation, GrpcStatus, WireGateway, gateway_rest_to_tlv, gateway_tlv_to_rest, translate_json_to_tlv, translate_tlv_to_json};
 #[cfg(feature = "resilience")]
 pub use http_probe::readiness_report;
-pub use harness::{
-    EventRecorder, HarnessRedirectPolicy, HarnessResponse, PolicyMatrix, TestHarness, TestMesh, TokenForger,
-};
+pub use harness::{EventRecorder, HarnessRedirectPolicy, HarnessResponse, PolicyMatrix, TestHarness, TestMesh, TokenForger};
 mod http_version;
 pub use http_version::HttpTransportVersion;
 #[cfg(feature = "resilience")]

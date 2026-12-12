@@ -1,4 +1,4 @@
-//! Closed environment reference tripwire: every direct environment
+//! Closed environment reference check: every direct environment
 //! read in product crates must be a registered variable name.
 use std::collections::BTreeSet;
 use std::fs;
@@ -46,8 +46,11 @@ const EXTRA_REGISTERED: &[&str] = &[
     // Generated consumer-side storage templates (gen ready-resources),
     // not product environment reads: the selector and cloud starting
     // point emitted into consumer projects.
+    "BLOB_BACKEND",
     "STORAGE_BUCKET",
     "STORAGE_ENDPOINT",
+    // Serverless runtime HTTP polling endpoint read by the serverless loop.
+    "ORION_SERVERLESS_RUNTIME_API",
 ];
 
 fn operational_keys(root: &Path) -> Vec<String> {
