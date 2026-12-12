@@ -8,7 +8,7 @@ use orion_auth::{AccessFailure, AuthPrincipal, AuthRouter, CredentialSource};
 use orion_contracts::{BoxFuture, CallContext, CancellationToken, CorrelationId, DistributedLockPort, DomainError, ErrorKind, ErrorTranslator, FieldDescriptor, Presence, PrimitiveKind, ProjectionRole, ReadConsistency, SchemaDescriptor, SchemaNode, Sensitivity, TenantScope, UnitOfWork, UnknownFieldsPolicy, Uuid};
 use orion_facade::data::{CrudOperation, TableContract, verify_cursor, InMemoryLedger};
 use orion_data::{CrudPolicy, DataValue, DriverPort, DriverRow, FilterOp, InMemoryDriver, InMemoryOutbox, InMemoryUnitOfWork, OutboxContract, OutboxRecord, OutboxStatus, QuerySpec, SortDirection, StandardErrorTranslator};
-use orion_runtime::{HookRegistry, LifecycleHook};
+use orion_runtime::{HookRegistry, LifecycleEvent};
 use orion_contracts::ports::cancel::{CancelGuard, CancelSafeUnitOfWork, revert_on_cancel};
 
 fn run<F: Future<Output = ()>>(f: F) { tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime").block_on(f) }
@@ -55,7 +55,7 @@ impl CancelSafeUnitOfWork for Ledger {
 fn tenant_header_ignored_unless_role_authorizes() {
     const A: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"; const B: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
     let r = AuthRouter::new(vec![CredentialSource::Bearer]);
-    let p = AuthPrincipal { subject_id: String::from("u1"), tenant_id: Some(String::from(A)), source: CredentialSource::Bearer, requires_csrf: false };
+    let p = AuthPrincipal { subject_id: String::from("u1"), tenant_id: Some(String::from(A)), roles: Vec::new(), source: CredentialSource::Bearer, requires_csrf: false };
     assert_eq!(r.resolve_principal_tenant(&p, Some(B), &[]).expect("ignored"), Some(TenantId::parse(A).expect("uuid").scope()));
     assert_eq!(r.ensure_principal_tenant(&p, Some(B), &[]), Err(AccessFailure::Forbidden));
     let elevated = r.with_tenant_guard(TenantGuard::new(&["tenant_admin"]));
@@ -65,7 +65,7 @@ fn tenant_header_ignored_unless_role_authorizes() {
 #[test]
 fn lifecycle_hooks_boot_and_shutdown_order() {
     let mut registry = HookRegistry::new(); let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    for (id, hook) in [("configure", LifecycleHook::OnModuleConfigure), ("init", LifecycleHook::OnModuleInit), ("ready", LifecycleHook::ListenerReady), ("destroy", LifecycleHook::OnModuleDestroy), ("after", LifecycleHook::AfterShutdown)] {
+    for (id, hook) in [("configure", LifecycleEvent::ModuleConfigured), ("init", LifecycleEvent::ModuleInitialized), ("ready", LifecycleEvent::ListenerReady), ("destroy", LifecycleEvent::ModuleTeardown), ("after", LifecycleEvent::ShutdownComplete)] {
         let log = Arc::clone(&seen); registry.subscribe(id, hook, move |_| { log.lock().expect("log").push(id); });
     }
     let boot: Vec<&str> = registry.startup().into_iter().map(|(id, _)| id).collect(); let stop: Vec<&str> = registry.shutdown().into_iter().map(|(id, _)| id).collect();

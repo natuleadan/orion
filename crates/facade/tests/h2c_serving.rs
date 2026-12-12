@@ -325,8 +325,61 @@ async fn h2c_body_over_the_cap_is_rejected_before_dispatch() {
     let response = sender.send_request(request).await.expect("oversized answered");
     assert_eq!(
         response.status(),
-        hyper::StatusCode::UNPROCESSABLE_ENTITY,
-        "body over the 64 KiB cap is rejected before dispatch"
+        hyper::StatusCode::PAYLOAD_TOO_LARGE,
+        "body over the 64 KiB cap is rejected before dispatch with 413"
+    );
+
+    cancellation.cancel();
+    server.await.expect("server task").expect("run completes");
+}
+
+#[tokio::test]
+async fn h2c_honors_route_max_bytes_over_default_64kib() {
+    let addr = free_addr();
+    let cancellation = orion_contracts::CancellationToken::new();
+    let table = orion_facade::RouteTable::new()
+        .group("bulk", orion_facade::RoutePolicy::new().with_max_bytes(80_000))
+        .route("/hello", "bulk");
+    let app = AppBuilder::new()
+        .with_mode(StartMode::Serve)
+        .with_bind(BindAddress::Tcp(addr))
+        .with_invoker(Arc::new(EchoInvoker))
+        .with_pipeline_factory(Arc::new(move || {
+            orion_facade::Pipeline::new().with_route_table(table.clone())
+        }))
+        .with_cancellation(cancellation.clone())
+        .build()
+        .expect("build");
+    let server = tokio::spawn(async move { app.run().await });
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect h2c");
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TestExecutor, TestIo(tcp))
+            .await
+            .expect("h2c handshake");
+    tokio::spawn(conn);
+
+    let ok_req = hyper::Request::builder()
+        .method("POST")
+        .uri("/hello")
+        .body(OwnedBody::new(vec![b'y'; 70_000]))
+        .expect("ok req");
+    assert_eq!(sender.send_request(ok_req).await.expect("ok").status(), hyper::StatusCode::OK);
+
+    let too_big = hyper::Request::builder()
+        .method("POST")
+        .uri("/hello")
+        .body(OwnedBody::new(vec![b'z'; 90_000]))
+        .expect("oversized req");
+    assert_eq!(
+        sender.send_request(too_big).await.expect("413").status(),
+        hyper::StatusCode::PAYLOAD_TOO_LARGE
     );
 
     cancellation.cancel();

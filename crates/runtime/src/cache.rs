@@ -99,7 +99,9 @@ impl InMemoryCacheStore {
             .entries
             .lock()
             .map_err(|_e| DomainError::new(orion_contracts::ErrorKind::Internal, "CACHE_LOCK", "lock poisoned"))?;
-        if guard.len() >= self.max_entries
+        guard.retain(|_, entry| now < entry.expires_at_ms);
+        if !guard.contains_key(key)
+            && guard.len() >= self.max_entries
             && let Some(first_key) = guard.keys().next().cloned()
         {
             guard.remove(&first_key);

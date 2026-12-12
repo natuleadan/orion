@@ -9,8 +9,10 @@ use orion_auth::{
     TokenIssuer,
 };
 use orion_contracts::{
-    BoxFuture, CallContext, CancellationToken, CorrelationId, DomainError, ErrorKind, OperationCall,
-    OperationInvoker, OperationOutput, ProjectionRole, ReadConsistency, TenantScope, Uuid,
+    BoxFuture, CallContext, CancellationToken, CorrelationId, DomainError, ErrorKind,
+    FieldDescriptor, OperationCall, OperationInvoker, OperationOutput, Presence, PrimitiveKind,
+    ProjectionRole, ReadConsistency, SchemaDescriptor, SchemaNode, Sensitivity, TenantScope,
+    UnknownFieldsPolicy, Uuid,
 };
 use orion_facade::{
     AuthHook, RouteGuard, Pipeline, PipelineRequest, RoleRouteGuard, RoutePolicy, RouteTable,
@@ -38,7 +40,8 @@ impl OperationInvoker for EchoInvoker {
 
 fn router() -> AuthRouter {
     let mut auth = AuthRouter::new(vec![CredentialSource::ApiKey]);
-    auth.add_api_key("sk-valid", "admin").expect("api key");
+    auth.add_api_key_with_claims("sk-valid", "user-42", None, vec![String::from("admin")])
+        .expect("api key");
     auth
 }
 
@@ -63,7 +66,7 @@ where
 fn router_hook_resolves_valid_api_key() {
     let hook = RouterAuthHook::new(router());
     let headers = BTreeMap::from([(String::from("x-api-key"), String::from("sk-valid"))]);
-    assert_eq!(hook.authenticate(&headers).expect("authenticated").as_deref(), Some("admin"));
+    assert_eq!(hook.authenticate(&headers).expect("authenticated").as_deref(), Some("user-42"));
 }
 
 #[test]
@@ -82,8 +85,19 @@ fn router_hook_treats_absent_credentials_as_public() {
 
 #[test]
 fn role_hook_enforces_grants() {
-    let guard = RoleRouteGuard::new(roles());
-    assert!(guard.authorize(Some("admin"), "orders.create").is_ok());
+    let guard = RoleRouteGuard::new(roles()).with_subject_roles("user-42", vec![String::from("admin")]);
+    assert!(guard.authorize(Some("user-42"), "orders.create").is_ok());
+    let ctx_with_role = CallContext::new(
+        TenantScope::Global,
+        CorrelationId::default(),
+        CancellationToken::new(),
+        ReadConsistency::Primary,
+        ProjectionRole::Admin,
+    )
+    .with_authenticated_roles(vec![String::from("admin")]);
+    assert!(guard.authorize_ctx(&ctx_with_role, Some("user-99"), "orders.create").is_ok());
+    let spoofed = guard.authorize(Some("admin"), "orders.create").expect_err("subject name is not a role");
+    assert_eq!(spoofed.kind(), ErrorKind::Forbidden);
     let err = guard.authorize(Some("viewer"), "orders.create").expect_err("denied");
     assert_eq!(err.kind(), ErrorKind::Forbidden);
     let err = guard.authorize(None, "orders.create").expect_err("unauthenticated");
@@ -257,5 +271,133 @@ fn mfa_step_up_guard_runs_inside_pipeline() {
             .await
             .expect_err("no auth hook");
         assert_eq!(err.kind(), ErrorKind::Forbidden);
+    });
+}
+
+static ORDER_VIEW_TEXT_NODE: SchemaNode = SchemaNode::Primitive(PrimitiveKind::Str);
+static ORDER_VIEW_FIELDS: [FieldDescriptor; 2] = [
+    FieldDescriptor {
+        name: "public_note",
+        alias: None,
+        schema: &ORDER_VIEW_TEXT_NODE,
+        presence: Presence::Required,
+        sensitivity: Sensitivity::Normal,
+        constraints: &[],
+        default_value: None,
+        min_role: ProjectionRole::Public,
+    },
+    FieldDescriptor {
+        name: "internal_secret",
+        alias: None,
+        schema: &ORDER_VIEW_TEXT_NODE,
+        presence: Presence::Required,
+        sensitivity: Sensitivity::Normal,
+        constraints: &[],
+        default_value: None,
+        min_role: ProjectionRole::Authenticated,
+    },
+];
+static ORDER_VIEW_OUTPUT_SCHEMA: SchemaDescriptor = SchemaDescriptor {
+    name: "OrderView",
+    fields: &ORDER_VIEW_FIELDS,
+    unknown_fields: UnknownFieldsPolicy::Reject,
+};
+
+#[derive(Debug)]
+struct InspectingInvoker {
+    seen_tenant: std::sync::Arc<std::sync::Mutex<Option<TenantScope>>>,
+    seen_role: std::sync::Arc<std::sync::Mutex<Option<ProjectionRole>>>,
+}
+
+impl OperationInvoker for InspectingInvoker {
+    fn invoke<'a>(
+        &'a self,
+        ctx: &'a CallContext,
+        _call: OperationCall,
+    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+        Box::pin(async move {
+            *self.seen_tenant.lock().expect("lock tenant") = Some(ctx.tenant());
+            *self.seen_role.lock().expect("lock role") = Some(ctx.role());
+            Ok(OperationOutput {
+                status: 200,
+                payload: br#"{"public_note":"open","internal_secret":"hidden"}"#.to_vec(),
+                metadata: BTreeMap::new(),
+            })
+        })
+    }
+}
+
+#[test]
+fn jwt_tenant_roles_and_projection_reach_handler_and_egress() {
+    run(async {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let tenant_uuid = Uuid::from_bytes([7; 16]);
+        let issuer = TokenIssuer::new("k1", b"super-secret-signing-key".to_vec());
+        let jwt = issuer
+            .issue(&TokenClaims {
+                sub: String::from("user-42"),
+                purpose: String::from("access"),
+                iat: now,
+                exp: now + 3_600,
+                auth_time: now,
+                tenant_id: Some(tenant_uuid.to_string()),
+                roles: vec![String::from("admin")],
+                ..Default::default()
+            })
+            .expect("jwt");
+        let mut auth = AuthRouter::new(vec![CredentialSource::Bearer]).with_issuer(issuer);
+        auth.add_api_key("sk-admin-named-no-role", "admin").expect("key");
+        let table = RouteTable::new()
+            .group("orders", RoutePolicy::new().with_output_schema(&ORDER_VIEW_OUTPUT_SCHEMA))
+            .route("/orders", "orders");
+        let seen_tenant = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_role = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let invoker = InspectingInvoker {
+            seen_tenant: std::sync::Arc::clone(&seen_tenant),
+            seen_role: std::sync::Arc::clone(&seen_role),
+        };
+        let mut pipeline = Pipeline::new()
+            .with_auth(Box::new(RouterAuthHook::new(auth)))
+            .with_guard(Box::new(RoleRouteGuard::new(roles())))
+            .with_route_table(table.clone());
+        let call = OperationCall {
+            operation: String::from("orders.create"),
+            payload: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        let ctx = CallContext::new(
+            TenantScope::Global,
+            CorrelationId::default(),
+            CancellationToken::new(),
+            ReadConsistency::Primary,
+            ProjectionRole::Public,
+        );
+        let headers = BTreeMap::from([(String::from("authorization"), format!("Bearer {jwt}"))]);
+        let output = pipeline
+            .invoke(PipelineRequest::new(&ctx, &call, &invoker, &headers, "GET", "/orders"))
+            .await
+            .expect("authorized jwt");
+        assert_eq!(*seen_tenant.lock().expect("tenant"), Some(TenantScope::Tenant(tenant_uuid)));
+        assert_eq!(*seen_role.lock().expect("role"), Some(ProjectionRole::Admin));
+        let body = String::from_utf8_lossy(&output.payload);
+        assert!(body.contains("internal_secret"), "authenticated output keeps secret field: {body}");
+
+        let mut anon_pipeline = Pipeline::new()
+            .with_auth(Box::new(RouterAuthHook::new(router())))
+            .with_route_table(table);
+        let bogus_ctx = CallContext::new(
+            TenantScope::Global,
+            CorrelationId::default(),
+            CancellationToken::new(),
+            ReadConsistency::Primary,
+            ProjectionRole::Authenticated,
+        );
+        let anon = anon_pipeline
+            .invoke(PipelineRequest::new(&bogus_ctx, &call, &invoker, &BTreeMap::new(), "GET", "/orders"))
+            .await
+            .expect("anonymous route succeeds");
+        assert_eq!(*seen_role.lock().expect("anon role"), Some(ProjectionRole::Public));
+        let anon_body = String::from_utf8_lossy(&anon.payload);
+        assert!(!anon_body.contains("internal_secret"), "anonymous response must drop authenticated fields: {anon_body}");
     });
 }

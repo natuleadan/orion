@@ -85,8 +85,9 @@ impl App {
         if let Some(hooks) = &self.hooks {
             // Pre-ready startup hooks only: `ListenerReady` is emitted
             // by the serving path after the listener is bound.
+            let clock = orion_runtime::SystemClock::new();
             for hook in &orion_runtime::PRE_READY_STARTUP_HOOKS {
-                hooks.emit(hook);
+                let _report = hooks.emit_isolated(hook, hooks.shutdown_timeout_ms(), &clock);
             }
         }
         #[cfg(all(feature = "resilience", feature = "toml-config"))]

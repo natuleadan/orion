@@ -26,7 +26,7 @@ pub use policy::{FailurePolicy, decide};
 pub use concurrency::{Bulkhead, BulkheadPermit};
 pub use concurrency::{LoadShedder, RetryPolicy, TimeoutClass, TimeoutPolicy, with_fallback};
 pub use error::ResilienceError;
-pub use idempotency::{IdempotencyGuard, IdempotencyKey, IdempotencyPermit};
+pub use idempotency::{IdempotencyGuard, IdempotencyKey, IdempotencyPermit, IdempotentReplay};
 pub use quota::{
     BandwidthQuota, BruteForceProtector, GIB_PER_SEC, RateLimitDimension, RateLimiter,
     ReconnectStateMachine, Reloadable, ScopedBandwidthQuota, StreamBackpressure, StreamMemoryBudget,

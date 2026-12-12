@@ -13,17 +13,23 @@ use orion_runtime::HookRegistry;
 use orion_security::HeaderSanitize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use crate::http_dispatch::{error_body, handle_connection_guarded, internal};
+use crate::http_dispatch::{handle_connection_guarded, internal};
 use crate::http_drain;
 use crate::http_util::bad_request;
-use crate::http_metrics::metrics_body;
-use crate::http_probe::probe_state;
 use crate::http_targets::ConnectionTargets;
 use crate::mux::ProtocolMux;
 use crate::route_policies::RoutePolicies;
 use crate::pipeline::Pipeline;
+#[path = "admin_server.rs"]
+mod admin_server;
+pub use admin_server::{serve_admin, serve_admin_with_config};
+pub(crate) use admin_server::serve_admin_with_registry;
+#[path = "compression.rs"]
+mod compression;
+pub(crate) use compression::maybe_compress_response;
+pub use crate::http_version::TransportSecurity;
 const MAX_HEADER_BYTES: usize = 8 * 1024;
-const MAX_BODY_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024;
 /// Parsed HTTP request head and bounded body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpRequest {
@@ -45,6 +51,21 @@ pub struct HttpRequest {
 pub async fn read_request<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
 ) -> Result<HttpRequest, DomainError> {
+    read_request_with_cap(stream, |_| MAX_BODY_BYTES).await
+}
+
+/// Parses one HTTP/1.1 request resolving the maximum body cap from its path.
+///
+/// # Errors
+/// Returns [`DomainError`] (`PayloadTooLarge` `413` on oversized bodies).
+pub(crate) async fn read_request_with_cap<S, F>(
+    stream: &mut S,
+    max_body_for: F,
+) -> Result<HttpRequest, DomainError>
+where
+    S: tokio::io::AsyncRead + Unpin,
+    F: FnOnce(&str) -> usize,
+{
     let mut buffer = Vec::with_capacity(1024);
     let head_end = loop {
         let mut chunk = [0_u8; 1024];
@@ -70,21 +91,49 @@ pub async fn read_request<S: tokio::io::AsyncRead + Unpin>(
     if version != "HTTP/1.1" {
         return Err(bad_request("unsupported version"));
     }
-    let mut headers = BTreeMap::new();
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
     for line in lines {
         if line.is_empty() {
             continue;
         }
         let (name, value) = line.split_once(':').ok_or_else(|| bad_request("invalid header"))?;
-        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() || trimmed_name.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(bad_request("invalid header"));
+        }
+        let key = trimmed_name.to_ascii_lowercase();
+        let val = value.trim();
+        match headers.get_mut(&key) {
+            Some(existing) if key == "content-length" => {
+                if existing != val {
+                    return Err(bad_request("conflicting content-length"));
+                }
+            }
+            Some(existing) if key == "cookie" => {
+                existing.push_str("; ");
+                existing.push_str(val);
+            }
+            Some(existing) => {
+                existing.push_str(", ");
+                existing.push_str(val);
+            }
+            None => {
+                headers.insert(key, val.to_owned());
+            }
+        }
     }
+    let max_body = max_body_for(path);
     let body_len = headers
         .get("content-length")
         .map(|value| value.parse::<usize>().map_err(|_err| bad_request("invalid length")))
         .transpose()?
         .unwrap_or(0);
-    if body_len > MAX_BODY_BYTES {
-        return Err(bad_request("body too large"));
+    if body_len > max_body {
+        return Err(DomainError::new(
+            orion_contracts::ErrorKind::PayloadTooLarge,
+            "HTTP_BODY_TOO_LARGE",
+            "request body exceeds maximum size",
+        ));
     }
     let mut body = buffer[head_end..].to_vec();
     while body.len() < body_len {
@@ -105,128 +154,7 @@ pub async fn read_request<S: tokio::io::AsyncRead + Unpin>(
     })
 }
 
-/// Serves admin probes on a dedicated listener.
-///
-/// # Errors
-/// Returns [`DomainError`] on bind or accept failure.
-pub async fn serve_admin(
-    addr: SocketAddr,
-    cancellation: CancellationToken,
-    metrics: Option<Arc<crate::admission::ProviderVitals>>,
-) -> Result<(), DomainError> {
-    serve_admin_with_config(addr, cancellation, metrics, None).await
-}
-
-/// Serves admin probes with an explicit probe configuration.
-///
-/// # Errors
-/// Returns [`DomainError`] on bind or accept failure.
-pub async fn serve_admin_with_config(
-    addr: SocketAddr,
-    cancellation: CancellationToken,
-    metrics: Option<Arc<crate::admission::ProviderVitals>>,
-    config: Option<&crate::mux::ProbeConfig>,
-) -> Result<(), DomainError> {
-    serve_admin_with_registry(addr, cancellation, metrics, config, None, None, None).await
-}
-
-/// Serves admin probes with an optional custom metrics registry.
-pub(crate) async fn serve_admin_with_registry(
-    addr: SocketAddr,
-    cancellation: CancellationToken,
-    metrics: Option<Arc<crate::admission::ProviderVitals>>,
-    config: Option<&crate::mux::ProbeConfig>,
-    registry: Option<Arc<orion_contracts::metrics_registry::InstrumentCatalog>>,
-    slo: Option<crate::http_metrics::SloWindow>,
-    span_runtime: Option<crate::server_span::SpanRuntime>,
-) -> Result<(), DomainError> {
-    let default_config = crate::mux::ProbeConfig::new();
-    let config = config.unwrap_or(&default_config);
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(|_err| internal("admin bind failed"))?;
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let (mut stream, _) = accepted.map_err(|_err| internal("admin accept failed"))?;
-                match read_request(&mut stream).await {
-                    Ok(request) => {
-                        let response = if request.path == "/metrics" && request.method == "GET" {
-                            {
-                                let (status, mut body) = crate::http_metrics::prometheus_body_with(registry.as_deref(), slo);
-                                if let Some(runtime) = &span_runtime {
-                                    let dropped_name = orion_contracts::observe::SPAN_CHANNEL_DROPPED_TOTAL;
-                                    body.extend_from_slice(format!("# HELP {dropped_name} Spans dropped by the bounded batch channel.\n# TYPE {dropped_name} counter\n{dropped_name} {}\n", runtime.dropped_spans()).as_bytes());
-                                }
-                                (status, body)
-                            }
-                        } else if request.path == "/metrics" {
-                            (405, b"{\"error\":\"method not allowed\"}".to_vec())
-                        } else {
-                            match metrics.as_ref() {
-                                Some(health) if request.path == "/_metrics" => metrics_body(health).await,
-                                _ => ProtocolMux::handle_admin_probe_configured(
-                                    &request.path,
-                                    probe_state(&cancellation),
-                                    crate::mux::ProbeScope::Admin,
-                                    config,
-                                )
-                                    .map_or((404, b"{\"error\":\"not found\"}".to_vec()), |(status, text)| {
-                                        (status, text.as_bytes().to_vec())
-                                    }),
-                            }
-                        };
-                        let mut extra = BTreeMap::new();
-                        if request.path == "/metrics" && request.method == "GET" {
-                            extra.insert(
-                                String::from("content-type"),
-                                String::from("text/plain; version=0.0.4; charset=utf-8"),
-                            );
-                        } else if request.path == "/metrics" {
-                            extra.insert(String::from("allow"), String::from("GET"));
-                        }
-                        let _ = write_response(&mut stream, response.0, &response.1, &extra).await;
-                    }
-                    Err(err) => {
-                        let body = error_body(&err);
-                        let _ = write_response(&mut stream, err.kind().http_status(), &body, &BTreeMap::from([(String::from("content-type"), String::from("application/problem+json"))])).await;
-                    }
-                }
-            }
-            () = wait_cancelled(&cancellation) => return Ok(()),
-        }
-    }
-}
-/// Minimum response size worth compressing (smaller bodies stay identity).
-const MIN_COMPRESS_BYTES: usize = 512;
-
-/// Compresses `body` with gzip when enabled, accepted, and worthwhile.
-pub(crate) fn maybe_compress_response(
-    policies: Option<&crate::route_policies::RoutePolicies>,
-    status: u16,
-    accept_encoding: Option<&str>,
-    extra: &mut BTreeMap<String, String>,
-    body: Vec<u8>,
-) -> Vec<u8> {
-    if !policies.is_some_and(|policies| policies.response_compression)
-        || !(200..300).contains(&status)
-        || body.len() < MIN_COMPRESS_BYTES
-    {
-        return body;
-    }
-    let accepts_gzip =
-        accept_encoding.is_some_and(|value| value.to_ascii_lowercase().contains("gzip"));
-    if !accepts_gzip {
-        return body;
-    }
-    if extra.keys().any(|name| name.eq_ignore_ascii_case("content-encoding")) {
-        return body;
-    }
-    extra.insert(String::from("content-encoding"), String::from("gzip"));
-    orion_codec::gzip_compress(&body)
-}
-
-/// Writes a canonical HTTP/1.1 response.
+/// Writes a canonical HTTP/1.1 response with default plaintext security posture.
 ///
 /// # Errors
 /// Returns [`DomainError`] when the socket cannot be written.
@@ -235,6 +163,20 @@ pub async fn write_response<S: tokio::io::AsyncWrite + Unpin>(
     status: u16,
     body: &[u8],
     extra: &BTreeMap<String, String>,
+) -> Result<(), DomainError> {
+    write_response_with_security(stream, status, body, extra, TransportSecurity::Plain).await
+}
+
+/// Writes a canonical HTTP/1.1 response applying default security headers for `security`.
+///
+/// # Errors
+/// Returns [`DomainError`] when the socket cannot be written.
+pub(crate) async fn write_response_with_security<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: u16,
+    body: &[u8],
+    extra: &BTreeMap<String, String>,
+    security: TransportSecurity,
 ) -> Result<(), DomainError> {
     let reason = reason_phrase(status);
     let content_type = extra
@@ -250,9 +192,19 @@ pub async fn write_response<S: tokio::io::AsyncWrite + Unpin>(
         content_type
     };
     let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\nstrict-transport-security: max-age=31536000; includeSubDomains\r\n",
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n",
         body.len()
     );
+    let defaults = orion_security::SecurityHeadersPolicy {
+        hsts_max_age_secs: matches!(security, TransportSecurity::Tls).then_some(31_536_000),
+        ..orion_security::SecurityHeadersPolicy::default()
+    };
+    for (sec_name, sec_value) in defaults.render_headers() {
+        if extra.keys().any(|name| name.eq_ignore_ascii_case(&sec_name)) {
+            continue;
+        }
+        let _ = write!(head, "{}: {}\r\n", sec_name.to_ascii_lowercase(), HeaderSanitize::sanitize_component(&sec_value));
+    }
     for (name, value) in extra {
         if name.eq_ignore_ascii_case("content-type") {
             continue;
@@ -318,6 +270,7 @@ pub async fn serve_http_with_drain_ms(
                     policies: policies.clone(),
                     cancellation: cancellation.clone(),
                     hooks: hooks.clone(),
+                    transport_security: TransportSecurity::Plain,
                 };
                 #[cfg(feature = "h2c")]
                 tokio::spawn(async move {
@@ -437,8 +390,34 @@ mod tests {
         assert!(!head.contains('\u{202e}'));
         assert!(!head.contains("\r\nX: y"));
         assert!(head.contains("content-type: application/jsonX: y\r\ncontent-length: 4"));
-        assert!(head.contains("\r\nstrict-transport-security: max-age=31536000; includeSubDomains\r\n"));
-        assert_eq!(head.matches("\r\n").count(), 7);
+        assert!(head.contains("\r\nx-content-type-options: nosniff\r\n"));
+        assert!(head.contains("\r\nx-frame-options: DENY\r\n"));
+        assert!(!head.contains("strict-transport-security"), "plain HTTP omits HSTS: {head}");
+        assert_eq!(head.matches("\r\n").count(), 11);
+    }
+
+    #[test]
+    fn write_response_with_tls_emits_hsts_without_overwriting_extra() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let addr = listener.local_addr().expect("addr");
+        let reader = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0_u8; 2_048];
+            let read = stream.read(&mut buf).expect("read");
+            String::from_utf8_lossy(&buf[..read]).into_owned()
+        });
+        let client = TcpStream::connect(addr).expect("connect");
+        client.set_nonblocking(true).expect("nonblocking");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+        runtime.block_on(async {
+            let mut stream = tokio::net::TcpStream::from_std(client).expect("tokio");
+            let extra = BTreeMap::from([(String::from("x-frame-options"), String::from("SAMEORIGIN"))]);
+            super::write_response_with_security(&mut stream, 200, b"ok", &extra, super::TransportSecurity::Tls).await.expect("write");
+        });
+        let head = reader.join().expect("reader");
+        assert!(head.contains("\r\nstrict-transport-security: max-age=31536000; includeSubDomains\r\n"), "tls HSTS: {head}");
+        assert!(head.contains("\r\nx-frame-options: SAMEORIGIN\r\n"), "caller frame override wins: {head}");
+        assert!(!head.contains("\r\nx-frame-options: DENY\r\n"));
     }
 
     #[test]
@@ -494,5 +473,4 @@ mod tests {
         let joined = server.join().expect("server thread");
         assert!(joined.is_ok(), "admin server stops on cancellation: {joined:?}");
     }
-
 }

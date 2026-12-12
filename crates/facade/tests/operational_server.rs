@@ -205,3 +205,66 @@ fn operational_config_limits_concurrent_connections() {
         let _ = task.await;
     });
 }
+
+#[test]
+fn versioned_request_invokes_real_handler_and_attaches_version_and_deprecation_headers() {
+    use orion_contracts::{BoxFuture, CallContext, DomainError, OperationCall, OperationInvoker, OperationOutput};
+
+    struct HandlerEcho;
+
+    impl OperationInvoker for HandlerEcho {
+        fn invoke<'a>(
+            &'a self,
+            _ctx: &'a CallContext,
+            call: OperationCall,
+        ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+            Box::pin(async move {
+                Ok(OperationOutput {
+                    status: 200,
+                    payload: format!("{{\"handled\":\"{}\"}}", call.operation).into_bytes(),
+                    metadata: BTreeMap::new(),
+                })
+            })
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let token = CancellationToken::new();
+        let app = AppBuilder::new()
+            .with_mode(StartMode::Serve)
+            .with_bind(orion_facade::BindAddress::Tcp(addr))
+            .with_invoker(Arc::new(HandlerEcho))
+            .with_cancellation(token.clone())
+            .build()
+            .expect("build");
+        let task = tokio::spawn(async move { app.run().await });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        let res_v2 = request(
+            addr,
+            "GET /orders HTTP/1.1\r\nHost: api.example.test\r\nAccept-Version: v2\r\n\r\n",
+        )
+        .await;
+        assert!(res_v2.starts_with("HTTP/1.1 200 OK"), "{res_v2}");
+        assert!(res_v2.contains("{\"handled\":\"GET /orders\"}"), "real handler must answer: {res_v2}");
+        assert!(res_v2.contains("x-api-version: v2"), "{res_v2}");
+        assert!(res_v2.contains("sunset:"), "{res_v2}");
+
+        let res_gone = request(
+            addr,
+            "GET /orders HTTP/1.1\r\nHost: api.example.test\r\nAccept-Version: 1\r\n\r\n",
+        )
+        .await;
+        assert!(res_gone.starts_with("HTTP/1.1 410"), "{res_gone}");
+
+        token.cancel();
+        let _ = task.await;
+    });
+}

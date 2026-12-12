@@ -295,6 +295,7 @@ pub struct CallContext {
     consistency: ReadConsistency,
     role: ProjectionRole,
     authenticated_subject: Option<alloc::sync::Arc<str>>,
+    authenticated_roles: Option<alloc::sync::Arc<[alloc::string::String]>>,
 }
 
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
@@ -314,6 +315,7 @@ impl CallContext {
             consistency,
             role,
             authenticated_subject: None,
+            authenticated_roles: None,
         }
     }
 
@@ -356,6 +358,41 @@ impl CallContext {
     #[must_use]
     pub fn with_authenticated_subject(mut self, subject: impl Into<alloc::string::String>) -> Self {
         self.authenticated_subject = Some(alloc::sync::Arc::from(subject.into()));
+        self
+    }
+
+    /// Replaces the tenant isolation scope for this call context.
+    #[must_use]
+    pub const fn with_tenant(mut self, tenant: TenantScope) -> Self {
+        self.tenant = tenant;
+        self
+    }
+
+    /// Replaces the effective egress projection role for this call context.
+    #[must_use]
+    pub const fn with_role(mut self, role: ProjectionRole) -> Self {
+        self.role = role;
+        self
+    }
+
+    /// Returns the authenticated authorization roles attached by the pipeline.
+    #[must_use]
+    pub fn authenticated_roles(&self) -> &[alloc::string::String] {
+        self.authenticated_roles.as_deref().unwrap_or(&[])
+    }
+
+    /// Attaches authorization roles resolved during authentication.
+    #[must_use]
+    pub fn with_authenticated_roles(
+        mut self,
+        roles: impl Into<alloc::vec::Vec<alloc::string::String>>,
+    ) -> Self {
+        let items: alloc::vec::Vec<alloc::string::String> = roles.into();
+        self.authenticated_roles = if items.is_empty() {
+            None
+        } else {
+            Some(alloc::sync::Arc::from(items))
+        };
         self
     }
 }

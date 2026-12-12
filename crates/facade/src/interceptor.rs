@@ -1,10 +1,10 @@
 //! Typed call interceptors with onion (before/after) symmetry.
 //!
 //! The trait is transport-neutral for pipeline-based transports:
-//! `before` runs in registration order and may short-circuit (for
-//! example a cache hit); `after` runs in reverse order over the
-//! interceptors that were entered and may transform the output or
-//! the error. Protocol-specific metadata chains (for example the
+//! `before` phases run front-to-back and may stop the call early
+//! (for example a cache hit); `after` phases unwind back-to-front
+//! over the interceptors whose `before` completed, and may
+//! transform the output or the error. Protocol-specific metadata chains (for example the
 //! gRPC metadata interceptor) remain separate. This trait is also
 //! distinct from `StageHook`: stage hooks are synchronous,
 //! status-only, and declared at chain positions, while interceptors
@@ -32,11 +32,15 @@ use std::sync::Arc;
 use orion_contracts::{BoxFuture, CallContext, DomainError, OperationCall, OperationOutput};
 
 /// Decision returned by [`InvocationInterceptor::before`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum InterceptDecision {
     /// Proceed toward the handler.
     Continue,
+    /// Proceed toward the handler with a replaced call context (the
+    /// replacement is derived from the received context; later
+    /// interceptors and the handler observe it).
+    ContinueWithContext(CallContext),
     /// Answer directly without invoking the handler.
     ShortCircuit(OperationOutput),
 }
@@ -44,14 +48,14 @@ pub enum InterceptDecision {
 #[path = "interceptor_closure.rs"]
 mod closure;
 
-pub use closure::{intercept_both_fn, intercept_fn};
+pub use closure::{intercept_around_fn, intercept_both_fn, intercept_fn};
 
 /// Onion interceptor around handler invocation.
 ///
 /// Both phases default to pass-through, so an interceptor implements
 /// only the phase it needs.
 pub trait InvocationInterceptor: Send + Sync {
-    /// Runs before the handler, in registration order.
+    /// First phase: runs ahead of the handler in the order interceptors were added.
     ///
     /// # Errors
     ///
@@ -65,7 +69,7 @@ pub trait InvocationInterceptor: Send + Sync {
         Box::pin(async move { Ok(InterceptDecision::Continue) })
     }
 
-    /// Runs after the handler (or a short-circuit), in reverse order.
+    /// Second phase: runs while unwinding, after the handler or a short-circuit.
     ///
     /// Receives the mutable outcome so it can transform a successful
     /// output or recover from / replace an error.
@@ -85,21 +89,34 @@ pub trait InvocationInterceptor: Send + Sync {
     }
 }
 
-/// Exception filter transforming an error outcome into a response.
+/// Pluggable request-body validator consulted by the pipeline before
+    /// the handler runs (after declarative schema validation). Rejection
+    /// fails the call with the validator's error unchanged.
+pub trait BodyChecker: Send + Sync {
+    /// Validates `body` for this call.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`DomainError`] the call fails with.
+    fn validate_body(&self, ctx: &CallContext, body: &[u8]) -> Result<(), DomainError>;
+}
+
+/// Error recoverer transforming an error outcome into a response.
 ///
-/// Filters run outermost, after interceptor `after` phases: the
-/// first filter returning `Some` output recovers the call and later
-/// filters are not consulted. Unlike
+/// Recoverers run outermost, after interceptor `after` phases: the
+/// first recoverer returning `Some` output recovers the call and
+/// later recoverers are not consulted. Unlike
 /// [`ErrorRecoveryChain`](crate::request_hooks::ErrorRecoveryChain), which
-/// only overrides the status code, a filter returns a full output:
+/// only overrides the status code, a recoverer returns a full output:
 /// recovery is explicit consumer policy, never a silent rewrite.
 ///
-/// Filters observe only handler/interceptor outcomes (including
-/// breaker, bulkhead, and charge failures mapped into outcomes);
-/// pre-outcome stage rejections such as auth or quota failures never
-/// reach filters. The error handed to a filter is already translated:
+/// Recoverers observe handler/interceptor outcomes (including
+/// breaker, bulkhead, and charge failures mapped into outcomes) and,
+/// via `recover_pre_handler`, pre-handler stage failures such as
+/// resolve, auth, or quota rejections. The error handed to a recoverer is
+/// already translated:
 /// `Internal` messages are redacted by the framework before any
-/// filter can see them. A recovered output completes the idempotency
+/// recoverer can see them. A recovered output completes the idempotency
 /// lease like a handler success, so replays serve the recovered
 /// payload. Implementations must not panic and should honor context
 /// cancellation between attempts.
@@ -116,7 +133,7 @@ pub trait InvocationInterceptor: Send + Sync {
 /// struct Fallback;
 ///
 /// impl ErrorRecoverer for Fallback {
-///     fn filter<'a>(
+///     fn try_recover<'a>(
 ///         &'a self,
 ///         _ctx: &'a CallContext,
 ///         error: &'a DomainError,
@@ -131,14 +148,15 @@ pub trait InvocationInterceptor: Send + Sync {
 ///     }
 /// }
 ///
-/// let _filter = Fallback;
+/// let _recoverer = Fallback;
 /// ```
 ///
-/// The pipeline consults registered filters outermost; see
-/// `Pipeline::with_exception_filter`.
+/// The pipeline consults registered recoverers in reverse
+/// registration order (last registered first); see
+/// `Pipeline::with_error_recoverer`.
 pub trait ErrorRecoverer: Send + Sync {
     /// Offers to recover from `error`, returning a response output.
-    fn filter<'a>(
+    fn try_recover<'a>(
         &'a self,
         ctx: &'a CallContext,
         error: &'a DomainError,
@@ -147,15 +165,15 @@ pub trait ErrorRecoverer: Send + Sync {
     /// Offers to recover from `error` with the request headers visible.
     ///
     /// The pipeline consults this method; the default delegates to
-    /// [`Self::filter`]. Decorators that must react to request
+    /// [`Self::try_recover`]. Decorators that must react to request
     /// headers (for example sealing recovered payloads) override it.
-    fn filter_with_headers<'a>(
+    fn try_recover_with_headers<'a>(
         &'a self,
         ctx: &'a CallContext,
         _headers: &'a BTreeMap<String, String>,
         error: &'a DomainError,
     ) -> BoxFuture<'a, Option<OperationOutput>> {
-        self.filter(ctx, error)
+        self.try_recover(ctx, error)
     }
 }
 
@@ -168,6 +186,9 @@ pub(crate) struct BeforeRun {
     pub(crate) short_circuit: Option<OperationOutput>,
     /// Failure from a `before` phase, when the chain aborted.
     pub(crate) failure: Option<DomainError>,
+    /// Replacement context produced by the chain, when any interceptor
+    /// returned `ContinueWithContext`.
+    pub(crate) ctx: Option<CallContext>,
 }
 
 /// Runs `before` phases in registration order.
@@ -176,22 +197,44 @@ pub(crate) async fn run_before_chain(
     ctx: &CallContext,
     call: &OperationCall,
     headers: &BTreeMap<String, String>,
+    panic_sink: Option<&Arc<dyn orion_contracts::LogSink>>,
 ) -> BeforeRun {
-    let mut run = BeforeRun { entered: 0, short_circuit: None, failure: None };
+    let mut run = BeforeRun { entered: 0, short_circuit: None, failure: None, ctx: None };
+    let mut current: Option<CallContext> = None;
     for interceptor in interceptors {
-        match interceptor.before(ctx, call, headers).await {
-            Ok(InterceptDecision::Continue) => run.entered += 1,
-            Ok(InterceptDecision::ShortCircuit(output)) => {
+        let effective: &CallContext = current.as_ref().unwrap_or(ctx);
+        match crate::pipeline::panic_guard::catch_future_labeled("interceptor-before", panic_sink, || interceptor.before(effective, call, headers)).await {
+            Ok(Ok(InterceptDecision::Continue)) => run.entered += 1,
+            Ok(Ok(InterceptDecision::ContinueWithContext(replacement))) => {
+                run.entered += 1;
+                let mut replacement = replacement;
+                if replacement.extension_state::<crate::state::DispatchExtensions>().is_none()
+                    && let Some(extensions) = effective.extension_state::<crate::state::DispatchExtensions>()
+                {
+                    let erased: Arc<dyn std::any::Any + Send + Sync> = extensions;
+                    replacement = replacement.with_extension_state(erased);
+                }
+                if replacement.deadline_at_ms().is_none()
+                    && let Some(deadline) = effective.deadline_at_ms()
+                {
+                    replacement = replacement.with_deadline_at_ms(deadline);
+                }
+                current = Some(replacement);
+            }
+            Ok(Ok(InterceptDecision::ShortCircuit(output))) => {
                 run.entered += 1;
                 run.short_circuit = Some(output);
+                run.ctx = current;
                 return run;
             }
-            Err(error) => {
+            Ok(Err(error)) | Err(error) => {
                 run.failure = Some(error);
+                run.ctx = current;
                 return run;
             }
         }
     }
+    run.ctx = current;
     run
 }
 
@@ -204,11 +247,15 @@ pub(crate) async fn run_after_chain(
     call: &OperationCall,
     headers: &BTreeMap<String, String>,
     outcome: &mut Result<OperationOutput, DomainError>,
+    panic_sink: Option<&Arc<dyn orion_contracts::LogSink>>,
 ) {
     for interceptor in interceptors[..entered.min(interceptors.len())].iter().rev() {
-        if let Err(error) = interceptor.after(ctx, call, headers, outcome).await {
-            *outcome = Err(error);
-            return;
+        match crate::pipeline::panic_guard::catch_future_labeled("interceptor-after", panic_sink, || interceptor.after(ctx, call, headers, outcome)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) | Err(error) => {
+                *outcome = Err(error);
+                return;
+            }
         }
     }
 }
@@ -323,11 +370,11 @@ mod tests {
             let ctx = context();
             let call = call();
             let headers = BTreeMap::new();
-            let before = run_before_chain(&chain, &ctx, &call, &headers).await;
+            let before = run_before_chain(&chain, &ctx, &call, &headers, None).await;
             assert_eq!(before.entered, 2);
             assert!(before.short_circuit.is_none() && before.failure.is_none());
             let mut outcome = Ok(output(200));
-            run_after_chain(&chain, before.entered, &ctx, &call, &headers, &mut outcome).await;
+            run_after_chain(&chain, before.entered, &ctx, &call, &headers, &mut outcome, None).await;
             assert_eq!(
                 trace.lock().expect("trace lock").as_slice(),
                 ["a-before", "b-before", "b-after", "a-after"]
@@ -354,11 +401,11 @@ mod tests {
             let ctx = context();
             let call = call();
             let headers = BTreeMap::new();
-            let before = run_before_chain(&chain, &ctx, &call, &headers).await;
+            let before = run_before_chain(&chain, &ctx, &call, &headers, None).await;
             assert_eq!(before.entered, 2, "short-circuiting interceptor is entered");
             let mut outcome = Ok(before.short_circuit.expect("cached output"));
             assert_eq!(outcome.as_ref().expect("ok outcome").status, 200);
-            run_after_chain(&chain, before.entered, &ctx, &call, &headers, &mut outcome).await;
+            run_after_chain(&chain, before.entered, &ctx, &call, &headers, &mut outcome, None).await;
             assert_eq!(
                 trace.lock().expect("trace lock").as_slice(),
                 ["a-before", "b-before", "b-after", "a-after"],
@@ -384,10 +431,10 @@ mod tests {
             let ctx = context();
             let call = call();
             let headers = BTreeMap::new();
-            let before = run_before_chain(&chain, &ctx, &call, &headers).await;
+            let before = run_before_chain(&chain, &ctx, &call, &headers, None).await;
             assert_eq!(before.entered, 1, "failing interceptor is not entered");
             let mut outcome = Err(before.failure.expect("before error"));
-            run_after_chain(&chain, before.entered, &ctx, &call, &headers, &mut outcome).await;
+            run_after_chain(&chain, before.entered, &ctx, &call, &headers, &mut outcome, None).await;
             assert_eq!(outcome.expect_err("still failing").code(), "REC_FAIL");
             assert_eq!(
                 trace.lock().expect("trace lock").as_slice(),
@@ -413,10 +460,10 @@ mod tests {
             let ctx = context();
             let call = call();
             let headers = BTreeMap::new();
-            let before = run_before_chain(&chain, &ctx, &call, &headers).await;
+            let before = run_before_chain(&chain, &ctx, &call, &headers, None).await;
             assert_eq!(before.entered, 2);
             let mut outcome = Ok(output(200));
-            run_after_chain(&chain, before.entered, &ctx, &call, &headers, &mut outcome).await;
+            run_after_chain(&chain, before.entered, &ctx, &call, &headers, &mut outcome, None).await;
             assert_eq!(outcome.expect_err("after failure replaces outcome").code(), "REC_AFTER_FAIL");
             assert_eq!(
                 trace.lock().expect("trace lock").as_slice(),
@@ -432,7 +479,10 @@ mod tests {
             Ok(InterceptDecision::ShortCircuit(output(299)))
         });
         let decision = short.before(&context(), &call(), &BTreeMap::new()).await.expect("decision");
-        assert_eq!(decision, InterceptDecision::ShortCircuit(output(299)), "closure decision returned");
+        assert!(
+            matches!(&decision, InterceptDecision::ShortCircuit(out) if out.status == 299),
+            "closure decision returned: {decision:?}"
+        );
 
         let failing = intercept_fn(|_ctx, _call, _headers| {
             Err(DomainError::new(ErrorKind::Forbidden, "STOP", "stop"))

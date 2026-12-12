@@ -176,3 +176,67 @@ fn deterministic_order_has_a_frozen_golden_and_uses_ports() {
     let order = deterministic_order_from(&clock, &mut entropy, 7, &["a", "b", "c"]);
     assert_eq!(order.len(), 3);
 }
+
+#[test]
+fn two_schedulers_sharing_single_node_lock_exclude_until_mark_finished_with_lock() {
+    use orion_runtime::SingleNodeLock;
+
+    let lock = SingleNodeLock::new();
+    let mut node_a = Scheduler::new();
+    let mut node_b = Scheduler::new();
+
+    let clock_1 = SyntheticClock::new(120_000);
+    assert!(
+        poll(node_a.tick_with_clock("nightly", &clock_1, OverlapPolicy::SkipIfRunning, &lock))
+            .expect("node a tick 1")
+    );
+    let clock_2 = SyntheticClock::new(180_000);
+    assert!(
+        !poll(node_b.tick_with_clock("nightly", &clock_2, OverlapPolicy::SkipIfRunning, &lock))
+            .expect("node b excluded while node a holds distributed lock"),
+        "second scheduler must be blocked across slots while first holds lock"
+    );
+
+    poll(node_a.mark_finished_with_lock("nightly", &lock)).expect("release distributed lock");
+
+    let clock_3 = SyntheticClock::new(240_000);
+    assert!(
+        poll(node_b.tick_with_clock("nightly", &clock_3, OverlapPolicy::SkipIfRunning, &lock))
+            .expect("node b acquires after mark_finished_with_lock")
+    );
+}
+
+#[test]
+fn cache_set_sync_purges_expired_entries_and_updates_without_evicting_neighbors() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use orion_contracts::Timestamp;
+    use orion_runtime::InMemoryCacheStore;
+
+    #[derive(Debug)]
+    struct MutableClock(std::sync::Arc<AtomicU64>);
+
+    impl orion_contracts::Clock for MutableClock {
+        fn now(&self) -> Timestamp {
+            Timestamp::from_unix_millis(i64::try_from(self.0.load(Ordering::SeqCst)).unwrap_or(0))
+        }
+        fn now_millis(&self) -> i64 {
+            i64::try_from(self.0.load(Ordering::SeqCst)).unwrap_or(0)
+        }
+    }
+
+    let now = std::sync::Arc::new(AtomicU64::new(1_000));
+    let dyn_clock: std::sync::Arc<dyn orion_contracts::Clock + Send + Sync> =
+        std::sync::Arc::new(MutableClock(std::sync::Arc::clone(&now)));
+    let store = InMemoryCacheStore::with_clock(dyn_clock, 2);
+    store.set_sync("expired", b"old", 50).expect("set expired");
+    store.set_sync("live", b"v1", 5_000).expect("set live");
+
+    now.store(1_200, Ordering::SeqCst);
+    store.set_sync("fresh", b"v2", 5_000).expect("set fresh");
+    assert_eq!(store.get_sync("live").expect("live survived"), Some(b"v1".to_vec()));
+    assert_eq!(store.get_sync("fresh").expect("fresh inserted"), Some(b"v2".to_vec()));
+
+    store.set_sync("live", b"v1-updated", 5_000).expect("update live");
+    assert_eq!(store.get_sync("live").expect("updated"), Some(b"v1-updated".to_vec()));
+    assert_eq!(store.get_sync("fresh").expect("neighbor kept"), Some(b"v2".to_vec()));
+}

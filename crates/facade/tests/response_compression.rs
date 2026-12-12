@@ -101,9 +101,18 @@ async fn gzip_negotiated_only_when_enabled_accepted_and_worthwhile() {
 
     let (head, body) = split_head_body(&request(addr, "/big", Some("gzip")).await);
     assert!(head.contains("content-encoding: gzip"), "gzip negotiated: {head}");
+    assert!(head.contains("vary: accept-encoding"), "vary emitted on negotiated 2xx: {head}");
     assert_eq!(&body[..2], &[0x1f, 0x8b], "body is a gzip stream");
     let inflated = orion_codec::gzip_decompress_bounded(&body, 4096).expect("gzip inflates");
     assert_eq!(inflated, vec![b'a'; 600], "inflated body round-trips");
+
+    let (head, body) = split_head_body(&request(addr, "/big", Some("gzip;q=0")).await);
+    assert!(!head.contains("content-encoding"), "gzip;q=0 must not compress: {head}");
+    assert_eq!(body, vec![b'a'; 600], "identity body when gzip;q=0");
+
+    let (head, body) = split_head_body(&request(addr, "/big", Some("xgzip")).await);
+    assert!(!head.contains("content-encoding"), "xgzip must not match substring: {head}");
+    assert_eq!(body, vec![b'a'; 600], "identity body for xgzip");
 
     let (head, body) = split_head_body(&request(addr, "/big", None).await);
     assert!(!head.contains("content-encoding"), "no negotiation without accept-encoding: {head}");

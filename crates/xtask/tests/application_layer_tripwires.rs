@@ -58,12 +58,16 @@ fn call_context_body_is_immutable_and_has_no_persistence() {
         .collect();
     assert_eq!(
         fields.len(),
-        6,
-        "CallContext must declare exactly six fields (the sixth is the pipeline-attached authenticated subject)"
+        7,
+        "CallContext must declare exactly seven immutable fields (including subject and roles)"
     );
     assert!(
         body.contains("authenticated_subject"),
-        "the sixth CallContext field is the authenticated subject"
+        "CallContext includes the authenticated subject"
+    );
+    assert!(
+        body.contains("authenticated_roles"),
+        "CallContext includes the authenticated roles"
     );
     assert!(
         body.contains("Option<alloc::sync::Arc<str>>"),

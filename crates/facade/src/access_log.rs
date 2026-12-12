@@ -21,7 +21,7 @@ use orion_contracts::{AccessLogMode, DomainError, LogSink};
 use orion_security::log::LogValue;
 
 use crate::http_dispatch::error_body;
-use crate::http_server::{HttpRequest, write_response};
+use crate::http_server::{HttpRequest, TransportSecurity, write_response_with_security};
 
 /// Runtime access-log configuration shared across connections.
 #[derive(Clone)]
@@ -173,7 +173,7 @@ pub(crate) fn trace_id_hex(header: Option<&str>) -> String {
 pub(crate) fn capture_log_fields(request: &HttpRequest) -> LogCapture {
     LogCapture {
         method: request.method.clone(),
-        path: request.path.clone(),
+        path: orion_security::log::redact_query_secrets(&request.path),
         request_id: request
             .headers
             .get("x-request-id")
@@ -210,6 +210,30 @@ pub(crate) async fn reject_observed<S>(
 ) where
     S: tokio::io::AsyncWrite + Unpin,
 {
+    reject_observed_with_security(
+        stream,
+        runtime,
+        capture,
+        started,
+        status,
+        err,
+        TransportSecurity::Plain,
+    )
+    .await;
+}
+
+/// Writes a pre-dispatch rejection with explicit [`TransportSecurity`], then records it.
+pub(crate) async fn reject_observed_with_security<S>(
+    stream: &mut S,
+    runtime: Option<&AccessLogRuntime>,
+    capture: Option<&LogCapture>,
+    started: Instant,
+    status: u16,
+    err: &DomainError,
+    security: TransportSecurity,
+) where
+    S: tokio::io::AsyncWrite + Unpin,
+{
     let duration_ms = elapsed_ms(started);
     record_rejected(status, duration_ms);
     let body = error_body(err);
@@ -217,11 +241,12 @@ pub(crate) async fn reject_observed<S>(
         let response_body_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
         runtime.emit_captured(capture, status, duration_ms, response_body_bytes, Some(err.code()));
     }
-    let _ = write_response(
+    let _ = write_response_with_security(
         stream,
         status,
         &body,
         &BTreeMap::from([(String::from("content-type"), String::from("application/problem+json"))]),
+        security,
     )
     .await;
 }

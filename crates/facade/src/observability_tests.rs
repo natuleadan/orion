@@ -131,6 +131,7 @@ async fn roundtrip_route(invoker: Arc<dyn OperationInvoker>, request: &[u8]) -> 
         policies,
         cancellation: CancellationToken::new(),
         hooks: None,
+        transport_security: crate::http_version::TransportSecurity::Plain,
     };
     client.write_all(request).await.expect("write request");
     handle_connection(server, peer, targets, crate::HttpTransportVersion::Http1).await;

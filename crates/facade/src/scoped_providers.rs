@@ -384,8 +384,20 @@ mod tests {
 
         let (registry, creations) = registry_with_counter();
         let registry = Arc::new(registry);
+        let raw_registry = Arc::clone(&registry);
+        let raw_joined = tokio::spawn(async move {
+            let ctx = context(10);
+            let _guard = raw_registry.scope_guard(&ctx);
+            let _instance = raw_registry.get::<Counter>(&ctx).expect("scoped instance");
+            panic!("direct task unwind");
+        })
+        .await;
+        assert!(raw_joined.expect_err("raw task panic propagates").is_panic(), "raw scope guard unwind reached task boundary");
+        assert_eq!(creations.load(Ordering::Relaxed), 1, "raw scoped instance was created");
+        assert_eq!(registry.active_scope_count(), 0, "guard evicted bucket during raw unwind");
+
         let task_registry = Arc::clone(&registry);
-        let joined = tokio::spawn(async move {
+        let err = tokio::spawn(async move {
             let probe = PanicInvoker { registry: Arc::clone(&task_registry) };
             let mut pipeline = Pipeline::new().with_request_scope(Arc::clone(&task_registry));
             let ctx = context(11);
@@ -398,10 +410,12 @@ mod tests {
             let request = PipelineRequest::new(&ctx, &call, &probe, &headers, "GET", "/probe");
             pipeline.invoke(request).await
         })
-        .await;
-        assert!(joined.expect_err("invoker panic propagates").is_panic(), "panic reached the task boundary");
-        assert_eq!(creations.load(Ordering::Relaxed), 1, "scoped instance was created");
-        assert_eq!(registry.active_scope_count(), 0, "guard evicted the bucket during unwind");
+        .await
+        .expect("pipeline must catch invoker panic instead of unwinding task")
+        .expect_err("panicking invoker becomes domain error");
+        assert_eq!(err.code(), "PIPELINE_PANIC");
+        assert_eq!(creations.load(Ordering::Relaxed), 2, "pipeline scoped instance was created");
+        assert_eq!(registry.active_scope_count(), 0, "guard evicted bucket when panic became PIPELINE_PANIC");
     }
 
 }

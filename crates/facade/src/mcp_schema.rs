@@ -4,6 +4,7 @@ use core::fmt;
 
 use orion_codec::json::JsonValue;
 use orion_contracts::{Presence, PrimitiveKind, SchemaDescriptor, SchemaNode, UnknownFieldsPolicy};
+use std::collections::BTreeMap;
 
 /// Category of the first schema mismatch detected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +113,75 @@ pub fn validate_arguments(
         }
     }
     Ok(())
+}
+
+/// Returns a minimal default `{"type":"object"}` schema for tools without descriptors.
+#[must_use]
+pub fn default_input_schema() -> JsonValue {
+    let mut obj = BTreeMap::new();
+    obj.insert(String::from("type"), JsonValue::String(String::from("object")));
+    JsonValue::Object(obj)
+}
+
+/// Renders a static [`SchemaDescriptor`] as a JSON Schema object for MCP `tools/list`.
+#[must_use]
+pub fn schema_to_json_schema(descriptor: &'static SchemaDescriptor) -> JsonValue {
+    let mut properties = BTreeMap::new();
+    let mut required = Vec::new();
+    for field in descriptor.fields {
+        properties.insert(String::from(field.name), node_to_json_schema(field.schema));
+        if field.presence == Presence::Required {
+            required.push(JsonValue::String(String::from(field.name)));
+        }
+    }
+    let mut out = BTreeMap::new();
+    out.insert(String::from("type"), JsonValue::String(String::from("object")));
+    out.insert(String::from("properties"), JsonValue::Object(properties));
+    if !required.is_empty() {
+        out.insert(String::from("required"), JsonValue::Array(required));
+    }
+    out.insert(
+        String::from("additionalProperties"),
+        JsonValue::Bool(descriptor.unknown_fields != UnknownFieldsPolicy::Reject),
+    );
+    JsonValue::Object(out)
+}
+
+fn node_to_json_schema(node: &'static SchemaNode) -> JsonValue {
+    let mut obj = BTreeMap::new();
+    match node {
+        SchemaNode::Option(inner) | SchemaNode::Patch(inner) => return node_to_json_schema(inner),
+        SchemaNode::Primitive(kind) => {
+            let ty = match kind {
+                PrimitiveKind::Bool => "boolean",
+                PrimitiveKind::U32 | PrimitiveKind::U64 | PrimitiveKind::I32 | PrimitiveKind::I64 => "integer",
+                PrimitiveKind::F64 => "number",
+                _ => "string",
+            };
+            obj.insert(String::from("type"), JsonValue::String(String::from(ty)));
+        }
+        SchemaNode::Sequence(inner) => {
+            obj.insert(String::from("type"), JsonValue::String(String::from("array")));
+            obj.insert(String::from("items"), node_to_json_schema(inner));
+        }
+        SchemaNode::Map(_, inner) => {
+            obj.insert(String::from("type"), JsonValue::String(String::from("object")));
+            obj.insert(String::from("additionalProperties"), node_to_json_schema(inner));
+        }
+        SchemaNode::Object(descriptor) => return schema_to_json_schema(descriptor),
+        SchemaNode::Enum(variants) => {
+            obj.insert(String::from("type"), JsonValue::String(String::from("string")));
+            let list: Vec<JsonValue> = variants
+                .iter()
+                .map(|variant| JsonValue::String(String::from(variant.name)))
+                .collect();
+            obj.insert(String::from("enum"), JsonValue::Array(list));
+        }
+        _ => {
+            obj.insert(String::from("type"), JsonValue::String(String::from("object")));
+        }
+    }
+    JsonValue::Object(obj)
 }
 
 fn node_matches(node: &'static SchemaNode, value: &JsonValue) -> bool {

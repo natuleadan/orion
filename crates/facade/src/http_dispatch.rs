@@ -26,11 +26,11 @@ use orion_transport_rest::{
 };
 use tokio::io::AsyncWriteExt;
 
-use crate::access_log::{LogCapture, capture_log_fields, elapsed_ms, reject_observed};
+use crate::access_log::{LogCapture, capture_log_fields, elapsed_ms, reject_observed_with_security};
 use crate::server_span::ServerSpanCapture;
 use crate::header_sanitize::sanitize_inbound_headers;
 use crate::http_probe::probe_state;
-use crate::http_server::{HttpRequest, read_request, write_response};
+use crate::http_server::{HttpRequest, read_request_with_cap, write_response_with_security};
 use crate::http_targets::ConnectionTargets;
 use crate::http_util::fnv_digest;
 use crate::mux::{DetectedProtocol, ProtocolMux, sniff_preface};
@@ -71,14 +71,10 @@ pub(crate) fn parse_traceparent(header: Option<&str>) -> Option<Uuid> {
 /// Strips spoofable identity/proxy headers for untrusted peers. Trusted
 /// proxies keep their headers so `X-Forwarded-For` survives for client-IP
 /// resolution downstream.
-pub(crate) fn sanitize_inbound(
-    request: &mut HttpRequest,
-    peer: SocketAddr,
-    policies: &RoutePolicies,
-) -> Result<(), DomainError> {
-    if is_trusted_proxy(peer.ip(), &policies.trusted_proxies) { return Ok(()); }
+pub(crate) fn sanitize_inbound(request: &mut HttpRequest, peer: SocketAddr, policies: &RoutePolicies) -> Result<(), DomainError> {
+    let trust = if is_trusted_proxy(peer.ip(), &policies.trusted_proxies) { ProxyTrust::Trusted } else { ProxyTrust::Untrusted };
     let mut raw: Vec<(String, String)> = std::mem::take(&mut request.headers).into_iter().collect();
-    sanitize_inbound_headers(&mut raw, ProxyTrust::Untrusted)?;
+    sanitize_inbound_headers(&mut raw, trust)?;
     request.headers = raw.into_iter().collect();
     Ok(())
 }
@@ -90,15 +86,7 @@ async fn dispatch_isolated(
     request: HttpRequest,
     peer: SocketAddr,
 ) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
-    let ConnectionTargets {
-        mux,
-        invoker,
-        factory,
-        admission: _,
-        policies,
-        cancellation,
-        hooks,
-    } = targets;
+    let ConnectionTargets { mux, invoker, factory, admission: _, policies, cancellation, hooks, transport_security: _ } = targets;
     let joined = tokio::spawn(async move {
         dispatch_with_hooks(
             mux.as_ref(),
@@ -131,7 +119,7 @@ pub(crate) async fn handle_connection<S>(mut stream: S, peer: SocketAddr, target
     let conn_guard = match targets.admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
         Some(Ok(guard)) => Some(guard),
         Some(Err(err)) => {
-            reject_observed(&mut stream, targets.policies.access_log.as_ref(), None, started, 503, &err).await;
+            reject_observed_with_security(&mut stream, targets.policies.access_log.as_ref(), None, started, 503, &err, targets.transport_security).await;
             return;
         }
         None => None,
@@ -148,33 +136,25 @@ pub(crate) async fn handle_connection_guarded<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let ConnectionTargets {
-        mux,
-        invoker,
-        factory,
-        admission,
-        policies,
-        cancellation,
-        hooks,
-    } = targets;
+    let ConnectionTargets { mux, invoker, factory, admission, policies, cancellation, hooks, transport_security } = targets;
     let started = std::time::Instant::now();
     let mut log_capture: Option<LogCapture> = None;
     let socket_guard = conn_guard;
     let mut request = match tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        read_request(&mut stream),
+        read_request_with_cap(&mut stream, |path| factory().effective_max_body_bytes(path)),
     )
     .await
     {
         Ok(Ok(request)) => request,
         Ok(Err(err)) => {
             let status = err.kind().http_status();
-            reject_observed(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, status, &err).await;
+            reject_observed_with_security(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, status, &err, transport_security).await;
             return;
         }
         Err(_) => {
             let err = internal("request timeout");
-            reject_observed(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, 504, &err).await;
+            reject_observed_with_security(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, 504, &err, transport_security).await;
             return;
         }
     };
@@ -186,19 +166,19 @@ pub(crate) async fn handle_connection_guarded<S>(
         Some(Ok(guard)) => Some(guard),
         Some(Err(err)) => {
             let status = err.kind().http_status();
-            reject_observed(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, status, &err).await;
+            reject_observed_with_security(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, status, &err, transport_security).await;
             return;
         }
         None => None,
     };
     if let Err(error) = sanitize_inbound(&mut request, peer, &policies) {
         let status = error.kind().http_status();
-        reject_observed(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, status, &error).await;
+        reject_observed_with_security(&mut stream, policies.access_log.as_ref(), log_capture.as_ref(), started, status, &error, transport_security).await;
         return;
     }
     finish_connection(
         &mut stream,
-        ConnectionTargets { mux, invoker, factory, admission, policies, cancellation, hooks },
+        ConnectionTargets { mux, invoker, factory, admission, policies, cancellation, hooks, transport_security },
         request,
         peer,
     )
@@ -215,6 +195,7 @@ async fn finish_connection<S>(
 ) where
     S: tokio::io::AsyncWrite + Unpin,
 {
+    let transport_security = targets.transport_security;
     let started = std::time::Instant::now();
     let _in_flight = crate::http_metrics::InFlightGuard::new();
     let access_log = targets.policies.access_log.clone();
@@ -251,12 +232,12 @@ async fn finish_connection<S>(
             }
             let body = crate::http_server::maybe_compress_response(compression_policies.as_ref(), status, accept_encoding.as_deref(), &mut extra, body);
             outcome_response_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
-            let _ = write_response(stream, status, &body, &extra).await;
+            let _ = write_response_with_security(stream, status, &body, &extra, transport_security).await;
         }
         Err(err) => {
             outcome_error_code = Some(err.code().to_owned());
             let body = error_body(&err); outcome_response_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
-            let _ = write_response(stream, err.kind().http_status(), &body, &BTreeMap::from([(String::from("content-type"), String::from("application/problem+json"))])).await;
+            let _ = write_response_with_security(stream, err.kind().http_status(), &body, &BTreeMap::from([(String::from("content-type"), String::from("application/problem+json"))]), transport_security).await;
         }
     }
     if let Some(runtime) = &access_log {
@@ -333,19 +314,8 @@ fn method_aware_dispatch(
         }
         RouteResolution::MethodNotAllowed { .. } => {
             let query = request.path.split_once('?').map_or("", |(_, query)| query);
-            let headers: Vec<(String, String)> = request
-                .headers
-                .iter()
-                .map(|(name, value)| (name.clone(), value.clone()))
-                .collect();
-            let rest = RestHttpRequest::new(
-                rest_method,
-                &request.path,
-                query,
-                &headers,
-                &request.body,
-                0,
-            );
+    let headers: Vec<(String, String)> = request.headers.iter().map(|(n, v)| (n.clone(), v.clone())).collect();
+    let rest = RestHttpRequest::new(rest_method, &request.path, query, &headers, &request.body, 0);
             let response = app.handle(&rest);
             let mut extra = BTreeMap::new();
             for name in ["Allow", "Content-Type", "Cache-Control"] {
@@ -369,9 +339,29 @@ pub(crate) async fn dispatch(
     policies: &RoutePolicies,
     cancellation: &CancellationToken,
 ) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+    #[cfg(feature = "rest-formats")]
+    let version_headers = match crate::formats::evaluate_version(request) {
+        crate::formats::VersionOutcome::Accepted(hdrs) => hdrs,
+        _ => BTreeMap::new(),
+    };
+    let mut reply = dispatch_inner(mux, invoker, factory, request, peer, policies, cancellation).await?;
+    #[cfg(feature = "rest-formats")]
+    for (name, value) in version_headers {
+        reply.2.entry(name).or_insert(value);
+    }
+    Ok(reply)
+}
+
+async fn dispatch_inner(
+    mux: &ProtocolMux,
+    invoker: &dyn OperationInvoker,
+    factory: &(dyn Fn() -> Pipeline + Send + Sync),
+    request: &HttpRequest,
+    peer: SocketAddr,
+    policies: &RoutePolicies,
+    cancellation: &CancellationToken,
+) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
+    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
     #[cfg(feature = "wss")]
     if let Some(gateway) = policies.wss.as_deref()
         && let Some(upgrade) = gateway.dispatch_upgrade(request, now_ms)
@@ -450,7 +440,7 @@ pub(crate) async fn dispatch(
         correlation,
         CancellationToken::new(),
         ReadConsistency::Primary,
-        ProjectionRole::Authenticated,
+        ProjectionRole::Public,
     );
     let call = OperationCall {
         operation: format!("{} {}", request.method, request.path),

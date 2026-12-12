@@ -20,7 +20,7 @@ use crate::revocation::{InMemoryRevocationList, TokenRevocationPort};
 pub const MAX_TICKET_LIFETIME_SECS: u64 = 300;
 
 /// Digests a credential secret for storage and lookup; secrets stay unretained.
-fn secret_digest(secret: &str) -> [u8; 32] { sha256(secret.as_bytes()) }
+pub(crate) fn secret_digest(secret: &str) -> [u8; 32] { sha256(secret.as_bytes()) }
 
 /// AEAD cookie envelope configuration with a plaintext allowlist.
 #[derive(Debug, Clone)]
@@ -66,6 +66,8 @@ pub struct AuthPrincipal {
     pub subject_id: String,
  /// Tenant identifier when bound.
     pub tenant_id: Option<String>,
+ /// Assigned authorization roles.
+    pub roles: Vec<String>,
  /// Source that satisfied authentication.
     pub source: CredentialSource,
  /// Whether CSRF verification is required for state-changing requests.
@@ -81,7 +83,7 @@ pub struct AuthPrincipal {
 pub struct AuthRouter {
     order: Vec<CredentialSource>,
     internal_tokens: BTreeMap<[u8; 32], KeyRecord>,
-    api_keys: BTreeMap<[u8; 32], KeyRecord>,
+    pub(crate) api_keys: BTreeMap<[u8; 32], KeyRecord>,
     issuer: Option<TokenIssuer>,
     tokens_valid_after: BTreeMap<String, u64>,
     basic_users: BTreeMap<String, [u8; 32]>,
@@ -153,6 +155,7 @@ impl AuthRouter {
         Ok(AuthPrincipal {
             subject_id: user,
             tenant_id: None,
+            roles: Vec::new(),
             source: CredentialSource::Basic,
             requires_csrf: true,
         })
@@ -194,44 +197,6 @@ impl AuthRouter {
  /// Revokes one `X-Internal-Token`, leaving all others untouched.
     pub fn revoke_internal_token(&mut self, secret: &str) -> bool {
         self.internal_tokens.remove(&secret_digest(secret)).is_some()
-    }
-
- /// Registers a non-empty API key bound to a subject.
- ///
- /// # Errors
- ///
- /// Returns [`AccessFailure::Unauthorized`] if `key` is empty.
-    pub fn add_api_key(&mut self, key: impl Into<String>, subject: impl Into<String>) -> Result<(), AccessFailure> {
-        let k = key.into();
-        if k.is_empty() {
-            return Err(AccessFailure::Unauthorized);
-        }
-        self.api_keys.insert(secret_digest(&k), KeyRecord::new(subject.into()));
-        Ok(())
-    }
-
- /// Registers a rotation API key valid while `now <= grace_until`.
- ///
- /// # Errors
- ///
- /// Returns [`AccessFailure::Unauthorized`] if `key` is empty.
-    pub fn add_api_key_with_grace(
-        &mut self,
-        key: impl Into<String>,
-        subject: impl Into<String>,
-        grace_until: u64,
-    ) -> Result<(), AccessFailure> {
-        let k = key.into();
-        if k.is_empty() {
-            return Err(AccessFailure::Unauthorized);
-        }
-        self.api_keys.insert(secret_digest(&k), KeyRecord::with_grace(subject.into(), grace_until));
-        Ok(())
-    }
-
- /// Revokes one API key, leaving all others untouched.
-    pub fn revoke_api_key(&mut self, key: &str) -> bool {
-        self.api_keys.remove(&secret_digest(key)).is_some()
     }
 
  /// Attaches a [`TokenIssuer`] for `Bearer` / `Cookie` JWT verification.
@@ -332,7 +297,8 @@ impl AuthRouter {
         store.consume_single_use(jwt, expires_ms, now_ms)?;
         Ok(AuthPrincipal {
             subject_id: claims.sub,
-            tenant_id: None,
+            tenant_id: claims.tenant_id,
+            roles: claims.roles,
             source: CredentialSource::Bearer,
             requires_csrf: true,
         })
@@ -362,7 +328,8 @@ impl AuthRouter {
                     {
                         return Ok(AuthPrincipal {
                             subject_id: String::from(record.subject()),
-                            tenant_id: None,
+                            tenant_id: record.tenant_id().map(String::from),
+                            roles: record.roles().to_vec(),
                             source: CredentialSource::InternalToken,
                             requires_csrf: false,
                         });
@@ -378,7 +345,8 @@ impl AuthRouter {
                     {
                         return Ok(AuthPrincipal {
                             subject_id: String::from(record.subject()),
-                            tenant_id: None,
+                            tenant_id: record.tenant_id().map(String::from),
+                            roles: record.roles().to_vec(),
                             source: CredentialSource::ApiKey,
                             requires_csrf: false,
                         });
@@ -392,7 +360,8 @@ impl AuthRouter {
                         let claims = self.verify_non_revoked(issuer, jwt, now_unix)?;
                         return Ok(AuthPrincipal {
                             subject_id: claims.sub,
-                            tenant_id: None,
+                            tenant_id: claims.tenant_id,
+                            roles: claims.roles,
                             source: CredentialSource::Bearer,
                             requires_csrf: false,
                         });
@@ -408,7 +377,8 @@ impl AuthRouter {
                         let claims = self.verify_non_revoked(issuer, &jwt, now_unix)?;
                         return Ok(AuthPrincipal {
                             subject_id: claims.sub,
-                            tenant_id: None,
+                            tenant_id: claims.tenant_id,
+                            roles: claims.roles,
                             source: CredentialSource::Cookie,
                             requires_csrf: true,
                         });
@@ -422,7 +392,8 @@ impl AuthRouter {
                     {
                         return Ok(AuthPrincipal {
                             subject_id: claims.sub,
-                            tenant_id: None,
+                            tenant_id: claims.tenant_id,
+                            roles: claims.roles,
                             source: CredentialSource::Query,
                             requires_csrf: true,
                         });

@@ -18,20 +18,23 @@ use crate::pipeline_edge::validate_edge as validate_edge_request;
 use crate::pipeline_hooks::{StageHook, run_hooks_before, run_remaining_hooks};
 use crate::route_policies::{RoutePolicy, RouteTable};
 use crate::shared::{Shared, SharedGuards};
-pub use crate::pipeline_request::PipelineRequest; use crate::transport_quotas::UniformQuota;
+pub use crate::pipeline_request::PipelineRequest;
+use crate::transport_quotas::UniformQuota;
 
-/// Stage implementations live in `stages`; this keeps the root under budget.
-mod stages; mod quotas; mod error_chain;
-/// Handler invocation with retries lives in `invoke`; same budget rationale.
+mod stages;
+mod quotas;
+mod error_chain;
 mod invoke;
-/// Named route guards live in `guards`; same budget rationale.
+pub(crate) mod panic_guard;
 mod guards;
 pub use guards::RouteGuard;
-/// Keep-alive buffer reused across sequential requests on one connection.
-#[path = "keepalive.rs"] mod keepalive;
+#[path = "keepalive.rs"]
+mod keepalive;
 pub use keepalive::{HttpKeepAliveBuffer, KeepAliveView};
-/// Response policies live beside the stages; same budget rationale.
 mod response_policies;
+mod identity;
+pub use identity::AuthIdentity;
+use identity::{AuthPresence, effective_call_context};
 /// Authentication hook used by stage 3.
 pub trait AuthHook: Send + Sync {
     /// Resolves a subject from headers, returning `None` for public calls.
@@ -43,6 +46,18 @@ pub trait AuthHook: Send + Sync {
         &self,
         headers: &BTreeMap<String, String>,
     ) -> Result<Option<String>, DomainError>;
+
+    /// Resolves full identity metadata (subject, optional tenant, assigned roles).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when credentials are present but invalid.
+    fn authenticate_identity(
+        &self,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<Option<AuthIdentity>, DomainError> {
+        self.authenticate(headers).map(|opt| opt.map(AuthIdentity::new))
+    }
 
     /// Verifies a fresh MFA step-up token for an authenticated subject.
     ///
@@ -59,6 +74,9 @@ pub trait AuthHook: Send + Sync {
         Err(DomainError::new(ErrorKind::Forbidden, "AUTH_MFA_UNSUPPORTED", "step-up unavailable"))
     }
 }
+/// Shared live feature-flag evaluator used by route gates.
+type FeatureChecker = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// Seven-stage pipeline composed from Sans-IO policies and the operation port.
 pub struct Pipeline {
     allowed_hosts: Option<AllowedHosts>,
@@ -81,8 +99,11 @@ pub struct Pipeline {
     retry: Option<RetryPolicy>,
     failure_policy: FailurePolicy,
     timeout_ms: Option<u64>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, rate_key_resolver: Option<crate::shared::RateKeyResolver>,
-    pub(crate) route_table: Option<RouteTable>, features: BTreeSet<String>,
-    chain: Option<StageChain>, chain_valid: bool,
+    pub(crate) route_table: Option<RouteTable>,
+    features: BTreeSet<String>,
+    feature_checker: Option<FeatureChecker>,
+    chain: Option<StageChain>,
+    chain_valid: bool,
     hooks: Vec<Box<dyn StageHook>>,
     lifecycle_hooks: Option<std::sync::Arc<HookRegistry>>,
     guard_denied_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -114,8 +135,11 @@ impl Default for Pipeline {
             retry: None,
             failure_policy: FailurePolicy::FailClosed,
             timeout_ms: None, request_scope: None, rate_key_resolver: None,
-            route_table: None, features: BTreeSet::new(),
-            chain: None, chain_valid: true,
+            route_table: None,
+            features: BTreeSet::new(),
+            feature_checker: None,
+            chain: None,
+            chain_valid: true,
             hooks: Vec::new(),
             lifecycle_hooks: None,
             guard_denied_flag: None,
@@ -163,16 +187,10 @@ impl Pipeline {
     }
     /// Adds a trusted `Host` policy for stage 1.
     #[must_use]
-    pub fn with_allowed_hosts(mut self, hosts: AllowedHosts) -> Self {
-        self.allowed_hosts = Some(hosts);
-        self
-    }
+    pub fn with_allowed_hosts(mut self, hosts: AllowedHosts) -> Self { self.allowed_hosts = Some(hosts); self }
     /// Restricts `Origin` values accepted at the edge.
     #[must_use]
-    pub fn with_allowed_origins(mut self, origins: Vec<String>) -> Self {
-        self.allowed_origins = Some(origins);
-        self
-    }
+    pub fn with_allowed_origins(mut self, origins: Vec<String>) -> Self { self.allowed_origins = Some(origins); self }
     /// Applies a declarative runtime chain: stage presence, order and bypasses.
     #[must_use]
     pub fn with_chain(mut self, chain: &StageChain) -> Self {
@@ -183,18 +201,11 @@ impl Pipeline {
     }
     /// Registers behavior for a custom stage inserted into the chain.
     #[must_use]
-    pub fn with_stage_hook(mut self, hook: Box<dyn StageHook>) -> Self {
-        self.hooks.push(hook);
-        self
-    }
+    pub fn with_stage_hook(mut self, hook: Box<dyn StageHook>) -> Self { self.hooks.push(hook); self }
     /// Registers one onion call interceptor around handler invocation.
-    /// Pre-handler failures become outcomes flowing through `after`
-    /// phases and egress hooks like handler errors.
+    /// Pre-handler failures become outcomes flowing through `after` phases and egress hooks like handler errors.
     #[must_use]
-    pub fn with_interceptor(mut self, interceptor: Arc<dyn crate::interceptor::InvocationInterceptor>) -> Self {
-        self.interceptors.push(interceptor);
-        self
-    }
+    pub fn with_interceptor(mut self, interceptor: Arc<dyn crate::interceptor::InvocationInterceptor>) -> Self { self.interceptors.push(interceptor); self }
     fn allows(&self, stage: &str) -> bool {
         self.chain
             .as_ref()
@@ -234,73 +245,37 @@ impl Pipeline {
     }
     /// Sets the maximum accepted request body in bytes.
     #[must_use]
-    pub const fn with_max_body_bytes(mut self, max: u64) -> Self {
-        self.max_body_bytes = Some(max);
-        self
-    }
+    pub const fn with_max_body_bytes(mut self, max: u64) -> Self { self.max_body_bytes = Some(max); self }
     /// Sets the pre-authentication quota for stage 3.
     #[must_use]
-    pub fn with_pre_rate_limit(mut self, limiter: RateLimiter) -> Self {
-        self.pre_rate = Some(Shared::Owned(limiter));
-        self
-    }
+    pub fn with_pre_rate_limit(mut self, limiter: RateLimiter) -> Self { self.pre_rate = Some(Shared::Owned(limiter)); self }
     /// Sets the pre-authentication quota from a listener-wide shared slot.
     #[must_use]
-    pub fn with_shared_pre_rate_limit(mut self, limiter: Shared<RateLimiter>) -> Self {
-        self.pre_rate = Some(limiter);
-        self
-    }
+    pub fn with_shared_pre_rate_limit(mut self, limiter: Shared<RateLimiter>) -> Self { self.pre_rate = Some(limiter); self }
     /// Sets the post-authentication quota for stage 4.
     #[must_use]
-    pub fn with_post_rate_limit(mut self, limiter: RateLimiter) -> Self {
-        self.post_rate = Some(Shared::Owned(limiter));
-        self
-    }
+    pub fn with_post_rate_limit(mut self, limiter: RateLimiter) -> Self { self.post_rate = Some(Shared::Owned(limiter)); self }
     /// Sets the authentication hook for stage 3.
     #[must_use]
-    pub fn with_auth(mut self, auth: Box<dyn AuthHook>) -> Self {
-        self.auth = Some(auth);
-        self
-    }
+    pub fn with_auth(mut self, auth: Box<dyn AuthHook>) -> Self { self.auth = Some(auth); self }
     /// Registers one exception filter (outermost error recovery).
     #[must_use]
-    pub fn with_exception_filter(
-        mut self,
-        filter: Arc<dyn crate::interceptor::ErrorRecoverer>,
-    ) -> Self {
-        self.exception_filters.push(filter);
-        self
-    }
+    pub fn with_exception_filter(mut self, filter: Arc<dyn crate::interceptor::ErrorRecoverer>) -> Self { self.exception_filters.push(filter); self }
     /// Sets the idempotency guard for stages 5 and 6.
     #[must_use]
-    pub fn with_idempotency(mut self, guard: IdempotencyGuard) -> Self {
-        self.idempotency = Some(Shared::Owned(guard));
-        self
-    }
+    pub fn with_idempotency(mut self, guard: IdempotencyGuard) -> Self { self.idempotency = Some(Shared::Shared(Arc::new(std::sync::Mutex::new(guard)))); self }
     /// Sets the circuit breaker for stage 6.
     #[must_use]
-    pub fn with_breaker(mut self, breaker: TripGate) -> Self {
-        self.breaker = Some(Shared::Owned(breaker));
-        self
-    }
+    pub fn with_breaker(mut self, breaker: TripGate) -> Self { self.breaker = Some(Shared::Owned(breaker)); self }
     /// Sets the concurrency bulkhead for stage 6.
     #[must_use]
-    pub fn with_bulkhead(mut self, bulkhead: Bulkhead) -> Self {
-        self.bulkhead = Some(Shared::Owned(bulkhead));
-        self
-    }
+    pub fn with_bulkhead(mut self, bulkhead: Bulkhead) -> Self { self.bulkhead = Some(Shared::Owned(bulkhead)); self }
     /// Sets the load shedder checked before acquiring a bulkhead slot.
     #[must_use]
-    pub fn with_load_shedder(mut self, shedder: LoadShedder) -> Self {
-        self.shedder = Some(shedder);
-        self
-    }
+    pub fn with_load_shedder(mut self, shedder: LoadShedder) -> Self { self.shedder = Some(shedder); self }
     /// Sets the brute-force protector consulted around authentication.
     #[must_use]
-    pub fn with_brute_force(mut self, protector: BruteForceProtector) -> Self {
-        self.bruteforce = Some(Shared::Owned(protector));
-        self
-    }
+    pub fn with_brute_force(mut self, protector: BruteForceProtector) -> Self { self.bruteforce = Some(Shared::Owned(protector)); self }
     /// Installs listener-wide guards from a shared bundle, overriding owned ones.
     ///
     /// Entries the bundle leaves empty keep the pipeline's own guards, so a
@@ -367,6 +342,24 @@ impl Pipeline {
             .extend(features.iter().map(|flag| String::from(*flag)));
         self
     }
+    /// Installs a dynamic live feature checker (e.g. bound to [`crate::FlagGateGuard`]) for route gates.
+    #[must_use]
+    pub fn with_feature_checker(
+        mut self,
+        checker: FeatureChecker,
+    ) -> Self {
+        self.feature_checker = Some(checker);
+        self
+    }
+    /// Binds a live reloadable [`crate::FlagGateGuard`] directly to route `flag_gate` checks.
+    #[cfg(feature = "toml-config")]
+    #[must_use]
+    pub fn with_flag_gate_guard(
+        self,
+        gate: Arc<crate::config_reload::FlagGateGuard>,
+    ) -> Self {
+        self.with_feature_checker(Arc::new(move |feature| gate.is_enabled(feature)))
+    }
     /// Returns the stages executed by the most recent invocation.
     pub fn stages(&self) -> &[PipelineStage] {
         &self.stages
@@ -412,7 +405,8 @@ impl Pipeline {
         let rv = route
             .as_ref()
             .map(|(pattern, policy)| (pattern.as_ref(), policy));
-        let mut subject = None;
+        let auth_presence = if self.auth.is_some() { AuthPresence::Configured } else { AuthPresence::Absent };
+        let mut identity: Option<AuthIdentity> = None;
         if self.allows("ingress") {
             early!("ingress", self, req, executed_hooks);
             self.stages.push(PipelineStage::Ingress);
@@ -429,11 +423,11 @@ impl Pipeline {
         if self.allows("auth") {
             early!("auth", self, req, executed_hooks);
             self.stages.push(PipelineStage::Auth);
-            subject = if skip {
+            identity = if skip {
                 None
             } else {
                 match self.authenticate_stage(&req, now_ms, rv) {
-                    Ok(subject) => subject,
+                    Ok(resolved) => resolved,
                     Err(err) if err.code() == "RES_RATE_LIMITED" && err.kind() == ErrorKind::RateLimited && self.pre_rate.is_some() => {
                         let limited = self.rate_limited_output(&req, now_ms);
                         self.record_red_outcome(limited.status, now_ms);
@@ -443,57 +437,56 @@ impl Pipeline {
                 }
             };
         }
+        let subject = identity.as_ref().map(|id| id.subject.as_str());
+        let effective_ctx = effective_call_context(req.ctx(), auth_presence, identity.as_ref());
+        let eff_req = req.with_ctx(&effective_ctx);
         if self.allows("guard") {
-            early!("guard", self, req, executed_hooks);
+            early!("guard", self, eff_req, executed_hooks);
             self.stages.push(PipelineStage::AccessGate);
             if !skip {
-                self.authorize_and_quota(&req, subject.as_deref(), now_ms, rv)?;
+                self.authorize_and_quota(&eff_req, subject, now_ms, rv)?;
             }
         }
         // Validation precedes the idempotency claim and short-circuit hooks.
-        Self::validate_route_body(&req, rv)?;
-        Self::validate_route_query_form(&req, rv)?;
-        let idem = IdempotencyContext { fingerprint: self.fingerprint(&req), key: self.idem_key(&req, subject.as_deref()) };
-        if let Some(replayed) =
-            self.resilience_stage(&req, &idem, now_ms, &mut executed_hooks)?
-        {
-            self.release_uniform_ingress(req.call().payload.len());
-            return self.finish_early(&req, rv, replayed, now_ms);
+        Self::validate_route_body(&eff_req, rv)?;
+        Self::validate_route_query_form(&eff_req, rv)?;
+        let idem = IdempotencyContext { fingerprint: self.fingerprint(&eff_req), key: self.idem_key(&eff_req, subject) };
+        let (replayed, mut lease_guard) = self.resilience_stage(&eff_req, &idem, now_ms, &mut executed_hooks)?;
+        if let Some(replayed) = replayed {
+            self.release_uniform_ingress(eff_req.call().payload.len());
+            return self.finish_early(&eff_req, rv, replayed, now_ms);
         }
         if !self.allows("handler") {
             return Err(denied(ErrorKind::Unavailable));
         }
-        early!("handler", self, req, executed_hooks);
-        let failure_policy =
-            rv.and_then(|(_, policy)| policy.failure_policy).unwrap_or(self.failure_policy);
-        let timeout = rv
-            .and_then(|(_, policy)| policy.timeout_ms)
-            .or(self.timeout_ms);
+        early!("handler", self, eff_req, executed_hooks);
+        let budget = invoke::dispatch_budget(rv, self.failure_policy, self.timeout_ms);
         let outcome = self
-            .run_intercepted_handler(&req, subject.as_deref(), now_ms, timeout, failure_policy)
+            .run_intercepted_handler(&eff_req, subject, now_ms, budget)
             .await;
         // Filters see only the translated (redacted) error.
         let mut outcome = self.translate(outcome);
-        self.apply_exception_filters(&req, &mut outcome).await;
+        self.apply_exception_filters(&eff_req, &mut outcome).await;
         // Resolve the idempotency lease against the post-interceptor
         // outcome before any egress early return can abandon it.
         match &outcome {
             Ok(o) => self.complete_idempotency(&idem.key, &idem.fingerprint, o, now_ms), Err(_) => self.release_idempotency(&idem.key),
         }
+        if let Some(ref mut lease) = lease_guard { lease.disarm(); }
         if self.allows("egress") {
-            if let Some(output) = self.run_stage_hooks("egress", req.ctx(), &mut executed_hooks)? {
-                return self.finish_early(&req, rv, output, now_ms);
+            if let Some(output) = self.run_stage_hooks("egress", eff_req.ctx(), &mut executed_hooks)? {
+                return self.finish_early(&eff_req, rv, output, now_ms);
             }
             self.stages.push(PipelineStage::Egress);
         }
-        if let Some(early) = self.run_remaining(req.ctx(), &mut executed_hooks)? {
-            return self.finish_early(&req, rv, early, now_ms);
+        if let Some(early) = self.run_remaining(eff_req.ctx(), &mut executed_hooks)? {
+            return self.finish_early(&eff_req, rv, early, now_ms);
         }
         // RED recording covers dispatched outcomes and replays; pre-outcome rejections are not recorded.
         let output = match self.translate(outcome) {
             Ok(output) => output,
             Err(error) => return self.finish_chained(rv, error, now_ms),
         };
-        self.finish_output(&req, rv, output, now_ms)
+        self.finish_output(&eff_req, rv, output, now_ms)
     }
 }

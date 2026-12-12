@@ -10,6 +10,42 @@ use crate::route_policies::RoutePolicy;
 
 use super::{Pipeline, PipelineRequest};
 
+/// Feature-neutral timeout classification resolved from a route policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TimeoutOutcomeKind {
+    Client408,
+    Upstream504,
+}
+
+/// Dispatch budget bundled so `run_intercepted_handler` stays concise.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DispatchBudget {
+    pub(super) timeout_ms: Option<u64>,
+    pub(super) failure_policy: FailurePolicy,
+    pub(super) timeout_kind: TimeoutOutcomeKind,
+}
+
+pub(super) fn dispatch_budget(
+    route: Option<(&str, &RoutePolicy)>,
+    default_failure_policy: FailurePolicy,
+    default_timeout_ms: Option<u64>,
+) -> DispatchBudget {
+    #[cfg(feature = "rest")]
+    let timeout_kind = match route.map(|(_, policy)| policy.timeout_status) {
+        Some(orion_transport_rest::error::TimeoutStatus::RequestTimeout) => {
+            TimeoutOutcomeKind::Client408
+        }
+        _ => TimeoutOutcomeKind::Upstream504,
+    };
+    #[cfg(not(feature = "rest"))]
+    let timeout_kind = TimeoutOutcomeKind::Upstream504;
+    DispatchBudget {
+        timeout_ms: route.and_then(|(_, policy)| policy.timeout_ms).or(default_timeout_ms),
+        failure_policy: route.and_then(|(_, policy)| policy.failure_policy).unwrap_or(default_failure_policy),
+        timeout_kind,
+    }
+}
+
 impl Pipeline {
     /// Validates the JSON body against the route body schema, when declared.
     ///
@@ -248,7 +284,17 @@ impl Pipeline {
                 if req.ctx().cancellation().is_cancelled() {
                     break;
                 }
-                recovered = filter.filter_with_headers(req.ctx(), req.headers(), error).await;
+                match super::panic_guard::catch_future(|| {
+                    filter.filter_with_headers(req.ctx(), req.headers(), error)
+                })
+                .await
+                {
+                    Ok(value) => recovered = value,
+                    Err(panic_err) => {
+                        *error = panic_err;
+                        break;
+                    }
+                }
                 if recovered.is_some() {
                     break;
                 }
@@ -269,11 +315,10 @@ impl Pipeline {
         req: &PipelineRequest<'_>,
         subject: Option<&str>,
         now_ms: u64,
-        timeout_ms: Option<u64>,
-        failure_policy: FailurePolicy,
+        budget: DispatchBudget,
     ) -> Result<OperationOutput, DomainError> {
         let effective_ctx_storage;
-        let effective_ctx: &CallContext = match subject {
+        let effective_ctx: &CallContext = match subject.filter(|_| req.ctx().authenticated_subject().is_none()) {
             Some(subject) => {
                 effective_ctx_storage = req.ctx().clone().with_authenticated_subject(subject);
                 &effective_ctx_storage
@@ -296,7 +341,7 @@ impl Pipeline {
             match self.acquire_concurrency() {
                 Err(error) => Err(error),
                 Ok(permit) => {
-                    let core = if let Err(error) = self.check_breaker(now_ms, failure_policy) {
+                    let core = if let Err(error) = self.check_breaker(now_ms, budget.failure_policy) {
                         Err(error)
                     } else {
                         self.stages.push(PipelineStage::Handler);
@@ -311,8 +356,7 @@ impl Pipeline {
                                 effective_ctx,
                                 subject,
                                 now_ms,
-                                timeout_ms,
-                                failure_policy,
+                                budget,
                             )
                             .await
                         }
@@ -349,28 +393,37 @@ impl Pipeline {
         ctx: &CallContext,
         subject: Option<&str>,
         now_ms: u64,
-        timeout_ms: Option<u64>,
-        failure_policy: FailurePolicy,
+        budget: DispatchBudget,
     ) -> Result<OperationOutput, DomainError> {
         let mut attempt: u32 = 0;
         let outcome = loop {
             let call = req.call().clone();
-            let invocation = req.invoker().invoke(ctx, call);
-            let responded = match timeout_ms {
+            let responded = match budget.timeout_ms {
                 Some(ms) => match tokio::time::timeout(
                     std::time::Duration::from_millis(ms),
-                    invocation,
+                    super::panic_guard::catch_future(|| req.invoker().invoke(ctx, call)),
                 )
                 .await
                 {
-                    Ok(outcome) => outcome,
-                    Err(_) => Err(DomainError::new(
-                        ErrorKind::Timeout,
-                        "PIPELINE_UPSTREAM_TIMEOUT",
-                        "upstream response timeout",
-                    )),
+                    Ok(Ok(outcome)) => outcome,
+                    Ok(Err(panic_err)) => Err(panic_err),
+                    Err(_) => Err(match budget.timeout_kind {
+                        TimeoutOutcomeKind::Client408 => DomainError::new(
+                            ErrorKind::RequestTimeout,
+                            "PIPELINE_CLIENT_TIMEOUT",
+                            "client request timeout",
+                        ),
+                        TimeoutOutcomeKind::Upstream504 => DomainError::new(
+                            ErrorKind::Timeout,
+                            "PIPELINE_UPSTREAM_TIMEOUT",
+                            "upstream response timeout",
+                        ),
+                    }),
                 },
-                None => invocation.await,
+                None => match super::panic_guard::catch_future(|| req.invoker().invoke(ctx, call)).await {
+                    Ok(outcome) => outcome,
+                    Err(panic_err) => Err(panic_err),
+                },
             };
             let server_failure =
                 matches!(&responded, Err(error) if error.kind().http_status() >= 500);
@@ -381,7 +434,7 @@ impl Pipeline {
                 .breaker
                 .as_mut()
                 .map_or(TripPhase::Closed, |shared| shared.lock().state());
-            if decide(state, failure_policy).is_err() {
+            if decide(state, budget.failure_policy).is_err() {
                 break responded;
             }
             match self

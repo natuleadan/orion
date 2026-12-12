@@ -87,6 +87,7 @@ pub async fn serve_http_unix_with_drain_ms(
                     policies: policies.clone(),
                     cancellation: cancellation.clone(),
                     hooks: hooks.clone(),
+                    transport_security: crate::http_version::TransportSecurity::Plain,
                 };
                 tokio::spawn(handle_connection_guarded(stream, peer, targets, crate::HttpTransportVersion::Http1, conn_guard));
             }

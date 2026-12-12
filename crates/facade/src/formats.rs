@@ -34,10 +34,46 @@ pub fn dispatch_formats_with_auth(
     dispatch_formats(request)
 }
 
-/// Handles versioned, multipart, `POST-SSE` and presigned asset requests.
+/// Result of API version negotiation before continuing to format or handler dispatch.
+pub(crate) enum VersionOutcome {
+    /// Request did not carry an API version.
+    NotVersioned,
+    /// Version accepted; headers must be merged onto the downstream handler response.
+    Accepted(BTreeMap<String, String>),
+    /// Version retired or unsupported; short-circuit immediately.
+    Rejected(HttpAdapterResponse),
+}
+
+/// Resolves version headers without short-circuiting valid versioned requests.
+pub(crate) fn evaluate_version(request: &HttpRequest) -> VersionOutcome {
+    if request.path.contains("/mcp") {
+        return VersionOutcome::NotVersioned;
+    }
+    let Some(version) = crate::version_negotiation::resolve_version(request) else {
+        return VersionOutcome::NotVersioned;
+    };
+    let requested = version.to_string();
+    match negotiate_version(Some(&requested), &SUPPORTED) {
+        Ok(negotiated) => {
+            let mut headers =
+                BTreeMap::from([(String::from("x-api-version"), negotiated.to_string())]);
+            if negotiated == ApiVersion::new(2) {
+                headers.extend(deprecation_headers(ApiVersion::new(2), 1_900_000_000));
+            }
+            VersionOutcome::Accepted(headers)
+        }
+        Err(err) => VersionOutcome::Rejected(HttpAdapterResponse {
+            status: err.status_code(),
+            body: err.to_problem_json().into_bytes(),
+            headers: BTreeMap::from([(String::from("accept-version"), String::from("v2, v3"))]),
+        }),
+    }
+}
+
+/// Handles version rejections, multipart, `POST-SSE` and presigned asset requests.
 pub fn dispatch_formats(request: &HttpRequest) -> Option<Result<HttpAdapterResponse, DomainError>> {
-    if let Some(response) = dispatch_version(request) {
-        return Some(response);
+    if let VersionOutcome::Rejected(response) = evaluate_version(request) {
+        return Some(Ok(response));
     }
     if let Err(error) = negotiate_accept(
         request.headers.get("accept").map(String::as_str),
@@ -112,33 +148,6 @@ pub fn dispatch_formats(request: &HttpRequest) -> Option<Result<HttpAdapterRespo
     dispatch_asset(request)
 }
 
-fn dispatch_version(request: &HttpRequest) -> Option<Result<HttpAdapterResponse, DomainError>> {
-    if request.path.contains("/mcp") {
-        return None;
-    }
-    let version = crate::version_negotiation::resolve_version(request)?;
-    let requested = version.to_string();
-    match negotiate_version(Some(&requested), &SUPPORTED) {
-        Ok(version) => {
-            let mut response = negotiate_ok();
-            if version == ApiVersion::new(2) {
-                response
-                    .headers
-                    .extend(deprecation_headers(ApiVersion::new(2), 1_900_000_000));
-            }
-            Some(Ok(response))
-        }
-        Err(err) => Some(Ok(HttpAdapterResponse {
-            status: err.status_code(),
-            body: err.to_problem_json().into_bytes(),
-            headers: BTreeMap::from([(
-                String::from("accept-version"),
-                String::from("v2, v3"),
-            )]),
-        })),
-    }
-}
-
 fn dispatch_asset(request: &HttpRequest) -> Option<Result<HttpAdapterResponse, DomainError>> {
     let secret = std::env::var("ORION_ASSET_SIGNING_SECRET")
         .ok()
@@ -201,10 +210,6 @@ fn dispatch_asset_with_secret(
     Some(Ok(json_response(200, body, &BTreeMap::new())))
 }
 
-fn negotiate_ok() -> HttpAdapterResponse {
-    json_response(200, b"{\"version\":\"ok\"}".to_vec(), &BTreeMap::new())
-}
-
 fn json_response(
     status: u16,
     body: Vec<u8>,
@@ -251,12 +256,20 @@ mod tests {
     #[test]
     fn version_negotiation_returns_deprecation_headers() {
         let req = request("GET", "/orders", &[("accept-version", "v2")], b"");
-        let response = dispatch_formats(&req).expect("owned").expect("ok");
-        assert_eq!(response.status, 200);
-        assert!(response.headers.contains_key("sunset"));
+        assert!(dispatch_formats(&req).is_none(), "valid versioned request must flow through to handler");
+        let VersionOutcome::Accepted(headers) = evaluate_version(&req) else {
+            panic!("expected accepted version headers");
+        };
+        assert_eq!(headers.get("x-api-version").map(String::as_str), Some("v2"));
+        assert!(headers.contains_key("sunset"));
+
         let current = request("GET", "/orders", &[("accept-version", "v3")], b"");
-        let response = dispatch_formats(&current).expect("owned").expect("ok");
-        assert!(!response.headers.contains_key("sunset"));
+        assert!(dispatch_formats(&current).is_none());
+        let VersionOutcome::Accepted(current_headers) = evaluate_version(&current) else {
+            panic!("expected accepted v3");
+        };
+        assert_eq!(current_headers.get("x-api-version").map(String::as_str), Some("v3"));
+        assert!(!current_headers.contains_key("sunset"));
     }
 
     #[test]

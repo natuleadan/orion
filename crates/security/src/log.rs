@@ -183,6 +183,74 @@ const SENSITIVE_NAME_FRAGMENTS: &[&str] = &[
     "private",
 ];
 
+const SENSITIVE_QUERY_EXACT: &[&str] = &[
+    "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "api_key",
+    "apikey",
+    "key",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "auth",
+    "authorization",
+    "session",
+    "session_id",
+    "sig",
+    "signature",
+    "jwt",
+    "code",
+    "client_secret",
+    "private_key",
+];
+
+fn is_sensitive_query_key(key: &str) -> bool {
+    let lowered = key.to_ascii_lowercase();
+    SENSITIVE_QUERY_EXACT.iter().any(|exact| lowered == *exact)
+        || SENSITIVE_NAME_FRAGMENTS
+            .iter()
+            .any(|fragment| lowered.contains(fragment))
+}
+
+/// Redacts sensitive query-parameter values from an HTTP request target (`path?query`).
+#[must_use]
+pub fn redact_query_secrets(target: &str) -> String {
+    let Some((base, rest)) = target.split_once('?') else {
+        return String::from(target);
+    };
+    let (query, fragment) = match rest.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (rest, None),
+    };
+    let mut out = String::with_capacity(target.len());
+    out.push_str(base);
+    out.push('?');
+    for (idx, pair) in query.split('&').enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        if let Some((key, val)) = pair.split_once('=') {
+            out.push_str(key);
+            out.push('=');
+            if is_sensitive_query_key(key) {
+                out.push_str(PII_REDACTION);
+            } else {
+                out.push_str(&redact_pii(val));
+            }
+        } else {
+            out.push_str(pair);
+        }
+    }
+    if let Some(frag) = fragment {
+        out.push('#');
+        out.push_str(frag);
+    }
+    out
+}
+
 fn is_sensitive_name(key: &str) -> bool {
     let lowered = key.to_ascii_lowercase();
     SENSITIVE_NAME_FRAGMENTS.iter().any(|fragment| lowered.contains(fragment))
@@ -315,5 +383,18 @@ mod tests {
         assert!(typed.contains("api_key=***"), "typed text masked by name: {typed}");
         assert!(typed.contains("hint=***"), "redacted variant masked: {typed}");
         assert!(typed.contains("msg=hi"), "typed text rendered: {typed}");
+    }
+
+    #[test]
+    fn redact_query_secrets_masks_sensitive_params_and_preserves_safe_ones() {
+        assert_eq!(redact_query_secrets("/orders"), "/orders");
+        assert_eq!(
+            redact_query_secrets("/cb?token=tok1&page=2&API_KEY=k9#done"),
+            "/cb?token=[REDACTED]&page=2&API_KEY=[REDACTED]#done"
+        );
+        assert_eq!(
+            redact_query_secrets("/reset?pwd=abc&secret=xyz&flag"),
+            "/reset?pwd=[REDACTED]&secret=[REDACTED]&flag"
+        );
     }
 }

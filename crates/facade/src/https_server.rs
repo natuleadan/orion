@@ -46,14 +46,19 @@ pub async fn serve_https_with_drain_ms(
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|_err| internal("bind failed"))?;
+    if let Some(ref registry) = hooks {
+        let _ = registry.emit_server_ready_once();
+    }
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (mut stream, peer) = accepted.map_err(|_err| internal("accept failed"))?;
+                let (stream, peer) = accepted.map_err(|_err| internal("accept failed"))?;
                 let conn_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
                     Some(Ok(guard)) => Some(guard),
-                    Some(Err(err)) => {
-                        crate::access_log::reject_observed(&mut stream, policies.access_log.as_ref(), None, std::time::Instant::now(), 503, &err).await;
+                    Some(Err(_err)) => {
+                        // Drop silently before the TLS handshake: writing plaintext
+                        // HTTP/1.1 into a raw TLS socket corrupts client TLS parsers.
+                        drop(stream);
                         continue;
                     }
                     None => None,
@@ -67,6 +72,7 @@ pub async fn serve_https_with_drain_ms(
                     policies: policies.clone(),
                     cancellation: cancellation.clone(),
                     hooks: hooks.clone(),
+                    transport_security: crate::http_version::TransportSecurity::Tls,
                 };
                 tokio::spawn(async move {
                     if let Ok(tls_stream) = acceptor.accept(stream).await {
@@ -80,6 +86,9 @@ pub async fn serve_https_with_drain_ms(
                 });
             }
             () = wait_cancelled(&cancellation) => {
+                if let Some(ref registry) = hooks {
+                    let _ = registry.emit_before_shutdown_once();
+                }
                 http_drain::drain(
                     &mux,
                     #[cfg(feature = "wss")]
@@ -205,5 +214,64 @@ mod tests {
         )
         .await
         .expect("drain");
+    }
+
+    #[tokio::test]
+    async fn https_emits_ready_before_shutdown_and_drops_rejected_pre_tls_silently() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncReadExt;
+
+        let (cert, key) = ephemeral_server_identity();
+        let initial = orion_transport_rest::ServerTlsConfig {
+            cert_chain_pem: cert,
+            private_key_pem: key,
+            client_ca_pem: None,
+            min_tls_version: orion_transport_rest::TlsMinVersion::default(),
+        };
+        let acceptor = orion_transport_rest::ReloadableTlsAcceptor::new(&initial).expect("acceptor");
+        let ready = Arc::new(AtomicBool::new(false));
+        let before_shutdown = Arc::new(AtomicBool::new(false));
+        let ready_flag = Arc::clone(&ready);
+        let shutdown_flag = Arc::clone(&before_shutdown);
+        let mut registry = HookRegistry::new();
+        registry.subscribe("ready", orion_runtime::LifecycleHook::ListenerReady, move |_| {
+            ready_flag.store(true, Ordering::SeqCst);
+        });
+        registry.subscribe("shutdown", orion_runtime::LifecycleHook::BeforeShutdown, move |_| {
+            shutdown_flag.store(true, Ordering::SeqCst);
+        });
+        let hooks = Arc::new(registry);
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe bind");
+        let addr = probe.local_addr().expect("local addr");
+        drop(probe);
+
+        let token = CancellationToken::new();
+        let server_token = token.clone();
+        let mux = Arc::new(ProtocolMux::default());
+        let invoker: Arc<dyn OperationInvoker> = Arc::new(NoopInvoker);
+        let factory: Arc<dyn Fn() -> Pipeline + Send + Sync> = Arc::new(Pipeline::new);
+        let admission = Some(crate::admission::ConnectionAdmission::new(0, 0));
+        let server = tokio::spawn(async move {
+            serve_https(addr, acceptor, mux, invoker, factory, admission, RoutePolicies::default(), server_token, Some(hooks)).await
+        });
+
+        for _ in 0..50 {
+            if ready.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(ready.load(Ordering::SeqCst), "ListenerReady must fire after HTTPS bind");
+        assert!(!before_shutdown.load(Ordering::SeqCst), "BeforeShutdown must not fire prematurely");
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.expect("tcp connect");
+        let mut bytes = Vec::new();
+        let read_res = client.read_to_end(&mut bytes).await;
+        assert!(bytes.is_empty(), "pre-TLS admission drop must not emit plaintext HTTP/1.1 bytes: {bytes:?} ({read_res:?})");
+
+        token.cancel();
+        server.await.expect("server task").expect("serve_https clean shutdown");
+        assert!(before_shutdown.load(Ordering::SeqCst), "BeforeShutdown must fire before HTTPS drain");
     }
 }

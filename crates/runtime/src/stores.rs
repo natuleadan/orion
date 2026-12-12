@@ -115,10 +115,13 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
     }
 }
 
-/// Single-node [`DistributedLockPort`]: grants immediately with fencing tokens.
+type LockEntry = (u64, std::time::Instant);
+type LockState = (u64, std::collections::BTreeMap<String, LockEntry>);
+
+/// Single-node [`DistributedLockPort`]: mutually exclusive per lock name with TTL and fencing tokens.
 #[derive(Debug, Default)]
 pub struct SingleNodeLock {
-    state: Mutex<(u64, Option<(String, u64)>)>,
+    state: Mutex<LockState>,
 }
 
 impl SingleNodeLock {
@@ -133,15 +136,22 @@ impl DistributedLockPort for SingleNodeLock {
     fn try_acquire<'a>(
         &'a self,
         lock_name: &'a str,
-        _ttl_ms: u64,
+        ttl_ms: u64,
     ) -> BoxFuture<'a, Result<Option<u64>, DomainError>> {
         Box::pin(async move {
+            let now = std::time::Instant::now();
             let mut state = self.state.lock().map_err(|_lock| {
                 DomainError::new(ErrorKind::Internal, "LOCK_POISONED", "lock poisoned")
             })?;
+            if let Some((_, expires_at)) = state.1.get(lock_name)
+                && now < *expires_at
+            {
+                return Ok(None);
+            }
             state.0 = state.0.wrapping_add(1);
             let token = state.0;
-            state.1 = Some((lock_name.to_string(), token));
+            let expires_at = now + std::time::Duration::from_millis(ttl_ms);
+            state.1.insert(lock_name.to_string(), (token, expires_at));
             Ok(Some(token))
         })
     }
@@ -155,9 +165,9 @@ impl DistributedLockPort for SingleNodeLock {
             let mut state = self.state.lock().map_err(|_lock| {
                 DomainError::new(ErrorKind::Internal, "LOCK_POISONED", "lock poisoned")
             })?;
-            match &state.1 {
-                Some((name, token)) if name == lock_name && *token == fencing_token => {
-                    state.1 = None;
+            match state.1.get(lock_name) {
+                Some((token, _)) if *token == fencing_token => {
+                    let _ = state.1.remove(lock_name);
                     Ok(())
                 }
                 _ => Err(DomainError::new(
@@ -207,6 +217,13 @@ mod tests {
         let token = block_on(lock.try_acquire("cron", 1_000))
             .expect("acquire")
             .expect("token");
+        assert!(
+            block_on(lock.try_acquire("cron", 1_000))
+                .expect("second acquire")
+                .is_none(),
+            "held lock must exclude concurrent acquirer"
+        );
+        assert!(block_on(lock.release("cron", token.wrapping_add(1))).is_err());
         assert!(block_on(lock.release("cron", token)).is_ok());
         assert!(block_on(lock.release("cron", token)).is_err());
     }

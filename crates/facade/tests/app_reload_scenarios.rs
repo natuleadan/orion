@@ -159,3 +159,74 @@ fn sighup_rotates_pem_material_through_tls_bridge() {
     initial.client_ca_pem = None;
     let _ = std::fs::remove_file(&config_path);
 }
+
+#[cfg(all(unix, feature = "resilience", feature = "toml-config"))]
+#[test]
+fn sighup_survives_invalid_candidate_and_drives_route_flag_gate() {
+    use orion_contracts::{
+        CallContext, CancellationToken, CorrelationId, ProjectionRole, ReadConsistency, TenantScope,
+    };
+    use orion_facade::{Pipeline, PipelineRequest, RoutePolicy, RouteTable};
+
+    const INITIAL: &str = "max_connections = 32\nmax_concurrent_requests = 8\nrate_limit_per_minute = 120\ndisabled_features = [\"beta\"]\ncors_origins = []\n";
+    const ENABLED: &str = "max_connections = 32\nmax_concurrent_requests = 8\nrate_limit_per_minute = 120\ndisabled_features = []\ncors_origins = []\n";
+
+    let path = std::env::temp_dir().join(format!("orion-resilient-reload-{}.toml", std::process::id()));
+    std::fs::write(&path, INITIAL).expect("write initial");
+    let gate = Arc::new(FlagGateGuard::allowlist(
+        parse_operational_config(INITIAL).expect("parse initial"),
+        ["beta"],
+    ));
+    let addr: SocketAddr = TcpListener::bind("127.0.0.1:0").expect("eph").local_addr().expect("addr");
+    let cancellation = CancellationToken::new();
+    let app = AppBuilder::new()
+        .with_mode(StartMode::Serve)
+        .with_bind(BindAddress::Tcp(addr))
+        .with_invoker(Arc::new(EchoInvoker))
+        .with_config_reload(FileConfigSource::new(&path), Arc::clone(&gate))
+        .with_cancellation(cancellation.clone())
+        .build()
+        .expect("build");
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+    rt.block_on(async {
+        let server = tokio::spawn(async move { app.run().await });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        std::fs::write(&path, "max_connections = 0\n").expect("write invalid candidate");
+        assert!(std::process::Command::new("kill").arg("-HUP").arg(std::process::id().to_string()).status().expect("kill").success());
+        for _ in 0..80 {
+            if gate.rejected_reloads() > 0 { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(gate.rejected_reloads(), 1, "invalid candidate must be rejected without killing loop");
+
+        std::fs::write(&path, ENABLED).expect("write recovery config");
+        assert!(std::process::Command::new("kill").arg("-HUP").arg(std::process::id().to_string()).status().expect("kill").success());
+        let mut recovered = false;
+        for _ in 0..80 {
+            if gate.is_enabled("beta") { recovered = true; break; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(recovered, "reload loop must recover on subsequent valid SIGHUP");
+
+        let table = RouteTable::new()
+            .group("beta_group", RoutePolicy::new().with_flag_gate("beta"))
+            .route("/beta", "beta_group");
+        let mut pipeline = Pipeline::new()
+            .with_route_table(table)
+            .with_flag_gate_guard(Arc::clone(&gate));
+        let ctx = CallContext::new(TenantScope::Global, CorrelationId::default(), CancellationToken::new(), ReadConsistency::Primary, ProjectionRole::Public);
+        let call = OperationCall { operation: String::from("beta.get"), payload: b"ok".to_vec(), metadata: BTreeMap::new() };
+        let invoker = EchoInvoker;
+        let headers = BTreeMap::new();
+        assert!(pipeline.invoke(PipelineRequest::new(&ctx, &call, &invoker, &headers, "GET", "/beta")).await.is_ok());
+
+        gate.reload(parse_operational_config(INITIAL).expect("disable beta")).expect("reload");
+        assert!(pipeline.invoke(PipelineRequest::new(&ctx, &call, &invoker, &headers, "GET", "/beta")).await.is_err());
+
+        cancellation.cancel();
+        let _ = server.await;
+    });
+    let _ = std::fs::remove_file(&path);
+}

@@ -37,3 +37,80 @@ const ID_SCHEMA: SchemaDescriptor = SchemaDescriptor { name: "thing", unknown_fi
  assert!(ro.check(Some("viewer"), orion_facade::ToolCallKind::Read, 1).is_err(), "role enforced"); assert!(ro.check(Some("admin"), orion_facade::ToolCallKind::Write, 11).is_err(), "payload cap enforced");
  assert!(orion_facade::is_jsonrpc_notification(None), "absent id is notification");
 }
+
+#[test]
+fn mcp_tools_list_emits_json_schema_and_sessions_enforce_ttl_batch_and_delete() {
+    use std::time::Duration;
+    use orion_codec::json::parse_json;
+    use orion_facade::HttpProtocolAdapter;
+
+    let managed = McpAdapter::new(McpOriginGuard::new(["https://app.example.com"]))
+        .with_tool("echo", ToolPolicy::new(None::<&str>, ToolAccess::ReadWrite, 4_096))
+        .with_schema("echo", &ID_SCHEMA)
+        .with_handler(Box::new(EchoToolHandler))
+        .with_session_ttl(Duration::from_millis(80))
+        .with_session_required();
+    let hdrs = BTreeMap::from([(String::from("origin"), String::from("https://app.example.com"))]);
+    let init_req = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let init_a = managed.handle(init_req, &hdrs).expect("init a");
+    let init_b = managed.handle(init_req, &hdrs).expect("init b");
+    let sid_a = init_a.session_id.expect("sid a");
+    let sid_b = init_b.session_id.expect("sid b");
+    assert_ne!(sid_a, sid_b, "sessions must be unguessable / non-colliding");
+    assert!(sid_a.len() > "mcp-session-".len() + 16);
+
+    let err_missing = managed
+        .handle(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &hdrs)
+        .expect_err("missing session");
+    assert_eq!(err_missing.code(), "MCP_SESSION_MISSING");
+
+    let mut authed = hdrs.clone();
+    authed.insert(String::from("mcp-session-id"), sid_a);
+    let listed = managed
+        .handle(br#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#, &authed)
+        .expect("tools/list with valid session");
+    let parsed = parse_json(std::str::from_utf8(&listed.body).expect("utf8")).expect("json");
+    let JsonValue::Object(root) = parsed else { panic!("root object") };
+    let JsonValue::Object(res) = root.get("result").expect("result") else { panic!("result obj") };
+    let JsonValue::Array(tools) = res.get("tools").expect("tools") else { panic!("tools array") };
+    let echo_entry = tools
+        .iter()
+        .find_map(|item| match item {
+            JsonValue::Object(map) if map.get("name") == Some(&JsonValue::String(String::from("echo"))) => Some(map),
+            _ => None,
+        })
+        .expect("echo tool present");
+    let JsonValue::Object(schema_obj) = echo_entry.get("inputSchema").expect("inputSchema") else {
+        panic!("schema object");
+    };
+    assert_eq!(schema_obj.get("type"), Some(&JsonValue::String(String::from("object"))));
+    let JsonValue::Object(props) = schema_obj.get("properties").expect("properties") else {
+        panic!("props object");
+    };
+    assert!(props.contains_key("id"));
+
+    let mut bad_batch = hdrs.clone();
+    bad_batch.insert(String::from("mcp-session-id"), String::from("mcp-session-deadbeef"));
+    let err_batch = managed
+        .handle(br#"[{"jsonrpc":"2.0","id":1,"method":"tools/list"}]"#, &bad_batch)
+        .expect_err("batch with invalid session rejected");
+    assert_eq!(err_batch.code(), "MCP_SESSION_INVALID");
+
+    let del = managed
+        .handle_http("DELETE", "/mcp", &[], &authed, None)
+        .expect("handled")
+        .expect("ok");
+    assert_eq!(del.status, 204);
+    let after_revoke = managed
+        .handle(br#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#, &authed)
+        .expect_err("revoked session rejected");
+    assert_eq!(after_revoke.code(), "MCP_SESSION_INVALID");
+
+    let mut exp_hdr = hdrs;
+    exp_hdr.insert(String::from("mcp-session-id"), sid_b);
+    std::thread::sleep(Duration::from_millis(100));
+    let expired = managed
+        .handle(br#"{"jsonrpc":"2.0","id":5,"method":"tools/list"}"#, &exp_hdr)
+        .expect_err("expired session rejected");
+    assert_eq!(expired.code(), "MCP_SESSION_INVALID");
+}

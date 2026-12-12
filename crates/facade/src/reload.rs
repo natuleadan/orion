@@ -283,8 +283,10 @@ where
         tokio::select! {
             signal = signals.recv() => {
                 if signal == ReloadSignal::Hangup {
-                    let candidate = source.load()?;
-                    target.apply(|_| Ok(candidate))?;
+                    // Rejections keep the live snapshot intact and continue listening for subsequent SIGHUPs.
+                    if let Ok(candidate) = source.load() {
+                        let _ = target.apply(|_| Ok(candidate));
+                    }
                 } else {
                     return Ok(());
                 }

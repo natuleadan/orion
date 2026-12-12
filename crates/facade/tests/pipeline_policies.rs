@@ -120,13 +120,14 @@ fn route_cors_allows_listed_origin_and_blocks_unknown() {
 #[test]
 fn route_preflight_answers_options_with_cors_headers() {
     run(async {
-        let empty_headers: BTreeMap<String, String> = BTreeMap::new();
         let invoker = EchoInvoker;
         let ctx = context();
         let call = mk_call("orders.list", b"{}");
-        let mut pipeline = Pipeline::new().with_route_table(table_with(cors()));
+        let mut pipeline = Pipeline::new().with_route_table(table_with(cors().with_max_age_secs(600)));
         let mut headers = BTreeMap::new();
         headers.insert(String::from("origin"), String::from("https://app.example"));
+        headers.insert(String::from("access-control-request-method"), String::from("POST"));
+        headers.insert(String::from("access-control-request-headers"), String::from("content-type"));
         let request = PipelineRequest::new(&ctx, &call, &invoker, &headers, "OPTIONS", "/orders");
         let output = pipeline.invoke(request).await.expect("preflight");
         assert_eq!(output.status, 204);
@@ -134,8 +135,14 @@ fn route_preflight_answers_options_with_cors_headers() {
             output.metadata.get("access-control-allow-origin"),
             Some(&String::from("https://app.example"))
         );
+        assert_eq!(
+            output.metadata.get("access-control-max-age"),
+            Some(&String::from("600"))
+        );
 
-        let bare = PipelineRequest::new(&ctx, &call, &invoker, &empty_headers, "OPTIONS", "/orders");
+        let mut no_origin = BTreeMap::new();
+        no_origin.insert(String::from("access-control-request-method"), String::from("POST"));
+        let bare = PipelineRequest::new(&ctx, &call, &invoker, &no_origin, "OPTIONS", "/orders");
         let err = pipeline.invoke(bare).await.expect_err("no origin");
         assert_eq!(err.kind(), ErrorKind::MethodNotAllowed);
     });
@@ -227,7 +234,7 @@ fn route_max_bytes_overrides_pipeline_default() {
         let request = PipelineRequest::new(&ctx, &call, &invoker, &headers, "POST", "/upload");
         assert_eq!(
             pipeline.invoke(request).await.expect_err("over route cap").kind(),
-            ErrorKind::InvalidInput
+            ErrorKind::PayloadTooLarge
         );
     });
 }

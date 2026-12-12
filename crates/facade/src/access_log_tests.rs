@@ -94,6 +94,7 @@ pub(crate) async fn roundtrip_with(
         policies,
         cancellation: CancellationToken::new(),
         hooks: None,
+        transport_security: crate::http_version::TransportSecurity::Plain,
     };
     client.write_all(request).await.expect("write request");
     handle_connection(server, peer, targets, crate::HttpTransportVersion::Http1).await;
@@ -284,6 +285,7 @@ pub(crate) async fn roundtrip_span(
         policies,
         cancellation: CancellationToken::new(),
         hooks: None,
+        transport_security: crate::http_version::TransportSecurity::Plain,
     };
     client.write_all(request).await.expect("write request");
     handle_connection(server, peer, targets, crate::HttpTransportVersion::Http1).await;
@@ -359,4 +361,25 @@ fn span_exporter_stays_off_unless_configured() {
         .build()
         .expect("build app without span exporter");
     assert!(bare.span_exporter.is_none(), "server spans stay off unless configured");
+}
+
+#[test]
+fn query_secrets_are_redacted_in_access_log_paths() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+    runtime.block_on(async {
+        let sink = VecSink::default();
+        let lines = Arc::clone(&sink.lines);
+        let access_log = AccessLogRuntime::new(Arc::new(sink), AccessLogMode::All, 1_000);
+        let response = roundtrip(
+            Arc::new(Echo),
+            access_log,
+            b"GET /callback?token=secret-tok&page=2&secret=top HTTP/1.1\r\nHost: api.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"));
+        let lines = lines.lock().expect("lines");
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains("secret-tok") && !lines[0].contains("top"), "secret leaked: {}", lines[0]);
+        assert!(lines[0].contains("path=/callback?token=[REDACTED]&page=2&secret=[REDACTED]"), "path redacted: {}", lines[0]);
+    });
 }

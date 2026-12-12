@@ -325,7 +325,7 @@ mod tests {
             )
             .with_host("localhost");
             let err = pipeline.invoke(request).await.expect_err("too large");
-            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert_eq!(err.kind(), ErrorKind::PayloadTooLarge);
         });
     }
 

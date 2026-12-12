@@ -121,9 +121,11 @@ fn six_families_install_the_same_quota_shape() {
         assert!(
             matches!(
                 err.kind(),
-                orion_contracts::ErrorKind::Unavailable | orion_contracts::ErrorKind::Conflict
+                orion_contracts::ErrorKind::Unavailable
+                    | orion_contracts::ErrorKind::Conflict
+                    | orion_contracts::ErrorKind::PayloadTooLarge
             ),
-            "{} must fail closed when its in-flight budget is exceeded: {err:?}",
+            "{} must fail closed when its payload or in-flight budget is exceeded: {err:?}",
             family.name()
         );
         assert_eq!(
@@ -140,7 +142,9 @@ fn six_families_install_the_same_quota_shape() {
             .expect_err("selected family profile must be installed by the factory");
         assert!(matches!(
             err.kind(),
-            orion_contracts::ErrorKind::Unavailable | orion_contracts::ErrorKind::Conflict
+            orion_contracts::ErrorKind::Unavailable
+                | orion_contracts::ErrorKind::Conflict
+                | orion_contracts::ErrorKind::PayloadTooLarge
         ));
     }
 }

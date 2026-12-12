@@ -152,7 +152,7 @@ impl Body for OwnedBody {
     }
 }
 
-async fn collect_body_capped(body: Incoming) -> Result<Vec<u8>, DomainError> {
+async fn collect_body_capped(body: Incoming, max_bytes: usize) -> Result<Vec<u8>, DomainError> {
     let mut pinned = Box::pin(body);
     let mut out = Vec::new();
     let collecting = std::future::poll_fn(|cx| loop {
@@ -160,9 +160,9 @@ async fn collect_body_capped(body: Incoming) -> Result<Vec<u8>, DomainError> {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Ok(data) = frame.into_data() {
                     out.extend_from_slice(&data);
-                    if out.len() > super::MAX_BODY_BYTES {
+                    if out.len() > max_bytes {
                         return Poll::Ready(Err(DomainError::new(
-                            orion_contracts::ErrorKind::InvalidInput,
+                            orion_contracts::ErrorKind::PayloadTooLarge,
                             "H2C_BODY_TOO_LARGE",
                             "request body too large",
                         )));
@@ -184,11 +184,32 @@ async fn collect_body_capped(body: Incoming) -> Result<Vec<u8>, DomainError> {
     }
 }
 
+fn apply_h2c_security_headers(mut builder: hyper::http::response::Builder, existing: &BTreeMap<String, String>) -> hyper::http::response::Builder {
+    let defaults = orion_security::SecurityHeadersPolicy {
+        hsts_max_age_secs: None,
+        ..orion_security::SecurityHeadersPolicy::default()
+    };
+    for (sec_name, sec_value) in defaults.render_headers() {
+        if existing.keys().any(|name| name.eq_ignore_ascii_case(&sec_name)) {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(sec_name.to_ascii_lowercase().as_bytes()), HeaderValue::from_str(&orion_security::HeaderSanitize::sanitize_component(&sec_value))) {
+            builder = builder.header(name, value);
+        }
+    }
+    builder
+}
+
 fn problem_response(status: u16, error: &DomainError) -> hyper::Response<OwnedBody> {
     let status = hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
-    hyper::Response::builder()
-        .status(status)
-        .header(hyper::header::CONTENT_TYPE, "application/problem+json")
+    let empty = BTreeMap::new();
+    let builder = apply_h2c_security_headers(
+        hyper::Response::builder()
+            .status(status)
+            .header(hyper::header::CONTENT_TYPE, "application/problem+json"),
+        &empty,
+    );
+    builder
         .body(OwnedBody::new(error_body(error)))
         .expect("static response parts are valid")
 }
@@ -315,17 +336,19 @@ impl H2Service {
         let (parts, body) = request.into_parts();
         let headers = hyper_headers_to_map(&parts.headers);
         let accept_encoding = headers.get("accept-encoding").cloned();
-        let body = match collect_body_capped(body).await {
+        let path = parts
+            .uri
+            .path_and_query()
+            .map_or("/", |p| p.as_str())
+            .to_owned();
+        let max_bytes = (self.factory)().effective_max_body_bytes(&path);
+        let body = match collect_body_capped(body, max_bytes).await {
             Ok(body) => body,
             Err(error) => return problem_response(error.kind().http_status(), &error),
         };
         let mut http_request = HttpRequest {
             method: parts.method.as_str().to_owned(),
-            path: parts
-                .uri
-                .path_and_query()
-                .map_or("/", |path| path.as_str())
-                .to_owned(),
+            path,
             headers,
             body,
             is_http2: true,
@@ -357,7 +380,10 @@ impl H2Service {
                 let bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
                 let status_code = hyper::StatusCode::from_u16(status)
                     .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
-                let mut builder = hyper::Response::builder().status(status_code);
+                let mut builder = apply_h2c_security_headers(
+                    hyper::Response::builder().status(status_code),
+                    &response_headers,
+                );
                 for (name, value) in &response_headers {
                     if let (Ok(name), Ok(value)) =
                         (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value))
@@ -397,6 +423,7 @@ pub(crate) async fn serve_h2c_connection(
         policies,
         cancellation,
         hooks,
+        transport_security: _,
     } = targets;
     // The connection admission guard is held by the calling task.
     let service = H2Service {

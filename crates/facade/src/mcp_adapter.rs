@@ -5,7 +5,7 @@
 //! `tools/call`, and emits canonical JSON-RPC error codes.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use orion_codec::json::{
     JsonLimits, JsonValue, parse_json_with_limits, reject_unknown_fields, to_json_string,
@@ -14,10 +14,16 @@ use orion_contracts::{DomainError, ErrorKind, SchemaDescriptor, UnknownFieldsPol
 use orion_security::AllowedHosts;
 
 use crate::mcp::{JsonRpcErrorCode, McpOriginGuard, ToolAccess, ToolCallKind, ToolPolicy};
+use self::mcp_session::{
+    McpSessionStore, as_str, codec_failure, count_batch_entries, error_body, error_value,
+    fuzz_parse_mcp_impl, is_initialize, ok_body,
+};
 use crate::mux::{HttpAdapterResponse, HttpProtocolAdapter, MatchPriority};
 
 #[path = "mcp_schema.rs"]
 pub mod schema;
+#[path = "mcp_session.rs"]
+mod mcp_session;
 
 /// Serialized MCP result together with an optional session header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,7 +74,8 @@ pub struct McpAdapter {
     session: Option<String>,
     limits: JsonLimits,
     schemas: BTreeMap<String, &'static SchemaDescriptor>,
-    sequence: AtomicU64,
+    sessions: McpSessionStore,
+    require_session: bool,
 }
 
 impl McpAdapter {
@@ -82,7 +89,8 @@ impl McpAdapter {
             session: None,
             limits: JsonLimits::default(),
             schemas: BTreeMap::new(),
-            sequence: AtomicU64::new(0),
+            sessions: McpSessionStore::new(),
+            require_session: false,
         }
     }
 
@@ -112,6 +120,32 @@ impl McpAdapter {
     pub fn with_session(mut self, session: impl Into<String>) -> Self {
         self.session = Some(session.into());
         self
+    }
+
+ /// Sets the TTL for adapter-managed MCP sessions.
+    #[must_use]
+    pub fn with_session_ttl(mut self, ttl: Duration) -> Self {
+        self.sessions.set_ttl(ttl);
+        self
+    }
+
+ /// Sets the maximum active sessions tracked by the adapter.
+    #[must_use]
+    pub fn with_max_sessions(mut self, max_sessions: usize) -> Self {
+        self.sessions.set_max_sessions(max_sessions);
+        self
+    }
+
+ /// Requires an issued `Mcp-Session-Id` on every request after `initialize`.
+    #[must_use]
+    pub const fn with_session_required(mut self) -> Self {
+        self.require_session = true;
+        self
+    }
+
+ /// Revokes an active adapter-issued session identifier.
+    pub fn revoke_session(&self, session_id: &str) -> bool {
+        self.sessions.revoke(session_id)
     }
 
  /// Replaces the JSON parser limits.
@@ -167,11 +201,38 @@ impl McpAdapter {
             });
         };
 
+        let supplied_session = headers.get("mcp-session-id").map(String::as_str);
+        if self.session.is_none()
+            && let Some(sid) = supplied_session
+            && !self.sessions.validate(sid)
+        {
+            return Err(DomainError::new(
+                ErrorKind::Forbidden,
+                "MCP_SESSION_INVALID",
+                "invalid or expired mcp session",
+            ));
+        }
+        let has_init = match &value {
+            JsonValue::Array(items) => items.iter().any(is_initialize),
+            other => is_initialize(other),
+        };
+        if self.session.is_none() && self.require_session && supplied_session.is_none() && !has_init {
+            return Err(DomainError::new(
+                ErrorKind::Forbidden,
+                "MCP_SESSION_MISSING",
+                "mcp-session-id header required",
+            ));
+        }
+
         match value {
             JsonValue::Array(messages) => {
                 let mut responses = Vec::new();
+                let mut issued_init = false;
                 for message in &messages {
                     if let Some(response) = self.dispatch(message) {
+                        if is_initialize(message) {
+                            issued_init = true;
+                        }
                         responses.push(response);
                     }
                 }
@@ -182,10 +243,8 @@ impl McpAdapter {
                         .unwrap_or_default()
                         .into_bytes()
                 };
-                Ok(McpResult {
-                    body: encoded,
-                    session_id: None,
-                })
+                let session_id = if issued_init { Some(self.sessions.issue()?) } else { None };
+                Ok(McpResult { body: encoded, session_id })
             }
             message => {
                 let Some(response) = self.dispatch(&message) else {
@@ -194,21 +253,17 @@ impl McpAdapter {
                         session_id: None,
                     });
                 };
-                let mut session_id = None;
-                if is_initialize(&message) {
-                    session_id = Some(self.next_session());
-                }
+                let session_id = if is_initialize(&message) {
+                    Some(self.sessions.issue()?)
+                } else {
+                    None
+                };
                 Ok(McpResult {
                     body: to_json_string(&response).unwrap_or_default().into_bytes(),
                     session_id,
                 })
             }
         }
-    }
-
-    fn next_session(&self) -> String {
-        let seq = self.sequence.fetch_add(1, Ordering::AcqRel);
-        format!("mcp-session-{seq:016x}")
     }
 
     fn dispatch(&self, message: &JsonValue) -> Option<JsonValue> {
@@ -284,10 +339,17 @@ impl McpAdapter {
                         ToolAccess::ReadWrite => String::from("read-write"),
                     }),
                 );
+                let input_schema = self
+                    .schemas
+                    .get(name)
+                    .map_or_else(schema::default_input_schema, |desc| schema::schema_to_json_schema(desc));
+                obj.insert(String::from("inputSchema"), input_schema);
                 JsonValue::Object(obj)
             })
             .collect();
-        JsonValue::Array(tools)
+        let mut wrapper = BTreeMap::new();
+        wrapper.insert(String::from("tools"), JsonValue::Array(tools));
+        JsonValue::Object(wrapper)
     }
 
     fn call_tool(&self, params: &JsonValue) -> Result<JsonValue, (JsonRpcErrorCode, &'static str)> {
@@ -336,7 +398,9 @@ impl HttpProtocolAdapter for McpAdapter {
     }
 
     fn matches_http(&self, method: &str, path: &str, _upgrade: Option<&str>) -> MatchPriority {
-        if method.eq_ignore_ascii_case("POST") && path.contains("/mcp") {
+        if (method.eq_ignore_ascii_case("POST") || method.eq_ignore_ascii_case("DELETE"))
+            && path.contains("/mcp")
+        {
             MatchPriority::Dedicated
         } else {
             MatchPriority::NoMatch
@@ -344,17 +408,35 @@ impl HttpProtocolAdapter for McpAdapter {
     }
 
     fn routes_metadata(&self) -> &'static [(&'static str, &'static str)] {
-        &[("POST", "/mcp")]
+        &[("POST", "/mcp"), ("DELETE", "/mcp")]
     }
 
     fn handle_http(
         &self,
-        _method: &str,
+        method: &str,
         _path: &str,
         body: &[u8],
         headers: &BTreeMap<String, String>,
         _invoker: Option<&dyn orion_contracts::OperationInvoker>,
     ) -> Option<Result<HttpAdapterResponse, DomainError>> {
+        if method.eq_ignore_ascii_case("DELETE") {
+            let sid = headers.get("mcp-session-id").map(String::as_str);
+            if let Err(err) = self.guard.validate_request(
+                headers.get("host").map(String::as_str),
+                headers.get("origin").map(String::as_str),
+                None,
+                None,
+                0,
+            ) {
+                return Some(Err(err));
+            }
+            let revoked = sid.is_some_and(|id| self.revoke_session(id));
+            return Some(Ok(HttpAdapterResponse {
+                status: if revoked { 204 } else { 404 },
+                body: Vec::new(),
+                headers: BTreeMap::new(),
+            }));
+        }
         Some(self.handle(body, headers).map(|result| {
             let mut response_headers = BTreeMap::new();
             response_headers.insert(String::from("content-type"), String::from("application/json"));
@@ -372,91 +454,5 @@ impl HttpProtocolAdapter for McpAdapter {
 
 /// Deterministic fuzz entry for the MCP JSON-RPC parser.
 pub fn fuzz_parse_mcp(data: &[u8]) {
-    let adapter = McpAdapter::new(McpOriginGuard::new(["https://app.example.com"]))
-        .with_handler(Box::new(EchoToolHandler));
-    let mut headers = BTreeMap::new();
-    headers.insert(String::from("origin"), String::from("https://app.example.com"));
-    headers.insert(String::from("host"), String::from("api.example.com"));
-    let _ = adapter.handle(data, &headers);
-}
-
-fn is_initialize(value: &JsonValue) -> bool {
-    matches!(value, JsonValue::Object(obj) if obj.get("method").and_then(as_str) == Some("initialize"))
-}
-
-fn ok_body(id: JsonValue, result: JsonValue) -> JsonValue {
-    let mut obj = BTreeMap::new();
-    obj.insert(String::from("jsonrpc"), JsonValue::String(String::from("2.0")));
-    obj.insert(String::from("id"), id);
-    obj.insert(String::from("result"), result);
-    JsonValue::Object(obj)
-}
-
-fn error_value(id: JsonValue, code: JsonRpcErrorCode, message: &str) -> JsonValue {
-    let numeric = match code {
-        JsonRpcErrorCode::ParseError => -32_700,
-        JsonRpcErrorCode::InvalidRequest => -32_600,
-        JsonRpcErrorCode::MethodNotFound => -32_601,
-        JsonRpcErrorCode::InvalidParams => -32_602,
-        JsonRpcErrorCode::InternalError => -32_603,
-    };
-    let mut err = BTreeMap::new();
-    err.insert(String::from("code"), JsonValue::Integer(numeric));
-    err.insert(String::from("message"), JsonValue::String(String::from(message)));
-    let mut obj = BTreeMap::new();
-    obj.insert(String::from("jsonrpc"), JsonValue::String(String::from("2.0")));
-    obj.insert(String::from("id"), id);
-    obj.insert(String::from("error"), JsonValue::Object(err));
-    JsonValue::Object(obj)
-}
-
-fn error_body(id: JsonValue, code: JsonRpcErrorCode, message: &str) -> Vec<u8> {
-    to_json_string(&error_value(id, code, message))
-        .unwrap_or_default()
-        .into_bytes()
-}
-
-fn as_str(value: &JsonValue) -> Option<&str> {
-    match value {
-        JsonValue::String(s) => Some(s),
-        _ => None,
-    }
-}
-
-fn codec_failure() -> DomainError {
-    DomainError::new(ErrorKind::InvalidInput, "MCP_INVALID_UTF8", "body is not utf-8")
-}
-
-fn count_batch_entries(body: &[u8]) -> usize {
-    let mut top_is_array = false;
-    let mut count = 0;
-    let mut depth = 0_i32;
-    let mut in_string = false;
-    let mut escaped = false;
-    for byte in body {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if *byte == b'\\' {
-                escaped = true;
-            } else if *byte == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match *byte {
-            b'"' => in_string = true,
-            b'[' | b'{' => {
-                if depth == 0 {
-                    top_is_array = *byte == b'[';
-                    count = 1;
-                }
-                depth += 1;
-            }
-            b']' | b'}' => depth -= 1,
-            b',' if depth == 1 && top_is_array => count += 1,
-            _ => {}
-        }
-    }
-    count
+    fuzz_parse_mcp_impl(data);
 }

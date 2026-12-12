@@ -207,6 +207,7 @@ mod tests {
         AuthPrincipal {
             subject_id: String::from("user-1"),
             tenant_id: tenant.map(String::from),
+            roles: alloc::vec::Vec::new(),
             source: CredentialSource::Bearer,
             requires_csrf: false,
         }

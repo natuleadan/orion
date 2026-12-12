@@ -9,7 +9,7 @@ use std::vec::Vec;
 
 use orion_contracts::{DomainError, ErrorKind, OperationOutput, TenantScope};
 use orion_crypto::sha256;
-use orion_resilience::{BulkheadPermit, CallOutcome, FailurePolicy, RateLimitDimension, decide};
+use orion_resilience::{BulkheadPermit, CallOutcome, FailurePolicy, IdempotentReplay, RateLimitDimension, decide};
 use orion_runtime::PipelineStage;
 use orion_security::{
     AuthTransport, CsrfBody, CsrfRoute, HeaderSanitize, canonicalize_path, verify_csrf_request,
@@ -17,7 +17,7 @@ use orion_security::{
 
 use crate::route_policies::{CsrfEnforcement, RoutePolicy};
 use crate::transport_profile::has_parity_stages;
-use super::{IdempotencyContext, Pipeline, PipelineRequest, ResolvedRequest};
+use super::{AuthIdentity, IdempotencyContext, Pipeline, PipelineRequest, ResolvedRequest};
 
 impl Pipeline {    /// Skips one consumed quota permit per limiter after a server failure.
     pub(super)fn release_quotas(&mut self, req: &PipelineRequest<'_>, subject: Option<&str>) {
@@ -65,10 +65,16 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
             .and_then(|table| table.policy_for(&canonical))
             .map(|(pattern, policy)| (String::from(pattern), policy.clone()));
         if let Some((_, policy)) = route.as_ref() {
-            if let Some(gate) = policy.flag_gate.as_deref()
-                && !self.features.contains(gate)
-            {
-                return Err(denied(ErrorKind::NotFound));
+            if let Some(gate) = policy.flag_gate.as_deref() {
+                let enabled = match &self.feature_checker {
+                    Some(checker) => {
+                        checker(gate) && (self.features.is_empty() || self.features.contains(gate))
+                    }
+                    None => self.features.contains(gate),
+                };
+                if !enabled {
+                    return Err(denied(ErrorKind::NotFound));
+                }
             }
         }
         if req.method() == "OPTIONS" {
@@ -81,40 +87,53 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
         }
         Ok((canonical, skip, route, None))
     }
-    /// Runs the resilience stage, returning a cached response on idempotent replay.
+    /// Runs the resilience stage, returning a cached response on idempotent replay
+    /// or an RAII lease guard when an in-flight claim is acquired.
     pub(super)fn resilience_stage(
         &mut self,
         req: &PipelineRequest<'_>,
         idem: &IdempotencyContext,
         now_ms: u64,
         executed_hooks: &mut BTreeSet<String>,
-    ) -> Result<Option<OperationOutput>, DomainError> {
+    ) -> Result<(Option<OperationOutput>, Option<super::panic_guard::IdempotencyLeaseGuard>), DomainError> {
         if !self.allows("resilience") {
-            return Ok(None);
+            return Ok((None, None));
         }
         if let Some(output) = self.run_stage_hooks("resilience", req.ctx(), executed_hooks)? {
-            return Ok(Some(output));
+            return Ok((Some(output), None));
         }
         self.stages.push(PipelineStage::Resilience);
-        if let Some(cached) = self.claim_idempotency(&idem.key, &idem.fingerprint, now_ms)? {
+        if let Some(replay) = self.claim_idempotency(&idem.key, &idem.fingerprint, now_ms)? {
             if self.allows("egress") {
                 if let Some(output) =
                     self.run_stage_hooks("egress", req.ctx(), executed_hooks)?
                 {
-                    return Ok(Some(output));
+                    return Ok((Some(output), None));
                 }
                 self.stages.push(PipelineStage::Egress);
             }
             if let Some(early) = self.run_remaining(req.ctx(), executed_hooks)? {
-                return Ok(Some(early));
+                return Ok((Some(early), None));
             }
-            return Ok(Some(OperationOutput {
-                status: 200,
-                payload: cached,
-                metadata: BTreeMap::new(),
-            }));
+            return Ok((
+                Some(OperationOutput {
+                    status: replay.status,
+                    payload: replay.payload,
+                    metadata: replay.metadata,
+                }),
+                None,
+            ));
         }
-        Ok(None)
+        let lease_guard = match self.idempotency.as_ref() {
+            Some(crate::shared::Shared::Shared(arc)) => {
+                Some(super::panic_guard::IdempotencyLeaseGuard::new(
+                    std::sync::Arc::clone(arc),
+                    idem.key.clone(),
+                ))
+            }
+            _ => None,
+        };
+        Ok((None, lease_guard))
     }
     pub(super)fn ensure_valid_chain(&self) -> Result<(), DomainError> {
         if self.chain_valid {
@@ -161,12 +180,20 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
             .as_ref()
             .and_then(|(_, policy)| policy.max_bytes)
             .or(self.max_body_bytes);
-        if let Some(max) = cap
-            && let Some(len) = req.headers().get("content-length")
-            && let Ok(parsed) = len.parse::<u64>()
-            && parsed > max
-        {
-            return Err(denied(ErrorKind::InvalidInput));
+        if let Some(max) = cap {
+            let declared_over = req
+                .headers()
+                .get("content-length")
+                .and_then(|len| len.parse::<u64>().ok())
+                .is_some_and(|parsed| parsed > max);
+            let actual_over = u64::try_from(req.call().payload.len()).unwrap_or(u64::MAX) > max;
+            if declared_over || actual_over {
+                return Err(DomainError::new(
+                    ErrorKind::PayloadTooLarge,
+                    "PAYLOAD_TOO_LARGE",
+                    "request body exceeds route limit",
+                ));
+            }
         }
         let csrf = match route {
             Some((_, policy)) => policy.csrf,
@@ -233,9 +260,9 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
         }
         Err(denied(ErrorKind::Unauthorized))
     }
-    pub(super)fn authenticate(&self, req: &PipelineRequest<'_>) -> Result<Option<String>, DomainError> {
+    pub(super)fn authenticate(&self, req: &PipelineRequest<'_>) -> Result<Option<AuthIdentity>, DomainError> {
         match self.auth.as_ref() {
-            Some(hook) => hook.authenticate(req.headers()),
+            Some(hook) => hook.authenticate_identity(req.headers()),
             None => Ok(None),
         }
     }
@@ -245,7 +272,7 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
         req: &PipelineRequest<'_>,
         now_ms: u64,
         route: Option<(&str, &RoutePolicy)>,
-    ) -> Result<Option<String>, DomainError> {
+    ) -> Result<Option<AuthIdentity>, DomainError> {
         self.apply_pre_policies(req, now_ms, route)?;
         if let Some(shared) = self.bruteforce.as_mut() {
             let protector = shared.lock();
@@ -264,10 +291,11 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
                 Ok(None) => {}
             }
         }
-        let subject = auth_outcome?;
+        let identity = auth_outcome?;
         if let Some(max_age_secs) = route.and_then(|(_, policy)| policy.mfa_step_up_max_age_secs) {
-            let authenticated = subject
-                .as_deref()
+            let authenticated = identity
+                .as_ref()
+                .map(|id| id.subject.as_str())
                 .ok_or_else(|| denied(ErrorKind::Forbidden))?;
             let hook = self
                 .auth
@@ -276,7 +304,7 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
             hook.require_mfa_step_up(req.headers(), authenticated, now_ms / 1_000, max_age_secs)?;
         }
         Self::check_auth_modes(req, route)?;
-        Ok(subject)
+        Ok(identity)
     }
     pub(super)fn authorize_and_quota(
         &mut self,
@@ -333,48 +361,21 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
         };
         let subject = subject.unwrap_or("public");
         let supplied = req.headers().get("idempotency-key").map_or("public", String::as_str);
-        format!(
-            "{}:{}|{}:{}|{}:{}|{}:{}|{}:{}",
-            req.method().len(),
-            req.method(),
-            path.len(),
-            path,
-            tenant.len(),
-            tenant,
-            subject.len(),
-            subject,
-            supplied.len(),
-            supplied
-        )
+        format!("{}:{}|{}:{}|{}:{}|{}:{}|{}:{}", req.method().len(), req.method(), path.len(), path, tenant.len(), tenant, subject.len(), subject, supplied.len(), supplied)
     }
-    pub(super)fn claim_idempotency(
-        &mut self,
-        key: &str,
-        fingerprint: &[u8; 32],
-        now_ms: u64,
-    ) -> Result<Option<Vec<u8>>, DomainError> {
+    pub(super)fn claim_idempotency(&mut self, key: &str, fingerprint: &[u8; 32], now_ms: u64) -> Result<Option<IdempotentReplay>, DomainError> {
         match self.idempotency.as_mut() {
-            Some(shared) => shared
-                .lock()
-                .acquire(key, *fingerprint, now_ms)
-                .map_err(DomainError::from),
+            Some(shared) => shared.lock().acquire_replay(key, *fingerprint, now_ms).map_err(DomainError::from),
             None => Ok(None),
         }
     }
     pub(super)fn acquire_concurrency(&mut self) -> Result<Option<BulkheadPermit>, DomainError> {
         if let Some(ref shedder) = self.shedder {
-            let in_flight = self
-                .bulkhead
-                .as_mut()
-                .map_or(0, |shared| shared.lock().active());
+            let in_flight = self.bulkhead.as_mut().map_or(0, |shared| shared.lock().active());
             shedder.admit(in_flight).map_err(DomainError::from)?;
         }
         match self.bulkhead.as_mut() {
-            Some(shared) => shared
-                .lock()
-                .try_acquire()
-                .map(Some)
-                .map_err(DomainError::from),
+            Some(shared) => shared.lock().try_acquire().map(Some).map_err(DomainError::from),
             None => Ok(None),
         }
     }
@@ -417,29 +418,23 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
     pub(super)fn translate(&self, outcome: Result<OperationOutput, DomainError>) -> Result<OperationOutput, DomainError> {
         outcome.map_err(|err| {
             let status = err.kind().http_status();
-            let message = if status >= 500 {
-                String::from("internal operation failure")
-            } else {
-                HeaderSanitize::sanitize_component(err.message())
-            };
+            let message = if status >= 500 { String::from("internal operation failure") } else { HeaderSanitize::sanitize_component(err.message()) };
             let translated = DomainError::with_owned_message(err.kind(), err.code(), message);
-            match err.backtrace() {
-                Some(trace) => translated.with_backtrace_text(trace.to_owned()),
-                None => translated,
-            }
+            match err.backtrace() { Some(trace) => translated.with_backtrace_text(trace.to_owned()), None => translated }
         })
     }
-    pub(super)fn complete_idempotency(
-        &mut self,
-        key: &str,
-        fingerprint: &[u8; 32],
-        output: &OperationOutput,
-        now_ms: u64,
-    ) {
+    pub(super)fn complete_idempotency(&mut self, key: &str, fingerprint: &[u8; 32], output: &OperationOutput, now_ms: u64) {
         if let Some(shared) = self.idempotency.as_mut() {
-            shared
-                .lock()
-                .complete(key, *fingerprint, output.payload.clone(), now_ms);
+            shared.lock().complete_replay(
+                key,
+                *fingerprint,
+                IdempotentReplay {
+                    status: output.status,
+                    payload: output.payload.clone(),
+                    metadata: output.metadata.clone(),
+                },
+                now_ms,
+            );
         }
     }
     /// Releases an in-flight lease without storing a response (error path).

@@ -444,3 +444,15 @@ fn pna_grant_is_fail_closed_and_reporting_renders() {
     assert!(rendered.iter().any(|(n, v)| n == "Reporting-Endpoints" && v == "csp=\"https://r.example.com/x\""));
     assert!(rendered.iter().any(|(n, _)| n == "Strict-Transport-Security"));
 }
+
+#[test]
+fn csp_profiles_separate_api_from_docs() {
+    use orion_security::policies::CspProfile;
+    let api = CspProfile::Api.build();
+    let docs = CspProfile::Docs.build();
+    assert!(api.contains("default-src 'self'"), "API stays strict");
+    assert!(!api.contains("unsafe-inline"), "API forbids inline styles");
+    assert!(docs.contains("unsafe-inline"), "docs renderer needs inline styles");
+    assert!(docs.contains("img-src 'self' data:"), "docs allows inline images");
+    assert_eq!(CspProfile::default(), CspProfile::Api);
+}

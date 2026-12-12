@@ -31,6 +31,21 @@ impl Pipeline {
         self.uniform_quota
     }
 
+    /// Resolves the maximum inbound body cap for `path` (route -> pipeline -> 64 KiB).
+    pub(crate) fn effective_max_body_bytes(&self, path: &str) -> usize {
+        let route_cap = orion_security::canonicalize_path(path).ok().and_then(|canonical| {
+            self.route_table
+                .as_ref()
+                .and_then(|table| table.policy_for(&canonical))
+                .and_then(|(_, policy)| policy.max_bytes)
+        });
+        route_cap
+            .or(self.max_body_bytes)
+            .map_or(crate::http_server::MAX_BODY_BYTES, |cap| {
+                usize::try_from(cap).unwrap_or(usize::MAX)
+            })
+    }
+
     /// Charges an inbound payload against bandwidth and in-flight memory.
     pub(crate) fn charge_uniform_ingress(
         &mut self,

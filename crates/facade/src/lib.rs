@@ -466,7 +466,7 @@ pub use pipeline_auth::{RoleRouteGuard, RouterAuthHook};
 #[cfg(feature = "auth")]
 pub use remote_auth::{RemoteJwksProvider, RemoteOAuthIntrospector};
 #[cfg(feature = "resilience")]
-pub use pipeline::{AuthHook, RouteGuard, Pipeline};
+pub use pipeline::{AuthHook, AuthIdentity, RouteGuard, Pipeline};
 #[cfg(feature = "resilience")]
 pub use interceptor::{InvocationInterceptor, ErrorRecoverer, InterceptDecision, intercept_both_fn, intercept_fn};
 pub use job_routes::JobRoutes;

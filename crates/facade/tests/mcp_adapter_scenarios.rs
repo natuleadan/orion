@@ -113,10 +113,19 @@ fn tools_list_exposes_registered_tools() {
     let JsonValue::Object(obj) = &response else {
         panic!("expected object");
     };
-    let JsonValue::Array(tools) = obj.get("result").expect("result") else {
-        panic!("expected array");
+    let JsonValue::Object(result_obj) = obj.get("result").expect("result") else {
+        panic!("expected result object");
+    };
+    let JsonValue::Array(tools) = result_obj.get("tools").expect("tools array") else {
+        panic!("expected tools array");
     };
     assert_eq!(tools.len(), 3);
+    for entry in tools {
+        let JsonValue::Object(map) = entry else {
+            panic!("expected tool object");
+        };
+        assert!(map.contains_key("inputSchema"), "every tool must declare inputSchema");
+    }
 }
 
 #[test]

@@ -24,6 +24,7 @@ pub enum OverlapPolicy {
 pub struct Scheduler {
     last_run_slot: BTreeMap<String, u64>,
     running_jobs: BTreeSet<String>,
+    active_locks: BTreeMap<String, u64>,
     paused: bool,
     shut_down: bool,
 }
@@ -67,6 +68,24 @@ impl Scheduler {
  /// Marks `job_name` as finished so [`OverlapPolicy::SkipIfRunning`] can admit future ticks.
     pub fn mark_finished(&mut self, job_name: &str) {
         self.running_jobs.remove(job_name);
+        self.active_locks.remove(job_name);
+    }
+
+ /// Marks `job_name` as finished and releases its held distributed lock token, if any.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`DomainError`] if releasing the distributed lock fails.
+    pub async fn mark_finished_with_lock(
+        &mut self,
+        job_name: &str,
+        lock: &dyn DistributedLockPort,
+    ) -> Result<(), DomainError> {
+        self.running_jobs.remove(job_name);
+        if let Some(token) = self.active_locks.remove(job_name) {
+            lock.release(job_name, token).await?;
+        }
+        Ok(())
     }
 
  /// Triggers `job_name` for `current_slot` without catching up skipped slots, using `lock`.
@@ -104,7 +123,11 @@ impl Scheduler {
             return Ok(false);
         };
         self.last_run_slot.insert(String::from(job_name), current_slot);
-        lock.release(job_name, token).await?;
+        if matches!(overlap, OverlapPolicy::SkipIfRunning) {
+            self.active_locks.insert(String::from(job_name), token);
+        } else {
+            lock.release(job_name, token).await?;
+        }
         Ok(true)
     }
 

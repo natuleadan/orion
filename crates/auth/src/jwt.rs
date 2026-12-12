@@ -121,6 +121,8 @@ pub(crate) fn validate_claims_json(
         return Err(AccessFailure::InvalidToken);
     }
 
+    let (tenant_id, roles) = crate::jwt_claims::parse_identity_claims(&pay)?;
+
     Ok(TokenClaims {
         sub,
         purpose,
@@ -130,22 +132,12 @@ pub(crate) fn validate_claims_json(
         iss,
         aud,
         nbf,
+        tenant_id,
+        roles,
     })
 }
 
-pub(crate) fn extract_u64(map: &BTreeMap<String, JsonValue>, key: &str) -> Result<u64, AccessFailure> {
-    match map.get(key) {
-        Some(JsonValue::Integer(n)) => u64::try_from(*n).map_err(|_e| AccessFailure::InvalidToken),
-        _ => Err(AccessFailure::InvalidToken),
-    }
-}
-
-pub(crate) fn as_u64(value: &JsonValue) -> Result<u64, AccessFailure> {
-    match value {
-        JsonValue::Integer(n) => u64::try_from(*n).map_err(|_e| AccessFailure::InvalidToken),
-        _ => Err(AccessFailure::InvalidToken),
-    }
-}
+pub(crate) use crate::jwt_claims::{as_u64, extract_u64};
 
 /// Computes the HMAC tag for `alg` (`HS256`/`HS384`/`HS512`).
 ///
@@ -288,6 +280,7 @@ impl TokenIssuer {
                 JsonValue::Integer(i64::try_from(not_before).unwrap_or(i64::MAX)),
             );
         }
+        crate::jwt_claims::write_identity_claims(&mut pay, claims);
         let pay_json = to_json_string(&JsonValue::Object(pay)).map_err(|_e| AccessFailure::InvalidToken)?;
         let mut signing_input = b64url_encode(hdr_json.as_bytes());
         signing_input.push('.');

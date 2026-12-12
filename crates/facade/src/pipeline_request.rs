@@ -118,4 +118,19 @@ impl<'a> PipelineRequest<'a> {
     pub const fn path(&self) -> &'a str {
         self.path
     }
+
+    /// Clones this request view with an updated effective [`CallContext`].
+    pub(crate) const fn with_ctx<'b>(&'b self, ctx: &'b CallContext) -> PipelineRequest<'b> {
+        PipelineRequest {
+            ctx,
+            call: self.call,
+            invoker: self.invoker,
+            headers: self.headers,
+            method: self.method,
+            path: self.path,
+            query: self.query,
+            host: self.host,
+            client_ip: self.client_ip,
+        }
+    }
 }

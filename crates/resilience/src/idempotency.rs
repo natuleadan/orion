@@ -10,11 +10,28 @@ use alloc::string::String;
 
 use crate::error::ResilienceError;
 
+/// Replay payload with HTTP status and response metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotentReplay {
+    /// Original HTTP status code (for example `201`).
+    pub status: u16,
+    /// Original response body bytes.
+    pub payload: alloc::vec::Vec<u8>,
+    /// Original response headers/metadata (for example `location`).
+    pub metadata: BTreeMap<String, String>,
+}
+
 /// Stored state for an idempotency key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum IdempotencyEntry {
     InFlight { fingerprint: [u8; 32], expires_at_ms: u64 },
-    Completed { fingerprint: [u8; 32], response: alloc::vec::Vec<u8>, expires_at_ms: u64 },
+    Completed {
+        fingerprint: [u8; 32],
+        status: u16,
+        response: alloc::vec::Vec<u8>,
+        metadata: BTreeMap<String, String>,
+        expires_at_ms: u64,
+    },
 }
 
 /// Five-field idempotency key with an injective, length-prefixed canonical form.
@@ -144,6 +161,21 @@ impl IdempotencyGuard {
         fingerprint: [u8; 32],
         now_ms: u64,
     ) -> Result<Option<alloc::vec::Vec<u8>>, ResilienceError> {
+        self.acquire_replay(key, fingerprint, now_ms)
+            .map(|opt| opt.map(|replay| replay.payload))
+    }
+
+ /// Acquires an execution lease for `key` and `fingerprint`, or returns the full cached [`IdempotentReplay`].
+ ///
+ /// # Errors
+ ///
+ /// Returns [`ResilienceError::IdempotencyInFlight`] or [`ResilienceError::IdempotencyConflict`].
+    pub fn acquire_replay(
+        &mut self,
+        key: &str,
+        fingerprint: [u8; 32],
+        now_ms: u64,
+    ) -> Result<Option<IdempotentReplay>, ResilienceError> {
         if let Some(existing) = self.entries.get(key) {
             match existing {
                 IdempotencyEntry::InFlight {
@@ -157,13 +189,19 @@ impl IdempotencyGuard {
                 }
                 IdempotencyEntry::Completed {
                     fingerprint: fp,
+                    status,
                     response,
+                    metadata,
                     expires_at_ms,
                 } if now_ms < *expires_at_ms => {
                     if *fp != fingerprint {
                         return Err(ResilienceError::IdempotencyConflict);
                     }
-                    return Ok(Some(response.clone()));
+                    return Ok(Some(IdempotentReplay {
+                        status: *status,
+                        payload: response.clone(),
+                        metadata: metadata.clone(),
+                    }));
                 }
                 _ => {}
             }
@@ -222,15 +260,70 @@ impl IdempotencyGuard {
         }
     }
 
- /// Marks `key` completed and stores `response` for future replays.
+ /// Marks `key` completed and stores `response` with status `200` for future replays.
     pub fn complete(&mut self, key: &str, fingerprint: [u8; 32], response: alloc::vec::Vec<u8>, now_ms: u64) {
+        self.complete_replay(
+            key,
+            fingerprint,
+            IdempotentReplay {
+                status: 200,
+                payload: response,
+                metadata: BTreeMap::new(),
+            },
+            now_ms,
+        );
+    }
+
+ /// Marks `key` completed and stores a full [`IdempotentReplay`] (status, body, and metadata).
+    pub fn complete_replay(
+        &mut self,
+        key: &str,
+        fingerprint: [u8; 32],
+        replay: IdempotentReplay,
+        now_ms: u64,
+    ) {
         self.entries.insert(
             String::from(key),
             IdempotencyEntry::Completed {
                 fingerprint,
-                response,
+                status: replay.status,
+                response: replay.payload,
+                metadata: replay.metadata,
                 expires_at_ms: now_ms.saturating_add(self.lease_ttl_ms),
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_preserves_status_and_metadata() {
+        let mut guard = IdempotencyGuard::new(5_000);
+        let fp = [9_u8; 32];
+        assert_eq!(guard.acquire_replay("k1", fp, 100), Ok(None));
+        let metadata = BTreeMap::from([
+            (String::from("location"), String::from("/orders/42")),
+            (String::from("etag"), String::from("\"v1\"")),
+        ]);
+        guard.complete_replay(
+            "k1",
+            fp,
+            IdempotentReplay {
+                status: 201,
+                payload: b"{\"id\":42}".to_vec(),
+                metadata: metadata.clone(),
+            },
+            110,
+        );
+        let replayed = guard
+            .acquire_replay("k1", fp, 200)
+            .expect("replay succeeds")
+            .expect("cached entry exists");
+        assert_eq!(replayed.status, 201);
+        assert_eq!(replayed.payload, b"{\"id\":42}");
+        assert_eq!(replayed.metadata, metadata);
     }
 }

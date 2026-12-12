@@ -17,4 +17,5 @@ pub(crate) struct ConnectionTargets {
     pub(crate) policies: RoutePolicies,
     pub(crate) cancellation: CancellationToken,
     pub(crate) hooks: Option<std::sync::Arc<orion_runtime::HookRegistry>>,
+    pub(crate) transport_security: crate::http_version::TransportSecurity,
 }

@@ -311,6 +311,7 @@ fn untrusted_spoofed_identity_is_stripped_before_auth() {
             },
             cancellation: CancellationToken::new(),
             hooks: None,
+            transport_security: crate::http_version::TransportSecurity::Plain,
         };
         client
             .write_all(
@@ -368,6 +369,7 @@ fn panicking_handler_yields_500_and_server_survives() {
             policies: RoutePolicies::default(),
             cancellation: CancellationToken::new(),
             hooks: None,
+            transport_security: crate::http_version::TransportSecurity::Plain,
         };
         client
             .write_all(b"GET /health HTTP/1.1\r\nHost: api.test\r\nConnection: close\r\n\r\n")
@@ -398,5 +400,96 @@ fn panicking_handler_yields_500_and_server_survives() {
             "server must survive panics, got: {second}"
         );
     });
+}
+
+#[test]
+fn trusted_proxy_still_rejects_crlf_and_duplicate_headers_merge() {
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use orion_contracts::CancellationToken;
+    use crate::http_dispatch::handle_connection;
+    use crate::http_targets::ConnectionTargets;
+    use crate::mux::ProtocolMux;
+    use crate::pipeline::Pipeline;
+    use crate::route_policies::RoutePolicies;
+
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+    runtime.block_on(async {
+        let (mut client, server) = tokio::io::duplex(8_192);
+        let req = "GET /ok HTTP/1.1\r\nHost: h\r\nX-Forwarded-For: 1.1.1.1\r\nX-Forwarded-For: 2.2.2.2\r\nX-Evil: a\u{202e}b\r\nConnection: close\r\n\r\n".as_bytes();
+        client.write_all(req).await.expect("write");
+        let peer: std::net::SocketAddr = "10.0.0.5:9000".parse().expect("peer");
+        let targets = ConnectionTargets {
+            mux: Arc::new(ProtocolMux::new()),
+            invoker: Arc::new(crate::access_log_tests::Echo),
+            factory: Arc::new(Pipeline::new),
+            admission: None,
+            policies: RoutePolicies { trusted_proxies: vec![String::from("10.0.0.0/8")], ..RoutePolicies::default() },
+            cancellation: CancellationToken::new(),
+            hooks: None,
+            transport_security: crate::http_version::TransportSecurity::Plain,
+        };
+        handle_connection(server, peer, targets, crate::HttpTransportVersion::Http1).await;
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.expect("read");
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.starts_with("HTTP/1.1 422") && text.contains("SEC_BIDI_FORBIDDEN"),
+            "trusted proxy bidi injection must reject 422: {text}"
+        );
+
+        let (mut c2, s2) = tokio::io::duplex(8_192);
+        c2.write_all(b"GET /ok HTTP/1.1\r\nHost: h\r\nCookie: a=1\r\nCookie: b=2\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n").await.expect("write");
+        assert!(crate::http_server::read_request(&mut { s2 }).await.is_err(), "conflicting content-length rejects");
+        drop(c2);
+
+        let (mut c3, mut s3) = tokio::io::duplex(8_192);
+        c3.write_all(b"GET /ok HTTP/1.1\r\nHost: h\r\nCookie: a=1\r\nCookie: b=2\r\nX-Note: one\r\nX-Note: two\r\n\r\n").await.expect("write");
+        let parsed = crate::http_server::read_request(&mut s3).await.expect("merged");
+        assert_eq!(parsed.headers.get("cookie").map(String::as_str), Some("a=1; b=2"));
+        assert_eq!(parsed.headers.get("x-note").map(String::as_str), Some("one, two"));
+    });
+}
+
+#[tokio::test]
+async fn http1_route_max_bytes_overrides_default_64kib_and_returns_413() {
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+
+    let table = crate::RouteTable::new()
+        .group("bulk", crate::RoutePolicy::new().with_max_bytes(80_000))
+        .group("tiny", crate::RoutePolicy::new().with_max_bytes(8))
+        .route("/bulk", "bulk")
+        .route("/tiny", "tiny");
+    let factory = Arc::new(move || crate::Pipeline::new().with_route_table(table.clone()));
+
+    let (mut c_bulk, mut s_bulk) = tokio::io::duplex(128 * 1024);
+    let body = "a".repeat(70_000);
+    let req = format!(
+        "POST /bulk HTTP/1.1\r\nHost: h\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    tokio::spawn(async move {
+        let _ = c_bulk.write_all(req.as_bytes()).await;
+    });
+    let parsed = crate::http_server::read_request_with_cap(&mut s_bulk, |path| {
+        factory().effective_max_body_bytes(path)
+    })
+    .await
+    .expect("bulk route > 64 KiB allowed");
+    assert_eq!(parsed.body.len(), 70_000);
+
+    let (mut c_tiny, mut s_tiny) = tokio::io::duplex(4_096);
+    c_tiny
+        .write_all(b"POST /tiny HTTP/1.1\r\nHost: h\r\nContent-Length: 12\r\n\r\n123456789012")
+        .await
+        .expect("write tiny");
+    let err = crate::http_server::read_request_with_cap(&mut s_tiny, |path| {
+        factory().effective_max_body_bytes(path)
+    })
+    .await
+    .expect_err("tiny route rejects 12 > 8");
+    assert_eq!(err.kind(), orion_contracts::ErrorKind::PayloadTooLarge);
+    assert_eq!(err.kind().http_status(), 413);
 }
 

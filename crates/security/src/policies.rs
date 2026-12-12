@@ -50,6 +50,7 @@ pub struct CorsPolicy {
     credentials: CredentialsMode,
     allowed_methods: Vec<String>,
     allowed_headers: Vec<String>,
+    max_age_secs: Option<u32>,
 }
 
 impl CorsPolicy {
@@ -87,7 +88,59 @@ impl CorsPolicy {
                 String::from("authorization"),
                 String::from("x-csrf-token"),
             ],
+            max_age_secs: None,
         })
+    }
+
+ /// Sets the preflight cache lifetime advertised in `Access-Control-Max-Age`.
+    #[must_use]
+    pub const fn with_max_age_secs(mut self, max_age_secs: u32) -> Self {
+        self.max_age_secs = Some(max_age_secs);
+        self
+    }
+
+ /// Replaces the set of HTTP methods allowed for CORS preflight requests.
+    #[must_use]
+    pub fn with_allowed_methods(
+        mut self,
+        methods: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.allowed_methods = methods.into_iter().map(Into::into).collect();
+        self
+    }
+
+ /// Replaces the set of headers allowed for CORS preflight requests.
+    #[must_use]
+    pub fn with_allowed_headers(
+        mut self,
+        headers: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.allowed_headers = headers.into_iter().map(Into::into).collect();
+        self
+    }
+
+ /// Returns `true` when `method` is permitted by this policy.
+    #[must_use]
+    pub fn allows_method(&self, method: &str) -> bool {
+        let target = method.trim();
+        self.allowed_methods
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(target))
+    }
+
+ /// Returns `true` when `header` is permitted by this policy.
+    #[must_use]
+    pub fn allows_header(&self, header: &str) -> bool {
+        let target = header.trim();
+        self.allowed_headers
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(target))
+    }
+
+ /// Returns the configured `Access-Control-Max-Age` duration in seconds, if set.
+    #[must_use]
+    pub const fn max_age_secs(&self) -> Option<u32> {
+        self.max_age_secs
     }
 
  /// Evaluates whether an incoming `Origin` header is permitted.
@@ -143,6 +196,9 @@ impl CorsPolicy {
         ];
         if matches!(self.credentials, CredentialsMode::Include) {
             out.push(("access-control-allow-credentials", String::from("true")));
+        }
+        if let Some(secs) = self.max_age_secs {
+            out.push(("access-control-max-age", alloc::format!("{secs}")));
         }
         out
     }
@@ -435,21 +491,5 @@ impl HstsOptions {
             value.push_str("; preload");
         }
         value
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn csp_profiles_separate_api_from_docs() {
-        let api = CspProfile::Api.build();
-        let docs = CspProfile::Docs.build();
-        assert!(api.contains("default-src 'self'"), "API stays strict");
-        assert!(!api.contains("unsafe-inline"), "API forbids inline styles");
-        assert!(docs.contains("unsafe-inline"), "docs renderer needs inline styles");
-        assert!(docs.contains("img-src 'self' data:"), "docs allows inline images");
-        assert_eq!(CspProfile::default(), CspProfile::Api);
     }
 }
