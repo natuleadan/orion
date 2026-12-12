@@ -3,6 +3,7 @@
 use orion_contracts::DomainError;
 
 use crate::harness::{HarnessResponse, TestHarness};
+use crate::harness_request::HarnessRequest;
 
 /// Multi-protocol in-memory test client bound to a [`TestHarness`].
 #[derive(Debug, Clone)]
@@ -30,6 +31,16 @@ impl<'a> TestClient<'a> {
     /// Returns the attached bearer token, if any.
     pub fn bearer_token(&self) -> Option<&str> {
         self.bearer_token.as_deref()
+    }
+
+    /// Starts a chainable request preset with this client's bearer token.
+    #[must_use]
+    pub fn request(&self, method: &str, path: &str) -> HarnessRequest<'_> {
+        let request = HarnessRequest::new(self.harness, method, path);
+        match &self.bearer_token {
+            Some(token) => request.bearer(token.clone()),
+            None => request,
+        }
     }
 
     /// Dispatches an in-memory REST request through the bound harness.

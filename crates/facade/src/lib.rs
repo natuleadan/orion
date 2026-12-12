@@ -259,6 +259,7 @@ pub mod h3_adapter;
 pub mod gateway;
 pub mod harness;
 mod harness_redirect;
+mod harness_response;
 #[cfg(feature = "resilience")]
 pub(crate) mod http_drain;
 #[cfg(feature = "resilience")]
@@ -334,6 +335,8 @@ pub mod server_config;
 #[cfg(feature = "resilience")]
 pub mod shared;
 pub mod test_client;
+pub mod harness_stub;
+pub mod harness_request;
 pub mod udp;
 pub mod webhook_ingress;
 #[cfg(feature = "resilience")]
@@ -369,9 +372,7 @@ mod http_metrics;
 pub mod route_policies;
 pub use route_policies::HttpsPolicy;
 
-pub use admission::{
-    ConnectionAdmission, ConnectionGuard, ProviderVitals, RequestGuard,
-};
+pub use admission::{ConnectionAdmission, ConnectionGuard, ProviderVitals, RequestGuard};
 pub use bidi_session::{BidiCarrier, BidiSession};
 #[cfg(feature = "resilience")]
 pub use app::App;
@@ -385,9 +386,7 @@ pub use dns_guard::validate_resolved;
 pub use header_sanitize::sanitize_inbound_headers;
 pub use webhook_ingress::{VerifiedWebhook, verify_ingress, verify_webhook_http};
 #[cfg(feature = "resilience")]
-pub use webhook_dispatch::{
-    Backoff, DispatchOutcome, RetryClass, WebhookDispatcher, classify_status,
-};
+pub use webhook_dispatch::{Backoff, DispatchOutcome, RetryClass, WebhookDispatcher, classify_status};
 pub use peer_auth::UdsPeerPolicy;
 #[cfg(feature = "wss")]
 pub use wss_gateway::{WssGateway, WssUpgrade};
@@ -417,8 +416,7 @@ pub use gateway::{GatewayOperation, GrpcStatus, WireGateway, gateway_rest_to_tlv
 #[cfg(feature = "resilience")]
 pub use http_probe::readiness_report;
 pub use harness::{
-    EventRecorder, HarnessRedirectPolicy, HarnessResponse, PolicyMatrix, TestHarness, TestMesh,
-    TokenForger,
+    EventRecorder, HarnessRedirectPolicy, HarnessResponse, PolicyMatrix, TestHarness, TestMesh, TokenForger,
 };
 mod http_version;
 pub use http_version::HttpTransportVersion;
@@ -489,6 +487,8 @@ pub use reload::{
 pub use server_config::{HostSettings, ServerListener, ServerTimeouts, TlsPaths};
 pub use deterministic::order_jobs_for_tick;
 pub use test_client::TestClient;
+pub use harness_stub::{RecordedCall, StubInvoker};
+pub use harness_request::HarnessRequest;
 #[cfg(feature = "udp")]
 pub use mux_udp::UdpGuardedAdapter;
 pub use udp::UdpAntiAmplificationGuard;

@@ -273,7 +273,7 @@ impl TestHarness {
             ProjectionRole::default(),
         )
     }
-    fn ensure_active(&self) -> Result<(), DomainError> {
+    pub(crate) fn ensure_active(&self) -> Result<(), DomainError> {
         if self.shut_down.load(Ordering::Acquire) {
             return Err(DomainError::new(
                 ErrorKind::Unavailable,
