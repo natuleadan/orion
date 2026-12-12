@@ -107,6 +107,14 @@ impl DurationBuckets {
             .iter()
             .position(|&upper| duration_ms <= upper)
     }
+
+    /// Returns the first bucket index whose millisecond bound covers `duration_us`.
+    #[must_use]
+    pub fn bucket_for_us(&self, duration_us: u64) -> Option<usize> {
+        self.as_slice()
+            .iter()
+            .position(|&upper| duration_us <= upper.saturating_mul(1_000))
+    }
 }
 
 impl Default for DurationBuckets {

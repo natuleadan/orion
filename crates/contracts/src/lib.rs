@@ -12,6 +12,7 @@ pub mod context;
 pub mod decimal;
 pub mod error;
 pub mod limits;
+pub mod log_level;
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
 pub mod metrics;
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
@@ -51,6 +52,7 @@ pub use context::{CallContext, CancellationToken};
 pub use context::PortableAtomicU64;
 pub use error::{DomainError, ErrorKind, ErrorText, DomainErrorExt};
 pub use limits::{ByteQuota, MaxBytes, Offset64, PageRequest};
+pub use log_level::LogLevel;
 pub use pagination::{CursorEnvelope, PageEnvelope};
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
 pub use metrics::{
@@ -58,11 +60,11 @@ pub use metrics::{
     HTTP_REQUESTS_IN_FLIGHT, AccessLogMode, DurationHistogram, DurationHistogramSnapshot,
     HttpErrorCounter, RedMetrics, RedSnapshot, StatusClass, StatusClassSnapshot,
     duration_histogram_snapshot, duration_histograms_by_class, http_errors_total, record_http_error,
-    record_red, red_snapshot,
+    record_red, record_red_micros, red_snapshot,
     requests_in_flight, requests_in_flight_enter, requests_in_flight_exit, status_class_snapshot,
 };
 #[cfg(all(feature = "alloc", feature = "std"))]
-pub use metrics_registry::{MetricCounter, MetricGauge, MetricHistogram, InstrumentCatalog};
+pub use metrics_registry::{MAX_TOTAL_SERIES, MetricCounter, MetricGauge, MetricHistogram, InstrumentCatalog};
 #[cfg(all(feature = "alloc", any(target_has_atomic = "64", feature = "std")))]
 pub use metrics_text::{
     HTTP_DURATION_MS_TOTAL, HTTP_REQUESTS_TOTAL, HTTP_SERVER_ERRORS_TOTAL, render_prometheus_text,
@@ -72,8 +74,8 @@ pub use metrics_text::{
 pub use metrics_slo::{SloReport, error_budget};
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
 pub use observe::{
-    RED_SHARDS, UNMATCHED_TOTAL, SampleRate, ShardedRedMetrics, SingleHandleGuard, TraceContext,
-    UnmatchedCounter, record_unmatched, unmatched_total,
+    RED_SHARDS, SPAN_EXPORT_FAILURES_TOTAL, UNMATCHED_TOTAL, SampleRate, ShardedRedMetrics,
+    SingleHandleGuard, TraceContext, UnmatchedCounter, record_unmatched, unmatched_total,
 };
 pub use patch::Patch;
 #[cfg(feature = "alloc")]

@@ -51,3 +51,51 @@ pub(super) fn hex_val(byte: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+/// Parses `version-trace_id-span_id-flags` into binary ids and the flags octet.
+pub(super) fn parse_traceparent_parts(header: &str) -> Option<([u8; 16], [u8; 8], u8)> {
+    let mut parts = header.split('-');
+    let version = parts.next()?;
+    let trace_hex = parts.next()?;
+    let span_hex = parts.next()?;
+    let flags_hex = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if version.len() != 2
+        || trace_hex.len() != 32
+        || span_hex.len() != 16
+        || flags_hex.len() != 2
+    {
+        return None;
+    }
+    if version == "ff"
+        || !trace_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        || !span_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        || !flags_hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let mut trace_id = [0_u8; 16];
+    for (i, chunk) in trace_hex.as_bytes().chunks(2).enumerate() {
+        trace_id[i] = hex_byte(chunk[0], chunk[1])?;
+    }
+    let mut span_id = [0_u8; 8];
+    for (i, chunk) in span_hex.as_bytes().chunks(2).enumerate() {
+        span_id[i] = hex_byte(chunk[0], chunk[1])?;
+    }
+    if trace_id == [0_u8; 16] || span_id == [0_u8; 8] {
+        return None;
+    }
+    let flags_bytes = flags_hex.as_bytes();
+    let flags = hex_byte(flags_bytes[0], flags_bytes[1])?;
+    Some((trace_id, span_id, flags))
+}
+
+/// Avalanche-mixes a seed so sequential counters avoid modulo clustering.
+pub(super) const fn mix_u64(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}

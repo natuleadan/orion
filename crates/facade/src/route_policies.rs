@@ -20,6 +20,30 @@ pub enum HttpsPolicy {
     Required,
 }
 
+/// Shared registered health indicators evaluated by public and admin probes.
+#[cfg(feature = "resilience")]
+#[derive(Clone)]
+pub(crate) struct RegisteredHealthProbes(
+    pub(crate) std::sync::Arc<[(String, std::sync::Arc<dyn orion_contracts::HealthProbe + Send + Sync>)]>,
+);
+
+#[cfg(feature = "resilience")]
+impl Default for RegisteredHealthProbes {
+    fn default() -> Self {
+        Self(std::sync::Arc::from([]))
+    }
+}
+
+#[cfg(feature = "resilience")]
+impl core::fmt::Debug for RegisteredHealthProbes {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("RegisteredHealthProbes")
+            .field("count", &self.0.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Auth and WebSocket upgrade policies applied before ordinary dispatch.
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
@@ -45,6 +69,9 @@ pub struct RoutePolicies {
     pub(crate) route_status_metrics: bool,
     /// Whether gzip response compression is negotiated (opt-in).
     pub(crate) response_compression: bool,
+    /// Registered health indicators evaluated on public probe endpoints when non-empty.
+    #[cfg(feature = "resilience")]
+    pub(crate) health_probes: RegisteredHealthProbes,
     /// Declarative redirects applied before REST dispatch.
     #[cfg(feature = "rest")]
     pub(crate) redirects: RedirectTable,

@@ -23,12 +23,13 @@ mod text;
 
 pub use buckets::{DurationBuckets, MAX_DURATION_BUCKETS};
 pub use channel::{
-    FlushOutcome, PushOutcome, SPAN_CHANNEL_CAPACITY, SPAN_CHANNEL_DROPPED_TOTAL, SpanBatchChannel,
+    FlushOutcome, PushOutcome, SPAN_CHANNEL_CAPACITY, SPAN_CHANNEL_DROPPED_TOTAL,
+    SPAN_EXPORT_FAILURES_TOTAL, SpanBatchChannel,
 };
 pub use span::{
     FINISHED_SPAN_MAX_ATTRIBUTES, FinishedSpan, FinishedSpanAttribute, FinishedSpanAttributeValue,
 };
-use text::{hex_byte, valid_tracestate_key, valid_tracestate_value};
+use text::{mix_u64, parse_traceparent_parts, valid_tracestate_key, valid_tracestate_value};
 
 /// Number of RED shards bounding contention on hot paths.
 pub const RED_SHARDS: usize = 8;
@@ -205,6 +206,12 @@ impl SampleRate {
     pub fn should_sample(self, id: u64) -> bool {
         (id % u64::from(Self::MAX)) < u64::from(self.parts_per_million)
     }
+
+    /// Returns whether `id` is sampled after bit-mixing to avoid sequential clustering.
+    #[must_use]
+    pub fn should_sample_mixed(self, id: u64) -> bool {
+        (mix_u64(id) % u64::from(Self::MAX)) < u64::from(self.parts_per_million)
+    }
 }
 
 /// Distributed trace context carried across service boundaries.
@@ -220,35 +227,20 @@ impl TraceContext {
     /// Parses a `traceparent` header (`version-trace-span-flags`).
     #[must_use]
     pub fn parse_traceparent(header: &str) -> Option<Self> {
-        let mut parts = header.split('-');
-        let version = parts.next()?;
-        let trace_hex = parts.next()?;
-        let span_hex = parts.next()?;
-        let flags = parts.next()?;
-        if parts.next().is_some() {
-            return None;
-        }
-        if version.len() != 2 || trace_hex.len() != 32 || span_hex.len() != 16 || flags.len() != 2 {
-            return None;
-        }
-        if version == "ff"
-            || !trace_hex.bytes().all(|b| b.is_ascii_hexdigit())
-            || !span_hex.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return None;
-        }
-        let mut trace_id = [0_u8; 16];
-        for (i, chunk) in trace_hex.as_bytes().chunks(2).enumerate() {
-            trace_id[i] = hex_byte(chunk[0], chunk[1])?;
-        }
-        let mut span_id = [0_u8; 8];
-        for (i, chunk) in span_hex.as_bytes().chunks(2).enumerate() {
-            span_id[i] = hex_byte(chunk[0], chunk[1])?;
-        }
-        if trace_id == [0_u8; 16] || span_id == [0_u8; 8] {
-            return None;
-        }
-        Some(Self { trace_id, span_id })
+        Self::parse_traceparent_flags(header).map(|(context, _)| context)
+    }
+
+    /// Parses a `traceparent` header and returns both context and flags byte.
+    #[must_use]
+    pub fn parse_traceparent_flags(header: &str) -> Option<(Self, u8)> {
+        let (trace_id, span_id, flags) = parse_traceparent_parts(header)?;
+        Some((Self { trace_id, span_id }, flags))
+    }
+
+    /// Returns whether `header` is a valid `traceparent` with the sampled bit set.
+    #[must_use]
+    pub fn is_sampled_traceparent(header: &str) -> Option<bool> {
+        Self::parse_traceparent_flags(header).map(|(_, flags)| (flags & 0x01) != 0)
     }
 
     /// Parses a W3C `tracestate` header carried alongside `traceparent`.

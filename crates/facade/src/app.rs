@@ -45,6 +45,8 @@ pub struct App {
     pub(crate) metrics: Option<Arc<crate::admission::ProviderVitals>>,
     pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>,
     pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
+    pub(crate) logger: Option<crate::app_logger::AppLogger>,
+    pub(crate) health_probes: crate::route_policies::RegisteredHealthProbes,
     pub(crate) metrics_registry: Option<Arc<orion_contracts::metrics_registry::InstrumentCatalog>>,
     pub(crate) route_status_metrics: bool, pub(crate) response_compression: bool,
     pub(crate) slo_window: Option<(u64, u32)>,
@@ -123,8 +125,12 @@ impl App {
             access_log.flush_sink();
             access_log.close_sink();
         }
+        if let Some(logger) = &self.logger {
+            logger.flush();
+            logger.close();
+        }
         if let Some(span_exporter) = &self.span_exporter {
-            span_exporter.flush();
+            span_exporter.shutdown();
         }
         result
     }
@@ -150,6 +156,7 @@ impl App {
                         access_log: self.access_log.clone(),
                         span_exporter: self.span_exporter.clone(),
                         route_status_metrics: self.route_status_metrics, response_compression: self.response_compression,
+                        health_probes: self.health_probes.clone(),
                         #[cfg(all(feature = "resilience", feature = "toml-config"))]
                         trusted_proxies: self.trusted_proxies.clone(),
                         #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
@@ -162,16 +169,20 @@ impl App {
                 );
                 match self.admin_bind {
                     Some(admin) => {
+                        let admin_runtime = crate::http_server::AdminRuntimeConfig {
+                            metrics: self.metrics.clone(),
+                            probe_config: self.probe_config.clone(),
+                            registry: self.metrics_registry.clone(),
+                            slo: self.slo_window,
+                            span_runtime: self.span_exporter.clone(),
+                            health_probes: self.health_probes.clone(),
+                        };
                         tokio::select! {
                             result = http => result,
-                            result = crate::http_server::serve_admin_with_registry(
+                            result = crate::http_server::serve_admin_runtime(
                                 admin,
                                 self.cancellation.clone(),
-                                self.metrics.clone(),
-                                self.probe_config.as_ref(),
-                                self.metrics_registry.clone(),
-                                self.slo_window,
-                                self.span_exporter.clone(),
+                                admin_runtime,
                             ) => result,
                         }
                     }
@@ -196,6 +207,7 @@ impl App {
                         access_log: self.access_log.clone(),
                         span_exporter: self.span_exporter.clone(),
                         route_status_metrics: self.route_status_metrics, response_compression: self.response_compression,
+                        health_probes: self.health_probes.clone(),
                         // UDS peers use credentials; XFF is never trusted here.
                         ..crate::route_policies::RoutePolicies::default()
                     },

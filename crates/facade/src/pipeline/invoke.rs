@@ -217,14 +217,8 @@ impl Pipeline {
         OperationOutput { status: 429, payload: crate::http_dispatch::error_body(&err), metadata }
     }
 
-    /// Records one dispatched outcome in the process-wide RED counters.
-    #[expect(clippy::unused_self, reason = "kept as instance stage for composition")]
-    pub(super) fn record_red_outcome(&self, status: u16, now_ms: u64) {
-        let _ = orion_contracts::record_red(status, super::stages::now_millis().saturating_sub(now_ms));
-    }
-
     /// Projects an early-returned output (replay, egress hook
-    /// short-circuit, remaining hooks) and records its RED outcome.
+    /// short-circuit, remaining hooks).
     ///
     /// # Errors
     ///
@@ -234,26 +228,21 @@ impl Pipeline {
         req: &PipelineRequest<'_>,
         route: Option<(&str, &RoutePolicy)>,
         output: OperationOutput,
-        now_ms: u64,
+        _now_ms: u64,
     ) -> Result<OperationOutput, DomainError> {
         match Self::project_route_output(req, route, output) {
-            Ok(projected) => {
-                self.record_red_outcome(projected.status, now_ms);
-                Ok(projected)
-            }
-            Err(error) => self.finish_chained(route, error, now_ms),
+            Ok(projected) => Ok(projected),
+            Err(error) => self.finish_chained(route, error),
         }
     }
 
-    /// Attaches response policies, checks egress ceilings, and records
-    /// the served outcome exactly once — including post-outcome
-    /// failures from those checks, which return as errors.
+    /// Attaches response policies and checks egress ceilings before returning
+    /// the served outcome.
     pub(super) fn finish_output(
         &mut self,
         req: &PipelineRequest<'_>,
         route: Option<(&str, &RoutePolicy)>,
         output: OperationOutput,
-        now_ms: u64,
     ) -> Result<OperationOutput, DomainError> {
         let tail = (|| -> Result<OperationOutput, DomainError> {
             let mut output = Self::project_route_output(req, route, output)?;
@@ -263,11 +252,8 @@ impl Pipeline {
             Ok(output)
         })();
         match tail {
-            Ok(finished) => {
-                self.record_red_outcome(finished.status, now_ms);
-                Ok(finished)
-            }
-            Err(error) => self.finish_chained(route, error, now_ms),
+            Ok(finished) => Ok(finished),
+            Err(error) => self.finish_chained(route, error),
         }
     }
 

@@ -12,6 +12,9 @@ use super::{ExportOutcome, FinishedSpan, SpanExporter, TraceContext, TraceState}
 /// Stable metric name for spans dropped by the bounded channel.
 pub const SPAN_CHANNEL_DROPPED_TOTAL: &str = "orion_span_channel_dropped_total";
 
+/// Stable metric name for span export or shutdown failures reported by sinks.
+pub const SPAN_EXPORT_FAILURES_TOTAL: &str = "orion_span_export_failures_total";
+
 /// Default bounded capacity of a [`SpanBatchChannel`].
 pub const SPAN_CHANNEL_CAPACITY: usize = 32;
 

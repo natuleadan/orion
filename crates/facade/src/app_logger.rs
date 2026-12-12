@@ -1,0 +1,154 @@
+//! Structured opt-in application logger over [`orion_contracts::LogSink`].
+//!
+//! Emits severity-filtered, correlation-aware, PII-redacted records using
+//! `orion_security::log::format_typed_log` without linking an external logging crate.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use orion_contracts::{LogLevel, LogSink, TraceContext};
+use orion_security::log::LogValue;
+
+use crate::access_log::hex_bytes;
+
+const RESERVED_KEYS: &[&str] = &[
+    "timestamp_ms",
+    "level",
+    "target",
+    "message",
+    "request_id",
+    "trace_id",
+    "span_id",
+];
+
+/// Correlation-aware application logger built on [`LogSink`] and PII redaction.
+#[derive(Clone)]
+pub struct AppLogger {
+    sink: Arc<dyn LogSink>,
+    min_level: LogLevel,
+    target: String,
+    request_id: Option<String>,
+    trace: Option<TraceContext>,
+}
+
+impl fmt::Debug for AppLogger {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AppLogger")
+            .field("min_level", &self.min_level)
+            .field("target", &self.target)
+            .field("has_request_id", &self.request_id.is_some())
+            .field("has_trace", &self.trace.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AppLogger {
+    /// Creates an application logger writing filtered records to `sink`.
+    #[must_use]
+    pub fn new(sink: Arc<dyn LogSink>, min_level: LogLevel) -> Self {
+        Self {
+            sink,
+            min_level,
+            target: String::from("app"),
+            request_id: None,
+            trace: None,
+        }
+    }
+
+    /// Returns a cloned logger scoped to `target`.
+    #[must_use]
+    pub fn with_target(&self, target: impl Into<String>) -> Self {
+        let mut next = self.clone();
+        next.target = target.into();
+        next
+    }
+
+    /// Returns a cloned logger attaching `request_id` to every emitted record.
+    #[must_use]
+    pub fn with_request_id(&self, request_id: impl Into<String>) -> Self {
+        let mut next = self.clone();
+        next.request_id = Some(request_id.into());
+        next
+    }
+
+    /// Returns a cloned logger attaching `trace` (`trace_id` and `span_id`) to records.
+    #[must_use]
+    pub fn with_trace(&self, trace: TraceContext) -> Self {
+        let mut next = self.clone();
+        next.trace = Some(trace);
+        next
+    }
+
+    /// Returns the minimum severity admitted by this logger.
+    #[must_use]
+    pub const fn min_level(&self) -> LogLevel {
+        self.min_level
+    }
+
+    /// Emits one structured record when `level` meets `min_level`.
+    pub fn log(&self, level: LogLevel, message: &str, fields: &[(&str, LogValue)]) {
+        if level < self.min_level {
+            return;
+        }
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX));
+        let trace_id = self.trace.map_or_else(String::new, |ctx| hex_bytes(&ctx.trace_id));
+        let span_id = self.trace.map_or_else(String::new, |ctx| hex_bytes(&ctx.span_id));
+        let mut entries: Vec<(&str, LogValue)> = Vec::with_capacity(7 + fields.len());
+        entries.push(("timestamp_ms", LogValue::Number(timestamp_ms)));
+        entries.push(("level", LogValue::Text(String::from(level.as_str()))));
+        entries.push(("target", LogValue::Text(self.target.clone())));
+        entries.push(("message", LogValue::Text(String::from(message))));
+        entries.push((
+            "request_id",
+            LogValue::Text(self.request_id.clone().unwrap_or_default()),
+        ));
+        entries.push(("trace_id", LogValue::Text(trace_id)));
+        entries.push(("span_id", LogValue::Text(span_id)));
+        for (name, value) in fields {
+            if !RESERVED_KEYS.contains(name) {
+                entries.push((*name, value.clone()));
+            }
+        }
+        let formatted = orion_security::log::format_typed_log(&entries);
+        self.sink.emit(&formatted);
+    }
+
+    /// Emits a `trace`-level record.
+    pub fn trace(&self, message: &str, fields: &[(&str, LogValue)]) {
+        self.log(LogLevel::Trace, message, fields);
+    }
+
+    /// Emits a `debug`-level record.
+    pub fn debug(&self, message: &str, fields: &[(&str, LogValue)]) {
+        self.log(LogLevel::Debug, message, fields);
+    }
+
+    /// Emits an `info`-level record.
+    pub fn info(&self, message: &str, fields: &[(&str, LogValue)]) {
+        self.log(LogLevel::Info, message, fields);
+    }
+
+    /// Emits a `warn`-level record.
+    pub fn warn(&self, message: &str, fields: &[(&str, LogValue)]) {
+        self.log(LogLevel::Warn, message, fields);
+    }
+
+    /// Emits an `error`-level record.
+    pub fn error(&self, message: &str, fields: &[(&str, LogValue)]) {
+        self.log(LogLevel::Error, message, fields);
+    }
+
+    /// Flushes the underlying sink.
+    pub fn flush(&self) {
+        self.sink.flush();
+    }
+
+    /// Closes the underlying sink.
+    pub fn close(&self) {
+        self.sink.close();
+    }
+}

@@ -249,6 +249,8 @@ pub struct DurationHistogramSnapshot {
     pub counts: [u64; MAX_DURATION_BUCKETS + 1],
     /// Accumulated observed duration in milliseconds.
     pub sum_ms: u64,
+    /// Accumulated observed duration in microseconds.
+    pub sum_us: u64,
     /// Total observations recorded.
     pub count: u64,
 }
@@ -259,6 +261,7 @@ pub struct DurationHistogram {
     buckets: DurationBuckets,
     counts: [PortableAtomicU64; MAX_DURATION_BUCKETS + 1],
     sum_ms: PortableAtomicU64,
+    sum_us: PortableAtomicU64,
     count: PortableAtomicU64,
 }
 
@@ -273,15 +276,22 @@ impl DurationHistogram {
                 PortableAtomicU64::new(0), PortableAtomicU64::new(0), PortableAtomicU64::new(0), PortableAtomicU64::new(0), PortableAtomicU64::new(0), PortableAtomicU64::new(0), PortableAtomicU64::new(0),
             ],
             sum_ms: PortableAtomicU64::new(0),
+            sum_us: PortableAtomicU64::new(0),
             count: PortableAtomicU64::new(0),
         }
     }
 
     /// Records one duration observation in milliseconds.
     pub fn record(&self, duration_ms: u64) {
+        self.record_us(duration_ms.saturating_mul(1_000));
+    }
+
+    /// Records one duration observation in microseconds without truncating sub-millisecond sums.
+    pub fn record_us(&self, duration_us: u64) {
         self.count.fetch_add(1);
-        self.sum_ms.fetch_add(duration_ms);
-        let index = self.buckets.bucket_for(duration_ms).unwrap_or(self.buckets.len());
+        self.sum_us.fetch_add(duration_us);
+        self.sum_ms.fetch_add(duration_us / 1_000);
+        let index = self.buckets.bucket_for_us(duration_us).unwrap_or(self.buckets.len());
         self.counts[index].fetch_add(1);
     }
 
@@ -295,6 +305,7 @@ impl DurationHistogram {
             bucket_len: self.buckets.len(),
             counts: core::array::from_fn(|index| self.counts[index].load()),
             sum_ms: self.sum_ms.load(),
+            sum_us: self.sum_us.load(),
             count: self.count.load(),
         }
     }
@@ -327,13 +338,19 @@ static STATUS_CLASSES: StatusClassCounts = StatusClassCounts::new();
 /// ```
 #[must_use]
 pub fn record_red(status: u16, duration_ms: u64) -> StatusClass {
-    let class = RED.record(status, duration_ms);
+    record_red_micros(status, duration_ms.saturating_mul(1_000))
+}
+
+/// Records one process-wide RED observation preserving microsecond histogram precision.
+#[must_use]
+pub fn record_red_micros(status: u16, duration_us: u64) -> StatusClass {
+    let class = RED.record(status, duration_us / 1_000);
     STATUS_CLASSES.record(class);
-    DURATION_HISTOGRAM.record(duration_ms);
+    DURATION_HISTOGRAM.record_us(duration_us);
     match class {
-        StatusClass::Success => CLASS_HISTOGRAMS[0].record(duration_ms),
-        StatusClass::ClientError => CLASS_HISTOGRAMS[1].record(duration_ms),
-        StatusClass::ServerError => CLASS_HISTOGRAMS[2].record(duration_ms),
+        StatusClass::Success => CLASS_HISTOGRAMS[0].record_us(duration_us),
+        StatusClass::ClientError => CLASS_HISTOGRAMS[1].record_us(duration_us),
+        StatusClass::ServerError => CLASS_HISTOGRAMS[2].record_us(duration_us),
         StatusClass::Other => {}
     }
     class
@@ -396,104 +413,5 @@ impl AccessLogMode {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        AccessLogMode, DurationHistogram, HTTP_ENDPOINT_STATUS_TOTAL, HTTP_ERRORS_TOTAL,
-        HttpErrorCounter, MAX_STATUS_CLASSES, RedMetrics, StatusClass, StatusClassCounts,
-        StatusClassSnapshot, requests_in_flight, requests_in_flight_enter, requests_in_flight_exit,
-    };
-    use crate::observe::DurationBuckets;
-
-    #[test]
-    fn counter_is_monotonic_and_named() {
-        let counter = HttpErrorCounter::new();
-        assert_eq!(counter.record(), 1);
-        assert_eq!(counter.record(), 2);
-        assert_eq!(counter.snapshot(), 2);
-        assert_eq!(HTTP_ERRORS_TOTAL, "orion_http_errors_total");
-    }
-
-    #[test]
-    fn status_classes_are_stable() {
-        assert_eq!(StatusClass::from_status(200), StatusClass::Success);
-        assert_eq!(StatusClass::from_status(404), StatusClass::ClientError);
-        assert_eq!(StatusClass::from_status(503), StatusClass::ServerError);
-        assert_eq!(StatusClass::from_status(302), StatusClass::Other);
-        assert_eq!(StatusClass::ServerError.as_str(), "5xx");
-        assert_eq!(HTTP_ENDPOINT_STATUS_TOTAL, "orion_http_endpoint_status_total");
-    }
-
-    #[test]
-    fn red_metrics_are_monotonic_and_bounded() {
-        let metrics = RedMetrics::new();
-        assert_eq!(metrics.record(200, 7), StatusClass::Success);
-        assert_eq!(metrics.record(503, 11), StatusClass::ServerError);
-        assert_eq!(
-            metrics.snapshot(),
-            super::RedSnapshot {
-                requests: 2,
-                errors: 1,
-                duration_ms: 18,
-            }
-        );
-    }
-
-    #[test]
-    fn duration_histogram_buckets_and_gauge_balances() {
-        let histogram = DurationHistogram::new(DurationBuckets::standard());
-        histogram.record(3);
-        histogram.record(7);
-        histogram.record(1000);
-        histogram.record(9999);
-        histogram.record(30001);
-        let snapshot = histogram.snapshot();
-        assert_eq!(
-            snapshot.bounds_ms,
-            [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000],
-            "standard bounds reach thirty seconds"
-        );
-        assert_eq!(snapshot.bucket_len, 12, "twelve configured buckets");
-        assert_eq!(snapshot.counts[0], 1, "3ms lands in the first bucket");
-        assert_eq!(snapshot.counts[1], 1, "7ms lands in the second bucket");
-        assert_eq!(snapshot.counts[7], 1, "1000ms lands in its bucket (inclusive)");
-        assert_eq!(snapshot.counts[10], 1, "9999ms lands in the ten-second bucket");
-        assert_eq!(snapshot.counts[12], 1, "30001ms overflows above every bound");
-        assert_eq!(snapshot.sum_ms, 41_010, "sum accumulates every observation");
-        assert_eq!(snapshot.count, 5, "count tracks observations");
-
-        let before = requests_in_flight();
-        assert_eq!(requests_in_flight_enter(), before.saturating_add(1), "enter returns the new total");
-        assert_eq!(requests_in_flight(), before.saturating_add(1), "gauge reads entered");
-        requests_in_flight_exit();
-        assert_eq!(requests_in_flight(), before, "exit balances the gauge");
-    }
-
-    #[test]
-    fn status_class_counts_are_bounded_and_ignore_other() {
-        let counts = StatusClassCounts::new();
-        assert_eq!(MAX_STATUS_CLASSES, 3, "cardinality cap");
-        assert_eq!(counts.record(StatusClass::from_status(204)), StatusClass::Success);
-        assert_eq!(counts.record(StatusClass::from_status(404)), StatusClass::ClientError);
-        assert_eq!(counts.record(StatusClass::from_status(503)), StatusClass::ServerError);
-        assert_eq!(counts.record(StatusClass::from_status(302)), StatusClass::Other);
-        assert_eq!(
-            counts.snapshot(),
-            StatusClassSnapshot {
-                success: 1,
-                client_error: 1,
-                server_error: 1,
-            },
-            "only three bounded labels exist"
-        );
-    }
-
-    #[test]
-    fn skip_2xx_logs_only_non_successful_responses() {
-        assert!(!AccessLogMode::Skip2xx.should_log(200));
-        assert!(!AccessLogMode::Skip2xx.should_log(299));
-        assert!(AccessLogMode::Skip2xx.should_log(302));
-        assert!(AccessLogMode::Skip2xx.should_log(404));
-        assert!(AccessLogMode::Skip2xx.should_log(503));
-        assert!(AccessLogMode::All.should_log(200));
-    }
-}
+#[path = "metrics_tests.rs"]
+mod tests;

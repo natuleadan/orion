@@ -23,6 +23,10 @@ use crate::pipeline::Pipeline;
 #[path = "admin_server.rs"]
 mod admin_server;
 pub use admin_server::{serve_admin, serve_admin_with_config};
+pub(crate) use admin_server::{
+    AdminRuntimeConfig, evaluate_registered_probe, serve_admin_runtime,
+};
+#[cfg(test)]
 pub(crate) use admin_server::serve_admin_with_registry;
 #[path = "compression.rs"]
 mod compression;

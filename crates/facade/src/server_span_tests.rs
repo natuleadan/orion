@@ -244,3 +244,37 @@ fn with_user_span_measures_exports_and_returns_the_value() {
     assert_eq!(spans[0].status, 201, "callback status kept");
     assert_eq!(spans[0].context.span_id, 42_u64.to_le_bytes(), "seed derives span id");
 }
+
+#[test]
+fn inbound_traceparent_sampled_flag_controls_capture_and_propagation() {
+    let mux = ProtocolMux::new();
+    let exporter = Arc::new(VecExporter { spans: Arc::new(Mutex::new(Vec::new())) });
+    let captured = Arc::clone(&exporter.spans);
+    let runtime = SpanRuntime::all(exporter);
+
+    let mut unsampled_req = request("GET", "/ambient");
+    unsampled_req.headers.insert(
+        String::from("traceparent"),
+        String::from("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"),
+    );
+    let cap_unsampled = ServerSpanCapture::capture(&unsampled_req, &mux, runtime);
+    assert!(!cap_unsampled.is_sampled(), "-00 disables server span sampling");
+    assert!(cap_unsampled.traceparent().ends_with("-00"), "propagates -00");
+    cap_unsampled.finish(200);
+    assert!(captured.lock().expect("spans lock").is_empty(), "-00 never exports");
+
+    let mut sampled_req = request("GET", "/ambient");
+    sampled_req.headers.insert(
+        String::from("traceparent"),
+        String::from("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+    );
+    let low_rate = SpanRuntime::new(
+        Arc::new(VecExporter { spans: Arc::clone(&captured) }),
+        orion_contracts::SampleRate::new(1).expect("low rate"),
+    );
+    let cap_sampled = ServerSpanCapture::capture(&sampled_req, &mux, low_rate);
+    assert!(cap_sampled.is_sampled(), "-01 honors upstream sampled decision");
+    assert!(cap_sampled.traceparent().ends_with("-01"), "propagates -01");
+    cap_sampled.finish(200);
+    assert_eq!(captured.lock().expect("spans lock").len(), 1, "-01 exports despite low fallback rate");
+}

@@ -5,8 +5,6 @@
 //! sanitization, isolated dispatch and response error bodies.
 
 use std::collections::BTreeMap;
-#[cfg(feature = "rest")]
-use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,15 +13,6 @@ use orion_contracts::{
     OperationInvoker, ProjectionRole, ReadConsistency, TenantScope, Uuid,
 };
 use orion_security::{HeaderSanitize, ProxyTrust, TrustedCidrs};
-#[cfg(feature = "rest")]
-use orion_transport_rest::redirect::MethodAwarePipeline;
-#[cfg(feature = "rest")]
-use orion_transport_rest::router::RouteResolution;
-#[cfg(feature = "rest")]
-use orion_transport_rest::{
-    CachePolicy, HttpMethod as RestHttpMethod, HttpRequest as RestHttpRequest, PipelinePolicy,
-    RedirectPolicy, Router,
-};
 use tokio::io::AsyncWriteExt;
 
 use crate::access_log::{LogCapture, capture_log_fields, elapsed_ms, reject_observed_with_security};
@@ -87,6 +76,7 @@ async fn dispatch_isolated(
     peer: SocketAddr,
 ) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
     let ConnectionTargets { mux, invoker, factory, admission: _, policies, cancellation, hooks, transport_security: _ } = targets;
+    let started = std::time::Instant::now();
     let joined = tokio::spawn(async move {
         dispatch_with_hooks(
             mux.as_ref(),
@@ -103,12 +93,18 @@ async fn dispatch_isolated(
     .await;
     match joined {
         Ok(output) => output,
-        Err(join) if join.is_panic() => Err(DomainError::new(
-            ErrorKind::Internal,
-            "HTTP_SERVER",
-            "request handler panicked",
-        )),
-        Err(_) => Err(internal("request cancelled")),
+        Err(join) if join.is_panic() => {
+            crate::access_log::record_http_outcome(500, started);
+            Err(DomainError::new(
+                ErrorKind::Internal,
+                "HTTP_SERVER",
+                "request handler panicked",
+            ))
+        }
+        Err(_) => {
+            crate::access_log::record_http_outcome(503, started);
+            Err(internal("request cancelled"))
+        }
     }
 }
 #[cfg(test)]
@@ -254,82 +250,6 @@ async fn finish_connection<S>(
 }
 
 
-#[cfg(feature = "rest")]
-type HttpReply = (u16, Vec<u8>, BTreeMap<String, String>);
-
-/// Maps a wire method token onto the closed REST pipeline method set.
-#[cfg(feature = "rest")]
-fn rest_method(method: &str) -> Option<RestHttpMethod> {
-    match method {
-        "GET" => Some(RestHttpMethod::Get),
-        "HEAD" => Some(RestHttpMethod::Head),
-        "POST" => Some(RestHttpMethod::Post),
-        "PUT" => Some(RestHttpMethod::Put),
-        "PATCH" => Some(RestHttpMethod::Patch),
-        "DELETE" => Some(RestHttpMethod::Delete),
-        _ => None,
-    }
-}
-
-/// Resolves method-awareness for adapter-declared routes before fallback dispatch.
-///
-/// `HEAD` falls back to the registered `GET` route with an empty body; a path
-/// served only by other methods yields `405` with the canonical `Allow` value.
-#[cfg(feature = "rest")]
-fn method_aware_dispatch(
-    mux: &ProtocolMux,
-    request: &crate::http_server::HttpRequest,
-    invoker: &dyn OperationInvoker,
-) -> Result<Option<HttpReply>, DomainError> {
-    if mux.route_http(&request.method, &request.path, None).is_some() {
-        return Ok(None);
-    }
-    let Some(rest_method) = rest_method(&request.method) else {
-        return Ok(None);
-    };
-    let mut app = MethodAwarePipeline::new(
-        PipelinePolicy::new().with_posture(RedirectPolicy::None, CachePolicy::Public),
-    );
-    let mut router = Router::<Vec<u8>>::new();
-    let mut seen = BTreeSet::new();
-    for (method, pattern) in mux.routes_metadata() {
-        if !seen.insert((method, pattern)) {
-            continue;
-        }
-        app.add_route(method, pattern, Vec::new());
-        router.add_route(method, pattern, Vec::new());
-    }
-    match router.resolve(&request.method, &request.path) {
-        RouteResolution::HeadFallback => {
-            if let Some(reply) = mux.dispatch_http_with(
-                "GET",
-                &request.path,
-                &request.body,
-                &request.headers,
-                invoker,
-            ) {
-                let reply = reply?;
-                return Ok(Some((reply.status, Vec::new(), reply.headers)));
-            }
-        }
-        RouteResolution::MethodNotAllowed { .. } => {
-            let query = request.path.split_once('?').map_or("", |(_, query)| query);
-    let headers: Vec<(String, String)> = request.headers.iter().map(|(n, v)| (n.clone(), v.clone())).collect();
-    let rest = RestHttpRequest::new(rest_method, &request.path, query, &headers, &request.body, 0);
-            let response = app.handle(&rest);
-            let mut extra = BTreeMap::new();
-            for name in ["Allow", "Content-Type", "Cache-Control"] {
-                if let Some(value) = response.header(name) {
-                    extra.insert(String::from(name), String::from(value));
-                }
-            }
-            return Ok(Some((response.status(), response.body().to_vec(), extra)));
-        }
-        _ => {}
-    }
-    Ok(None)
-}
-
 pub(crate) async fn dispatch(
     mux: &ProtocolMux,
     invoker: &dyn OperationInvoker,
@@ -361,71 +281,14 @@ async fn dispatch_inner(
     policies: &RoutePolicies,
     cancellation: &CancellationToken,
 ) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
-    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
-    #[cfg(feature = "wss")]
-    if let Some(gateway) = policies.wss.as_deref()
-        && let Some(upgrade) = gateway.dispatch_upgrade(request, now_ms)
-    {
-        let upgrade = upgrade?;
-        return Ok((upgrade.status, upgrade.body, upgrade.headers));
-    }
-    #[cfg(feature = "rest")]
-    if let Some(reply) = crate::http_redirect::apply(request, policies) {
-        return reply;
-    }
-    #[cfg(feature = "rest")]
-    if let Some(reply) = crate::http_redirect::apply_table(&request.path, &policies.redirects) {
-        return Ok(reply);
-    }
-    if let Some((status, text)) = ProtocolMux::handle_admin_probe(&request.path, probe_state(cancellation)) {
-        return Ok((status, text.as_bytes().to_vec(), BTreeMap::new()));
-    }
-    if let Some(error) = mux.observe_h2_frame(&request.body, now_ms) {
-        return Err(error);
-    }
-    if sniff_preface(&request.body) == DetectedProtocol::Http2Cleartext
-        && request.body.len() >= 9
-        && request.body[3] == 0x03
-        && let Some(result) = mux.dispatch_stream_h2(&request.body, now_ms, 0)
-    {
-        return result.map(|_| (200, Vec::new(), BTreeMap::new()));
-    }
-    if let Some(reply) = mux.dispatch_http_with_headers(
-        &request.method,
-        &request.body,
-        &request.headers,
-        if request.is_http2 {
-            crate::HttpTransportVersion::Http2
-        } else {
-            crate::HttpTransportVersion::Http1
-        },
-    ) {
-        let reply = reply?;
-        return Ok((reply.status, reply.body, reply.headers));
-    }
-    #[cfg(feature = "rest-formats")]
-    #[cfg(feature = "auth")]
-    let dispatched = crate::formats::dispatch_formats_with_auth(request, policies.auth.as_deref());
-    #[cfg(all(feature = "rest-formats", not(feature = "auth")))]
-    let dispatched = crate::formats::dispatch_formats(request);
-    #[cfg(feature = "rest-formats")]
-    if let Some(response) = dispatched {
-        let response = response?;
-        return Ok((response.status, response.body, response.headers));
-    }
-    #[cfg(feature = "rest")]
-    if let Some(reply) = method_aware_dispatch(mux, request, invoker)? {
-        return Ok(reply);
-    }
-    if let Some(response) = mux.dispatch_http_with(
-        &request.method,
-        &request.path,
-        &request.body,
-        &request.headers,
-        invoker,
-    ) {
-        let response = response?;
-        return Ok((response.status, response.body, response.headers));
+    let started = std::time::Instant::now();
+    if let Some(early) = dispatch_early(mux, invoker, request, policies, cancellation).await {
+        let status = match &early {
+            Ok((status, _, _)) => *status,
+            Err(error) => error.kind().http_status(),
+        };
+        crate::access_log::record_http_outcome(status, started);
+        return early;
     }
     let digest = fnv_digest(&request.method, &request.path, &request.body);
     let mut id_bytes = [0_u8; 16];
@@ -451,6 +314,81 @@ async fn dispatch_inner(
     let view = pipeline_view(&ctx, &call, invoker, request, &ip);
     let output = factory().invoke(view).await?;
     Ok((output.status, output.payload, output.metadata))
+}
+
+async fn dispatch_early(
+    mux: &ProtocolMux,
+    invoker: &dyn OperationInvoker,
+    request: &HttpRequest,
+    policies: &RoutePolicies,
+    cancellation: &CancellationToken,
+) -> Option<Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError>> {
+    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+    #[cfg(feature = "wss")]
+    if let Some(gateway) = policies.wss.as_deref()
+        && let Some(upgrade) = gateway.dispatch_upgrade(request, now_ms)
+    {
+        return Some(upgrade.map(|up| (up.status, up.body, up.headers)));
+    }
+    #[cfg(feature = "rest")]
+    if let Some(reply) = crate::http_redirect::apply(request, policies) {
+        return Some(reply);
+    }
+    #[cfg(feature = "rest")]
+    if let Some(reply) = crate::http_redirect::apply_table(&request.path, &policies.redirects) {
+        return Some(Ok(reply));
+    }
+    if let Some((status, text)) =
+        crate::http_server::evaluate_registered_probe(&request.path, cancellation, &policies.health_probes).await
+    {
+        return Some(Ok((status, text.into_bytes(), BTreeMap::new())));
+    }
+    if let Some((status, text)) = ProtocolMux::handle_admin_probe(&request.path, probe_state(cancellation)) {
+        return Some(Ok((status, text.as_bytes().to_vec(), BTreeMap::new())));
+    }
+    if let Some(error) = mux.observe_h2_frame(&request.body, now_ms) {
+        return Some(Err(error));
+    }
+    if sniff_preface(&request.body) == DetectedProtocol::Http2Cleartext
+        && request.body.len() >= 9
+        && request.body[3] == 0x03
+        && let Some(result) = mux.dispatch_stream_h2(&request.body, now_ms, 0)
+    {
+        return Some(result.map(|_| (200, Vec::new(), BTreeMap::new())));
+    }
+    if let Some(reply) = mux.dispatch_http_with_headers(
+        &request.method,
+        &request.body,
+        &request.headers,
+        if request.is_http2 { crate::HttpTransportVersion::Http2 } else { crate::HttpTransportVersion::Http1 },
+    ) {
+        return Some(reply.map(|out| (out.status, out.body, out.headers)));
+    }
+    #[cfg(feature = "rest-formats")]
+    #[cfg(feature = "auth")]
+    let dispatched = crate::formats::dispatch_formats_with_auth(request, policies.auth.as_deref());
+    #[cfg(all(feature = "rest-formats", not(feature = "auth")))]
+    let dispatched = crate::formats::dispatch_formats(request);
+    #[cfg(feature = "rest-formats")]
+    if let Some(response) = dispatched {
+        return Some(response.map(|out| (out.status, out.body, out.headers)));
+    }
+    #[cfg(feature = "rest")]
+    match crate::http_adapters::method_aware_dispatch(mux, request, invoker) {
+        Ok(Some(reply)) => return Some(Ok(reply)),
+        Ok(None) => {}
+        Err(error) => return Some(Err(error)),
+    }
+    if let Some(response) = mux.dispatch_http_with(
+        &request.method,
+        &request.path,
+        &request.body,
+        &request.headers,
+        invoker,
+    ) {
+        return Some(response.map(|out| (out.status, out.body, out.headers)));
+    }
+    None
 }
 fn pipeline_view<'a>(
     ctx: &'a CallContext,

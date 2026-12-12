@@ -49,18 +49,18 @@ async fn join_with_timeout<'a, T>(
     let mut done = 0_usize;
     let sleep = tokio::time::sleep(timeout);
     tokio::pin!(sleep);
-    let waker = Waker::noop();
-    let mut context = Context::from_waker(waker);
     let mut elapsed = false;
     while done < pending.len() && !elapsed {
         let mut progressed = false;
-        for (slot, fut) in pending.iter_mut().enumerate() {
-            if out[slot].is_none() {
-                // SAFETY: polled through an exclusive slot borrow only.
-                if let Poll::Ready(value) = fut.as_mut().poll(&mut context) {
-                    out[slot] = Some(value);
-                    done += 1;
-                    progressed = true;
+        {
+            let mut context = Context::from_waker(Waker::noop());
+            for (slot, fut) in pending.iter_mut().enumerate() {
+                if out[slot].is_none() {
+                    if let Poll::Ready(value) = fut.as_mut().poll(&mut context) {
+                        out[slot] = Some(value);
+                        done += 1;
+                        progressed = true;
+                    }
                 }
             }
         }

@@ -78,6 +78,7 @@ impl AccessLogRuntime {
             }
         }
         let line = orion_security::log::format_typed_log(&[
+            ("timestamp_ms", LogValue::Number(unix_ms_now())),
             ("method", LogValue::Text(captured.method.clone())),
             ("path", LogValue::Text(captured.path.clone())),
             ("status", LogValue::Number(i64::from(status))),
@@ -190,9 +191,23 @@ pub(crate) fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Records one pre-dispatch rejection in the shared RED counters.
-pub(crate) fn record_rejected(status: u16, duration_ms: u64) {
-    let _ = orion_contracts::record_red(status, duration_ms);
+/// Microseconds elapsed since `started`, saturating at the type bound.
+pub(crate) fn elapsed_us(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+fn unix_ms_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Records one HTTP outcome in RED microsecond counters and unified error total.
+pub(crate) fn record_http_outcome(status: u16, started: Instant) {
+    let _ = orion_contracts::record_red_micros(status, elapsed_us(started));
+    if status >= 400 {
+        let _ = orion_contracts::record_http_error();
+    }
 }
 
 /// Writes a pre-dispatch rejection response, then records it.
@@ -235,7 +250,7 @@ pub(crate) async fn reject_observed_with_security<S>(
     S: tokio::io::AsyncWrite + Unpin,
 {
     let duration_ms = elapsed_ms(started);
-    record_rejected(status, duration_ms);
+    record_http_outcome(status, started);
     let body = error_body(err);
     if let Some(runtime) = runtime {
         let response_body_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);

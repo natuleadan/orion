@@ -60,6 +60,7 @@ impl EmailPort for InMemoryEmailSink {
     }
 }
 
+pub use crate::app_logger::AppLogger;
 pub use crate::file_log_sink::FileLogSink;
 pub use crate::health_probes::{
     CgroupMemoryIndicator, PoolHealthProbe, ProcessLivenessIndicator,
@@ -124,6 +125,24 @@ impl crate::builder::AppBuilder {
     #[must_use]
     pub fn with_route_status_metrics(mut self) -> Self {
         self.route_status_metrics = true;
+        self
+    }
+
+    /// Attaches a structured application logger flushed and closed on shutdown.
+    #[must_use]
+    pub fn with_app_logger(mut self, logger: AppLogger) -> Self {
+        self.logger = Some(logger);
+        self
+    }
+
+    /// Registers a named health indicator served on `/_live`, `/_ready`, and `/_health`.
+    #[must_use]
+    pub fn with_health_probe(
+        mut self,
+        name: impl Into<String>,
+        indicator: Arc<dyn orion_contracts::HealthProbe + Send + Sync>,
+    ) -> Self {
+        self.health_probes.push((name.into(), indicator));
         self
     }
 }

@@ -31,18 +31,23 @@ pub const HTTP_SERVER_ERRORS_TOTAL: &str = "orion_http_server_errors_total";
 /// Metric name for accumulated observed duration.
 pub const HTTP_DURATION_MS_TOTAL: &str = "orion_http_duration_milliseconds_total";
 
-/// Formats milliseconds as a Prometheus seconds decimal without floats.
-pub(crate) fn format_seconds_ms(ms: u64) -> String {
-    let whole = ms / 1_000;
-    let frac = ms % 1_000;
+/// Formats microseconds as a Prometheus seconds decimal without floats.
+pub(crate) fn format_seconds_us(us: u64) -> String {
+    let whole = us / 1_000_000;
+    let frac = us % 1_000_000;
     if frac == 0 {
         return alloc::format!("{whole}");
     }
-    let mut digits = alloc::format!("{frac:03}");
+    let mut digits = alloc::format!("{frac:06}");
     while digits.ends_with('0') {
         digits.pop();
     }
     alloc::format!("{whole}.{digits}")
+}
+
+/// Formats milliseconds as a Prometheus seconds decimal without floats.
+pub(crate) fn format_seconds_ms(ms: u64) -> String {
+    format_seconds_us(ms.saturating_mul(1_000))
 }
 
 fn push_family(out: &mut String, name: &str, help: &str, value: u64) {
@@ -129,7 +134,7 @@ pub fn render_prometheus_text_with_status_classes(
         let _ = writeln!(out, "{HTTP_REQUEST_DURATION_SECONDS}_bucket{{le=\"{bound}\"}} {cumulative}");
     }
     let _ = writeln!(out, "{HTTP_REQUEST_DURATION_SECONDS}_bucket{{le=\"+Inf\"}} {}", histogram.count);
-    let _ = writeln!(out, "{HTTP_REQUEST_DURATION_SECONDS}_sum {}", format_seconds_ms(histogram.sum_ms));
+    let _ = writeln!(out, "{HTTP_REQUEST_DURATION_SECONDS}_sum {}", format_seconds_us(histogram.sum_us));
     let _ = writeln!(out, "{HTTP_REQUEST_DURATION_SECONDS}_count {}", histogram.count);
     for (label, snapshot) in ["2xx", "4xx", "5xx"].into_iter().zip(duration_histograms_by_class()) {
         let mut cumulative = 0_u64;
@@ -139,7 +144,7 @@ pub fn render_prometheus_text_with_status_classes(
             let _ = writeln!(out, "{HTTP_REQUEST_DURATION_SECONDS}_bucket{{le=\"{bound}\",class=\"{label}\"}} {cumulative}");
         }
         let _ = writeln!(out, "{HTTP_REQUEST_DURATION_SECONDS}_bucket{{le=\"+Inf\",class=\"{label}\"}} {}", snapshot.count);
-        let _ = writeln!(out, "{HTTP_REQUEST_DURATION_SECONDS}_sum{{class=\"{label}\"}} {}", format_seconds_ms(snapshot.sum_ms));
+        let _ = writeln!(out, "{HTTP_REQUEST_DURATION_SECONDS}_sum{{class=\"{label}\"}} {}", format_seconds_us(snapshot.sum_us));
         let _ = writeln!(out, "{HTTP_REQUEST_DURATION_SECONDS}_count{{class=\"{label}\"}} {}", snapshot.count);
     }
     let _ = writeln!(out, "# HELP {HTTP_ERRORS_TOTAL} Total translated HTTP errors.");

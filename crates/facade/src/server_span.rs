@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use orion_contracts::SampleRate;
 use orion_contracts::observe::{
-    FinishedSpan, FinishedSpanAttributeValue, SPAN_CHANNEL_CAPACITY, SpanBatchChannel,
-    SpanExporter, TraceContext,
+    ExportOutcome, FinishedSpan, FinishedSpanAttributeValue, FlushOutcome, SPAN_CHANNEL_CAPACITY,
+    SpanBatchChannel, SpanExporter, TraceContext,
 };
 
 use crate::http_server::HttpRequest;
@@ -34,6 +34,7 @@ enum SpanSink {
 pub struct SpanRuntime {
     sink: SpanSink,
     sample_rate: SampleRate,
+    export_failures: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl fmt::Debug for SpanRuntime {
@@ -46,7 +47,11 @@ impl SpanRuntime {
     /// Wraps the consumer's span exporter at `sample_rate`.
     #[must_use]
     pub fn new(exporter: Arc<dyn SpanExporter + Send + Sync>, sample_rate: SampleRate) -> Self {
-        Self { sink: SpanSink::Direct(exporter), sample_rate }
+        Self {
+            sink: SpanSink::Direct(exporter),
+            sample_rate,
+            export_failures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
     }
 
     /// Wraps the consumer's span exporter behind the bounded batch channel.
@@ -62,6 +67,7 @@ impl SpanRuntime {
                 channel: Arc::new(std::sync::Mutex::new(SpanBatchChannel::new())),
             },
             sample_rate,
+            export_failures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -76,6 +82,10 @@ impl SpanRuntime {
         Self::new(exporter, SampleRate::new(SampleRate::MAX).expect("max sample rate is valid"))
     }
 
+    fn record_export_failure(&self) {
+        self.export_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Offers one finished span to the exporter, buffering when batched.
     pub(crate) fn export_span(
         &self,
@@ -83,31 +93,53 @@ impl SpanRuntime {
         state: Option<&orion_contracts::observe::TraceState<'_>>,
     ) {
         match &self.sink {
-            SpanSink::Direct(exporter) => {
-                let _ = exporter.export(&[span], state);
-            }
+            SpanSink::Direct(exporter) => match exporter.export(&[span], state) {
+                Ok(ExportOutcome::Accepted) => {}
+                Ok(_) | Err(_) => self.record_export_failure(),
+            },
             SpanSink::Batched { exporter, channel } => {
                 if let Ok(mut buffered) = channel.lock() {
                     let _ = buffered.try_push(span);
                     if buffered.len() >= SPAN_CHANNEL_CAPACITY {
-                        let _ = buffered.flush_to(exporter.as_ref(), state);
+                        match buffered.flush_to(exporter.as_ref(), state) {
+                            Ok(FlushOutcome::Empty | FlushOutcome::Exported { .. }) => {}
+                            Ok(_) | Err(_) => self.record_export_failure(),
+                        }
                     }
                 }
             }
         }
     }
 
-    /// Flushes buffered spans and the wrapped exporter (app shutdown).
+    /// Flushes buffered spans and shuts down the wrapped exporter (app shutdown).
+    pub(crate) fn shutdown(&self) {
+        self.flush();
+        let exporter = match &self.sink {
+            SpanSink::Direct(exporter) | SpanSink::Batched { exporter, .. } => exporter,
+        };
+        if exporter.shutdown().is_err() {
+            self.record_export_failure();
+        }
+    }
+
+    /// Flushes buffered spans and the wrapped exporter.
     pub(crate) fn flush(&self) {
         match &self.sink {
             SpanSink::Direct(exporter) => {
-                let _ = exporter.flush();
+                if exporter.flush().is_err() {
+                    self.record_export_failure();
+                }
             }
             SpanSink::Batched { exporter, channel } => {
                 if let Ok(mut buffered) = channel.lock() {
-                    let _ = buffered.flush_to(exporter.as_ref(), None);
+                    match buffered.flush_to(exporter.as_ref(), None) {
+                        Ok(FlushOutcome::Empty | FlushOutcome::Exported { .. }) => {}
+                        Ok(_) | Err(_) => self.record_export_failure(),
+                    }
                 }
-                let _ = exporter.flush();
+                if exporter.flush().is_err() {
+                    self.record_export_failure();
+                }
             }
         }
     }
@@ -121,9 +153,15 @@ impl SpanRuntime {
         }
     }
 
-    /// Returns whether `span` is sampled under the configured rate.
+    /// Returns the cumulative count of span export, flush, or shutdown failures.
+    #[must_use]
+    pub fn export_failures(&self) -> u64 {
+        self.export_failures.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Returns whether `span` is sampled under the configured rate without sequential clustering.
     pub(crate) fn should_sample(&self, span: &FinishedSpan) -> bool {
-        self.sample_rate.should_sample(u64::from_le_bytes(span.context.span_id))
+        self.sample_rate.should_sample_mixed(u64::from_le_bytes(span.context.span_id))
     }
 }
 
@@ -224,6 +262,7 @@ pub(crate) struct ServerSpanCapture {
     runtime: SpanRuntime,
     context: TraceContext,
     parent_span_id: Option<[u8; 8]>,
+    sampled: bool,
     pub(crate) name: &'static str,
     pub(crate) route: Option<&'static str>,
     method: &'static str,
@@ -241,15 +280,21 @@ impl ServerSpanCapture {
         let parent = request
             .headers
             .get("traceparent")
-            .and_then(|header| TraceContext::parse_traceparent(header));
+            .and_then(|header| TraceContext::parse_traceparent_flags(header));
         let route = route_template(mux, &request.method, &request.path);
         let method = static_method(&request.method);
         let derivation = next_derivation();
-        let trace_id = parent.map_or_else(|| derived_trace_id(request, derivation), |ctx| ctx.trace_id);
+        let trace_id = parent.map_or_else(|| derived_trace_id(request, derivation), |(ctx, _)| ctx.trace_id);
+        let span_id = derived_span_id(request, &trace_id, derivation);
+        let sampled = parent.map_or_else(
+            || runtime.sample_rate.should_sample_mixed(u64::from_le_bytes(span_id)),
+            |(_, flags)| (flags & 0x01) != 0,
+        );
         Self {
             runtime,
-            context: TraceContext { trace_id, span_id: derived_span_id(request, &trace_id, derivation) },
-            parent_span_id: parent.map(|ctx| ctx.span_id),
+            context: TraceContext { trace_id, span_id },
+            parent_span_id: parent.map(|(ctx, _)| ctx.span_id),
+            sampled,
             name: route.unwrap_or(method),
             route,
             method,
@@ -263,8 +308,28 @@ impl ServerSpanCapture {
         self.context
     }
 
-    /// Exports the finished span for terminal `status`; export failure is ignored.
+    /// Returns whether this server span is marked sampled.
+    #[cfg(test)]
+    pub(crate) fn is_sampled(&self) -> bool {
+        self.sampled
+    }
+
+    /// Formats the W3C `traceparent` reflecting this server span and sampling flag.
+    #[cfg(test)]
+    pub(crate) fn traceparent(&self) -> String {
+        let flags = if self.sampled { "01" } else { "00" };
+        format!(
+            "00-{}-{}-{flags}",
+            crate::access_log::hex_bytes(&self.context.trace_id),
+            crate::access_log::hex_bytes(&self.context.span_id),
+        )
+    }
+
+    /// Exports the finished span for terminal `status`; export failure is counted, never thrown.
     pub(crate) fn finish(&self, status: u16) {
+        if !self.sampled {
+            return;
+        }
         let mut span = FinishedSpan::new(
             self.context,
             self.name,
@@ -283,9 +348,6 @@ impl ServerSpanCapture {
         if let Some(route) = self.route {
             span =
                 span.with_attribute("http.route", FinishedSpanAttributeValue::Text(route));
-        }
-        if !self.runtime.should_sample(&span) {
-            return;
         }
         let state = self.trace_state.as_deref().and_then(TraceContext::parse_tracestate);
         self.runtime.export_span(span, state.as_ref());

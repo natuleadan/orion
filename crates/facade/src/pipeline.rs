@@ -390,21 +390,23 @@ impl Pipeline {
     /// Returns [`DomainError`] when any stage short-circuits or the operation
     /// fails. Server-side messages are reduced to the stable code in stage 7.
     pub async fn invoke(&mut self, req: PipelineRequest<'_>) -> Result<OperationOutput, DomainError> {
+        let started = std::time::Instant::now();
+        let result = self.invoke_inner(req).await;
+        let status = result.as_ref().map_or_else(|err| err.kind().http_status(), |out| out.status);
+        crate::access_log::record_http_outcome(status, started);
+        result
+    }
+
+    async fn invoke_inner(&mut self, req: PipelineRequest<'_>) -> Result<OperationOutput, DomainError> {
         let _scope_guard = self.request_scope.as_ref().map(|registry| registry.scope_guard(req.ctx()));
         self.stages.clear();
         self.ensure_valid_chain()?;
         let now_ms = now_millis();
-        if req.ctx().cancellation().is_cancelled() {
-            return Err(cancelled());
-        }
+        if req.ctx().cancellation().is_cancelled() { return Err(cancelled()); }
         let mut executed_hooks = BTreeSet::new();
         let (_canonical, skip, route, preflight) = self.resolve_request(&req)?;
-        if let Some(output) = preflight {
-            return Ok(output);
-        }
-        let rv = route
-            .as_ref()
-            .map(|(pattern, policy)| (pattern.as_ref(), policy));
+        if let Some(output) = preflight { return Ok(output); }
+        let rv = route.as_ref().map(|(pattern, policy)| (pattern.as_ref(), policy));
         let auth_presence = if self.auth.is_some() { AuthPresence::Configured } else { AuthPresence::Absent };
         let mut identity: Option<AuthIdentity> = None;
         if self.allows("ingress") {
@@ -429,9 +431,7 @@ impl Pipeline {
                 match self.authenticate_stage(&req, now_ms, rv) {
                     Ok(resolved) => resolved,
                     Err(err) if err.code() == "RES_RATE_LIMITED" && err.kind() == ErrorKind::RateLimited && self.pre_rate.is_some() => {
-                        let limited = self.rate_limited_output(&req, now_ms);
-                        self.record_red_outcome(limited.status, now_ms);
-                        return Ok(limited);
+                        return Ok(self.rate_limited_output(&req, now_ms));
                     }
                     Err(err) => return Err(err),
                 }
@@ -482,11 +482,11 @@ impl Pipeline {
         if let Some(early) = self.run_remaining(eff_req.ctx(), &mut executed_hooks)? {
             return self.finish_early(&eff_req, rv, early, now_ms);
         }
-        // RED recording covers dispatched outcomes and replays; pre-outcome rejections are not recorded.
+        // Outcome RED metrics and HTTP error counters are recorded once at the single `invoke` exit.
         let output = match self.translate(outcome) {
             Ok(output) => output,
-            Err(error) => return self.finish_chained(rv, error, now_ms),
+            Err(error) => return self.finish_chained(rv, error),
         };
-        self.finish_output(&eff_req, rv, output, now_ms)
+        self.finish_output(&eff_req, rv, output)
     }
 }

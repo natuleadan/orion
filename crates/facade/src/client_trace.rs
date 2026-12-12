@@ -2,10 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orion_contracts::{
-    BoxFuture, CallContext, CorrelationId, DomainError, ErrorKind, OperationCall, OperationOutput,
+    BoxFuture, CallContext, DomainError, ErrorKind, OperationCall, OperationOutput,
     OutboundHttpPort, TraceContext,
 };
 use orion_resilience::RetryPolicy;
@@ -121,9 +122,28 @@ fn hex_encode(bytes: &[u8]) -> String {
     encoded
 }
 
-fn child_span(trace_id: &[u8; 16], request_id: &str) -> [u8; 8] {
+static OUTBOUND_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_outbound_request_id() -> String {
+    let seq = OUTBOUND_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0_u128, |d| d.as_nanos());
+    let low = u64::try_from(nanos & u128::from(u64::MAX)).unwrap_or(0);
+    let mut bytes = [0_u8; 16];
+    let first = (seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ low;
+    let second = ((seq.wrapping_add(1)).wrapping_mul(0xbf58_476d_1ce4_e5b9)) ^ low.rotate_left(17);
+    bytes[..8].copy_from_slice(&first.to_le_bytes());
+    bytes[8..].copy_from_slice(&second.to_le_bytes());
+    if bytes == [0_u8; 16] {
+        bytes[15] = 1;
+    }
+    format!("orion-{}", hex_encode(&bytes))
+}
+
+fn child_span(trace_id: &[u8; 16], parent_span_id: [u8; 8], request_id: &str, salt: u64) -> [u8; 8] {
     let mut span = [0_u8; 8];
-    let bytes = [request_id.as_bytes(), &trace_id[..]].concat();
+    let bytes = [request_id.as_bytes(), &trace_id[..], &salt.to_le_bytes()].concat();
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for byte in bytes {
         hash ^= u64::from(byte);
@@ -131,6 +151,9 @@ fn child_span(trace_id: &[u8; 16], request_id: &str) -> [u8; 8] {
     }
     let word = hash ^ (hash >> 33);
     span.copy_from_slice(&word.to_le_bytes()[..8]);
+    if span == parent_span_id {
+        span[0] ^= 1;
+    }
     if span == [0_u8; 8] {
         span[7] = 1;
     }
@@ -181,13 +204,27 @@ impl OutboundHttpClient {
             .state()
     }
 
-    /// Derives a W3C child `traceparent` from a validated parent header.
+    /// Derives a deterministic child W3C `traceparent`, preserving the sampled flag.
     ///
     /// # Errors
     ///
     /// Returns [`DomainError`] (`InvalidInput`) if the parent or request id is
     /// malformed or contains header-injection bytes.
     pub fn child_traceparent(parent: &str, request_id: &str) -> Result<String, DomainError> {
+        Self::child_traceparent_salted(parent, request_id, 0)
+    }
+
+    /// Derives a distinct per-hop child W3C `traceparent` when multiple calls share `request_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] (`InvalidInput`) if `parent` or `request_id` is invalid.
+    pub fn next_child_traceparent(parent: &str, request_id: &str) -> Result<String, DomainError> {
+        let salt = OUTBOUND_SEQ.fetch_add(1, Ordering::Relaxed);
+        Self::child_traceparent_salted(parent, request_id, salt)
+    }
+
+    fn child_traceparent_salted(parent: &str, request_id: &str, salt: u64) -> Result<String, DomainError> {
         if !valid_header_value(request_id) {
             return Err(DomainError::new(
                 ErrorKind::InvalidInput,
@@ -195,16 +232,17 @@ impl OutboundHttpClient {
                 "outbound request id is not a safe header value",
             ));
         }
-        let context = TraceContext::parse_traceparent(parent).ok_or_else(|| {
+        let (context, flags) = TraceContext::parse_traceparent_flags(parent).ok_or_else(|| {
             DomainError::new(
                 ErrorKind::InvalidInput,
                 "FACADE_TRACEPARENT_INVALID",
                 "outbound traceparent is invalid",
             )
         })?;
-        let span = child_span(&context.trace_id, request_id);
+        let span = child_span(&context.trace_id, context.span_id, request_id, salt);
+        let out_flags = if (flags & 0x01) != 0 { "01" } else { "00" };
         Ok(format!(
-            "00-{}-{}-01",
+            "00-{}-{}-{out_flags}",
             hex_encode(&context.trace_id),
             hex_encode(&span)
         ))
@@ -237,8 +275,9 @@ impl OutboundHttpClient {
             "tracestate",
             "x-request-id",
         ];
-        let request_id = call.metadata.get("x-request-id").map_or_else(
-            || format!("orion-{}", hex_encode(CorrelationId::default().get().as_bytes())),
+        let explicit_id = call.metadata.get("x-request-id");
+        let request_id = explicit_id.map_or_else(
+            next_outbound_request_id,
             std::clone::Clone::clone,
         );
         if !valid_header_value(&request_id) {
@@ -252,10 +291,12 @@ impl OutboundHttpClient {
         headers.insert(String::from("x-request-id"), request_id.clone());
         let parent = call.metadata.get("traceparent").or(self.parent_traceparent.as_ref());
         if let Some(parent) = parent {
-            headers.insert(
-                String::from("traceparent"),
-                Self::child_traceparent(parent, &request_id)?,
-            );
+            let child = if explicit_id.is_some() {
+                Self::child_traceparent(parent, &request_id)?
+            } else {
+                Self::next_child_traceparent(parent, &request_id)?
+            };
+            headers.insert(String::from("traceparent"), child);
             let tracestate = call.metadata.get("tracestate").or(self.parent_tracestate.as_ref());
             if let Some(tracestate) = tracestate {
                 if TraceContext::parse_tracestate(tracestate).is_some() && valid_header_value(tracestate) {

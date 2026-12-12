@@ -329,7 +329,9 @@ impl H2Service {
         let _request_guard = match self.admission.as_ref().map(ConnectionAdmission::start_request) {
             Some(Ok(guard)) => Some(guard),
             Some(Err(error)) => {
-                return problem_response(error.kind().http_status(), &error);
+                let status = error.kind().http_status();
+                crate::access_log::record_http_outcome(status, started);
+                return problem_response(status, &error);
             }
             None => None,
         };
@@ -344,7 +346,11 @@ impl H2Service {
         let max_bytes = (self.factory)().effective_max_body_bytes(&path);
         let body = match collect_body_capped(body, max_bytes).await {
             Ok(body) => body,
-            Err(error) => return problem_response(error.kind().http_status(), &error),
+            Err(error) => {
+                let status = error.kind().http_status();
+                crate::access_log::record_http_outcome(status, started);
+                return problem_response(status, &error);
+            }
         };
         let mut http_request = HttpRequest {
             method: parts.method.as_str().to_owned(),
@@ -354,7 +360,9 @@ impl H2Service {
             is_http2: true,
         };
         if let Err(error) = crate::http_dispatch::sanitize_inbound(&mut http_request, self.peer, &self.policies) {
-            return problem_response(error.kind().http_status(), &error);
+            let status = error.kind().http_status();
+            crate::access_log::record_http_outcome(status, started);
+            return problem_response(status, &error);
         }
         let observability = self.begin_observability(&http_request);
         let outcome = crate::request_hooks::dispatch_with_hooks(

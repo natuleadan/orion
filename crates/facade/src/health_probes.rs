@@ -3,6 +3,27 @@
 
 use orion_contracts::CancellationToken;
 
+/// Shared registered health indicators evaluated on public and admin probes.
+#[derive(Clone)]
+pub(crate) struct RegisteredHealthProbes(
+    pub(crate) std::sync::Arc<[(String, std::sync::Arc<dyn orion_contracts::HealthProbe + Send + Sync>)]>,
+);
+
+impl Default for RegisteredHealthProbes {
+    fn default() -> Self {
+        Self(std::sync::Arc::from([]))
+    }
+}
+
+impl core::fmt::Debug for RegisteredHealthProbes {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("RegisteredHealthProbes")
+            .field("count", &self.0.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Liveness indicator tied to the application cancellation token.
 #[derive(Debug, Clone)]
 pub struct ProcessLivenessIndicator {
@@ -68,13 +89,19 @@ impl orion_contracts::HealthProbe for PoolHealthProbe {
 #[derive(Debug, Clone)]
 pub struct CgroupMemoryIndicator {
     path: std::path::PathBuf,
+    current_path: Option<std::path::PathBuf>,
+    degraded_threshold_pct: u8,
 }
 
 impl CgroupMemoryIndicator {
     /// Creates an indicator reading the limit from `path`.
     #[must_use]
     pub fn new(path: impl AsRef<std::path::Path>) -> Self {
-        Self { path: path.as_ref().to_path_buf() }
+        Self {
+            path: path.as_ref().to_path_buf(),
+            current_path: None,
+            degraded_threshold_pct: 90,
+        }
     }
 
     /// Creates an indicator for the standard cgroup v2 memory limit path.
@@ -83,33 +110,59 @@ impl CgroupMemoryIndicator {
         Self::new("/sys/fs/cgroup/memory.max")
     }
 
-    fn limit_present(&self) -> bool {
-        orion_runtime::read_cgroup_limit(&self.path).is_some_and(|limit| limit > 0)
+    /// Creates a standard cgroup v2 indicator checking real memory pressure against `memory.current`.
+    #[must_use]
+    pub fn system_default_with_pressure() -> Self {
+        Self::system_default().with_current_path("/sys/fs/cgroup/memory.current", 90)
+    }
+
+    /// Configures the current-usage file and saturation percentage threshold (`1..=100`).
+    #[must_use]
+    pub fn with_current_path(
+        mut self,
+        path: impl AsRef<std::path::Path>,
+        degraded_threshold_pct: u8,
+    ) -> Self {
+        self.current_path = Some(path.as_ref().to_path_buf());
+        self.degraded_threshold_pct = degraded_threshold_pct.clamp(1, 100);
+        self
+    }
+
+    fn sample(&self) -> (orion_contracts::PoolHealthState, u8) {
+        let Some(limit) = orion_runtime::read_cgroup_limit(&self.path).filter(|&limit| limit > 0) else {
+            return (orion_contracts::PoolHealthState::Degraded, 0);
+        };
+        let Some(current_path) = &self.current_path else {
+            return (orion_contracts::PoolHealthState::Healthy, 0);
+        };
+        let Some(current) = orion_runtime::read_cgroup_limit(current_path) else {
+            return (orion_contracts::PoolHealthState::Degraded, 0);
+        };
+        let pct_u64 = (u128::from(current).saturating_mul(100) / u128::from(limit)).min(100);
+        let utilization_pct = u8::try_from(pct_u64).unwrap_or(100);
+        let state = if utilization_pct >= self.degraded_threshold_pct {
+            orion_contracts::PoolHealthState::Saturated
+        } else {
+            orion_contracts::PoolHealthState::Healthy
+        };
+        (state, utilization_pct)
     }
 }
 
 impl orion_contracts::HealthProbe for CgroupMemoryIndicator {
     fn health(&self) -> orion_contracts::BoxFuture<'_, Result<orion_contracts::PoolHealth, orion_contracts::DomainError>> {
-        let present = self.limit_present();
+        let (state, utilization_pct) = self.sample();
         Box::pin(async move {
-            Ok(orion_contracts::PoolHealth {
-                state: if present {
-                    orion_contracts::PoolHealthState::Healthy
-                } else {
-                    orion_contracts::PoolHealthState::Degraded
-                },
-                utilization_pct: 0,
-            })
+            Ok(orion_contracts::PoolHealth { state, utilization_pct })
         })
     }
 
     fn readiness_verdict(&self) -> orion_contracts::BoxFuture<'_, Result<orion_contracts::HealthVerdict, orion_contracts::DomainError>> {
-        let present = self.limit_present();
+        let (state, _) = self.sample();
         Box::pin(async move {
-            Ok(if present {
-                orion_contracts::HealthVerdict::Ok
-            } else {
-                orion_contracts::HealthVerdict::Degraded
+            Ok(match state {
+                orion_contracts::PoolHealthState::Healthy => orion_contracts::HealthVerdict::Ok,
+                _ => orion_contracts::HealthVerdict::Degraded,
             })
         })
     }
@@ -156,7 +209,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pool_indicator_mirrors_provider_health() {
+    async fn pool_indicator_mirrors_provider_vitals() {
         let provider = Arc::new(crate::admission::ProviderVitals::new());
         let indicator = PoolHealthProbe::new(Arc::clone(&provider));
         assert_eq!(

@@ -22,20 +22,16 @@ impl Pipeline {
         self
     }
 
-    /// Applies the chain to a terminal error, recording RED exactly once
-    /// with the effective status on either path.
+    /// Applies the chain to a terminal error, returning the resolved output or error.
     pub(super) fn finish_chained(
-        &mut self,
+        &self,
         route: Option<(&str, &RoutePolicy)>,
         error: DomainError,
-        now_ms: u64,
     ) -> Result<OperationOutput, DomainError> {
         #[cfg(feature = "resilience")]
         if let Some(output) = self.chained_error(route, &error) {
-            self.record_red_outcome(output.status, now_ms);
             return Ok(output);
         }
-        self.record_red_outcome(error.kind().http_status(), now_ms);
         Err(error)
     }
 
