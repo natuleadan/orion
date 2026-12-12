@@ -2,16 +2,18 @@
 //!
 //! [`RemoteJwksProvider`] fetches a JWKS document through the
 //! SSRF-guarded blocking client, caches keys per `kid` for a TTL, and
-//! refreshes once on a cache miss — so a rotated `kid` resolves
-//! without restarting. Endpoints must be plain `http://` (or sit
-//! behind a TLS-terminating proxy of your own): the inherited
-//! client rejects `https` by policy, so an `https://` JWKS or
-//! introspection URL fails closed as `Unauthorized` rather than
-//! attempting TLS here. Duplicate `kid` entries in one document
+//! refreshes once on a cache miss - so a rotated `kid` resolves
+//! without restarting. Endpoints are plain `http://` (or sit behind
+//! a TLS-terminating proxy of your own); an `https://` JWKS or
+//! introspection URL fails closed as `Unauthorized` unless the client
+//! carries a CA bundle (`ClientTlsConfig::ca_pem`) and the `tls` and
+//! `rest` features are enabled, in which case the exchange is verified
+//! TLS against that bundle. Duplicate `kid` entries in one document
 //! resolve first-wins; empty `kid`s and empty key material are
-//! skipped. Supported key types: `oct` (decoded `k` bytes)
-//! and `RSA` (decoded modulus `n` bytes; the consumer's
-//! `JwksSignatureVerifier` combines it with its configured exponent).
+//! skipped. Supported key types: `oct` (decoded `k` bytes), `RSA`
+//! (PKCS#1 DER from `n` and `e`; a bare modulus when `e` is absent),
+//! `EC` `P-256` (SEC1 uncompressed point from `x` and `y`) and `OKP`
+//! `Ed25519` (raw `x`).
 //! [`RemoteOAuthIntrospector`] posts RFC 7662 form requests and
 //! parses the JSON answer; wrap it in
 //! [`CachingIntrospector`](orion_auth::CachingIntrospector) for
@@ -82,7 +84,7 @@ impl RemoteJwksProvider {
         cache.get(kid).filter(|(_, expires)| now_ms < *expires).map(|(key, _)| key.clone())
     }
 
-    fn refresh(&self, now_ms: u64) -> Result<(), AccessFailure> {
+    fn refresh(&self, now_ms: u64, requested_kid: &str) -> Result<Vec<u8>, AccessFailure> {
         let target = ClientTarget::Url(self.jwks_url.clone());
         let bytes = self
             .client
@@ -91,11 +93,17 @@ impl RemoteJwksProvider {
         let parsed = parse_jwks_keys(&bytes).ok_or(AccessFailure::Unauthorized)?;
         let mut cache = lock_cache(&self.cache);
         cache.clear();
+        let mut resolved = None;
         let expires_at = now_ms.saturating_add(self.ttl_ms);
         for (kid, key) in parsed {
-            cache.entry(kid).or_insert((key, expires_at));
+            if resolved.is_none() && kid == requested_kid {
+                resolved = Some(key.clone());
+            }
+            if self.ttl_ms > 0 {
+                cache.entry(kid).or_insert((key, expires_at));
+            }
         }
-        Ok(())
+        resolved.ok_or(AccessFailure::Unauthorized)
     }
 }
 
@@ -107,7 +115,9 @@ impl JwksProvider for RemoteJwksProvider {
     /// Returns [`AccessFailure::Unauthorized`] when the document cannot be
     /// fetched or parsed, or `kid` is absent after one refresh.
     fn key_for(&self, kid: &str, now_ms: u64) -> Result<Vec<u8>, AccessFailure> {
-        if let Some(key) = self.fresh_key(kid, now_ms) {
+        if self.ttl_ms > 0
+            && let Some(key) = self.fresh_key(kid, now_ms)
+        {
             return Ok(key);
         }
         // Serialize refreshes: concurrent misses coalesce onto one
@@ -116,17 +126,93 @@ impl JwksProvider for RemoteJwksProvider {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(key) = self.fresh_key(kid, now_ms) {
+        if self.ttl_ms > 0
+            && let Some(key) = self.fresh_key(kid, now_ms)
+        {
             return Ok(key);
         }
-        self.refresh(now_ms)?;
-        self.fresh_key(kid, now_ms).ok_or(AccessFailure::Unauthorized)
+        self.refresh(now_ms, kid)
     }
 }
 
 fn jwks_string<'a>(entry: &'a BTreeMap<String, JsonValue>, key: &str) -> Option<&'a str> {
     match entry.get(key) {
         Some(JsonValue::String(text)) => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+fn jwk_bytes(entry: &BTreeMap<String, JsonValue>, key: &str) -> Option<Vec<u8>> {
+    orion_crypto::decode_base64url(jwks_string(entry, key)?).ok()
+}
+
+fn der_unsigned_integer(value: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    let start = value.iter().position(|byte| *byte != 0)?;
+    let trimmed = &value[start..];
+    let pad = usize::from(trimmed[0] & 0x80 != 0);
+    out.push(0x02);
+    der_length(trimmed.len() + pad, out);
+    if pad == 1 {
+        out.push(0);
+    }
+    out.extend_from_slice(trimmed);
+    Some(())
+}
+
+fn der_length(len: usize, out: &mut Vec<u8>) {
+    if let Ok(short) = u8::try_from(len) {
+        if short < 0x80 {
+            out.push(short);
+            return;
+        }
+    }
+    let bytes = len.to_be_bytes();
+    let significant: Vec<u8> = bytes.iter().copied().skip_while(|byte| *byte == 0).collect();
+    out.push(0x80 | u8::try_from(significant.len()).unwrap_or(8));
+    out.extend_from_slice(&significant);
+}
+
+/// Encodes an RSA public key as PKCS#1 `RSAPublicKey` DER from JWK `n` and `e`.
+fn rsa_public_key_der(modulus: &[u8], exponent: &[u8]) -> Option<Vec<u8>> {
+    let mut body = Vec::with_capacity(modulus.len() + exponent.len() + 12);
+    der_unsigned_integer(modulus, &mut body)?;
+    der_unsigned_integer(exponent, &mut body)?;
+    let mut out = Vec::with_capacity(body.len() + 6);
+    out.push(0x30);
+    der_length(body.len(), &mut out);
+    out.extend_from_slice(&body);
+    Some(out)
+}
+
+/// Resolves the verification key bytes of one JWK entry.
+///
+/// `oct` yields the secret, `RSA` the PKCS#1 DER (or the bare modulus when
+/// no exponent is published), `EC` (`P-256`) the SEC1 uncompressed point and
+/// `OKP` (`Ed25519`) the raw 32-byte key. Anything else is skipped.
+fn jwk_material(entry: &BTreeMap<String, JsonValue>) -> Option<Vec<u8>> {
+    match jwks_string(entry, "kty")? {
+        "oct" => jwk_bytes(entry, "k"),
+        "RSA" => {
+            let modulus = jwk_bytes(entry, "n")?;
+            if entry.contains_key("e") {
+                rsa_public_key_der(&modulus, &jwk_bytes(entry, "e")?)
+            } else {
+                Some(modulus)
+            }
+        }
+        "EC" if jwks_string(entry, "crv") == Some("P-256") => {
+            let (x, y) = (jwk_bytes(entry, "x")?, jwk_bytes(entry, "y")?);
+            if x.len() != 32 || y.len() != 32 {
+                return None;
+            }
+            let mut point = vec![0x04];
+            point.extend_from_slice(&x);
+            point.extend_from_slice(&y);
+            Some(point)
+        }
+        "OKP" if jwks_string(entry, "crv") == Some("Ed25519") => {
+            jwk_bytes(entry, "x").filter(|key| key.len() == 32)
+        }
         _ => None,
     }
 }
@@ -148,22 +234,13 @@ fn parse_jwks_keys(bytes: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
         let Some(kid) = jwks_string(entry_map, "kid") else {
             continue;
         };
-        let material = match jwks_string(entry_map, "kty") {
-            Some("oct") => jwks_string(entry_map, "k"),
-            Some("RSA") => jwks_string(entry_map, "n"),
-            _ => None,
-        };
-        let Some(material) = material else {
+        let Some(decoded) = jwk_material(entry_map) else {
             continue;
         };
-        if kid.is_empty() {
+        if kid.is_empty() || decoded.is_empty() {
             continue;
         }
-        if let Ok(decoded) = orion_crypto::decode_base64url(material) {
-            if !decoded.is_empty() {
-                out.push((kid.to_string(), decoded));
-            }
-        }
+        out.push((kid.to_string(), decoded));
     }
     Some(out)
 }

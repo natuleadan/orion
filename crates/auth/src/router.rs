@@ -85,12 +85,14 @@ pub struct AuthRouter {
     internal_tokens: BTreeMap<[u8; 32], KeyRecord>,
     pub(crate) api_keys: BTreeMap<[u8; 32], KeyRecord>,
     issuer: Option<TokenIssuer>,
-    tokens_valid_after: BTreeMap<String, u64>,
+    pub(crate) tokens_valid_after: BTreeMap<String, u64>,
     basic_users: BTreeMap<String, [u8; 32]>,
     one_time: Option<InMemoryRevocationList>,
     cookie_aead: Option<CookieAead>,
     expected_peer: Option<PeerCredentials>,
     tenant_guard: TenantGuard,
+    #[cfg(target_has_atomic = "ptr")]
+    pub(crate) asymmetric: Option<alloc::sync::Arc<dyn crate::asymmetric_jwt::AsymmetricBearerVerifier>>,
 }
 
 impl core::fmt::Debug for AuthRouter {
@@ -121,6 +123,8 @@ impl AuthRouter {
             cookie_aead: None,
             expected_peer: None,
             tenant_guard: TenantGuard::default(),
+            #[cfg(target_has_atomic = "ptr")]
+            asymmetric: None,
         }
     }
 
@@ -318,7 +322,33 @@ impl AuthRouter {
         query: Option<&str>,
         now_unix: u64,
     ) -> Result<AuthPrincipal, AccessFailure> {
+        self.authenticate_with_basic(bearer, cookie, api_key, internal_token, query, None, now_unix)
+    }
+
+    /// Like [`Self::authenticate`], additionally evaluating an RFC 7617 `Basic`
+    /// header when [`CredentialSource::Basic`] is listed in the scheme order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccessFailure`] if no scheme succeeds or a presented token is invalid.
+    #[expect(clippy::too_many_arguments, reason = "one slot per credential kind keeps extraction explicit")]
+    pub fn authenticate_with_basic(
+        &self,
+        bearer: Option<&str>,
+        cookie: Option<&str>,
+        api_key: Option<&str>,
+        internal_token: Option<&str>,
+        query: Option<&str>,
+        basic: Option<&str>,
+        now_unix: u64,
+    ) -> Result<AuthPrincipal, AccessFailure> {
         for source in &self.order {
+            #[cfg(target_has_atomic = "ptr")]
+            if *source == CredentialSource::Bearer
+                && let Some(found) = bearer.and_then(|jwt| self.authenticate_asymmetric(jwt, now_unix))
+            {
+                return found;
+            }
             match source {
                 CredentialSource::InternalToken => {
                     if let Some(tok) = internal_token
@@ -335,8 +365,11 @@ impl AuthRouter {
                         });
                     }
                 }
-                // Basic is intentionally not handled here: use `authenticate_basic`.
-                CredentialSource::Basic => {}
+                CredentialSource::Basic => {
+                    if basic.is_some() {
+                        return self.authenticate_basic(basic);
+                    }
+                }
                 CredentialSource::ApiKey => {
                     if let Some(key) = api_key
                         && !key.is_empty()
@@ -460,11 +493,4 @@ impl AuthRouter {
     }
 }
 
-/// Port for external password hashing (e.g. Argon2id) with rehash and anti-enumeration hooks.
-pub trait PasswordHasher: Send + Sync {
- /// Verifies `password` against `encoded_hash`, returning `(valid, needs_rehash)`.
-    fn verify(&self, password: &str, encoded_hash: &str) -> (bool, bool);
-
- /// Executes a constant-cost dummy hash when an account does not exist to prevent timing enumeration.
-    fn dummy_verify(&self, password: &str);
-}
+pub use crate::basic::PasswordHasher;

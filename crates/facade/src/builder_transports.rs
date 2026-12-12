@@ -7,6 +7,18 @@ use crate::builder::AppBuilder;
 use crate::h2_settings::H2Settings;
 
 impl AppBuilder {
+    /// Installs the opt-in identity HTTP routes (`/register`, `/login`, `/refresh`, `/logout`, `/me`).
+    #[cfg(feature = "auth")]
+    #[must_use]
+    pub fn with_identity_service(
+        mut self,
+        service: std::sync::Arc<crate::identity_routes::IdentityService>,
+    ) -> Self {
+        self.extra_http
+            .push(Box::new(crate::identity_routes::IdentityAdapter::new(service)));
+        self
+    }
+
     /// Configures explicit HTTP/2 frame, flow-control and keep-alive settings
     /// for both cleartext `h2c` and TLS ALPN `h2` connections.
     #[must_use]

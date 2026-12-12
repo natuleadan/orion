@@ -31,6 +31,8 @@ pub mod server;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(feature = "tls")]
+pub mod tls_client;
+#[cfg(feature = "tls")]
 pub mod tls_reload;
 pub mod versioning;
 pub mod versioning_strategy;
@@ -95,6 +97,10 @@ pub use versioning::{
 pub use versioning_strategy::VersionStrategy;
 #[cfg(feature = "tls")]
 pub use server::build_tls_acceptor;
+#[cfg(feature = "tls")]
+pub use tls_client::{
+    JwsAsymmetricAlg, JwsSignatureError, https_exchange_blocking, sign_jws_pkcs8, verify_jws_signature,
+};
 #[cfg(feature = "tls")]
 pub use tls_reload::ReloadableTlsAcceptor;
 pub use server::{FullBody, ServerTlsConfig, TlsMinVersion, TokioIo, WriteChunkTimeout, collect_limited};

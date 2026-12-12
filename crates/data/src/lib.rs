@@ -29,6 +29,8 @@ pub mod query;
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub mod table;
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
+pub(crate) mod timeout;
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub mod uow;
 
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]

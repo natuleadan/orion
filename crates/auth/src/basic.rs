@@ -85,3 +85,12 @@ pub(crate) fn authenticate_basic_credentials_hashed(
     }
     Ok(())
 }
+
+/// Port for external password hashing with rehash and anti-enumeration hooks.
+pub trait PasswordHasher: Send + Sync {
+    /// Verifies `password` against `encoded_hash`, returning `(valid, needs_rehash)`.
+    fn verify(&self, password: &str, encoded_hash: &str) -> (bool, bool);
+
+    /// Executes a constant-cost dummy hash when an account does not exist to prevent timing enumeration.
+    fn dummy_verify(&self, password: &str);
+}

@@ -298,3 +298,19 @@ fn hostile_jwks_entries_are_skipped_and_duplicates_first_win() {
     }
     server.join().expect("server finished");
 }
+
+#[test]
+fn jwks_provider_with_zero_ttl_fetches_every_call_without_failing() {
+    let jwks_v1 = http_response(r#"{"keys":[{"kid":"k1","kty":"oct","k":"a2V5MQ"}]}"#);
+    let jwks_v2 = http_response(r#"{"keys":[{"kid":"k1","kty":"oct","k":"a2V5Mg"}]}"#);
+    let (port, captured, server) = serve_queue(vec![jwks_v1, jwks_v2], 2);
+    let provider = RemoteJwksProvider::new(
+        loopback_client(),
+        format!("http://127.0.0.1:{port}/jwks"),
+        0,
+    );
+    assert_eq!(provider.key_for("k1", 5_000).expect("first uncached fetch"), b"key1");
+    assert_eq!(provider.key_for("k1", 5_000).expect("second uncached fetch"), b"key2");
+    assert_eq!(captured.lock().expect("captured").len(), 2, "ttl=0 fetches on every lookup");
+    server.join().expect("server finished");
+}

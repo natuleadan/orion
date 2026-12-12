@@ -44,7 +44,7 @@ pub struct ClientTlsConfig {
 #[derive(Debug, Clone)]
 pub struct OutboundHttpClient {
     ssrf: SsrfPolicy,
-    tls: ClientTlsConfig,
+    pub(crate) tls: ClientTlsConfig,
     allow_unix_sockets: bool,
     parent_traceparent: Option<String>,
     parent_tracestate: Option<String>,

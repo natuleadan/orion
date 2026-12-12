@@ -18,6 +18,7 @@ use orion_contracts::{
 };
 
 use crate::query::{CrudOperation, FilterOp, QuerySpec, SortDirection, TableContract};
+use crate::timeout::{QueryDeadline, SharedClock};
 
 #[path = "driver/types.rs"]
 mod types;
@@ -82,6 +83,7 @@ pub struct GenericInMemoryDriver<F: LockFactory> {
     pub(crate) tables: Arc<F::Lock<BTreeMap<String, Vec<DriverRow>>>>,
     replica_tables: Arc<F::Lock<BTreeMap<String, Vec<DriverRow>>>>,
     pub(crate) audit_entries: Arc<F::Lock<Vec<String>>>,
+    clock: Option<SharedClock>,
 }
 
 impl<F: LockFactory> fmt::Debug for GenericInMemoryDriver<F> {
@@ -101,6 +103,7 @@ impl<F: LockFactory> Default for GenericInMemoryDriver<F> {
             tables: Arc::new(F::Lock::new(BTreeMap::new())),
             replica_tables: Arc::new(F::Lock::new(BTreeMap::new())),
             audit_entries: Arc::new(F::Lock::new(Vec::new())),
+            clock: None,
         }
     }
 }
@@ -110,6 +113,13 @@ impl<F: LockFactory> GenericInMemoryDriver<F> {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Injects the millisecond clock measuring `QuerySpec::timeout_ms`.
+    #[must_use]
+    pub fn with_clock(mut self, clock: SharedClock) -> Self {
+        self.clock = Some(clock);
+        self
     }
 
     /// Seeds a row into `table_name` for offline tests.
@@ -272,18 +282,21 @@ where
                 None => guard.get(&table.table_name).map_or(&[][..], Vec::as_slice),
             };
 
-            let mut matched: Vec<DriverRow> = rows
-                .iter()
-                .filter(|row| tenant_matches(ctx, row))
-                .filter(|row| {
-                    if !table.soft_delete || allow_deleted {
-                        return true;
-                    }
-                    !matches!(row.get("deleted_at"), Some(v) if *v != DataValue::Null)
-                })
-                .filter(|row| spec.filters.iter().all(|f| eval_filter(row.get(&f.column), f.op, &f.value)))
-                .cloned()
-                .collect();
+            let deadline = QueryDeadline::start(self.clock.as_ref(), spec.timeout_ms);
+            deadline.check()?;
+            let mut matched: Vec<DriverRow> = Vec::new();
+            for row in rows {
+                deadline.check()?;
+                let live = !table.soft_delete
+                    || allow_deleted
+                    || !matches!(row.get("deleted_at"), Some(v) if *v != DataValue::Null);
+                if tenant_matches(ctx, row)
+                    && live
+                    && spec.filters.iter().all(|f| eval_filter(row.get(&f.column), f.op, &f.value))
+                {
+                    matched.push(row.clone());
+                }
+            }
 
             if !spec.sorts.is_empty() {
                 matched.sort_by(|a, b| compare_rows(a, b, &spec.sorts));

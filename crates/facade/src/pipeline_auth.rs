@@ -44,7 +44,11 @@ impl AuthHook for RouterAuthHook {
         let cookie = headers.get("cookie").map(String::as_str);
         let api_key = headers.get("x-api-key").map(String::as_str);
         let internal = headers.get("x-internal-token").map(String::as_str);
-        match self.router.authenticate(bearer, cookie, api_key, internal, None, now_unix()) {
+        let basic = headers
+            .get("authorization")
+            .map(String::as_str)
+            .filter(|v| v.starts_with("Basic "));
+        match self.router.authenticate_with_basic(bearer, cookie, api_key, internal, None, basic, now_unix()) {
             Ok(principal) => Ok(Some(AuthIdentity {
                 subject: principal.subject_id,
                 tenant_id: principal.tenant_id,
@@ -54,7 +58,8 @@ impl AuthHook for RouterAuthHook {
                 if bearer.is_none()
                     && cookie.is_none()
                     && api_key.is_none()
-                    && internal.is_none() =>
+                    && internal.is_none()
+                    && basic.is_none() =>
             {
                 Ok(None)
             }

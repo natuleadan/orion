@@ -65,8 +65,16 @@ impl OutboundHttpClient {
         let ClientTarget::Url(url) = target else {
             return Err(Self::error(ErrorKind::InvalidInput, "FACADE_UNSUPPORTED_FETCH", "unix sockets require a dedicated transport"));
         };
-        let (authority, path) = Self::split_url(url)?;
-        let addresses: Vec<SocketAddr> = authority.to_socket_addrs().map_err(|_e| {
+        let (scheme, authority, path) = Self::split_target(url)?;
+        let ca_pem = self.tls.ca_pem.as_deref();
+        if scheme == OutboundScheme::Https && (ca_pem.is_none() || !https_available()) {
+            return Err(Self::error(
+                ErrorKind::Forbidden,
+                "FACADE_TLS_DELEGATED",
+                "tls transport requires a configured ca bundle or a trusted proxy",
+            ));
+        }
+        let addresses: Vec<SocketAddr> = dial_authority(&authority, scheme).to_socket_addrs().map_err(|_e| {
             Self::error(ErrorKind::Unavailable, "FACADE_DNS_FAILED", "outbound resolution failed")
         })?.collect();
         if addresses.is_empty() {
@@ -101,50 +109,57 @@ impl OutboundHttpClient {
             }
         }
         let timeout = Duration::from_millis(timeout_ms);
-        let mut stream = TcpStream::connect_timeout(&addresses[0], timeout).map_err(|_e| {
-            Self::error(ErrorKind::Unavailable, "FACADE_CONNECT_FAILED", "outbound connect failed")
-        })?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
-        let mut request = format!(
+        let mut head = format!(
             "{verb} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nAccept: */*\r\n"
         );
         for (name, value) in headers {
-            request.push_str(name);
-            request.push_str(": ");
-            request.push_str(value);
-            request.push_str("\r\n");
+            head.push_str(name);
+            head.push_str(": ");
+            head.push_str(value);
+            head.push_str("\r\n");
         }
         let declared_length =
             headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-length"));
         if !declared_length && (!body.is_empty() || verb != "GET") {
             let _ = core::fmt::Write::write_fmt(
-                &mut request,
+                &mut head,
                 core::format_args!("Content-Length: {}\r\n", body.len()),
             );
         }
-        request.push_str("\r\n");
-        stream.write_all(request.as_bytes()).map_err(|_e| {
-            Self::error(ErrorKind::Unavailable, "FACADE_WRITE_FAILED", "outbound request failed")
-        })?;
-        if !body.is_empty() {
-            stream.write_all(body).map_err(|_e| {
-                Self::error(ErrorKind::Unavailable, "FACADE_WRITE_FAILED", "outbound request failed")
-            })?;
-        }
+        head.push_str("\r\n");
         let max_header_bytes: usize = 16_384;
         let body_cap = usize::try_from(max_response_bytes).unwrap_or(usize::MAX);
         let total_cap = max_header_bytes.saturating_add(body_cap);
         let mut received: Vec<u8> = Vec::new();
-        let mut chunk = [0_u8; 8_192];
-        while received.len() < total_cap {
-            let read = stream.read(&mut chunk).map_err(|_e| {
-                Self::error(ErrorKind::Unavailable, "FACADE_READ_FAILED", "outbound response failed")
+        if scheme == OutboundScheme::Https {
+            let mut wire = head.into_bytes();
+            wire.extend_from_slice(body);
+            let sni = authority_host(&authority);
+            received = https_roundtrip(addresses[0], &sni, ca_pem, timeout, &wire, total_cap)?;
+        } else {
+            let mut stream = TcpStream::connect_timeout(&addresses[0], timeout).map_err(|_e| {
+                Self::error(ErrorKind::Unavailable, "FACADE_CONNECT_FAILED", "outbound connect failed")
             })?;
-            if read == 0 {
-                break;
+            let _ = stream.set_read_timeout(Some(timeout));
+            let _ = stream.set_write_timeout(Some(timeout));
+            stream.write_all(head.as_bytes()).map_err(|_e| {
+                Self::error(ErrorKind::Unavailable, "FACADE_WRITE_FAILED", "outbound request failed")
+            })?;
+            if !body.is_empty() {
+                stream.write_all(body).map_err(|_e| {
+                    Self::error(ErrorKind::Unavailable, "FACADE_WRITE_FAILED", "outbound request failed")
+                })?;
             }
-            received.extend_from_slice(&chunk[..read]);
+            let mut chunk = [0_u8; 8_192];
+            while received.len() < total_cap {
+                let read = stream.read(&mut chunk).map_err(|_e| {
+                    Self::error(ErrorKind::Unavailable, "FACADE_READ_FAILED", "outbound response failed")
+                })?;
+                if read == 0 {
+                    break;
+                }
+                received.extend_from_slice(&chunk[..read]);
+            }
         }
         let split = received
             .windows(4)
@@ -304,7 +319,79 @@ impl OutboundHttpClient {
         Ok((authority.to_owned(), path))
     }
 
+    /// Splits an `http`/`https` target, reporting which scheme was declared.
+    pub(crate) fn split_target(url: &str) -> Result<(OutboundScheme, String, String), DomainError> {
+        if let Some((scheme, rest)) = url.split_once("://")
+            && scheme.eq_ignore_ascii_case("https")
+        {
+            let (authority, path) = Self::split_url(&format!("http://{rest}"))?;
+            return Ok((OutboundScheme::Https, authority, path));
+        }
+        let (authority, path) = Self::split_url(url)?;
+        Ok((OutboundScheme::Http, authority, path))
+    }
+}
 
+/// Transport scheme declared by an outbound target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutboundScheme {
+    Http,
+    Https,
+}
+
+/// Appends the scheme default port when the authority carries none.
+fn dial_authority(authority: &str, scheme: OutboundScheme) -> String {
+    let has_port = authority
+        .rsplit_once(':')
+        .is_some_and(|(_, tail)| !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit()));
+    match (has_port, scheme) {
+        (false, OutboundScheme::Https) => format!("{authority}:443"),
+        _ => authority.to_owned(),
+    }
+}
+
+/// Host part of an authority (no port, no IPv6 brackets) used for TLS name checks.
+fn authority_host(authority: &str) -> String {
+    let host = match authority.rsplit_once(':') {
+        Some((head, tail)) if tail.bytes().all(|byte| byte.is_ascii_digit()) && !head.ends_with(':') => head,
+        _ => authority,
+    };
+    host.trim_start_matches('[').trim_end_matches(']').to_owned()
+}
+
+const fn https_available() -> bool {
+    cfg!(all(feature = "rest", feature = "tls"))
+}
+
+#[cfg(all(feature = "rest", feature = "tls"))]
+fn https_roundtrip(
+    addr: SocketAddr,
+    sni: &str,
+    ca_pem: Option<&[u8]>,
+    timeout: Duration,
+    wire: &[u8],
+    cap: usize,
+) -> Result<Vec<u8>, DomainError> {
+    let ca = ca_pem.unwrap_or_default();
+    orion_transport_rest::https_exchange_blocking(addr, sni, ca, timeout, wire, cap).map_err(|_e| {
+        OutboundHttpClient::error(ErrorKind::Unavailable, "FACADE_TLS_FAILED", "outbound tls exchange failed")
+    })
+}
+
+#[cfg(not(all(feature = "rest", feature = "tls")))]
+fn https_roundtrip(
+    _addr: SocketAddr,
+    _sni: &str,
+    _ca_pem: Option<&[u8]>,
+    _timeout: Duration,
+    _wire: &[u8],
+    _cap: usize,
+) -> Result<Vec<u8>, DomainError> {
+    Err(OutboundHttpClient::error(
+        ErrorKind::Forbidden,
+        "FACADE_TLS_DELEGATED",
+        "tls transport requires a configured ca bundle or a trusted proxy",
+    ))
 }
 
 pub(crate) fn valid_header_name(name: &str) -> bool {

@@ -234,6 +234,13 @@ impl QuerySpec {
         }
     }
 
+    /// Sets the execution budget in milliseconds (`0` = no limit).
+    #[must_use]
+    pub const fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = timeout_ms;
+        self
+    }
+
     /// Requests inclusion of soft-deleted rows (enforced for `Admin` only).
     #[must_use]
     pub const fn with_include_deleted(mut self) -> Self {

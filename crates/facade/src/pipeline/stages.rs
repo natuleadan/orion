@@ -249,6 +249,7 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
         for mode in &policy.auth_modes {
             let present = match mode.as_str() {
                 "bearer" => bearer,
+                "basic" => headers.get("authorization").is_some_and(|v| v.starts_with("Basic ")),
                 "api_key" => headers.contains_key("x-api-key"),
                 "cookie" => headers.contains_key("cookie"),
                 "internal" => headers.contains_key("x-internal-token"),

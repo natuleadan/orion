@@ -130,6 +130,12 @@ pub mod pipeline_request;
 pub mod pipeline_auth;
 #[cfg(feature = "auth")]
 pub mod remote_auth;
+#[cfg(all(feature = "auth", feature = "rest", feature = "tls"))]
+pub mod asymmetric_auth;
+#[cfg(feature = "auth")]
+pub mod identity_routes;
+#[cfg(feature = "auth")]
+pub mod identity_store;
 pub mod outbound;
 pub mod deterministic;
 pub mod reload;
@@ -282,6 +288,17 @@ pub use orion_transport_rest::{ReloadableTlsAcceptor, ServerTlsConfig, TlsMinVer
 pub use pipeline_auth::{RoleRouteGuard, RouterAuthHook};
 #[cfg(feature = "auth")]
 pub use remote_auth::{RemoteJwksProvider, RemoteOAuthIntrospector};
+#[cfg(all(feature = "auth", feature = "rest", feature = "tls"))]
+pub use asymmetric_auth::{CryptoJwksVerifier, SharedAsymmetricVerifier};
+#[cfg(feature = "auth")]
+pub use identity_routes::{
+    IdentityAdapter, IdentityConfig, IdentityService, RegistrationClaimsPolicy,
+};
+#[cfg(feature = "auth")]
+pub use identity_store::{
+    IdentityStore, IdentityUser, InMemoryIdentityStore, KeyedPasswordHasher,
+    PasswordHashGenerator,
+};
 #[cfg(feature = "resilience")]
 pub use pipeline::{AuthHook, AuthIdentity, RouteGuard, Pipeline};
 #[cfg(feature = "resilience")]
