@@ -135,6 +135,9 @@ impl QuicEndpointConfig {
     }
 }
 
+/// Pending incoming QUIC connection before TLS/HTTP/3 upgrade.
+pub type IncomingConnection = quinn::Incoming;
+
 /// Live `quinn` UDP QUIC listener accepting HTTP/3 connections.
 #[derive(Debug)]
 pub struct QuicServer {
@@ -179,20 +182,20 @@ impl QuicServer {
         self.local_addr
     }
 
-    /// Accepts the next incoming QUIC connection and upgrades it to an HTTP/3 server connection.
+    /// Accepts the next incoming QUIC connection before completing the handshake.
+    pub async fn accept_incoming(&self) -> Option<(SocketAddr, quinn::Incoming)> {
+        let incoming = self.endpoint.accept().await?;
+        let peer = incoming.remote_address();
+        Some((peer, incoming))
+    }
+
+    /// Completes the QUIC handshake and HTTP/3 upgrade for an accepted `quinn::Incoming`.
     ///
     /// # Errors
-    /// Returns [`DomainError`] if the endpoint is closed, the QUIC handshake fails, or HTTP/3 setup fails.
-    pub async fn accept_one_h3(
-        &self,
+    /// Returns [`DomainError`] if the QUIC handshake or HTTP/3 setup fails.
+    pub async fn upgrade_incoming(
+        incoming: quinn::Incoming,
     ) -> Result<h3::server::Connection<h3_quinn::Connection, Bytes>, DomainError> {
-        let incoming = self.endpoint.accept().await.ok_or_else(|| {
-            DomainError::new(
-                ErrorKind::Unavailable,
-                "ORION_H3_CLOSED",
-                "QUIC endpoint closed before accepting connection",
-            )
-        })?;
         let conn = incoming.await.map_err(|_e| {
             DomainError::new(
                 ErrorKind::Unavailable,
@@ -210,6 +213,23 @@ impl QuicServer {
                     "HTTP/3 server connection setup failed",
                 )
             })
+    }
+
+    /// Accepts the next incoming QUIC connection and upgrades it to an HTTP/3 server connection.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if the endpoint is closed, the QUIC handshake fails, or HTTP/3 setup fails.
+    pub async fn accept_one_h3(
+        &self,
+    ) -> Result<h3::server::Connection<h3_quinn::Connection, Bytes>, DomainError> {
+        let (_peer, incoming) = self.accept_incoming().await.ok_or_else(|| {
+            DomainError::new(
+                ErrorKind::Unavailable,
+                "ORION_H3_CLOSED",
+                "QUIC endpoint closed before accepting connection",
+            )
+        })?;
+        Self::upgrade_incoming(incoming).await
     }
 
     /// Closes the underlying QUIC endpoint.

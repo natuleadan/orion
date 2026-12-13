@@ -94,6 +94,7 @@ pub fn sse_response(body: Vec<u8>) -> crate::pipeline::HttpResponse {
     let mut response = HttpResponse::new(200);
     response.push_header("content-type", "text/event-stream");
     response.push_header("cache-control", "no-store");
+    response.push_header("x-accel-buffering", "no");
     response.body = body;
     response
 }

@@ -1,0 +1,483 @@
+//! Live HTTP/3 QUIC listener loop over `orion-transport-h3` (`feature = "http3"`).
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use orion_contracts::{CancellationToken, DomainError, ErrorKind, OperationInvoker};
+use orion_runtime::HookRegistry;
+use orion_transport_h3::quic::{QuicEndpointConfig, QuicServer};
+use orion_transport_h3::wire::{H3StreamError, read_h3_request, send_h3_response};
+use orion_transport_h3::{AltSvcConfig, BindAddressUdp, QpackGuard};
+use tokio::sync::Notify;
+
+use crate::access_log::{capture_log_fields, elapsed_ms, hex_bytes, record_http_outcome, unix_ms_u64};
+use crate::http_dispatch::{DispatchResult, error_body_correlated, sanitize_inbound};
+use crate::http_drain;
+use crate::http_metrics::{InFlightGuard, record_route_status};
+use crate::http_server::{HttpRequest, maybe_compress_response, wait_cancelled};
+use crate::mux::ProtocolMux;
+use crate::pipeline::Pipeline;
+use crate::request_hooks::{
+    dispatch_with_hooks_tracked, emit_panicked_dispatch_once, emit_pre_dispatch_rejection,
+    request_id_from,
+};
+use crate::route_policies::RoutePolicies;
+use crate::server_span::{ServerSpanCapture, route_template, static_method};
+
+#[derive(Clone)]
+struct H3ServeState {
+    mux: Arc<ProtocolMux>,
+    invoker: Arc<dyn OperationInvoker>,
+    factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
+    admission: Option<crate::admission::ConnectionAdmission>,
+    policies: RoutePolicies,
+    cancellation: CancellationToken,
+    hooks: Option<Arc<HookRegistry>>,
+    alt_svc: String,
+    qpack: QpackGuard,
+    active_streams: Arc<AtomicUsize>,
+    stream_done: Arc<Notify>,
+}
+
+struct ActiveStreamGuard {
+    counter: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl ActiveStreamGuard {
+    fn acquire(counter: &Arc<AtomicUsize>, notify: &Arc<Notify>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self {
+            counter: Arc::clone(counter),
+            notify: Arc::clone(notify),
+        }
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        if self.counter.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+/// Serves an HTTP/3 QUIC listener on `addr` using `orion-transport-h3` until cancelled.
+///
+/// # Errors
+/// Returns [`DomainError`] if TLS PEM material is missing/invalid or binding fails.
+#[expect(clippy::too_many_arguments, reason = "listener wiring mirrors serve_https plus h3_tls")]
+pub(crate) async fn serve_h3_with_drain_ms(
+    addr: SocketAddr,
+    h3_tls: Option<(Vec<u8>, Vec<u8>)>,
+    mux: Arc<ProtocolMux>,
+    invoker: Arc<dyn OperationInvoker>,
+    factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
+    admission: Option<crate::admission::ConnectionAdmission>,
+    policies: RoutePolicies,
+    cancellation: CancellationToken,
+    hooks: Option<Arc<HookRegistry>>,
+    shutdown_drain_ms: u64,
+) -> Result<(), DomainError> {
+    let Some((cert_pem, key_pem)) = h3_tls else {
+        return Err(DomainError::new(
+            ErrorKind::InvalidInput,
+            "H3_TLS_REQUIRED",
+            "UDP HTTP/3 listener requires TLS certificate and key PEM",
+        ));
+    };
+    let quic_cfg = QuicEndpointConfig {
+        bind: BindAddressUdp { addr },
+        idle_timeout_ms: policies.timeouts.idle_keepalive_ms.max(1),
+        ..QuicEndpointConfig::default()
+    };
+    let server = Arc::new(QuicServer::bind(&quic_cfg, &cert_pem, &key_pem)?);
+    let bound_port = server.local_addr().port();
+    if let Some(ref registry) = hooks {
+        let _ = registry.emit_server_ready_once();
+    }
+    let state = H3ServeState {
+        mux,
+        invoker,
+        factory,
+        admission,
+        policies: policies.clone(),
+        cancellation: cancellation.clone(),
+        hooks: hooks.clone(),
+        alt_svc: AltSvcConfig {
+            port: bound_port,
+            max_age_secs: 86_400,
+        }
+        .header_value(),
+        qpack: QpackGuard::default(),
+        active_streams: Arc::new(AtomicUsize::new(0)),
+        stream_done: Arc::new(Notify::new()),
+    };
+    loop {
+        tokio::select! {
+            incoming = server.accept_incoming() => {
+                let Some((peer, incoming)) = incoming else {
+                    break;
+                };
+                let conn_guard = match state.admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
+                    Some(Ok(guard)) => Some(guard),
+                    Some(Err(_err)) => {
+                        drop(incoming);
+                        continue;
+                    }
+                    None => None,
+                };
+                let conn_state = state.clone();
+                tokio::spawn(async move {
+                    handle_h3_connection(conn_state, peer, incoming, conn_guard).await;
+                });
+            }
+            () = wait_cancelled(&cancellation) => {
+                if let Some(ref registry) = hooks {
+                    let _ = registry.emit_before_shutdown_once_with_signal("cancellation");
+                }
+                http_drain::drain(
+                    &state.mux,
+                    #[cfg(feature = "wss")]
+                    policies.wss.as_deref(),
+                    shutdown_drain_ms,
+                )
+                .await;
+                wait_active_streams(&state.active_streams, &state.stream_done, shutdown_drain_ms).await;
+                server.close();
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn wait_active_streams(active: &AtomicUsize, notify: &Notify, drain_ms: u64) {
+    let _ = tokio::time::timeout(Duration::from_millis(drain_ms.max(1)), async {
+        loop {
+            let notified = notify.notified();
+            if active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    })
+    .await;
+}
+
+async fn handle_h3_connection(
+    state: H3ServeState,
+    peer: SocketAddr,
+    incoming: orion_transport_h3::quic::IncomingConnection,
+    _conn_guard: Option<crate::admission::ConnectionGuard>,
+) {
+    let Ok(mut h3_conn) = QuicServer::upgrade_incoming(incoming).await else {
+        return;
+    };
+    loop {
+        tokio::select! {
+            next = h3_conn.accept() => {
+                match next {
+                    Ok(Some(resolver)) => {
+                        let stream_state = state.clone();
+                        tokio::spawn(async move {
+                            let Ok((req, stream)) = resolver.resolve_request().await else {
+                                return;
+                            };
+                            let _active = ActiveStreamGuard::acquire(
+                                &stream_state.active_streams,
+                                &stream_state.stream_done,
+                            );
+                            handle_h3_stream(&stream_state, peer, req, stream).await;
+                        });
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            () = wait_cancelled(&state.cancellation) => {
+                let _ = h3_conn.shutdown(0).await;
+                break;
+            }
+        }
+    }
+}
+
+fn h3_security_headers(existing: &mut BTreeMap<String, String>, alt_svc: &str) {
+    let defaults = orion_security::SecurityHeadersPolicy {
+        hsts_max_age_secs: Some(31_536_000),
+        ..orion_security::SecurityHeadersPolicy::default()
+    };
+    for (name, value) in defaults.render_headers() {
+        let lower = name.to_ascii_lowercase();
+        if !existing.keys().any(|k| k.eq_ignore_ascii_case(&lower)) {
+            existing.insert(
+                lower,
+                orion_security::HeaderSanitize::sanitize_component(&value),
+            );
+        }
+    }
+    if !existing.keys().any(|k| k.eq_ignore_ascii_case("alt-svc")) {
+        existing.insert(String::from("alt-svc"), String::from(alt_svc));
+    }
+}
+
+fn emit_pre_dispatch_log(
+    policies: &RoutePolicies,
+    request: Option<&HttpRequest>,
+    status: u16,
+    started: Instant,
+    response_bytes: usize,
+    error_code: &str,
+) {
+    if let Some(runtime) = &policies.access_log {
+        let captured = request.map(capture_log_fields);
+        runtime.emit_captured(
+            captured.as_ref(),
+            status,
+            elapsed_ms(started),
+            u64::try_from(response_bytes).unwrap_or(u64::MAX),
+            Some(error_code),
+        );
+    }
+}
+
+async fn send_h3_problem<S>(
+    stream: &mut orion_transport_h3::wire::H3Stream<S>,
+    status: u16,
+    error: &DomainError,
+    req_id: &str,
+    ts_ms: u64,
+    alt_svc: &str,
+) where
+    S: orion_transport_h3::wire::H3SendStream,
+{
+    let mut headers = BTreeMap::from([
+        (String::from("content-type"), String::from("application/problem+json")),
+        (String::from("x-request-id"), String::from(req_id)),
+        (String::from("x-timestamp-ms"), ts_ms.to_string()),
+    ]);
+    h3_security_headers(&mut headers, alt_svc);
+    let body = error_body_correlated(error, req_id, ts_ms);
+    let _ = send_h3_response(stream, status, &headers, &body).await;
+}
+
+async fn read_validated_h3_request<S>(
+    state: &H3ServeState,
+    peer: SocketAddr,
+    req: &orion_transport_h3::wire::HttpHeadRequest,
+    stream: &mut orion_transport_h3::wire::H3Stream<S>,
+    started: Instant,
+    ts_ms: u64,
+) -> Option<(HttpRequest, String, Option<String>)>
+where
+    S: orion_transport_h3::wire::H3RecvSendStream,
+{
+    let path_probe = orion_transport_h3::wire::request_path_and_query(req);
+    let req_probe = HttpRequest {
+        method: req.method().as_str().to_owned(),
+        path: path_probe.clone(),
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+        is_http2: true,
+    };
+    let req_id = request_id_from(&req_probe);
+    let max_body = (state.factory)().effective_max_body_bytes(&path_probe);
+    let incoming = match read_h3_request(
+        stream,
+        req,
+        state.qpack.max_field_section_size,
+        max_body,
+        state.policies.timeouts.read_body_ms,
+    )
+    .await
+    {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let (status, domain_err) = match err {
+                H3StreamError::HeaderTooLarge => (
+                    431,
+                    DomainError::new(ErrorKind::InvalidInput, "H3_HEADER_TOO_LARGE", "HTTP/3 header section exceeds QPACK cap"),
+                ),
+                H3StreamError::BodyTooLarge => (
+                    413,
+                    DomainError::new(ErrorKind::PayloadTooLarge, "H3_BODY_TOO_LARGE", "HTTP/3 request body too large"),
+                ),
+                H3StreamError::BodyTimeout => (
+                    408,
+                    DomainError::new(ErrorKind::RequestTimeout, "H3_BODY_TIMEOUT", "HTTP/3 request body reading timed out"),
+                ),
+                _ => return None,
+            };
+            record_http_outcome(status, started);
+            emit_pre_dispatch_rejection(state.hooks.as_ref(), Some(&req_id), status, &domain_err);
+            let resp_len = error_body_correlated(&domain_err, &req_id, ts_ms).len();
+            emit_pre_dispatch_log(&state.policies, Some(&req_probe), status, started, resp_len, domain_err.code());
+            send_h3_problem(stream, status, &domain_err, &req_id, ts_ms, &state.alt_svc).await;
+            return None;
+        }
+    };
+    let accept_encoding = incoming.headers.get("accept-encoding").cloned();
+    let mut http_request = HttpRequest {
+        method: incoming.method,
+        path: incoming.path,
+        headers: incoming.headers,
+        body: incoming.body,
+        is_http2: true,
+    };
+    let req_id = request_id_from(&http_request);
+    if let Err(error) = sanitize_inbound(&mut http_request, peer, &state.policies) {
+        let status = error.kind().http_status();
+        record_http_outcome(status, started);
+        emit_pre_dispatch_rejection(state.hooks.as_ref(), Some(&req_id), status, &error);
+        let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
+        emit_pre_dispatch_log(&state.policies, Some(&http_request), status, started, resp_len, error.code());
+        send_h3_problem(stream, status, &error, &req_id, ts_ms, &state.alt_svc).await;
+        return None;
+    }
+    Some((http_request, req_id, accept_encoding))
+}
+
+fn finish_h3_observability(
+    state: &H3ServeState,
+    request: &HttpRequest,
+    started: Instant,
+    status: u16,
+    resp_len: u64,
+    error_code: Option<&str>,
+    span: Option<ServerSpanCapture>,
+) {
+    let mut obs_log = state.policies.access_log.as_ref().map(|_| capture_log_fields(request));
+    if let (Some(captured), Some(span_ref)) = (&mut obs_log, &span) {
+        captured.span_id = hex_bytes(&span_ref.context().span_id);
+        if captured.trace_id.is_empty() {
+            captured.trace_id = hex_bytes(&span_ref.context().trace_id);
+        }
+    }
+    let template = if state.policies.route_status_metrics {
+        route_template(&state.mux, &request.method, &request.path)
+    } else {
+        None
+    };
+    let has_template = template.is_some() || state.mux.has_route_template(&request.method, &request.path);
+    let obs_method = static_method(&request.method);
+    record_http_outcome(status, started);
+    if let Some(runtime) = &state.policies.access_log {
+        runtime.emit_captured(obs_log.as_ref(), status, elapsed_ms(started), resp_len, error_code);
+    }
+    if let Some(span_ref) = span {
+        span_ref.finish(status);
+    }
+    if let Some(tpl) = template {
+        record_route_status(tpl, obs_method, status);
+    } else if status == 404 && !has_template {
+        orion_contracts::record_unmatched();
+    }
+}
+
+async fn dispatch_h3_isolated(
+    state: &H3ServeState,
+    http_request: &HttpRequest,
+    peer: SocketAddr,
+    req_id: &str,
+) -> DispatchResult {
+    let req_budget = Duration::from_millis(state.policies.timeouts.request_ms.max(1));
+    let destroy_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tracked_destroy = Arc::clone(&destroy_emitted);
+    let mux = Arc::clone(&state.mux);
+    let invoker = Arc::clone(&state.invoker);
+    let factory = Arc::clone(&state.factory);
+    let req_clone = http_request.clone();
+    let policies = state.policies.clone();
+    let cancellation = state.cancellation.clone();
+    let hooks = state.hooks.clone();
+    let joined = tokio::spawn(async move {
+        dispatch_with_hooks_tracked(
+            &mux,
+            invoker.as_ref(),
+            factory.as_ref(),
+            &req_clone,
+            peer,
+            &policies,
+            &cancellation,
+            hooks,
+            None,
+            tracked_destroy,
+        )
+        .await
+    });
+    match tokio::time::timeout(req_budget, joined).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_panicked)) => {
+            emit_panicked_dispatch_once(state.hooks.as_ref(), req_id, 500, "H3_HANDLER_PANIC", &destroy_emitted);
+            Err(DomainError::new(ErrorKind::Internal, "H3_HANDLER_PANIC", "request handler panicked"))
+        }
+        Err(_elapsed) => {
+            emit_panicked_dispatch_once(state.hooks.as_ref(), req_id, 504, "H3_REQUEST_TIMEOUT", &destroy_emitted);
+            Err(DomainError::new(ErrorKind::Timeout, "H3_REQUEST_TIMEOUT", "request timed out"))
+        }
+    }
+}
+
+async fn handle_h3_stream<S>(
+    state: &H3ServeState,
+    peer: SocketAddr,
+    req: orion_transport_h3::wire::HttpHeadRequest,
+    mut stream: orion_transport_h3::wire::H3Stream<S>,
+) where
+    S: orion_transport_h3::wire::H3RecvSendStream,
+{
+    let started = Instant::now();
+    let ts_ms = unix_ms_u64();
+    let _in_flight = InFlightGuard::new();
+    let _req_guard = match state.admission.as_ref().map(crate::admission::ConnectionAdmission::start_request) {
+        Some(Ok(guard)) => Some(guard),
+        Some(Err(error)) => {
+            let status = error.kind().http_status();
+            let req_id = format!("req-{ts_ms:016x}");
+            record_http_outcome(status, started);
+            emit_pre_dispatch_rejection(state.hooks.as_ref(), Some(&req_id), status, &error);
+            let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
+            emit_pre_dispatch_log(&state.policies, None, status, started, resp_len, error.code());
+            send_h3_problem(&mut stream, status, &error, &req_id, ts_ms, &state.alt_svc).await;
+            return;
+        }
+        None => None,
+    };
+    let Some((http_request, req_id, accept_encoding)) =
+        read_validated_h3_request(state, peer, &req, &mut stream, started, ts_ms).await
+    else {
+        return;
+    };
+    let span = state
+        .policies
+        .span_exporter
+        .as_ref()
+        .map(|runtime| ServerSpanCapture::capture(&http_request, &state.mux, runtime.clone()));
+    let outcome = dispatch_h3_isolated(state, &http_request, peer, &req_id).await;
+    let (status, resp_len, error_code) = match outcome {
+        Ok((status, body, mut response_headers)) => {
+            response_headers.entry(String::from("x-request-id")).or_insert(req_id);
+            response_headers.entry(String::from("x-timestamp-ms")).or_insert_with(|| ts_ms.to_string());
+            let body = maybe_compress_response(
+                Some(&state.policies),
+                status,
+                accept_encoding.as_deref(),
+                &mut response_headers,
+                body,
+            );
+            h3_security_headers(&mut response_headers, &state.alt_svc);
+            let _ = send_h3_response(&mut stream, status, &response_headers, &body).await;
+            (status, u64::try_from(body.len()).unwrap_or(u64::MAX), None)
+        }
+        Err(error) => {
+            let status = error.kind().http_status();
+            let resp_body = error_body_correlated(&error, &req_id, ts_ms);
+            send_h3_problem(&mut stream, status, &error, &req_id, ts_ms, &state.alt_svc).await;
+            (status, u64::try_from(resp_body.len()).unwrap_or(u64::MAX), Some(error.code().to_owned()))
+        }
+    };
+    finish_h3_observability(state, &http_request, started, status, resp_len, error_code.as_deref(), span);
+}

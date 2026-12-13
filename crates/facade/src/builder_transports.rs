@@ -27,6 +27,27 @@ impl AppBuilder {
         self
     }
 
+    /// Attaches an additive `O(1)` streaming operation invoker for chunked HTTP/1.1 responses.
+    #[must_use]
+    pub fn with_streaming_invoker<T>(mut self, invoker: std::sync::Arc<T>) -> Self
+    where
+        T: orion_contracts::StreamingOperationInvoker + 'static,
+    {
+        if self.invoker.is_none() {
+            self.invoker = Some(std::sync::Arc::<T>::clone(&invoker));
+        }
+        self.streaming_invoker = Some(crate::route_policies::StreamingInvokerSlot(invoker));
+        self
+    }
+
+    /// Attaches PEM certificate and private key material for `BindAddress::Udp` HTTP/3 serving.
+    #[cfg(feature = "http3")]
+    #[must_use]
+    pub fn with_h3_tls_pem(mut self, cert_pem: Vec<u8>, key_pem: Vec<u8>) -> Self {
+        self.h3_tls = Some((cert_pem, key_pem));
+        self
+    }
+
     /// Attaches a live-reloadable TLS acceptor so `BindAddress::Tcp` terminates TLS
     /// and dispatches ALPN `h2` or HTTP/1.1 accordingly.
     #[cfg(all(feature = "rest", feature = "tls"))]

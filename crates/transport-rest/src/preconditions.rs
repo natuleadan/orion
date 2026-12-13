@@ -53,16 +53,7 @@ pub fn if_range_applies(if_range: Option<&str>, current_etag: &str) -> bool {
 }
 
 /// Neutralizes CSV formula-injection prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`) per OWASP.
-pub fn sanitize_csv_cell(cell: &str) -> String {
-    if cell.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-        let mut out = String::with_capacity(cell.len() + 1);
-        out.push('\'');
-        out.push_str(cell);
-        out
-    } else {
-        String::from(cell)
-    }
-}
+pub use orion_codec::sanitize_csv_cell;
 
 /// Enforces dynamic `MaxResponseBytes` egress limit.
 ///

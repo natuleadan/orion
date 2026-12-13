@@ -58,8 +58,8 @@ fn call_context_body_is_immutable_and_has_no_persistence() {
         .collect();
     assert_eq!(
         fields.len(),
-        7,
-        "CallContext must declare exactly seven immutable fields (including subject and roles)"
+        8,
+        "CallContext must declare exactly eight immutable fields (including subject, roles, and peer credentials)"
     );
     assert!(
         body.contains("authenticated_subject"),
@@ -68,6 +68,10 @@ fn call_context_body_is_immutable_and_has_no_persistence() {
     assert!(
         body.contains("authenticated_roles"),
         "CallContext includes the authenticated roles"
+    );
+    assert!(
+        body.contains("peer_credentials"),
+        "CallContext includes optional UDS peer credentials"
     );
     assert!(
         body.contains("Option<alloc::sync::Arc<str>>"),

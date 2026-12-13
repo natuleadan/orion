@@ -1,7 +1,13 @@
 //! Deterministic hexagonal domain module generator (`mod.rs`, `entity`, `dto`, `repository`, `service`, `controller`, `module`, `custom`).
 
+mod deploy;
+pub mod ddl;
 mod render;
 mod render_extra;
+
+pub use render_extra::{TEMPLATE_SPECS, TemplateSpec};
+pub mod templates;
+
 
 use std::error::Error;
 use std::fmt;
@@ -9,19 +15,25 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-pub use render::{render_domain, render_domain_with_limit};
+pub use deploy::{
+    HpaSpec, K8sManifestOptions, ResourceRequirements, render_dockerfile, render_dockerfile_with_manifest_path,
+    render_k8s_cronjob, render_k8s_manifests, render_k8s_manifests_with_options,
+};
+pub use render::{render_domain, render_domain_with_limit, render_domain_with_templates};
+pub use templates::TemplateSet;
+pub use ddl::{DdlColumn, DdlTable, parse_ddl, render_ddl_entity};
 pub use render_extra::{
     render_app, render_app_with_limit, render_artifact, render_artifact_with_limit,
-    render_ready_resource, render_ready_resource_with_limit,
+    render_scaffold_bundle, render_scaffold_bundle_with_limit,
 };
 
-/// Recommended minimum lines per module file.
+/// Lower reference bound for module file size.
 pub const TARGET_MIN_LINES: usize = 120;
-/// Recommended maximum lines per module file.
+/// Upper reference bound for module file size.
 pub const TARGET_MAX_LINES: usize = 320;
-/// Warning threshold for module file line count.
+/// Reference threshold for module file size.
 pub const WARN_MAX_LINES: usize = 380;
-/// Maximum allowed line count per generated file.
+/// Ceiling applied to generated file size.
 pub const MAX_GENERATED_LINES: usize = 500;
 /// File name of the preserved hand-written extension point.
 pub const CUSTOM_FILE_NAME: &str = "custom.rs";
@@ -93,6 +105,8 @@ pub enum GenError {
     AlreadyExists(PathBuf),
     /// Filesystem I/O failure.
     Io(io::Error),
+    /// Manifest or DDL input value failed validation.
+    InvalidManifestValue(String),
 }
 
 impl fmt::Display for GenError {
@@ -111,6 +125,9 @@ impl fmt::Display for GenError {
                 write!(f, "refusing to overwrite existing file: {}", path.display())
             }
             Self::Io(err) => write!(f, "generator I/O error: {err}"),
+            Self::InvalidManifestValue(value) => {
+                write!(f, "invalid manifest value '{value}'")
+            }
         }
     }
 }
@@ -149,58 +166,52 @@ impl AppSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ScaffoldKind {
-    /// Transport controller artifact.
-    Controller,
+    /// Transport handler artifact.
+    Handler,
     /// Application service artifact.
     Service,
-    /// Named guard artifact.
-    Guard,
-    /// Exception filter artifact.
-    Filter,
-    /// Parameter pipe artifact.
-    Pipe,
-    /// Middleware artifact.
-    Middleware,
-    /// Injectable provider artifact.
-    Provider,
-    /// Parameter decorator artifact.
-    Decorator,
+    /// Access guard artifact.
+    AccessGuard,
+    /// Error-recovery artifact.
+    ErrorRecovery,
+    /// Value-transform artifact.
+    ValueTransform,
+    /// Interceptor artifact.
+    Interceptor,
+    /// Service-provider artifact.
+    ServiceProvider,
+    /// Parameter-attribute artifact.
+    ParamAttribute,
     /// Module wiring artifact.
     Module,
 }
 
 impl ScaffoldKind {
-    /// Parses a CLI kind name (`controller`, `service`, `guard`, ...).
+    /// Parses a CLI kind name (`handler`, `service`, `access-guard`, ...)
+    /// by scanning the catalog table ([`TEMPLATE_SPECS`]), accepting the
+    /// legacy alias names (`controller`, `guard`, `filter`, `pipe`,
+    /// `middleware`, `provider`, `decorator`) for compatibility.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
+        if let Some(spec) = TEMPLATE_SPECS.iter().find(|spec| spec.cli_name == value) {
+            return Some(spec.kind);
+        }
         Some(match value {
-            "controller" => Self::Controller,
-            "service" => Self::Service,
-            "guard" => Self::Guard,
-            "filter" => Self::Filter,
-            "pipe" => Self::Pipe,
-            "middleware" => Self::Middleware,
-            "provider" => Self::Provider,
-            "decorator" => Self::Decorator,
-            "module" => Self::Module,
+            "controller" => Self::Handler,
+            "guard" => Self::AccessGuard,
+            "filter" => Self::ErrorRecovery,
+            "pipe" => Self::ValueTransform,
+            "middleware" => Self::Interceptor,
+            "provider" => Self::ServiceProvider,
+            "decorator" => Self::ParamAttribute,
             _ => return None,
         })
     }
 
-    /// Returns the generated file name for this kind.
+    /// Returns the generated file name for this kind, from the catalog table.
     #[must_use]
-    pub const fn file_name(self) -> &'static str {
-        match self {
-            Self::Controller => "controller.rs",
-            Self::Service => "service.rs",
-            Self::Guard => "guard.rs",
-            Self::Filter => "filter.rs",
-            Self::Pipe => "pipe.rs",
-            Self::Middleware => "middleware.rs",
-            Self::Provider => "provider.rs",
-            Self::Decorator => "decorator.rs",
-            Self::Module => "module.rs",
-        }
+    pub fn file_name(self) -> &'static str {
+        render_extra::template_spec(self).file_name
     }
 }
 
@@ -211,7 +222,7 @@ pub enum ScaffoldBundleKind {
     /// Bearer authentication module.
     Auth,
     /// Local file upload module.
-    FileUpload,
+    BlobTransfer,
     /// Email module over the email port.
     Email,
 }
@@ -222,7 +233,7 @@ impl ScaffoldBundleKind {
     pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "auth" => Self::Auth,
-            "file-upload" => Self::FileUpload,
+            "file-upload" => Self::BlobTransfer,
             "email" => Self::Email,
             _ => return None,
         })
@@ -233,7 +244,7 @@ impl ScaffoldBundleKind {
     pub const fn dir_name(self) -> &'static str {
         match self {
             Self::Auth => "auth",
-            Self::FileUpload => "file-upload",
+            Self::BlobTransfer => "file-upload",
             Self::Email => "email",
         }
     }
@@ -374,7 +385,7 @@ pub fn generate_ready_to_dir(
     kind: ScaffoldBundleKind,
     output_dir: &Path,
 ) -> Result<Vec<PathBuf>, GenError> {
-    let files = render_ready_resource(kind)?;
+    let files = render_scaffold_bundle(kind)?;
     write_new_files(&files, &output_dir.join(kind.dir_name()))
 }
 
@@ -393,7 +404,47 @@ pub fn generate_ready_to_dir(
 /// # Errors
 /// Returns [`GenError`] on invalid domain name/prefix or I/O error.
 pub fn regenerate_to_dir(spec: &DomainSpec, output_dir: &Path) -> Result<Vec<PathBuf>, GenError> {
-    let files = render_domain(spec)?;
+    regenerate_files(spec, output_dir, render_domain(spec)?)
+}
+
+/// Regenerates a domain module applying a local template set.
+///
+/// Same preservation contract as [`regenerate_to_dir`]: `custom.rs` is
+/// never overwritten. Overrides come from a bounded [`TemplateSet`]
+/// (see [`TemplateSet::load_from_dir`]).
+///
+/// # Errors
+/// Returns [`GenError`] on invalid domain name/prefix or I/O error.
+pub fn regenerate_to_dir_with_templates(
+    spec: &DomainSpec,
+    output_dir: &Path,
+    templates: &TemplateSet,
+) -> Result<Vec<PathBuf>, GenError> {
+    regenerate_files(spec, output_dir, render_domain_with_templates(spec, templates)?)
+}
+
+/// Writes a domain module into `output_dir/<domain>/` applying a template set.
+///
+/// Fails without modifying any existing file if any target file already
+/// exists, like [`generate_to_dir`].
+///
+/// # Errors
+/// Returns [`GenError`] on invalid domain name/prefix, existing target
+/// file, or I/O error.
+pub fn generate_to_dir_with_templates(
+    spec: &DomainSpec,
+    output_dir: &Path,
+    templates: &TemplateSet,
+) -> Result<Vec<PathBuf>, GenError> {
+    let files = render_domain_with_templates(spec, templates)?;
+    write_new_files(&files, &output_dir.join(&spec.name))
+}
+
+fn regenerate_files(
+    spec: &DomainSpec,
+    output_dir: &Path,
+    files: Vec<GeneratedFile>,
+) -> Result<Vec<PathBuf>, GenError> {
     let domain_dir = output_dir.join(&spec.name);
     fs::create_dir_all(&domain_dir)?;
     let mut written = Vec::with_capacity(files.len());

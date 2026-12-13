@@ -83,9 +83,17 @@ fn serve_without_bind_emits_eight_hooks_and_never_server_ready() {
         .with_hooks(hooks)
         .build()
         .expect("build");
-    let err = runtime().block_on(app.run()).expect_err("unsupported bind");
-    assert_eq!(err.code(), "APP_UNSUPPORTED_BIND");
-    assert_eq!(err.kind(), ErrorKind::Unavailable);
+    let err = runtime().block_on(app.run()).expect_err("missing h3 tls or unsupported bind");
+    #[cfg(feature = "http3")]
+    {
+        assert_eq!(err.code(), "H3_TLS_REQUIRED");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+    #[cfg(not(feature = "http3"))]
+    {
+        assert_eq!(err.code(), "APP_UNSUPPORTED_BIND");
+        assert_eq!(err.kind(), ErrorKind::Unavailable);
+    }
 
     let expected: Vec<LifecycleHook> = PRE_READY_STARTUP_HOOKS
         .iter()

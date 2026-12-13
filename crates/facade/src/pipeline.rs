@@ -81,7 +81,7 @@ pub struct Pipeline {
     allowed_hosts: Option<AllowedHosts>,
     allowed_origins: Option<Vec<String>>,
     skip_paths: Vec<String>,
-    max_body_bytes: Option<u64>, uniform_quota: Option<UniformQuota>,
+    max_body_bytes: Option<u64>, max_response_bytes: Option<u64>, uniform_quota: Option<UniformQuota>,
     pre_rate: Option<Shared<RateLimiter>>,
     post_rate: Option<Shared<RateLimiter>>,
     token_bucket: Option<Shared<TokenBucketLimiter>>,
@@ -117,7 +117,7 @@ impl Default for Pipeline {
             allowed_hosts: None,
             allowed_origins: None,
             skip_paths: Vec::new(),
-            max_body_bytes: None, uniform_quota: None,
+            max_body_bytes: None, max_response_bytes: None, uniform_quota: None,
             pre_rate: None,
             post_rate: None,
             token_bucket: None,
@@ -237,6 +237,18 @@ impl Pipeline {
     /// Sets the maximum accepted request body in bytes.
     #[must_use]
     pub const fn with_max_body_bytes(mut self, max: u64) -> Self { self.max_body_bytes = Some(max); self }
+    /// Sets the maximum response payload size in bytes (`MaxResponseBytes`).
+    #[must_use]
+    pub const fn with_max_response_bytes(mut self, max: u64) -> Self { self.max_response_bytes = Some(max); self }
+    /// Returns the effective `MaxResponseBytes` ceiling configured on this pipeline, if any.
+    #[must_use]
+    pub fn effective_max_response_bytes(&self) -> Option<u64> {
+        match (self.max_response_bytes, self.uniform_quota.as_ref().map(|q| q.max_response_bytes())) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
     /// Sets the pre-authentication quota for stage 3.
     #[must_use]
     pub fn with_pre_rate_limit(mut self, limiter: RateLimiter) -> Self { self.pre_rate = Some(Shared::Owned(limiter)); self }
@@ -388,7 +400,17 @@ impl Pipeline {
     /// fails. Server-side messages are reduced to the stable code in stage 7.
     pub async fn invoke(&mut self, req: PipelineRequest<'_>) -> Result<OperationOutput, DomainError> {
         let started = std::time::Instant::now();
-        let result = self.invoke_inner(req).await;
+        let max_resp = self.effective_max_response_bytes();
+        let result = match (self.invoke_inner(req).await, max_resp) {
+            (Ok(out), Some(cap)) if u64::try_from(out.payload.len()).unwrap_or(u64::MAX) > cap => {
+                Err(DomainError::new(
+                    ErrorKind::PayloadTooLarge,
+                    "RESPONSE_CEILING_EXCEEDED",
+                    "response exceeded MaxResponseBytes",
+                ))
+            }
+            (res, _) => res,
+        };
         let status = result.as_ref().map_or_else(|err| err.kind().http_status(), |out| out.status);
         crate::access_log::record_http_outcome(status, started);
         result

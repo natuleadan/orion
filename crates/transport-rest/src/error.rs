@@ -169,6 +169,63 @@ impl RestError {
     }
 }
 
+impl From<RestError> for DomainError {
+    fn from(value: RestError) -> Self {
+        match value {
+            RestError::NotFound => Self::new(ErrorKind::NotFound, "REST_NOT_FOUND", "route not found"),
+            RestError::BadRequest(msg) => Self::new(ErrorKind::InvalidInput, "REST_BAD_REQUEST", msg),
+            RestError::UnsupportedMediaType => Self::new(
+                ErrorKind::UnsupportedMediaType,
+                "REST_UNSUPPORTED_MEDIA_TYPE",
+                "unsupported content-type",
+            ),
+            RestError::NotAcceptable => {
+                Self::new(ErrorKind::InvalidInput, "REST_NOT_ACCEPTABLE", "no acceptable media type")
+            }
+            RestError::UriTooLong => {
+                Self::new(ErrorKind::InvalidInput, "REST_URI_TOO_LONG", "request target exceeds limit")
+            }
+            RestError::HeadersTooLarge => {
+                Self::new(ErrorKind::InvalidInput, "REST_HEADERS_TOO_LARGE", "headers exceed limit")
+            }
+            RestError::PayloadLimitExceeded => Self::new(
+                ErrorKind::PayloadTooLarge,
+                "REST_PAYLOAD_TOO_LARGE",
+                "payload or response exceeds cap",
+            ),
+            RestError::RateLimited => {
+                Self::new(ErrorKind::RateLimited, "REST_RATE_LIMITED", "rate limit exceeded")
+            }
+            RestError::ServiceUnavailable => Self::new(
+                ErrorKind::Unavailable,
+                "REST_SERVICE_UNAVAILABLE",
+                "service temporarily unavailable",
+            ),
+            RestError::RequestTimeout => Self::new(
+                ErrorKind::RequestTimeout,
+                "REST_REQUEST_TIMEOUT",
+                "incomplete request timed out",
+            ),
+            RestError::GatewayTimeout => {
+                Self::new(ErrorKind::Timeout, "REST_GATEWAY_TIMEOUT", "upstream response timed out")
+            }
+            RestError::Gone => Self::new(ErrorKind::NotFound, "REST_GONE", "requested api version is retired"),
+            RestError::PreconditionFailed => {
+                Self::new(ErrorKind::Conflict, "REST_PRECONDITION_FAILED", "precondition failed")
+            }
+            RestError::RangeNotSatisfiable => Self::new(
+                ErrorKind::InvalidInput,
+                "REST_RANGE_NOT_SATISFIABLE",
+                "requested range not satisfiable",
+            ),
+            RestError::TlsConfigError => {
+                Self::new(ErrorKind::Internal, "REST_TLS_ERROR", "tls configuration or handshake error")
+            }
+            RestError::Domain(domain) => domain,
+        }
+    }
+}
+
 /// Private diagnostic trace captured only for server failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiagnosticTrace {
@@ -343,91 +400,5 @@ impl From<DomainError> for RestError {
 }
 
 #[cfg(test)]
-mod tests {
-    use orion_contracts::{DomainError, ErrorKind};
-
-    use super::{DiagnosticTrace, ProblemContext, RestError, TimeoutStatus};
-    use crate::http_types::HttpRequest;
-    use crate::method::HttpMethod;
-    use crate::pipeline::{CachePolicy, HttpPipeline, PipelinePolicy, RedirectPolicy};
-
-    #[test]
-    fn route_timeout_status_maps_to_distinct_problem_codes() {
-        let request = TimeoutStatus::RequestTimeout;
-        let gateway = TimeoutStatus::GatewayTimeout;
-        assert_eq!(request.status_code(), 408);
-        assert_eq!(gateway.status_code(), 504);
-        assert_eq!(request.to_rest_error().status_code(), 408);
-        assert_eq!(gateway.to_rest_error().status_code(), 504);
-        let body = request.to_rest_error().to_problem_json();
-        assert!(body.contains("\"status\":408"), "body {body}");
-        assert!(body.contains("Request Timeout"), "body {body}");
-        let body = gateway.to_rest_error().to_problem_json();
-        assert!(body.contains("\"status\":504"), "body {body}");
-        assert!(body.contains("Gateway Timeout"), "body {body}");
-        assert_eq!(TimeoutStatus::default(), gateway);
-        assert_eq!(RestError::GatewayTimeout.status_code(), 504);
-    }
-
-    #[test]
-    fn server_failure_keeps_private_trace_out_of_serialization() {
-        let hostile = "/home/bad/src/orion::handler backtrace at 0xdeadbeef";
-        let error = RestError::Domain(DomainError::with_owned_message(
-            ErrorKind::Internal,
-            "LEAK_CODE",
-            hostile,
-        ));
-        let plain = error.to_problem_json();
-        let context = ProblemContext::from_seed(9, 11);
-        let correlated = error.to_problem_json_with(&context);
-        let trace = DiagnosticTrace::capture(&error);
-        let private = trace.private_render();
-        for rendered in [&plain, &correlated, &private] {
-            for leaked in ["backtrace", "/home/bad", "orion::", "0xdeadbeef", "LEAK_CODE"] {
-                assert!(!rendered.contains(leaked), "leaked {leaked} in {rendered}");
-            }
-        }
-        assert!(trace.is_redacted());
-        assert_eq!(trace.status(), 500);
-        assert_eq!(trace.code(), "internal_error");
-    }
-
-    #[test]
-    fn problem_json_escapes_hostile_detail() {
-        let error = RestError::Domain(DomainError::with_owned_message(
-            ErrorKind::InvalidInput,
-            "BAD_INPUT",
-            "bad \"quote\" \\ slash\nnewline",
-        ));
-        let body = error.to_problem_json_with(&ProblemContext::from_seed(3, 5));
-        assert!(body.contains("\\\"quote\\\""), "quote escaped: {body}");
-        assert!(body.contains("\\\\ slash"), "backslash escaped: {body}");
-        assert!(body.contains("\\nnewline"), "newline escaped: {body}");
-        assert!(!body.contains('\n'), "no raw newline in json: {body}");
-    }
-
-    #[test]
-    fn early_rejection_emits_correlated_request_id_and_timestamp() {
-        let mut pipeline = HttpPipeline::new(
-            PipelinePolicy::new().with_posture(RedirectPolicy::None, CachePolicy::Public),
-        );
-        let request = HttpRequest::new(HttpMethod::Get, "/early", "", &[], b"", 4_321);
-        let response = pipeline.handle(&request);
-        assert_eq!(response.status(), 400, "missing Host rejects before routing");
-        let header = response.header("x-request-id").expect("request id header");
-        assert_eq!(
-            ProblemContext::from_request(&request).request_id_header(),
-            header,
-            "header correlates with the request fingerprint"
-        );
-        assert_eq!(response.header("x-request-timestamp"), Some("4321"));
-        let body = String::from_utf8_lossy(response.body());
-        assert!(body.contains(&format!("\"request_id\":\"{header}\"")));
-        assert!(body.contains("\"timestamp_ms\":4321"), "body {body}");
-        assert_eq!(
-            ProblemContext::from_request(&request),
-            ProblemContext::from_request(&request),
-            "correlation is deterministic"
-        );
-    }
-}
+#[path = "error_tests.rs"]
+mod tests;

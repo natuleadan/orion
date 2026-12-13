@@ -63,20 +63,23 @@ pub async fn serve_http_unix_with_drain_ms(
         tokio::select! {
             accepted = listener.accept() => {
                 let (mut stream, _) = accepted.map_err(|_err| internal("unix accept failed"))?;
-                let authorized = extract_unix_peer_credentials(&stream)
-                    .and_then(|creds| policy.authorize(&creds));
-                if let Err(err) = authorized {
-                    crate::access_log::reject_observed(
-                        &mut stream,
-                        policies.access_log.as_ref(),
-                        None,
-                        std::time::Instant::now(),
-                        err.kind().http_status(),
-                        &err,
-                    )
-                    .await;
-                    continue;
-                }
+                let creds = match extract_unix_peer_credentials(&stream)
+                    .and_then(|creds| policy.authorize(&creds).map(|()| creds))
+                {
+                    Ok(creds) => creds,
+                    Err(err) => {
+                        crate::access_log::reject_observed(
+                            &mut stream,
+                            policies.access_log.as_ref(),
+                            None,
+                            std::time::Instant::now(),
+                            err.kind().http_status(),
+                            &err,
+                        )
+                        .await;
+                        continue;
+                    }
+                };
                 let conn_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
                     Some(Ok(guard)) => Some(guard),
                     Some(Err(err)) => {
@@ -94,6 +97,7 @@ pub async fn serve_http_unix_with_drain_ms(
                     cancellation: cancellation.clone(),
                     hooks: hooks.clone(),
                     transport_security: crate::http_version::TransportSecurity::Plain,
+                    peer_credentials: Some(creds),
                 };
                 tokio::spawn(handle_connection_guarded(stream, peer, targets, crate::HttpTransportVersion::Http1, conn_guard));
             }

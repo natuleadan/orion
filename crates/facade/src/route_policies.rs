@@ -44,6 +44,18 @@ impl core::fmt::Debug for RegisteredHealthProbes {
     }
 }
 
+/// Shared streaming invoker handle carried across listener connection targets.
+#[derive(Clone)]
+pub(crate) struct StreamingInvokerSlot(
+    pub(crate) std::sync::Arc<dyn orion_contracts::StreamingOperationInvoker>,
+);
+
+impl std::fmt::Debug for StreamingInvokerSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("StreamingInvokerSlot").field(&"..").finish()
+    }
+}
+
 /// Auth and WebSocket upgrade policies applied before ordinary dispatch.
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
@@ -84,6 +96,8 @@ pub struct RoutePolicies {
     /// Declarative redirects applied before REST dispatch.
     #[cfg(feature = "rest")]
     pub(crate) redirects: RedirectTable,
+    /// Optional additive streaming operation invoker (`O(1)` chunked HTTP/1.1 egress).
+    pub(crate) streaming_invoker: Option<StreamingInvokerSlot>,
 }
 
 impl RoutePolicies {

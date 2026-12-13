@@ -7,8 +7,15 @@ pub mod assets;
 pub mod presign;
 pub mod error;
 pub mod http_types;
+pub mod media_consts;
+#[cfg(feature = "multipart")]
+mod multipart_header;
 #[cfg(feature = "multipart")]
 pub mod multipart;
+pub mod templates;
+pub use templates::TemplateEngine;
+#[cfg(feature = "multipart")]
+pub mod multipart_stream;
 #[cfg(feature = "sse")]
 pub mod sse;
 #[cfg(feature = "assets")]
@@ -23,7 +30,9 @@ pub mod params;
 pub mod method;
 pub mod pipeline;
 pub mod preconditions;
+pub mod pagination;
 pub mod redirect;
+pub mod rewrite;
 pub mod range;
 pub mod response;
 pub mod router;
@@ -50,17 +59,17 @@ pub use extract::{
     require_host, sanitize_asset_key,
 };
 pub use body_signature::{
-    BodySignatureVerifier, BodySigner, HmacBodySigner, SignedResponseHeaders,
+    BodySignatureVerifier, BodySigner, GuardedSignatureHeaders, HmacBodySigner, SignedResponseHeaders,
 };
-pub use from_request::{
+pub use request_extractor::{
     RequestExtractor, PaginationQuery, TransformedQueryParam, RequiredCookie, SchemaValidatedBody,
-    extract_from_request,
+    run_extractor,
 };
 #[cfg(feature = "crypto")]
-pub use from_request::EncryptedBody;
+pub use request_extractor::EncryptedBody;
 #[cfg(feature = "assets")]
 pub use extract::{RestParserOutcome, RestReplayOutcome, replay_rest};
-pub use method::HttpMethod;
+pub use method::{HttpMethod, method_is_idempotent, method_is_safe};
 pub use pipeline::{
     CachePolicy, HttpPipeline, HttpRequest, HttpResponse, PipelinePolicy, RedirectPolicy,
 };
@@ -69,13 +78,14 @@ pub use response::{ChunkSink, ResponseBudget};
 pub use ceiling::{MaxResponseBytes, ResponseCeiling};
 pub use range::{range_response, unsatisfiable_range_response};
 pub use params::{
-    ValueTransformer, ValueTransformKind, parse_bool, parse_float, parse_int, parse_uuid, trim, with_default,
+    ChainedValueTransformers, ValueTransformer, ValueTransformKind, ValueTransform, parse_bool, parse_float, parse_int, parse_uuid, trim, with_default,
 };
 pub use router::{
-    DuplicateParamPolicy, RouteGroup, RouteMatch, RoutePolicy, Router, apply_rate_limit, build_pagination_link, check_header_block_limits,
+    DuplicateParamPolicy, RouteGroup, RouteMatch, RoutePolicy, Router, apply_rate_limit, build_pagination_link, check_header_block_limits, pagination_link_header,
     check_max_response_bytes, etag_matches, if_match_precondition, if_range_applies,
     https_redirect_location, negotiate_accept,
-    parse_constrained_param, parse_form_urlencoded, parse_query_strict, parse_uuid_param, require_content_type,
+    MAX_FORM_VALUES, parse_constrained_param, parse_form_urlencoded, parse_query_strict, parse_uuid_param,
+    require_content_type,
     sanitize_csv_cell,
 };
 #[cfg(feature = "crypto")]
@@ -84,14 +94,22 @@ pub use presign::{
 };
 #[cfg(feature = "multipart")]
 pub use multipart::{
-    MultipartFields, MultipartLimits, MultipartPart, fuzz_parse_multipart, parse_multipart,
+    MultipartFields, MultipartLimits, MultipartPart, detect_mime_from_bytes, fuzz_parse_multipart,
+    parse_multipart,
 };
+#[cfg(feature = "multipart")]
+pub use multipart_stream::{
+    SpooledMultipartPart, StreamingMultipartParser, parse_multipart_spooled_reader,
+};
+#[cfg(feature = "multipart")]
+pub use server::upload::SpoolStorage;
 #[cfg(feature = "sse")]
 pub use sse::{
     SSE_PING, PostSseBody, PostSseStream, SseEvent, EventFanout, fuzz_parse_post_sse, is_ping_due,
     parse_post_sse, parse_post_sse_authorized, sse_response,
 };
 pub use versioning::{
+    DeprecationNotice, format_http_date_utc,
     ApiVersion, MediaType, deprecation_headers, negotiate_version, parse_media_type,
 };
 pub use versioning_strategy::VersionStrategy;
@@ -99,7 +117,8 @@ pub use versioning_strategy::VersionStrategy;
 pub use server::build_tls_acceptor;
 #[cfg(feature = "tls")]
 pub use tls_client::{
-    JwsAsymmetricAlg, JwsSignatureError, https_exchange_blocking, sign_jws_pkcs8, verify_jws_signature,
+    JwsAsymmetricAlg, JwsSignatureError, https_exchange_blocking, https_exchange_blocking_with_client_cert, https_exchange_blocking_with_client_cert_and_peer_check, https_exchange_blocking_with_peer_check,
+    sign_jws_pkcs8, verify_jws_signature,
 };
 #[cfg(feature = "tls")]
 pub use tls_reload::ReloadableTlsAcceptor;

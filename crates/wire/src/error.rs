@@ -86,3 +86,99 @@ impl fmt::Display for WireError {
 }
 
 impl core::error::Error for WireError {}
+
+impl From<WireError> for orion_contracts::DomainError {
+    fn from(value: WireError) -> Self {
+        use orion_contracts::ErrorKind;
+        let (kind, code, message) = match value {
+            WireError::BufferTooSmall { .. } => {
+                (ErrorKind::InvalidInput, "WIRE_BUFFER_TOO_SMALL", "buffer too small")
+            }
+            WireError::FrameTooLarge => {
+                (ErrorKind::PayloadTooLarge, "WIRE_FRAME_TOO_LARGE", "frame exceeds maximum size")
+            }
+            WireError::MetadataTooLarge => {
+                (ErrorKind::PayloadTooLarge, "WIRE_METADATA_TOO_LARGE", "envelope metadata too large")
+            }
+            WireError::InvalidVarint => {
+                (ErrorKind::InvalidInput, "WIRE_INVALID_VARINT", "invalid or non-canonical varint")
+            }
+            WireError::InvalidCobs => {
+                (ErrorKind::InvalidInput, "WIRE_INVALID_COBS", "invalid COBS framing")
+            }
+            WireError::CrcMismatch => {
+                (ErrorKind::InvalidInput, "WIRE_CRC_MISMATCH", "wire checksum mismatch")
+            }
+            WireError::Truncated => {
+                (ErrorKind::InvalidInput, "WIRE_TRUNCATED", "truncated wire input")
+            }
+            WireError::InvalidUtf8 => {
+                (ErrorKind::InvalidInput, "WIRE_INVALID_UTF8", "invalid UTF-8 in wire field")
+            }
+            WireError::DepthExceeded => {
+                (ErrorKind::InvalidInput, "WIRE_DEPTH_EXCEEDED", "TLV nesting depth exceeded")
+            }
+            WireError::InvalidWireType => {
+                (ErrorKind::InvalidInput, "WIRE_INVALID_TYPE", "invalid TLV wire type")
+            }
+            WireError::EmptyFrame => {
+                (ErrorKind::InvalidInput, "WIRE_EMPTY_FRAME", "empty wire frame")
+            }
+            WireError::UnsupportedVersion(_) => {
+                (ErrorKind::InvalidInput, "WIRE_UNSUPPORTED_VERSION", "unsupported wire version")
+            }
+            WireError::HmacMismatch => {
+                (ErrorKind::Unauthorized, "WIRE_HMAC_MISMATCH", "wire HMAC verification failed")
+            }
+            WireError::InvalidManifestSignature => (
+                ErrorKind::Unauthorized,
+                "WIRE_INVALID_MANIFEST_SIG",
+                "signed manifest verification failed",
+            ),
+            WireError::ConfirmationMismatch => (
+                ErrorKind::Unauthorized,
+                "WIRE_CONFIRMATION_MISMATCH",
+                "handshake confirmation mismatch",
+            ),
+            WireError::RejectedAfterTime => {
+                (ErrorKind::Unauthorized, "WIRE_REJECTED_AFTER_TIME", "traffic key rejected after deadline")
+            }
+            WireError::SessionExpired => {
+                (ErrorKind::Unauthorized, "WIRE_SESSION_EXPIRED", "session expired")
+            }
+            WireError::RotationRequired => {
+                (ErrorKind::Conflict, "WIRE_ROTATION_REQUIRED", "key rotation required")
+            }
+            WireError::ReplayDetected => {
+                (ErrorKind::Conflict, "WIRE_REPLAY_DETECTED", "wire replay detected")
+            }
+            WireError::AntiRollbackRejected => {
+                (ErrorKind::Conflict, "WIRE_ANTI_ROLLBACK", "protocol version rollback rejected")
+            }
+            WireError::InvalidSessionState => {
+                (ErrorKind::Conflict, "WIRE_INVALID_SESSION_STATE", "invalid session state")
+            }
+        };
+        Self::new(kind, code, message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use orion_contracts::{DomainError, ErrorKind};
+
+    use super::WireError;
+
+    #[test]
+    fn wire_error_converts_to_domain_error_in_core() {
+        let auth = DomainError::from(WireError::HmacMismatch);
+        assert_eq!(auth.kind(), ErrorKind::Unauthorized);
+        assert_eq!(auth.code(), "WIRE_HMAC_MISMATCH");
+        assert_eq!(DomainError::from(WireError::ReplayDetected).kind(), ErrorKind::Conflict);
+        assert_eq!(DomainError::from(WireError::FrameTooLarge).kind(), ErrorKind::PayloadTooLarge);
+        assert_eq!(
+            DomainError::from(WireError::BufferTooSmall { required: 8, available: 2 }).code(),
+            "WIRE_BUFFER_TOO_SMALL"
+        );
+    }
+}

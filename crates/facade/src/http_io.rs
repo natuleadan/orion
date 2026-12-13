@@ -266,20 +266,17 @@ fn parse_head_lines(head: &str) -> Result<(String, String, BTreeMap<String, Stri
     Ok((method.to_ascii_uppercase(), path.to_owned(), headers))
 }
 
-/// Writes an HTTP/1.1 response enforcing `timeouts.write_chunk_ms` and socket disposition.
-///
-/// # Errors
-///
-/// Returns [`DomainError`] when writing, flushing, or shutting down fails or times out.
-pub(crate) async fn write_response_with_disposition<S: tokio::io::AsyncWrite + Unpin>(
-    stream: &mut S,
+/// Maximum bytes written in a single `write_chunk_ms` budget window.
+pub(crate) const WRITE_CHUNK_SIZE: usize = 16 * 1024;
+
+/// Formats an HTTP/1.1 response head (`Some(len)` -> `content-length`, `None` -> `transfer-encoding: chunked`).
+pub(crate) fn format_response_head(
     status: u16,
-    body: &[u8],
+    content_len: Option<usize>,
     extra: &BTreeMap<String, String>,
     security: TransportSecurity,
-    timeouts: ServerTimeouts,
     disposition: ConnectionDisposition,
-) -> Result<(), DomainError> {
+) -> String {
     let reason = reason_phrase(status);
     let content_type = extra
         .iter()
@@ -297,9 +294,12 @@ pub(crate) async fn write_response_with_disposition<S: tokio::io::AsyncWrite + U
         ConnectionDisposition::KeepAlive => "keep-alive",
         ConnectionDisposition::Close => "close",
     };
+    let framing = match content_len {
+        Some(len) => format!("content-length: {len}"),
+        None => String::from("transfer-encoding: chunked"),
+    };
     let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: {conn_val}\r\n",
-        body.len()
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\n{framing}\r\nconnection: {conn_val}\r\n"
     );
     let defaults = orion_security::SecurityHeadersPolicy {
         hsts_max_age_secs: matches!(security, TransportSecurity::Tls).then_some(31_536_000),
@@ -317,7 +317,11 @@ pub(crate) async fn write_response_with_disposition<S: tokio::io::AsyncWrite + U
         );
     }
     for (name, value) in extra {
-        if name.eq_ignore_ascii_case("content-type") || name.eq_ignore_ascii_case("connection") {
+        if name.eq_ignore_ascii_case("content-type")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+            || name.eq_ignore_ascii_case("connection")
+        {
             continue;
         }
         let safe_name = HeaderSanitize::sanitize_component(name);
@@ -325,15 +329,44 @@ pub(crate) async fn write_response_with_disposition<S: tokio::io::AsyncWrite + U
         let _ = write!(head, "{safe_name}: {safe_value}\r\n");
     }
     head.push_str("\r\n");
+    head
+}
+
+/// Writes an HTTP/1.1 response enforcing `timeouts.write_chunk_ms` per chunk and socket disposition.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] when writing, flushing, or shutting down fails or times out.
+pub(crate) async fn write_response_with_disposition<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: u16,
+    body: &[u8],
+    extra: &BTreeMap<String, String>,
+    security: TransportSecurity,
+    timeouts: ServerTimeouts,
+    disposition: ConnectionDisposition,
+) -> Result<(), DomainError> {
+    let content_len = if body.is_empty() {
+        extra
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, val)| val.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    } else {
+        body.len()
+    };
+    let head = format_response_head(status, Some(content_len), extra, security, disposition);
     let write_budget = Duration::from_millis(timeouts.write_chunk_ms.max(1));
     tokio::time::timeout(write_budget, stream.write_all(head.as_bytes()))
         .await
         .map_err(|_elapsed| internal("write timeout"))?
         .map_err(|_err| internal("write failed"))?;
-    tokio::time::timeout(write_budget, stream.write_all(body))
-        .await
-        .map_err(|_elapsed| internal("write timeout"))?
-        .map_err(|_err| internal("write failed"))?;
+    for chunk in body.chunks(WRITE_CHUNK_SIZE) {
+        tokio::time::timeout(write_budget, stream.write_all(chunk))
+            .await
+            .map_err(|_elapsed| internal("write timeout"))?
+            .map_err(|_err| internal("write failed"))?;
+    }
     match disposition {
         ConnectionDisposition::KeepAlive => {
             tokio::time::timeout(write_budget, stream.flush())

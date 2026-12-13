@@ -183,6 +183,36 @@ pub fn https_exchange_blocking(
     request: &[u8],
     max_bytes: usize,
 ) -> Result<Vec<u8>, RestError> {
+    https_exchange_blocking_with_peer_check(
+        addr,
+        server_name,
+        ca_pem,
+        timeout,
+        request,
+        max_bytes,
+        |_leaf| Ok(()),
+    )
+}
+
+/// Performs one blocking HTTPS exchange, validating the presented leaf certificate
+/// DER bytes with `check_leaf_der` after handshake and before writing `request`.
+///
+/// # Errors
+///
+/// Returns [`RestError::TlsConfigError`] on TLS setup/IO failures, or any error
+/// returned by `check_leaf_der`.
+pub fn https_exchange_blocking_with_peer_check<F>(
+    addr: SocketAddr,
+    server_name: &str,
+    ca_pem: &[u8],
+    timeout: Duration,
+    request: &[u8],
+    max_bytes: usize,
+    check_leaf_der: F,
+) -> Result<Vec<u8>, RestError>
+where
+    F: FnOnce(&[u8]) -> Result<(), RestError>,
+{
     let mut roots = rustls::RootCertStore::empty();
     for ca in CertificateDer::pem_slice_iter(ca_pem) {
         roots.add(ca.map_err(|_e| RestError::TlsConfigError)?).map_err(|_e| RestError::TlsConfigError)?;
@@ -196,10 +226,18 @@ pub fn https_exchange_blocking(
         .with_root_certificates(roots)
         .with_no_client_auth();
     let name = ServerName::try_from(server_name.to_owned()).map_err(|_e| RestError::TlsConfigError)?;
-    let connection = rustls::ClientConnection::new(Arc::new(config), name).map_err(|_e| RestError::TlsConfigError)?;
-    let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|_e| RestError::TlsConfigError)?;
+    let mut connection = rustls::ClientConnection::new(Arc::new(config), name).map_err(|_e| RestError::TlsConfigError)?;
+    let mut tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|_e| RestError::TlsConfigError)?;
     tcp.set_read_timeout(Some(timeout)).map_err(|_e| RestError::TlsConfigError)?;
     tcp.set_write_timeout(Some(timeout)).map_err(|_e| RestError::TlsConfigError)?;
+    while connection.is_handshaking() {
+        connection.complete_io(&mut tcp).map_err(|_e| RestError::TlsConfigError)?;
+    }
+    let leaf = connection
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .ok_or(RestError::TlsConfigError)?;
+    check_leaf_der(leaf.as_ref())?;
     let mut stream = rustls::StreamOwned::new(connection, tcp);
     stream.write_all(request).map_err(|_e| RestError::TlsConfigError)?;
     stream.flush().map_err(|_e| RestError::TlsConfigError)?;
@@ -211,7 +249,7 @@ pub fn https_exchange_blocking(
             let mut extra = [0_u8; 1];
             match stream.read(&mut extra) {
                 Ok(0) => break,
-                Ok(_) => return Err(RestError::TlsConfigError),
+                Ok(_) => return Err(RestError::PayloadLimitExceeded),
                 Err(err) if err.kind() == IoErrorKind::UnexpectedEof && !received.is_empty() => break,
                 Err(_err) => return Err(RestError::TlsConfigError),
             }

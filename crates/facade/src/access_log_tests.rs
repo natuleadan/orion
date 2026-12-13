@@ -95,6 +95,7 @@ pub(crate) async fn roundtrip_with(
         cancellation: CancellationToken::new(),
         hooks: None,
         transport_security: crate::http_version::TransportSecurity::Plain,
+        peer_credentials: None,
     };
     client.write_all(request).await.expect("write request");
     handle_connection(server, peer, targets, crate::HttpTransportVersion::Http1).await;
@@ -286,6 +287,7 @@ pub(crate) async fn roundtrip_span(
         cancellation: CancellationToken::new(),
         hooks: None,
         transport_security: crate::http_version::TransportSecurity::Plain,
+        peer_credentials: None,
     };
     client.write_all(request).await.expect("write request");
     handle_connection(server, peer, targets, crate::HttpTransportVersion::Http1).await;

@@ -66,6 +66,7 @@ pub(crate) fn method_aware_dispatch(
     request: &crate::http_server::HttpRequest,
     invoker: &dyn OperationInvoker,
 ) -> Result<Option<HttpReply>, DomainError> {
+    let (path_only, query) = request.path.split_once('?').map_or((request.path.as_str(), ""), |(p, q)| (p, q));
     if mux.route_http(&request.method, &request.path, None).is_some() {
         return Ok(None);
     }
@@ -84,24 +85,32 @@ pub(crate) fn method_aware_dispatch(
         app.add_route(method, pattern, Vec::new());
         router.add_route(method, pattern, Vec::new());
     }
-    match router.resolve(&request.method, &request.path) {
+    match router.resolve(&request.method, path_only) {
         RouteResolution::HeadFallback => {
-            if let Some(reply) = mux.dispatch_http_with(
-                "GET",
-                &request.path,
-                &request.body,
-                &request.headers,
-                invoker,
-            ) {
-                let reply = reply?;
+            let head_reply = mux
+                .dispatch_http_with("GET", &request.path, &request.body, &request.headers, invoker)
+                .or_else(|| {
+                    (path_only != request.path.as_str())
+                        .then(|| mux.dispatch_http_with("GET", path_only, &request.body, &request.headers, invoker))
+                        .flatten()
+                });
+            if let Some(reply) = head_reply {
+                let mut reply = reply?;
+                let len = reply.body.len().to_string();
+                let has_cl = reply
+                    .headers
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case("content-length"));
+                if !has_cl {
+                    reply.headers.insert(String::from("content-length"), len);
+                }
                 return Ok(Some((reply.status, Vec::new(), reply.headers)));
             }
         }
         RouteResolution::MethodNotAllowed { .. } => {
-            let query = request.path.split_once('?').map_or("", |(_, query)| query);
             let headers: Vec<(String, String)> =
                 request.headers.iter().map(|(n, v)| (n.clone(), v.clone())).collect();
-            let rest = RestHttpRequest::new(rest_method, &request.path, query, &headers, &request.body, 0);
+            let rest = RestHttpRequest::new(rest_method, path_only, query, &headers, &request.body, 0);
             let response = app.handle(&rest);
             let mut extra = BTreeMap::new();
             for name in ["Allow", "Content-Type", "Cache-Control"] {

@@ -13,17 +13,21 @@ use orion_codec::json::{
 use orion_contracts::{DomainError, ErrorKind, SchemaDescriptor, UnknownFieldsPolicy};
 use orion_security::AllowedHosts;
 
-use crate::mcp::{JsonRpcErrorCode, McpOriginGuard, ToolAccess, ToolCallKind, ToolPolicy};
+use crate::mcp::{JsonRpcErrorCode, McpOriginGuard, ToolCallKind, ToolPolicy};
 use self::mcp_session::{
     McpSessionStore, as_str, codec_failure, count_batch_entries, error_body, error_value,
     fuzz_parse_mcp_impl, is_initialize, ok_body,
 };
 use crate::mux::{HttpAdapterResponse, HttpProtocolAdapter, MatchPriority};
 
+#[path = "mcp_registry.rs"]
+mod mcp_registry;
 #[path = "mcp_schema.rs"]
 pub mod schema;
 #[path = "mcp_session.rs"]
 mod mcp_session;
+
+pub use mcp_registry::{McpPrompt, McpResource};
 
 /// Serialized MCP result together with an optional session header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,7 +74,10 @@ impl std::fmt::Debug for McpAdapter {
 pub struct McpAdapter {
     guard: McpOriginGuard,
     tools: BTreeMap<String, ToolPolicy>,
+    tool_handlers: BTreeMap<String, Box<dyn ToolHandler>>,
     handler: Option<Box<dyn ToolHandler>>,
+    resources: Vec<McpResource>,
+    prompts: Vec<McpPrompt>,
     session: Option<String>,
     limits: JsonLimits,
     schemas: BTreeMap<String, &'static SchemaDescriptor>,
@@ -85,7 +92,10 @@ impl McpAdapter {
         Self {
             guard,
             tools: BTreeMap::new(),
+            tool_handlers: BTreeMap::new(),
             handler: None,
+            resources: Vec::new(),
+            prompts: Vec::new(),
             session: None,
             limits: JsonLimits::default(),
             schemas: BTreeMap::new(),
@@ -105,6 +115,32 @@ impl McpAdapter {
     #[must_use]
     pub fn with_tool(mut self, name: impl Into<String>, policy: ToolPolicy) -> Self {
         self.tools.insert(name.into(), policy);
+        self
+    }
+
+    /// Registers a guarded tool together with its dedicated closure handler.
+    #[must_use]
+    pub fn with_tool_fn<F>(mut self, name: impl Into<String>, policy: ToolPolicy, handler: F) -> Self
+    where
+        F: Fn(&JsonValue) -> Result<JsonValue, DomainError> + Send + Sync + 'static,
+    {
+        let key = name.into();
+        self.tools.insert(key.clone(), policy);
+        self.tool_handlers.insert(key, Box::new(mcp_registry::ClosureToolHandler::new(handler)));
+        self
+    }
+
+    /// Registers a read-only resource entry returned by `resources/list`.
+    #[must_use]
+    pub fn with_resource(mut self, resource: McpResource) -> Self {
+        self.resources.push(resource);
+        self
+    }
+
+    /// Registers a prompt descriptor returned by `prompts/list`.
+    #[must_use]
+    pub fn with_prompt(mut self, prompt: McpPrompt) -> Self {
+        self.prompts.push(prompt);
         self
     }
 
@@ -294,9 +330,11 @@ impl McpAdapter {
         let params = obj.get("params").cloned().unwrap_or(JsonValue::Null);
 
         let result = match method {
-            "initialize" => Ok(self.initialize_result()),
-            "tools/list" => Ok(self.tools_result()),
+            "initialize" => Ok(mcp_registry::render_initialize(&self.resources, &self.prompts)),
+            "tools/list" => Ok(mcp_registry::render_tools(&self.tools, &self.schemas)),
             "tools/call" => self.call_tool(&params),
+            "resources/list" => Ok(mcp_registry::render_resources(&self.resources)),
+            "prompts/list" => Ok(mcp_registry::render_prompts(&self.prompts)),
             _ => Err((JsonRpcErrorCode::MethodNotFound, "method not found")),
         };
         if notification {
@@ -306,50 +344,6 @@ impl McpAdapter {
             Ok(value) => Some(ok_body(id, value)),
             Err((code, msg)) => Some(error_value(id, code, msg)),
         }
-    }
-
-    #[expect(clippy::unused_self, reason = "kept as instance method for adapter composition")]
-    fn initialize_result(&self) -> JsonValue {
-        let mut capabilities = BTreeMap::new();
-        capabilities.insert(String::from("tools"), JsonValue::Object(BTreeMap::new()));
-        let mut info = BTreeMap::new();
-        info.insert(String::from("name"), JsonValue::String(String::from("orion-mcp")));
-        info.insert(String::from("version"), JsonValue::String(String::from("1.0.0")));
-        let mut result = BTreeMap::new();
-        result.insert(
-            String::from("protocolVersion"),
-            JsonValue::String(String::from("2024-11-05")),
-        );
-        result.insert(String::from("capabilities"), JsonValue::Object(capabilities));
-        result.insert(String::from("serverInfo"), JsonValue::Object(info));
-        JsonValue::Object(result)
-    }
-
-    fn tools_result(&self) -> JsonValue {
-        let tools: Vec<JsonValue> = self
-            .tools
-            .iter()
-            .map(|(name, policy)| {
-                let mut obj = BTreeMap::new();
-                obj.insert(String::from("name"), JsonValue::String(name.clone()));
-                obj.insert(
-                    String::from("access"),
-                    JsonValue::String(match policy.access {
-                        ToolAccess::ReadOnly => String::from("read"),
-                        ToolAccess::ReadWrite => String::from("read-write"),
-                    }),
-                );
-                let input_schema = self
-                    .schemas
-                    .get(name)
-                    .map_or_else(schema::default_input_schema, |desc| schema::schema_to_json_schema(desc));
-                obj.insert(String::from("inputSchema"), input_schema);
-                JsonValue::Object(obj)
-            })
-            .collect();
-        let mut wrapper = BTreeMap::new();
-        wrapper.insert(String::from("tools"), JsonValue::Array(tools));
-        JsonValue::Object(wrapper)
     }
 
     fn call_tool(&self, params: &JsonValue) -> Result<JsonValue, (JsonRpcErrorCode, &'static str)> {
@@ -365,7 +359,11 @@ impl McpAdapter {
         {
             return Err((JsonRpcErrorCode::InvalidParams, "unknown tool field"));
         }
-        let kind = if matches!(name, "get" | "list" | "read") {
+        let kind = if matches!(name, "get" | "list" | "read")
+            || name.starts_with("get_")
+            || name.starts_with("list_")
+            || name.starts_with("read_")
+        {
             ToolCallKind::Read
         } else {
             ToolCallKind::Write
@@ -380,7 +378,11 @@ impl McpAdapter {
             schema::validate_arguments(descriptor, arguments)
                 .map_err(|_violation| (JsonRpcErrorCode::InvalidParams, "schema violation"))?;
         }
-        let handler = self.handler.as_ref().ok_or((JsonRpcErrorCode::InternalError, "no tool handler"))?;
+        let handler = self
+            .tool_handlers
+            .get(name)
+            .or(self.handler.as_ref())
+            .ok_or((JsonRpcErrorCode::InternalError, "no tool handler"))?;
         let value = handler.call(name, arguments).map_err(|_err| (JsonRpcErrorCode::InternalError, "tool failed"))?;
         let text = to_json_string(&value).unwrap_or_default();
         let mut content = BTreeMap::new();

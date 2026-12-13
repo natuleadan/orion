@@ -19,6 +19,7 @@ pub mod builder;
 mod builder_transports;
 pub mod client;
 pub(crate) mod client_fetch;
+pub(crate) mod client_fetch_io;
 pub mod request_descriptor;
 pub mod dns_guard;
 pub mod header_sanitize;
@@ -44,6 +45,8 @@ pub mod data {
 }
 #[cfg(feature = "http3")]
 pub mod h3_adapter;
+#[cfg(all(feature = "http3", feature = "resilience"))]
+pub(crate) mod h3_server;
 #[cfg(feature = "wire-gateway")]
 pub mod gateway;
 pub mod harness;
@@ -57,6 +60,8 @@ pub(crate) mod http_conn;
 pub(crate) mod http_drain;
 #[cfg(feature = "resilience")]
 pub(crate) mod http_dispatch;
+#[cfg(feature = "resilience")]
+pub(crate) mod http_stream;
 pub mod h2_settings;
 pub use h2_settings::H2Settings;
 #[cfg(feature = "resilience")]
@@ -197,6 +202,9 @@ pub use admission::{ConnectionAdmission, ConnectionGuard, ProviderVitals, Reques
 pub use bidi_session::{BidiCarrier, BidiSession};
 #[cfg(feature = "resilience")]
 pub use app::App;
+pub use orion_contracts::{
+    BoundedChunkSink, ResponseChunkSink, StreamedOperationHead, StreamingOperationInvoker,
+};
 #[cfg(feature = "resilience")]
 pub use builder::AppBuilder;
 pub use server_config::{BindAddress, StartMode};
@@ -260,7 +268,9 @@ pub use mcp::{
     is_jsonrpc_notification,
 };
 #[cfg(feature = "mcp")]
-pub use mcp_adapter::{EchoToolHandler, McpAdapter, McpResult, ToolHandler, fuzz_parse_mcp};
+pub use mcp_adapter::{
+    EchoToolHandler, McpAdapter, McpPrompt, McpResource, McpResult, ToolHandler, fuzz_parse_mcp,
+};
 pub use mux::{
     adapter_boot_order, adapter_shutdown_order, fuzz_parse_mux, sniff_preface,
     DatagramProtocolAdapter, DetectedProtocol, HttpAdapterResponse,
@@ -320,6 +330,7 @@ pub use reload::{
     ReloadSource, Reloadable, SignalReceiver,
 };
 pub use server_config::{HostSettings, ServerListener, ServerTimeouts, TlsPaths};
+pub use orion_contracts::error_codes;
 pub use orion_runtime::HookEvent;
 pub use deterministic::order_jobs_for_tick;
 pub use test_client::TestClient;

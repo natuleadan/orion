@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use orion_contracts::DomainError;
 use orion_codec::{CodecValue, select_content_codec};
 use orion_transport_rest::{
-    ApiVersion, MultipartLimits, SseEvent, deprecation_headers, negotiate_accept, negotiate_version,
-    parse_multipart, parse_post_sse, sse_response, verify_asset_signature,
+    ApiVersion, MultipartLimits, SpoolStorage, SseEvent, StreamingMultipartParser,
+    deprecation_headers, negotiate_accept, negotiate_version, parse_post_sse, sse_response,
+    verify_asset_signature,
 };
 
 use crate::http_server::HttpRequest;
@@ -70,6 +71,44 @@ pub(crate) fn evaluate_version(request: &HttpRequest) -> VersionOutcome {
     }
 }
 
+fn handle_multipart_spooled(request: &HttpRequest, content_type: &str) -> HttpAdapterResponse {
+    let mut parser = match StreamingMultipartParser::new(content_type, MultipartLimits::default(), 64 * 1024) {
+        Ok(parser) => parser,
+        Err(err) => {
+            return HttpAdapterResponse {
+                status: err.status_code(),
+                body: err.to_problem_json().into_bytes(),
+                headers: BTreeMap::new(),
+            };
+        }
+    };
+    for chunk in request.body.chunks(8 * 1024) {
+        if let Err(err) = parser.feed(chunk) {
+            return HttpAdapterResponse {
+                status: err.status_code(),
+                body: err.to_problem_json().into_bytes(),
+                headers: BTreeMap::new(),
+            };
+        }
+    }
+    let parts = match parser.finish() {
+        Ok(parts) => parts,
+        Err(err) => {
+            return HttpAdapterResponse {
+                status: err.status_code(),
+                body: err.to_problem_json().into_bytes(),
+                headers: BTreeMap::new(),
+            };
+        }
+    };
+    let _disk_parts = parts
+        .iter()
+        .filter(|part| matches!(part.storage(), SpoolStorage::Disk { .. }))
+        .count();
+    let body = format!("{{\"parts\":{}}}", parts.len()).into_bytes();
+    json_response(200, body, &BTreeMap::new())
+}
+
 /// Handles version rejections, multipart, `POST-SSE` and presigned asset requests.
 pub fn dispatch_formats(request: &HttpRequest) -> Option<Result<HttpAdapterResponse, DomainError>> {
     if let VersionOutcome::Rejected(response) = evaluate_version(request) {
@@ -91,19 +130,12 @@ pub fn dispatch_formats(request: &HttpRequest) -> Option<Result<HttpAdapterRespo
         .get("content-type")
         .map_or("", String::as_str);
 
-    if content_type.starts_with("multipart/form-data") {
-        let parts = match parse_multipart(&request.body, content_type, MultipartLimits::default()) {
-            Ok(parts) => parts,
-            Err(err) => {
-                return Some(Ok(HttpAdapterResponse {
-                    status: err.status_code(),
-                    body: err.to_problem_json().into_bytes(),
-                    headers: BTreeMap::new(),
-                }));
-            }
-        };
-        let body = format!("{{\"parts\":{}}}", parts.len()).into_bytes();
-        return Some(Ok(json_response(200, body, &BTreeMap::new())));
+    if content_type
+        .split(';')
+        .next()
+        .is_some_and(|base| base.trim().eq_ignore_ascii_case("multipart/form-data"))
+    {
+        return Some(Ok(handle_multipart_spooled(request, content_type)));
     }
 
     if request.method == "POST"
@@ -287,6 +319,22 @@ mod tests {
             "/upload",
             &[("content-type", "multipart/form-data; boundary=b")],
             body,
+        );
+        let response = dispatch_formats(&req).expect("owned").expect("ok");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"{\"parts\":1}");
+    }
+
+    #[test]
+    fn multipart_large_file_is_parsed_via_streaming_spool() {
+        let mut body = Vec::from(&b"--b\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"big.bin\"\r\n\r\n"[..]);
+        body.extend(vec![b'X'; 70 * 1024]);
+        body.extend_from_slice(b"\r\n--b--\r\n");
+        let req = request(
+            "POST",
+            "/upload",
+            &[("content-type", "multipart/form-data; boundary=b")],
+            &body,
         );
         let response = dispatch_formats(&req).expect("owned").expect("ok");
         assert_eq!(response.status, 200);

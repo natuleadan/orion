@@ -1,7 +1,11 @@
 //! Opt-in HTTP/3 QUIC transport adapter (`BindAddress::Udp`, `Alt-Svc`, `0-RTT`, QPACK `431`, migration, `GOAWAY`).
 
 #[cfg(feature = "http3")]
+pub mod client;
+#[cfg(feature = "http3")]
 pub mod quic;
+#[cfg(feature = "http3")]
+pub mod wire;
 
 use std::net::SocketAddr;
 

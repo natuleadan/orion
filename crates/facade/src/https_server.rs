@@ -73,6 +73,7 @@ pub async fn serve_https_with_drain_ms(
                     cancellation: cancellation.clone(),
                     hooks: hooks.clone(),
                     transport_security: crate::http_version::TransportSecurity::Tls,
+                    peer_credentials: None,
                 };
                 tokio::spawn(async move {
                     if let Ok(tls_stream) = acceptor.accept(stream).await {

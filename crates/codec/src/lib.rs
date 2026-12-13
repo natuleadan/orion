@@ -32,7 +32,7 @@ pub mod toml_config;
 pub mod compression;
 
 #[cfg(feature = "alloc")]
-pub use content_codec::{CodecEntry, CodecValue, select as select_content_codec};
+pub use content_codec::{CodecEntry, CodecValue, sanitize_csv_cell, select as select_content_codec};
 pub use error::CodecError;
 #[cfg(feature = "json")]
 pub use json::{

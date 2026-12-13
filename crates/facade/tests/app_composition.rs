@@ -426,7 +426,7 @@ fn work_only_mode_exits_on_cancellation() {
 }
 
 #[test]
-fn udp_bind_is_rejected_at_runtime() {
+fn udp_bind_without_h3_tls_is_rejected_at_runtime() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -437,6 +437,9 @@ fn udp_bind_is_rejected_at_runtime() {
         .with_invoker(Arc::new(EchoInvoker))
         .build()
         .expect("built");
-    let err = rt.block_on(app.run()).expect_err("udp unsupported");
+    let err = rt.block_on(app.run()).expect_err("udp without tls must fail");
+    #[cfg(feature = "http3")]
+    assert_eq!(err.code(), "H3_TLS_REQUIRED");
+    #[cfg(not(feature = "http3"))]
     assert_eq!(err.code(), "APP_UNSUPPORTED_BIND");
 }

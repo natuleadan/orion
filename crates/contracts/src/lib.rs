@@ -50,7 +50,7 @@ pub use context::{Clock, CorrelationId, EntropySource, MonotonicClockPort, Proje
 pub use context::{CallContext, CancellationToken};
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
 pub use context::PortableAtomicU64;
-pub use error::{DomainError, ErrorKind, ErrorText, DomainErrorExt};
+pub use error::{DomainError, ErrorKind, ErrorText, DomainErrorExt, error_codes};
 pub use limits::{ByteQuota, MaxBytes, Offset64, PageRequest};
 pub use log_level::LogLevel;
 pub use pagination::{CursorEnvelope, PageEnvelope};
@@ -82,11 +82,11 @@ pub use patch::Patch;
 pub use ports::BoxFuture;
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub use ports::{
-    AssetStore, AsyncTimerPort, CacheStore, DistributedLockPort, ErrorTranslator, HealthProbe, HealthVerdict,
+    AssetStore, AsyncTimerPort, BoundedChunkSink, CacheStore, DistributedLockPort, ErrorTranslator, HealthProbe, HealthVerdict,
     IdempotencyStore, EmailMessage, EmailPort, DistributedQueuePort, JobQueuePort, QueueMessage, OperationCall, OperationInvoker,
     OperationOutput,
     OutboundGrpcPort, OutboundHttpPort, OutboundSsePort, OutboundWssPort,
-    RateLimitStore, TaskSpawnerPort, UnitOfWork,
+    RateLimitStore, ResponseChunkSink, StreamedOperationHead, StreamingOperationInvoker, TaskSpawnerPort, UnitOfWork,
 };
 pub use ports::{
     Decoder, Encoder, LogSink, PoolHealth, PoolHealthState, RecordDecode, RecordEncode, SyncRunner,

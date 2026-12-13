@@ -98,7 +98,7 @@ async fn try_handle_live_wss<S>(
     targets: &ConnectionTargets,
 ) -> LiveProtocol
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     use tokio::io::AsyncWriteExt as _;
 
@@ -354,7 +354,7 @@ async fn run_one_http_request<S>(
     request_count: usize,
 ) -> ConnectionDisposition
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let started = std::time::Instant::now();
     let slot = if request_count == 0 {
@@ -435,12 +435,18 @@ where
     }
 
     #[cfg(feature = "rest-formats")]
-    if try_handle_live_sse(stream, &request, &req_id, log_capture, started, targets).await {
+    if try_handle_live_sse(stream, &request, &req_id, log_capture.clone(), started, targets).await {
         drop(request_guard);
         return ConnectionDisposition::Close;
     }
 
     let requested = compute_disposition(&request, request_count, &targets.cancellation);
+    if let Some(actual) = crate::http_stream::try_handle_streaming_http(
+        stream, &request, peer, targets, requested, &req_id, log_capture.as_ref(), started,
+    ).await {
+        drop(request_guard);
+        return actual;
+    }
     let actual = finish_connection(stream, targets.clone(), request, peer, requested).await;
     drop(request_guard);
     actual
@@ -454,7 +460,7 @@ pub(crate) async fn handle_connection_loop<S>(
     version: crate::HttpTransportVersion,
     conn_guard: Option<ConnectionGuard>,
 ) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let socket_guard = conn_guard;
     let mut keepalive_buffer = HttpKeepAliveBuffer::new();

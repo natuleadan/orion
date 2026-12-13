@@ -34,8 +34,7 @@ impl std::fmt::Debug for AppBuilder {
 
 /// Explicit composition root for an Orion application.
 pub struct AppBuilder {
-    mode: StartMode, bind: Option<BindAddress>,
-    admin_bind: Option<SocketAddr>,
+    mode: StartMode, bind: Option<BindAddress>, admin_bind: Option<SocketAddr>,
     probe_config: Option<crate::mux::ProbeConfig>, admission: Option<crate::admission::ConnectionAdmission>,
     #[cfg(feature = "auth")]
     auth: Option<Arc<orion_auth::AuthRouter>>,
@@ -55,14 +54,15 @@ pub struct AppBuilder {
     pub(crate) health_probes: Vec<(String, Arc<dyn orion_contracts::HealthProbe + Send + Sync>)>,
     pub(crate) metrics_registry: Option<Arc<orion_contracts::metrics_registry::InstrumentCatalog>>, pub(crate) route_status_metrics: bool, pub(crate) slo_window: Option<(u64, u32)>,
     mux: ProtocolMux, pub(crate) extra_http: Vec<Box<dyn crate::mux::HttpProtocolAdapter>>,
-    invoker: Option<Arc<dyn OperationInvoker>>, factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
+    pub(crate) invoker: Option<Arc<dyn OperationInvoker>>, pub(crate) streaming_invoker: Option<crate::route_policies::StreamingInvokerSlot>, factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
     shared_guards: crate::shared::SharedGuards,
     cancellation: CancellationToken, pub(crate) shutdown_drain_ms: u64,
     pub(crate) transport_family: Option<crate::transport_profile::TransportFamily>,
     hooks: Option<Arc<orion_runtime::HookRegistry>>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, response_compression: bool,
     uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
-    timeouts: crate::server_config::ServerTimeouts,
-    pub(crate) h2_settings: crate::h2_settings::H2Settings,
+    timeouts: crate::server_config::ServerTimeouts, pub(crate) h2_settings: crate::h2_settings::H2Settings,
+    #[cfg(feature = "http3")]
+    pub(crate) h3_tls: Option<(Vec<u8>, Vec<u8>)>,
     #[cfg(all(feature = "rest", feature = "tls"))]
     pub(crate) tls: Option<orion_transport_rest::ReloadableTlsAcceptor>,
     #[cfg(feature = "rest-formats")]
@@ -77,16 +77,14 @@ impl Default for AppBuilder {
     fn default() -> Self {
         Self {
             mode: StartMode::Serve, bind: None,
-            admin_bind: None, probe_config: None,
-            admission: None,
+            probe_config: None, admission: None, https_policy: HttpsPolicy::Optional, metrics: None,
             #[cfg(feature = "auth")]
             auth: None,
             #[cfg(feature = "wss")]
             wss: None,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             operational: None,
-            https_policy: HttpsPolicy::Optional,
-            metrics: None,
+            admin_bind: None,
             #[cfg(feature = "resilience")]
             access_log: None,
             #[cfg(feature = "resilience")]
@@ -97,17 +95,18 @@ impl Default for AppBuilder {
             health_probes: Vec::new(),
             metrics_registry: None, route_status_metrics: false, slo_window: None,
             mux: ProtocolMux::new(), extra_http: Vec::new(),
-            invoker: None, factory: Arc::new(Pipeline::new),
+            invoker: None, streaming_invoker: None, factory: Arc::new(Pipeline::new),
             shared_guards: crate::shared::SharedGuards::new(),
             cancellation: CancellationToken::new(), shutdown_drain_ms: crate::server_config::ServerTimeouts::default().shutdown_drain_ms,
-            timeouts: crate::server_config::ServerTimeouts::default(),
-            h2_settings: crate::h2_settings::H2Settings::default(),
+            timeouts: crate::server_config::ServerTimeouts::default(), h2_settings: crate::h2_settings::H2Settings::default(),
+            #[cfg(feature = "http3")]
+            h3_tls: None,
             #[cfg(all(feature = "rest", feature = "tls"))]
             tls: None,
             #[cfg(feature = "rest-formats")]
             sse_hub: None,
-            container: None,
-            transport_family: None, hooks: None, uds_peer_policy: None, request_scope: None, response_compression: false,
+            hooks: None, uds_peer_policy: None, request_scope: None, response_compression: false,
+            container: None, transport_family: None,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             reload: None,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
@@ -353,9 +352,7 @@ impl AppBuilder {
             #[cfg(feature = "wss")]
             wss: self.wss,
             metrics: self.metrics,
-            mux: Arc::new(mux),
-            invoker: self.invoker,
-            factory,
+            mux: Arc::new(mux), invoker: self.invoker, streaming_invoker: self.streaming_invoker, factory,
             https_policy: self.https_policy,
             access_log: self.access_log.clone(),
             span_exporter: self.span_exporter.clone(),
@@ -366,6 +363,8 @@ impl AppBuilder {
             shutdown_drain_ms: self.shutdown_drain_ms,
             timeouts: self.timeouts,
             h2_settings: self.h2_settings,
+            #[cfg(feature = "http3")]
+            h3_tls: self.h3_tls,
             #[cfg(all(feature = "rest", feature = "tls"))]
             tls: self.tls,
             #[cfg(feature = "rest-formats")]
@@ -485,6 +484,7 @@ pub(crate) fn missing(what: &'static str) -> DomainError {
     DomainError::new(ErrorKind::InvalidInput, "APP_MISSING_DEPENDENCY", what)
 }
 
+#[cfg(any(not(feature = "http3"), all(unix, not(feature = "uds"))))]
 pub(crate) fn unsupported(what: &'static str) -> DomainError {
     DomainError::new(ErrorKind::Unavailable, "APP_UNSUPPORTED_BIND", what)
 }

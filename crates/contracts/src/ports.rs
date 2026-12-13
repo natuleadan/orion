@@ -72,6 +72,15 @@ pub trait UnitOfWork: Send + Sync {
 }
 
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+#[path = "ports_stream.rs"]
+pub mod stream;
+
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub use stream::{
+    BoundedChunkSink, ResponseChunkSink, StreamedOperationHead, StreamingOperationInvoker,
+};
+
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 #[path = "ports_cancel.rs"]
 pub mod cancel;
 

@@ -49,6 +49,40 @@ fn fill(template: &str, snake: &str, pascal: &str) -> String {
     template.replace("__SNAKE__", snake).replace("__PASCAL__", pascal)
 }
 
+/// One standalone artifact row of the generator catalog: kind, CLI
+/// name, output file, and template. Parsing, file naming, and
+/// rendering all read this single table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TemplateSpec {
+    /// Artifact kind.
+    pub kind: ScaffoldKind,
+    /// CLI name accepted by [`ScaffoldKind::parse`].
+    pub cli_name: &'static str,
+    /// Generated file name.
+    pub file_name: &'static str,
+    /// Template text with `__SNAKE__` / `__PASCAL__` placeholders.
+    pub template: &'static str,
+}
+
+/// The standalone artifact catalog, in canonical kind order.
+pub const TEMPLATE_SPECS: [TemplateSpec; 9] = [
+    TemplateSpec { kind: ScaffoldKind::Handler, cli_name: "handler", file_name: "controller.rs", template: HANDLER_TEMPLATE },
+    TemplateSpec { kind: ScaffoldKind::Service, cli_name: "service", file_name: "service.rs", template: SERVICE_TEMPLATE },
+    TemplateSpec { kind: ScaffoldKind::AccessGuard, cli_name: "access-guard", file_name: "guard.rs", template: ACCESS_GUARD_TEMPLATE },
+    TemplateSpec { kind: ScaffoldKind::ErrorRecovery, cli_name: "error-recovery", file_name: "filter.rs", template: ERROR_RECOVERY_TEMPLATE },
+    TemplateSpec { kind: ScaffoldKind::ValueTransform, cli_name: "value-transform", file_name: "pipe.rs", template: VALUE_TRANSFORM_TEMPLATE },
+    TemplateSpec { kind: ScaffoldKind::Interceptor, cli_name: "interceptor", file_name: "middleware.rs", template: INTERCEPTOR_TEMPLATE },
+    TemplateSpec { kind: ScaffoldKind::ServiceProvider, cli_name: "service-provider", file_name: "provider.rs", template: SERVICE_PROVIDER_TEMPLATE },
+    TemplateSpec { kind: ScaffoldKind::ParamAttribute, cli_name: "param-attribute", file_name: "decorator.rs", template: PARAM_ATTRIBUTE_TEMPLATE },
+    TemplateSpec { kind: ScaffoldKind::Module, cli_name: "module", file_name: "module.rs", template: MODULE_TEMPLATE },
+];
+
+/// Returns the catalog row for `kind` by scanning the table.
+#[must_use]
+pub(crate) fn template_spec(kind: ScaffoldKind) -> &'static TemplateSpec {
+    TEMPLATE_SPECS.iter().find(|spec| spec.kind == kind).expect("catalog covers every kind")
+}
+
 /// Renders a complete single-service application scaffold.
 ///
 /// # Errors
@@ -71,10 +105,6 @@ pub fn render_app_with_limit(spec: &AppSpec, max_lines: usize) -> Result<Vec<Gen
     let pascal = to_pascal_case(snake);
     let files = vec![
         GeneratedFile {
-            file_name: "Cargo.toml",
-            content: fill(APP_CARGO_TOML, snake, &pascal),
-        },
-        GeneratedFile {
             file_name: "src/main.rs",
             content: fill(APP_MAIN_RS, snake, &pascal),
         },
@@ -89,6 +119,10 @@ pub fn render_app_with_limit(spec: &AppSpec, max_lines: usize) -> Result<Vec<Gen
         GeneratedFile {
             file_name: "README.md",
             content: fill(APP_README_MD, snake, &pascal),
+        },
+        GeneratedFile {
+            file_name: "Cargo.toml",
+            content: fill(APP_CARGO_TOML, snake, &pascal),
         },
     ];
     let files = with_marker(files);
@@ -115,17 +149,7 @@ pub fn render_artifact_with_limit(
 ) -> Result<GeneratedFile, GenError> {
     validate_domain_name(name)?;
     let pascal = to_pascal_case(name);
-    let template = match kind {
-        ScaffoldKind::Controller => HANDLER_TEMPLATE,
-        ScaffoldKind::Service => SERVICE_TEMPLATE,
-        ScaffoldKind::Guard => ACCESS_GUARD_TEMPLATE,
-        ScaffoldKind::Filter => ERROR_RECOVERY_TEMPLATE,
-        ScaffoldKind::Pipe => VALUE_TRANSFORM_TEMPLATE,
-        ScaffoldKind::Middleware => INTERCEPTOR_TEMPLATE,
-        ScaffoldKind::Provider => SERVICE_PROVIDER_TEMPLATE,
-        ScaffoldKind::Decorator => PARAM_ATTRIBUTE_TEMPLATE,
-        ScaffoldKind::Module => MODULE_TEMPLATE,
-    };
+    let template = template_spec(kind).template;
     let file = GeneratedFile {
         file_name: kind.file_name(),
         content: format!("{GENERATED_FILE_MARKER}\n{}", fill(template, name, &pascal)),
@@ -146,7 +170,7 @@ pub fn render_artifact(kind: ScaffoldKind, name: &str) -> Result<GeneratedFile, 
 ///
 /// # Errors
 /// Returns [`GenError`] if a rendered file exceeds `max_lines`.
-pub fn render_ready_resource_with_limit(
+pub fn render_scaffold_bundle_with_limit(
     kind: ScaffoldBundleKind,
     max_lines: usize,
 ) -> Result<Vec<GeneratedFile>, GenError> {
@@ -157,7 +181,7 @@ pub fn render_ready_resource_with_limit(
             GeneratedFile { file_name: "guard.rs", content: AUTH_ACCESS_GUARD_RS.to_owned() },
             GeneratedFile { file_name: "dto.rs", content: AUTH_DTO_RS.to_owned() },
         ],
-        ScaffoldBundleKind::FileUpload => vec![
+        ScaffoldBundleKind::BlobTransfer => vec![
             GeneratedFile { file_name: "mod.rs", content: FILE_UPLOAD_MOD_RS.to_owned() },
             GeneratedFile { file_name: "service.rs", content: FILE_UPLOAD_SERVICE_RS.to_owned() },
             GeneratedFile { file_name: "storage/mod.rs", content: STORAGE_MOD_RS.to_owned() },
@@ -178,29 +202,33 @@ pub fn render_ready_resource_with_limit(
 ///
 /// # Errors
 /// Returns [`GenError`] if a rendered file exceeds the global ceiling.
-pub fn render_ready_resource(kind: ScaffoldBundleKind) -> Result<Vec<GeneratedFile>, GenError> {
-    render_ready_resource_with_limit(kind, MAX_GENERATED_LINES)
+pub fn render_scaffold_bundle(kind: ScaffoldBundleKind) -> Result<Vec<GeneratedFile>, GenError> {
+    render_scaffold_bundle_with_limit(kind, MAX_GENERATED_LINES)
 }
 
 const APP_CARGO_TOML: &str = r#"[package]
 name = "__SNAKE__"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 publish = false
 
 [dependencies]
 orion-contracts = { version = "0.2" }
 orion-facade = { version = "0.2", features = ["rest", "resilience"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[profile.release]
+strip = true
 "#;
 
-const APP_MAIN_RS: &str = r#"#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+const APP_MAIN_RS: &str = r#"fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = orion_facade::RuntimeTuning::default().build_runtime()?;
     let addr: std::net::SocketAddr = "127.0.0.1:3000".parse()?;
-    let app = __SNAKE__::app::build_app(addr)?;
-    app.run().await?;
-    Ok(())
+    runtime.block_on(async move {
+        let app = __SNAKE__::app::build_app(addr)?;
+        app.run().await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })
 }
 "#;
 
@@ -245,12 +273,13 @@ pub fn build_app(bind: SocketAddr) -> Result<App, DomainError> {
 
 const APP_README_MD: &str = r"# __SNAKE__
 
-Generated by `orion-gen`. Edit `src/app.rs` to wire real invokers,
-policies, and observability; run with `cargo run` and probe
-`GET /` on `127.0.0.1:3000`.
+Generated by `orion-gen`. Requires Rust 1.88+ (edition 2024).
+Edit `src/app.rs` to wire real invokers, policies, and observability;
+run with `cargo run` and probe `GET /` on `127.0.0.1:3000`.
+Release binaries are stripped by default (`[profile.release] strip = true`).
 ";
 
-const HANDLER_TEMPLATE: &str = r#"//! Controller artifact for `__SNAKE__`.
+const HANDLER_TEMPLATE: &str = r#"//! Handler artifact for `__SNAKE__`.
 
 /// Canonical base route for `__PASCAL__`.
 pub const ROUTE_PREFIX: &str = "/__SNAKE__";
@@ -284,14 +313,14 @@ impl __PASCAL__Service {
 }
 ";
 
-const ACCESS_GUARD_TEMPLATE: &str = r"//! Guard artifact for `__SNAKE__`.
+const ACCESS_GUARD_TEMPLATE: &str = r"//! Access-guard artifact for `__SNAKE__`.
 //!
 //! Starting point only: register through the pipeline's named-guard
 //! registry (`with_named_guard`) from your composition root.
 
 use orion_contracts::DomainError;
 
-/// Named guard for `__PASCAL__` (allow-all starting point).
+/// Access guard for `__PASCAL__` (allow-all starting point).
 #[derive(Debug, Default)]
 pub struct __PASCAL__AccessGuard;
 
@@ -309,20 +338,20 @@ impl __PASCAL__AccessGuard {
 }
 ";
 
-const ERROR_RECOVERY_TEMPLATE: &str = r"//! Exception-filter artifact for `__SNAKE__`.
+const ERROR_RECOVERY_TEMPLATE: &str = r"//! Error-recovery artifact for `__SNAKE__`.
 //!
 //! Starting point only: implement `orion_facade::ErrorRecoverer`
-//! (`filter` returning `Option<OperationOutput>`) and register the
-//! filter with the pipeline from your composition root.
+//! (`try_recover` returning `Option<OperationOutput>`) and register the
+//! recoverer with the pipeline from your composition root.
 
 use orion_contracts::DomainError;
 
-/// Exception filter for `__PASCAL__` (passes errors through by default).
+/// Error recovery for `__PASCAL__` (passes errors through by default).
 #[derive(Debug, Default)]
 pub struct __PASCAL__ErrorRecovery;
 
 impl __PASCAL__ErrorRecovery {
-    /// Creates the filter.
+    /// Creates the recovery.
     #[must_use]
     pub const fn new() -> Self {
         Self
@@ -335,16 +364,16 @@ impl __PASCAL__ErrorRecovery {
 }
 ";
 
-const VALUE_TRANSFORM_TEMPLATE: &str = r#"//! Parameter pipe artifact for `__SNAKE__`.
+const VALUE_TRANSFORM_TEMPLATE: &str = r#"//! Value-transform artifact for `__SNAKE__`.
 
 use orion_contracts::{DomainError, ErrorKind};
 
-/// Parameter pipe for `__PASCAL__`: trims and rejects empty input.
+/// Value transform for `__PASCAL__`: trims and rejects empty input.
 #[derive(Debug, Default)]
 pub struct __PASCAL__ValueTransform;
 
 impl __PASCAL__ValueTransform {
-    /// Creates the pipe.
+    /// Creates the transform.
     #[must_use]
     pub const fn new() -> Self {
         Self
@@ -365,7 +394,7 @@ impl __PASCAL__ValueTransform {
 }
 "#;
 
-const INTERCEPTOR_TEMPLATE: &str = r"//! Middleware artifact for `__SNAKE__`.
+const INTERCEPTOR_TEMPLATE: &str = r"//! Interceptor artifact for `__SNAKE__`.
 //!
 //! Starting point only: implement `orion_facade::InvocationInterceptor`
 //! (`before`/`after` phases) and register it with the pipeline from
@@ -373,12 +402,12 @@ const INTERCEPTOR_TEMPLATE: &str = r"//! Middleware artifact for `__SNAKE__`.
 
 use orion_contracts::DomainError;
 
-/// Middleware for `__PASCAL__` (pass-through starting point).
+/// Interceptor for `__PASCAL__` (pass-through starting point).
 #[derive(Debug, Default)]
 pub struct __PASCAL__Interceptor;
 
 impl __PASCAL__Interceptor {
-    /// Creates the middleware.
+    /// Creates the interceptor.
     #[must_use]
     pub const fn new() -> Self {
         Self
@@ -395,16 +424,16 @@ impl __PASCAL__Interceptor {
 }
 ";
 
-const SERVICE_PROVIDER_TEMPLATE: &str = r"//! Provider artifact for `__SNAKE__`.
+const SERVICE_PROVIDER_TEMPLATE: &str = r"//! Service-provider artifact for `__SNAKE__`.
 
-/// Provider for `__PASCAL__` carrying one configured value.
+/// Service provider for `__PASCAL__` carrying one configured value.
 #[derive(Debug, Clone)]
 pub struct __PASCAL__ServiceProvider {
     value: String,
 }
 
 impl __PASCAL__ServiceProvider {
-    /// Creates a provider carrying `value`.
+    /// Creates a service provider carrying `value`.
     pub fn new(value: impl Into<String>) -> Self {
         Self { value: value.into() }
     }
@@ -417,24 +446,24 @@ impl __PASCAL__ServiceProvider {
 }
 ";
 
-const PARAM_ATTRIBUTE_TEMPLATE: &str = r#"//! Parameter decorator artifact for `__SNAKE__`.
+const PARAM_ATTRIBUTE_TEMPLATE: &str = r#"//! Parameter-attribute artifact for `__SNAKE__`.
 
-/// Decorator for `__PASCAL__` prefixing values with its label.
+/// Parameter attribute for `__PASCAL__` prefixing values with its label.
 #[derive(Debug, Clone, Copy)]
 pub struct __PASCAL__ParamAttribute {
     label: &'static str,
 }
 
 impl __PASCAL__ParamAttribute {
-    /// Creates a decorator with `label`.
+    /// Creates a parameter attribute with `label`.
     #[must_use]
     pub const fn new(label: &'static str) -> Self {
         Self { label }
     }
 
-    /// Decorates `value` as `label:value`.
+    /// Prefixes `value` as `label:value`.
     #[must_use]
-    pub fn decorate(&self, value: &str) -> String {
+    pub fn prefixed_value(&self, value: &str) -> String {
         format!("{}:{value}", self.label)
     }
 }

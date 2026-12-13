@@ -312,6 +312,7 @@ fn untrusted_spoofed_identity_is_stripped_before_auth() {
             cancellation: CancellationToken::new(),
             hooks: None,
             transport_security: crate::http_version::TransportSecurity::Plain,
+            peer_credentials: None,
         };
         client
             .write_all(
@@ -370,6 +371,7 @@ fn panicking_handler_yields_500_and_server_survives() {
             cancellation: CancellationToken::new(),
             hooks: None,
             transport_security: crate::http_version::TransportSecurity::Plain,
+            peer_credentials: None,
         };
         client
             .write_all(b"GET /health HTTP/1.1\r\nHost: api.test\r\nConnection: close\r\n\r\n")
@@ -428,6 +430,7 @@ fn trusted_proxy_still_rejects_crlf_and_duplicate_headers_merge() {
             cancellation: CancellationToken::new(),
             hooks: None,
             transport_security: crate::http_version::TransportSecurity::Plain,
+            peer_credentials: None,
         };
         handle_connection(server, peer, targets, crate::HttpTransportVersion::Http1).await;
         let mut out = Vec::new();

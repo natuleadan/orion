@@ -8,7 +8,9 @@ use orion_contracts::{
     ProjectionRole, ReadConsistency, TenantScope, Uuid,
 };
 
-use crate::builder::{missing, unsupported};
+use crate::builder::missing;
+#[cfg(any(not(feature = "http3"), all(unix, not(feature = "uds"))))]
+use crate::builder::unsupported;
 use crate::http_server::serve_http_with_drain_ms;
 use crate::mux::ProtocolMux;
 use crate::pipeline::{Pipeline, PipelineRequest};
@@ -52,11 +54,14 @@ pub struct App {
     pub(crate) slo_window: Option<(u64, u32)>,
     pub(crate) mux: Arc<ProtocolMux>,
     pub(crate) invoker: Option<Arc<dyn OperationInvoker>>,
+    pub(crate) streaming_invoker: Option<crate::route_policies::StreamingInvokerSlot>,
     pub(crate) factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
     pub(crate) cancellation: CancellationToken,
     pub(crate) shutdown_drain_ms: u64,
     pub(crate) timeouts: crate::server_config::ServerTimeouts,
     pub(crate) h2_settings: crate::h2_settings::H2Settings,
+    #[cfg(feature = "http3")]
+    pub(crate) h3_tls: Option<(Vec<u8>, Vec<u8>)>,
     #[cfg(all(feature = "rest", feature = "tls"))]
     pub(crate) tls: Option<orion_transport_rest::ReloadableTlsAcceptor>,
     #[cfg(feature = "rest-formats")]
@@ -148,6 +153,9 @@ impl App {
         };
         match bind {
             BindAddress::Tcp(addr) => self.serve_tcp(*addr).await,
+            #[cfg(feature = "http3")]
+            BindAddress::Udp(addr) => self.serve_udp(*addr).await,
+            #[cfg(not(feature = "http3"))]
             BindAddress::Udp(_) => Err(unsupported("udp listener")),
             #[cfg(all(feature = "uds", unix))]
             BindAddress::Unix(path) => {
@@ -171,6 +179,7 @@ impl App {
                         h2_settings: self.h2_settings,
                         #[cfg(feature = "rest-formats")]
                         sse_hub: self.sse_hub.clone(),
+                        streaming_invoker: self.streaming_invoker.clone(),
                         // UDS peers use credentials; XFF is never trusted here.
                         ..crate::route_policies::RoutePolicies::default()
                     },
@@ -184,6 +193,47 @@ impl App {
             #[cfg(all(unix, not(feature = "uds")))]
             BindAddress::Unix(_) => Err(unsupported("uds feature disabled")),
         }
+    }
+
+    #[cfg(feature = "http3")]
+    async fn serve_udp(&self, addr: SocketAddr) -> Result<(), DomainError> {
+        let policies = crate::route_policies::RoutePolicies {
+            #[cfg(feature = "auth")]
+            auth: self.auth.clone(),
+            #[cfg(feature = "wss")]
+            wss: self.wss.clone(),
+            https_policy: self.https_policy,
+            access_log: self.access_log.clone(),
+            span_exporter: self.span_exporter.clone(),
+            route_status_metrics: self.route_status_metrics,
+            response_compression: self.response_compression,
+            health_probes: self.health_probes.clone(),
+            #[cfg(all(feature = "resilience", feature = "toml-config"))]
+            trusted_proxies: self.trusted_proxies.clone(),
+            #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
+            trusted_proxies: Vec::new(),
+            live_trusted_proxies: self.live_trusted_proxies.clone(),
+            timeouts: self.timeouts,
+            h2_settings: self.h2_settings,
+            #[cfg(feature = "rest-formats")]
+            sse_hub: self.sse_hub.clone(),
+            streaming_invoker: self.streaming_invoker.clone(),
+            ..crate::route_policies::RoutePolicies::default()
+        };
+        let invoker = Arc::clone(self.invoker.as_ref().ok_or_else(|| missing("operation invoker"))?);
+        self.run_with_optional_admin(crate::h3_server::serve_h3_with_drain_ms(
+            addr,
+            self.h3_tls.clone(),
+            Arc::clone(&self.mux),
+            invoker,
+            Arc::clone(&self.factory),
+            self.admission.clone(),
+            policies,
+            self.cancellation.clone(),
+            self.hooks.clone(),
+            self.shutdown_drain_ms,
+        ))
+        .await
     }
 
     async fn serve_tcp(&self, addr: SocketAddr) -> Result<(), DomainError> {
@@ -206,6 +256,7 @@ impl App {
             h2_settings: self.h2_settings,
             #[cfg(feature = "rest-formats")]
             sse_hub: self.sse_hub.clone(),
+            streaming_invoker: self.streaming_invoker.clone(),
             ..crate::route_policies::RoutePolicies::default()
         };
         let invoker = Arc::clone(self.invoker.as_ref().ok_or_else(|| missing("operation invoker"))?);
@@ -248,6 +299,16 @@ impl App {
             self.hooks.clone(),
             self.shutdown_drain_ms,
         );
+        self.run_with_optional_admin(serve_fut).await
+    }
+
+    async fn run_with_optional_admin<F>(
+        &self,
+        serve_fut: F,
+    ) -> Result<(), DomainError>
+    where
+        F: std::future::Future<Output = Result<(), DomainError>>,
+    {
         match self.admin_bind {
             Some(admin) => {
                 let admin_runtime = crate::http_server::AdminRuntimeConfig {

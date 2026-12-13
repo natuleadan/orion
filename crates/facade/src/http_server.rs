@@ -158,6 +158,7 @@ pub async fn serve_http_with_drain_ms(
                     cancellation: cancellation.clone(),
                     hooks: hooks.clone(),
                     transport_security: TransportSecurity::Plain,
+                    peer_credentials: None,
                 };
                 #[cfg(feature = "h2c")]
                 tokio::spawn(async move {

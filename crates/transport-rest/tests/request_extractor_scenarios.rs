@@ -2,7 +2,7 @@
 
 use orion_contracts::PageRequest;
 use orion_transport_rest::request_extractor::{
-    RequestExtractor, PaginationQuery, TransformedQueryParam, RequiredCookie, extract_from_request,
+    RequestExtractor, PaginationQuery, TransformedQueryParam, RequiredCookie, run_extractor,
 };
 use orion_transport_rest::extract::SharedBody;
 use orion_transport_rest::{HttpMethod, HttpRequest, RestError, parse_int};
@@ -14,7 +14,7 @@ fn get_request(query: &str, headers: &[(String, String)]) -> HttpRequest {
 #[test]
 fn pagination_defaults_and_explicit_windows() {
     let bare = get_request("", &[]);
-    let defaults = extract_from_request::<PaginationQuery>(&bare).expect("defaults");
+    let defaults = run_extractor::<PaginationQuery>(&bare).expect("defaults");
     assert_eq!(defaults.offset(), 0);
     assert_eq!(defaults.limit(), PaginationQuery::DEFAULT_LIMIT);
     assert_eq!(
@@ -24,7 +24,7 @@ fn pagination_defaults_and_explicit_windows() {
     );
 
     let explicit = get_request("offset=40&limit=10", &[]);
-    let page = extract_from_request::<PaginationQuery>(&explicit).expect("explicit window");
+    let page = run_extractor::<PaginationQuery>(&explicit).expect("explicit window");
     assert_eq!((page.offset(), page.limit()), (40, 10));
 }
 
@@ -32,38 +32,38 @@ fn pagination_defaults_and_explicit_windows() {
 fn pagination_rejects_invalid_windows() {
     let over_max = get_request("limit=1001", &[]);
     assert_eq!(
-        extract_from_request::<PaginationQuery>(&over_max),
+        run_extractor::<PaginationQuery>(&over_max),
         Err(RestError::BadRequest("pagination limit exceeds maximum page size"))
     );
     let zero = get_request("limit=0", &[]);
     assert_eq!(
-        extract_from_request::<PaginationQuery>(&zero),
+        run_extractor::<PaginationQuery>(&zero),
         Err(RestError::BadRequest("pagination limit must be at least 1"))
     );
     let at_max = get_request("limit=1000", &[]);
     assert_eq!(
-        extract_from_request::<PaginationQuery>(&at_max).expect("at max").limit(),
+        run_extractor::<PaginationQuery>(&at_max).expect("at max").limit(),
         1000,
         "limit at the maximum is accepted"
     );
     let negative_limit = get_request("limit=-1", &[]);
     assert_eq!(
-        extract_from_request::<PaginationQuery>(&negative_limit),
+        run_extractor::<PaginationQuery>(&negative_limit),
         Err(RestError::BadRequest("invalid pagination limit"))
     );
     let duplicated = get_request("offset=1&offset=2", &[]);
     assert_eq!(
-        extract_from_request::<PaginationQuery>(&duplicated),
+        run_extractor::<PaginationQuery>(&duplicated),
         Err(RestError::BadRequest("duplicate query parameter rejected"))
     );
     let negative = get_request("offset=-1", &[]);
     assert_eq!(
-        extract_from_request::<PaginationQuery>(&negative),
+        run_extractor::<PaginationQuery>(&negative),
         Err(RestError::BadRequest("invalid pagination offset"))
     );
     let invalid = get_request("offset=abc", &[]);
     assert_eq!(
-        extract_from_request::<PaginationQuery>(&invalid),
+        run_extractor::<PaginationQuery>(&invalid),
         Err(RestError::BadRequest("invalid integer parameter"))
     );
 }
@@ -103,12 +103,12 @@ fn cookie_wrapper_composes_through_the_trait() {
     let headers = vec![(String::from("Cookie"), String::from("session=tok-1"))];
     let req = get_request("", &headers);
     assert_eq!(
-        extract_from_request::<SessionCookie>(&req),
+        run_extractor::<SessionCookie>(&req),
         Ok(SessionCookie(String::from("tok-1")))
     );
     let bare = get_request("", &[]);
     assert_eq!(
-        extract_from_request::<SessionCookie>(&bare),
+        run_extractor::<SessionCookie>(&bare),
         Err(RestError::BadRequest("missing required cookie"))
     );
 }
@@ -175,7 +175,7 @@ fn multiple_extractors_share_one_body_without_consumption() {
 fn string_extractor_rejects_invalid_utf8() {
     let req = request("", &[0xff, 0xfe]);
     assert_eq!(
-        extract_from_request::<String>(&req),
+        run_extractor::<String>(&req),
         Err(RestError::BadRequest("body is not utf-8 text"))
     );
 }
@@ -204,18 +204,18 @@ fn wrapper_newtype_composes_pipe_through_the_trait() {
         }
     }
 
-    assert_eq!(extract_from_request::<Page>(&request("page=3", b"")), Ok(Page(3)));
+    assert_eq!(run_extractor::<Page>(&request("page=3", b"")), Ok(Page(3)));
     assert_eq!(
-        extract_from_request::<Page>(&request("page=abc", b"")),
+        run_extractor::<Page>(&request("page=abc", b"")),
         Err(RestError::BadRequest("invalid integer parameter")),
         "pipe validation cannot be skipped by the wrapper"
     );
     assert_eq!(
-        extract_from_request::<Page>(&request("page=1&page=2", b"")),
+        run_extractor::<Page>(&request("page=1&page=2", b"")),
         Err(RestError::BadRequest("duplicate query parameter rejected"))
     );
     assert_eq!(
-        extract_from_request::<Page>(&request("", b"")),
+        run_extractor::<Page>(&request("", b"")),
         Err(RestError::BadRequest("empty parameter"))
     );
 }
@@ -248,10 +248,10 @@ fn custom_header_extractor_reports_its_rejection() {
         b"",
         0,
     );
-    assert_eq!(extract_from_request::<Tenant>(&req), Ok(Tenant(String::from("acme"))));
+    assert_eq!(run_extractor::<Tenant>(&req), Ok(Tenant(String::from("acme"))));
     let bare = request("", b"");
     assert_eq!(
-        extract_from_request::<Tenant>(&bare),
+        run_extractor::<Tenant>(&bare),
         Err(RestError::BadRequest("missing tenant header"))
     );
 }

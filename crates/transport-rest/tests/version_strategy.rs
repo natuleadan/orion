@@ -60,11 +60,19 @@ fn uri_strategy_extracts_and_negotiates_e042() {
     for (path, expected) in [
         ("/v2/orders", 2_u16),
         ("/api/v1/orders", 1),
+        ("/api/V1/orders/99", 1),
         ("/v0/orders", 0),
     ] {
         let version = VersionStrategy::from_path(path).expect("uri version");
         assert_eq!(version.get(), expected);
         assert_matrix(version);
+    }
+    for bare in ["/orders/2", "/users/42/items/0", "/v/orders", "/orders/vabc"] {
+        assert_eq!(
+            VersionStrategy::from_path(bare),
+            None,
+            "bare numeric segment {bare} must not spoof an API version"
+        );
     }
 }
 

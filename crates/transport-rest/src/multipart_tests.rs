@@ -1,0 +1,165 @@
+//! Unit tests for `parse_multipart` and `MultipartFields` helpers and extension validation.
+
+use super::*;
+
+fn body() -> Vec<u8> {
+    b"--b\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n".to_vec()
+}
+
+#[test]
+fn parses_fields_and_files() {
+    let parts = parse_multipart(&body(), "multipart/form-data; boundary=b", MultipartLimits::default())
+        .expect("parsed");
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].name, "field");
+    assert_eq!(parts[0].bytes, b"value");
+    assert_eq!(parts[1].filename.as_deref(), Some("a.txt"));
+    assert_eq!(parts[1].content_type.as_deref(), Some("text/plain"));
+}
+
+#[test]
+fn rejects_wrong_content_type() {
+    let err = parse_multipart(&body(), "application/json", MultipartLimits::default())
+        .expect_err("rejected");
+    assert_eq!(err, RestError::UnsupportedMediaType);
+}
+
+#[test]
+fn rejects_missing_boundary() {
+    let err = parse_multipart(&body(), "multipart/form-data", MultipartLimits::default())
+        .expect_err("rejected");
+    assert_eq!(err, RestError::BadRequest("missing multipart boundary"));
+}
+
+#[test]
+fn enforces_part_limit() {
+    let limits = MultipartLimits {
+        max_parts: 1,
+        ..MultipartLimits::default()
+    };
+    assert!(parse_multipart(&body(), "multipart/form-data; boundary=b", limits).is_err());
+}
+
+#[test]
+fn enforces_total_limit() {
+    let limits = MultipartLimits {
+        max_total_bytes: 8,
+        ..MultipartLimits::default()
+    };
+    let err = parse_multipart(&body(), "multipart/form-data; boundary=b", limits)
+        .expect_err("rejected");
+    assert_eq!(err, RestError::PayloadLimitExceeded);
+}
+
+fn file_body() -> Vec<u8> {
+    b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n\r\n12345\r\n--b--\r\n".to_vec()
+}
+
+#[test]
+fn enforces_independent_field_file_and_count_limits() {
+    let content_type = "multipart/form-data; boundary=b";
+    let limits = MultipartLimits {
+        max_field_size: 4,
+        ..MultipartLimits::default()
+    };
+    assert_eq!(
+        parse_multipart(&body(), content_type, limits).expect_err("field rejected"),
+        RestError::PayloadLimitExceeded
+    );
+    let limits = MultipartLimits {
+        max_file_size: 4,
+        ..MultipartLimits::default()
+    };
+    assert_eq!(
+        parse_multipart(&file_body(), content_type, limits).expect_err("file rejected"),
+        RestError::PayloadLimitExceeded
+    );
+    let limits = MultipartLimits {
+        max_files: 0,
+        ..MultipartLimits::default()
+    };
+    assert_eq!(
+        parse_multipart(&file_body(), content_type, limits).expect_err("count rejected"),
+        RestError::PayloadLimitExceeded
+    );
+    let limits = MultipartLimits {
+        max_field_size: 1,
+        max_file_size: 5,
+        max_files: 1,
+        ..MultipartLimits::default()
+    };
+    let parts = parse_multipart(&file_body(), content_type, limits).expect("file allowed");
+    assert_eq!(parts[0].filename.as_deref(), Some("a.bin"));
+    assert_eq!(parts[0].bytes, b"12345");
+}
+
+#[test]
+fn form_view_splits_fields_and_files_in_order() {
+    let parts = parse_multipart(&body(), "multipart/form-data; boundary=b", MultipartLimits::default())
+        .expect("parsed");
+    let form = MultipartFields::from_parts(parts);
+    assert_eq!(form.fields().len(), 1);
+    assert_eq!(form.files().len(), 1);
+    assert_eq!(form.text("field"), Some("value"));
+    assert_eq!(form.file("file").and_then(|part| part.filename.as_deref()), Some("a.txt"));
+    assert_eq!(form.field("absent"), None);
+    assert_eq!(form.file("field"), None, "fields are not files");
+    assert!(!form.is_empty());
+    assert!(MultipartFields::default().is_empty());
+}
+
+#[test]
+fn typed_field_helpers_parse_and_reject_invalid_values() {
+    let payload = b"--b\r\nContent-Disposition: form-data; name=\"count\"\r\n\r\n42\r\n--b\r\nContent-Disposition: form-data; name=\"flag\"\r\n\r\ntrue\r\n--b\r\nContent-Disposition: form-data; name=\"meta\"\r\n\r\n{\"tier\":2}\r\n--b\r\nContent-Disposition: form-data; name=\"bad\"\r\n\r\n{broken\r\n--b\r\nContent-Disposition: form-data; name=\"raw\"\r\n\r\n\xff\xfe\r\n--b--\r\n";
+    let parts = parse_multipart(payload, "multipart/form-data; boundary=b", MultipartLimits::default())
+        .expect("parsed");
+    let form = MultipartFields::from_parts(parts);
+    assert_eq!(form.field_as::<u32>("count").expect("count"), 42);
+    assert_eq!(form.optional_field_as::<bool>("flag").expect("flag"), Some(true));
+    assert_eq!(form.optional_field_as::<bool>("missing").expect("missing"), None);
+    let meta = form.field_json("meta").expect("json");
+    assert!(matches!(meta, orion_codec::JsonValue::Object(_)));
+    assert_eq!(
+        form.field_as::<u32>("missing").expect_err("absent"),
+        RestError::BadRequest("missing or non-utf8 multipart field")
+    );
+    assert_eq!(
+        form.field_as::<u32>("flag").expect_err("bad u32"),
+        RestError::BadRequest("invalid multipart field value")
+    );
+    assert_eq!(
+        form.field_json("bad").expect_err("malformed json"),
+        RestError::BadRequest("invalid multipart json field")
+    );
+    assert_eq!(
+        form.optional_field_as::<u32>("raw").expect_err("non-utf8 optional field"),
+        RestError::BadRequest("invalid multipart field value")
+    );
+    assert_eq!(
+        form.field_json("raw").expect_err("non-utf8 json field"),
+        RestError::BadRequest("missing or non-utf8 multipart field")
+    );
+}
+
+#[test]
+fn extension_validation_allows_clean_extensions_and_rejects_traversal() {
+    let ok = MultipartFields::from_parts(vec![MultipartPart {
+        name: String::from("avatar"),
+        filename: Some(String::from("photo.PNG")),
+        content_type: Some(String::from("image/png")),
+        bytes: b"png".to_vec(),
+    }]);
+    assert!(ok.validate_extensions(&["png", ".jpg"]).is_ok());
+    assert_eq!(ok.validate_extensions(&["pdf"]), Err(RestError::UnsupportedMediaType));
+
+    let bad_name = MultipartFields::from_parts(vec![MultipartPart {
+        name: String::from("avatar"),
+        filename: Some(String::from("../evil.png")),
+        content_type: None,
+        bytes: Vec::new(),
+    }]);
+    assert_eq!(
+        bad_name.validate_extensions(&["png"]),
+        Err(RestError::BadRequest("unsafe multipart filename"))
+    );
+}

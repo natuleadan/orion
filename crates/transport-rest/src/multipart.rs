@@ -147,6 +147,57 @@ impl MultipartFields {
         orion_codec::parse_json(raw)
             .map_err(|_err| RestError::BadRequest("invalid multipart json field"))
     }
+
+    /// Validates filenames and file extensions of all uploaded files against `allowed`.
+    ///
+    /// Rejects path separators, `..`, control bytes, missing filenames, or
+    /// extensions absent from `allowed` (matching ASCII case-insensitively).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::BadRequest`] for unsafe filenames or
+    /// [`RestError::UnsupportedMediaType`] for disallowed extensions.
+    pub fn validate_extensions(&self, allowed: &[&str]) -> Result<(), RestError> {
+        for part in &self.files {
+            let filename = part
+                .filename
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .ok_or(RestError::BadRequest("unsafe multipart filename"))?;
+            if filename.contains('/')
+                || filename.contains('\\')
+                || filename.contains("..")
+                || filename.bytes().any(|b| b < 0x20 || b == 0x7f)
+                || orion_security::contains_bidi_control(filename)
+            {
+                return Err(RestError::BadRequest("unsafe multipart filename"));
+            }
+            let Some((stem, final_ext)) = filename.rsplit_once('.') else {
+                return Err(RestError::UnsupportedMediaType);
+            };
+            if stem.is_empty() || final_ext.is_empty() {
+                return Err(RestError::BadRequest("unsafe multipart filename"));
+            }
+            let ok = allowed.iter().any(|candidate| {
+                let clean = candidate.strip_prefix('.').unwrap_or(candidate);
+                if clean.is_empty() {
+                    return false;
+                }
+                if clean.contains('.') {
+                    let needed = clean.len() + 1;
+                    filename.len() > needed
+                        && filename.as_bytes()[filename.len() - needed] == b'.'
+                        && filename[filename.len() - clean.len()..].eq_ignore_ascii_case(clean)
+                } else {
+                    final_ext.eq_ignore_ascii_case(clean)
+                }
+            });
+            if !ok {
+                return Err(RestError::UnsupportedMediaType);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Parses a bounded `multipart/form-data` body.
@@ -183,32 +234,9 @@ pub fn parse_multipart(
         let split = find_subslice(segment, b"\r\n\r\n")
             .ok_or(RestError::BadRequest("multipart part has no header terminator"))?;
 
-        let head = std::str::from_utf8(&segment[..split])
-            .map_err(|_err| RestError::BadRequest("invalid multipart header"))?;
         let raw_value = &segment[split + 4..];
         let value = raw_value.strip_suffix(b"\r\n").unwrap_or(raw_value);
-        let mut name = None;
-        let mut filename = None;
-        let mut part_type = None;
-        for line in head.split("\r\n") {
-            let (key, val) = line.split_once(':').unwrap_or(("", ""));
-            if key.eq_ignore_ascii_case("content-disposition") {
-                for param in val.split(';').skip(1) {
-                    let (pname, pval) = param.split_once('=').unwrap_or(("", ""));
-                    let clean = pval.trim().trim_matches('"');
-                    match pname.trim() {
-                        "name" => name = Some(clean.to_owned()),
-                        "filename" => filename = Some(clean.to_owned()),
-                        _ => {}
-                    }
-                }
-            } else if key.eq_ignore_ascii_case("content-type") {
-                part_type = Some(val.trim().to_owned());
-            }
-        }
-        let Some(name) = name else {
-            return Err(RestError::BadRequest("multipart part has no name"));
-        };
+        let (name, filename, part_type) = parse_part_header_block(&segment[..split])?;
         let is_file = filename.is_some();
         let over_limit = value.len() > limits.max_part_bytes
             || (is_file && value.len() > limits.max_file_size)
@@ -244,7 +272,37 @@ pub fn fuzz_parse_multipart(data: &[u8]) {
     );
 }
 
-fn boundary_from(content_type: &str) -> Result<&str, RestError> {
+pub(crate) fn parse_part_header_block(
+    raw: &[u8],
+) -> Result<(String, Option<String>, Option<String>), RestError> {
+    let head = std::str::from_utf8(raw)
+        .map_err(|_err| RestError::BadRequest("invalid multipart header"))?;
+    let mut name = None;
+    let mut filename = None;
+    let mut part_type = None;
+    for line in head.split("\r\n") {
+        let (key, val) = line.split_once(':').unwrap_or(("", ""));
+        if key.eq_ignore_ascii_case("content-disposition") {
+            for param in val.split(';').skip(1) {
+                let (pname, pval) = param.split_once('=').unwrap_or(("", ""));
+                let clean = pval.trim().trim_matches('"');
+                match pname.trim() {
+                    "name" => name = Some(clean.to_owned()),
+                    "filename" => filename = Some(clean.to_owned()),
+                    _ => {}
+                }
+            }
+        } else if key.eq_ignore_ascii_case("content-type") {
+            part_type = Some(val.trim().to_owned());
+        }
+    }
+    let Some(name) = name else {
+        return Err(RestError::BadRequest("multipart part has no name"));
+    };
+    Ok((name, filename, part_type))
+}
+
+pub(crate) fn boundary_from(content_type: &str) -> Result<&str, RestError> {
     let mut base = content_type.split(';');
     if !base
         .next()
@@ -293,7 +351,7 @@ fn strip_crlf(mut value: &[u8]) -> &[u8] {
     value
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
@@ -301,145 +359,5 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn body() -> Vec<u8> {
-        b"--b\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n".to_vec()
-    }
-
-    #[test]
-    fn parses_fields_and_files() {
-        let parts = parse_multipart(&body(), "multipart/form-data; boundary=b", MultipartLimits::default())
-            .expect("parsed");
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0].name, "field");
-        assert_eq!(parts[0].bytes, b"value");
-        assert_eq!(parts[1].filename.as_deref(), Some("a.txt"));
-        assert_eq!(parts[1].content_type.as_deref(), Some("text/plain"));
-    }
-
-    #[test]
-    fn rejects_wrong_content_type() {
-        let err = parse_multipart(&body(), "application/json", MultipartLimits::default())
-            .expect_err("rejected");
-        assert_eq!(err, RestError::UnsupportedMediaType);
-    }
-
-    #[test]
-    fn rejects_missing_boundary() {
-        let err = parse_multipart(&body(), "multipart/form-data", MultipartLimits::default())
-            .expect_err("rejected");
-        assert_eq!(err, RestError::BadRequest("missing multipart boundary"));
-    }
-
-    #[test]
-    fn enforces_part_limit() {
-        let limits = MultipartLimits {
-            max_parts: 1,
-            ..MultipartLimits::default()
-        };
-        assert!(parse_multipart(&body(), "multipart/form-data; boundary=b", limits).is_err());
-    }
-
-    #[test]
-    fn enforces_total_limit() {
-        let limits = MultipartLimits {
-            max_total_bytes: 8,
-            ..MultipartLimits::default()
-        };
-        let err = parse_multipart(&body(), "multipart/form-data; boundary=b", limits)
-            .expect_err("rejected");
-        assert_eq!(err, RestError::PayloadLimitExceeded);
-    }
-
-    fn file_body() -> Vec<u8> {
-        b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n\r\n12345\r\n--b--\r\n".to_vec()
-    }
-
-    #[test]
-    fn enforces_independent_field_file_and_count_limits() {
-        let content_type = "multipart/form-data; boundary=b";
-        let limits = MultipartLimits {
-            max_field_size: 4,
-            ..MultipartLimits::default()
-        };
-        assert_eq!(
-            parse_multipart(&body(), content_type, limits).expect_err("field rejected"),
-            RestError::PayloadLimitExceeded
-        );
-        let limits = MultipartLimits {
-            max_file_size: 4,
-            ..MultipartLimits::default()
-        };
-        assert_eq!(
-            parse_multipart(&file_body(), content_type, limits).expect_err("file rejected"),
-            RestError::PayloadLimitExceeded
-        );
-        let limits = MultipartLimits {
-            max_files: 0,
-            ..MultipartLimits::default()
-        };
-        assert_eq!(
-            parse_multipart(&file_body(), content_type, limits).expect_err("count rejected"),
-            RestError::PayloadLimitExceeded
-        );
-        let limits = MultipartLimits {
-            max_field_size: 1,
-            max_file_size: 5,
-            max_files: 1,
-            ..MultipartLimits::default()
-        };
-        let parts = parse_multipart(&file_body(), content_type, limits).expect("file allowed");
-        assert_eq!(parts[0].filename.as_deref(), Some("a.bin"));
-        assert_eq!(parts[0].bytes, b"12345");
-    }
-
-    #[test]
-    fn form_view_splits_fields_and_files_in_order() {
-        let parts = parse_multipart(&body(), "multipart/form-data; boundary=b", MultipartLimits::default())
-            .expect("parsed");
-        let form = MultipartFields::from_parts(parts);
-        assert_eq!(form.fields().len(), 1);
-        assert_eq!(form.files().len(), 1);
-        assert_eq!(form.text("field"), Some("value"));
-        assert_eq!(form.file("file").and_then(|part| part.filename.as_deref()), Some("a.txt"));
-        assert_eq!(form.field("absent"), None);
-        assert_eq!(form.file("field"), None, "fields are not files");
-        assert!(!form.is_empty());
-        assert!(MultipartFields::default().is_empty());
-    }
-
-    #[test]
-    fn typed_field_helpers_parse_and_reject_invalid_values() {
-        let payload = b"--b\r\nContent-Disposition: form-data; name=\"count\"\r\n\r\n42\r\n--b\r\nContent-Disposition: form-data; name=\"flag\"\r\n\r\ntrue\r\n--b\r\nContent-Disposition: form-data; name=\"meta\"\r\n\r\n{\"tier\":2}\r\n--b\r\nContent-Disposition: form-data; name=\"bad\"\r\n\r\n{broken\r\n--b\r\nContent-Disposition: form-data; name=\"raw\"\r\n\r\n\xff\xfe\r\n--b--\r\n";
-        let parts = parse_multipart(payload, "multipart/form-data; boundary=b", MultipartLimits::default())
-            .expect("parsed");
-        let form = MultipartFields::from_parts(parts);
-        assert_eq!(form.field_as::<u32>("count").expect("count"), 42);
-        assert_eq!(form.optional_field_as::<bool>("flag").expect("flag"), Some(true));
-        assert_eq!(form.optional_field_as::<bool>("missing").expect("missing"), None);
-        let meta = form.field_json("meta").expect("json");
-        assert!(matches!(meta, orion_codec::JsonValue::Object(_)));
-        assert_eq!(
-            form.field_as::<u32>("missing").expect_err("absent"),
-            RestError::BadRequest("missing or non-utf8 multipart field")
-        );
-        assert_eq!(
-            form.field_as::<u32>("flag").expect_err("bad u32"),
-            RestError::BadRequest("invalid multipart field value")
-        );
-        assert_eq!(
-            form.field_json("bad").expect_err("malformed json"),
-            RestError::BadRequest("invalid multipart json field")
-        );
-        assert_eq!(
-            form.optional_field_as::<u32>("raw").expect_err("non-utf8 optional field"),
-            RestError::BadRequest("invalid multipart field value")
-        );
-        assert_eq!(
-            form.field_json("raw").expect_err("non-utf8 json field"),
-            RestError::BadRequest("missing or non-utf8 multipart field")
-        );
-    }
-}
+#[path = "multipart_tests.rs"]
+mod tests;

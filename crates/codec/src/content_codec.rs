@@ -39,27 +39,150 @@ fn decode_text(bytes: &[u8]) -> Result<CodecValue, DomainError> {
         .map_err(|_err| DomainError::new(orion_contracts::ErrorKind::InvalidInput, "CODEC_UTF8", "invalid utf-8"))
 }
 
+/// Neutralizes formula-injection prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`).
+#[must_use]
+pub fn sanitize_csv_cell(cell: &str) -> String {
+    if cell.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        let mut out = String::with_capacity(cell.len() + 1);
+        out.push('\'');
+        out.push_str(cell);
+        out
+    } else {
+        String::from(cell)
+    }
+}
+
+fn encode_csv_cell(cell: &str) -> String {
+    let safe = sanitize_csv_cell(cell);
+    if safe.contains([',', '"', '\n', '\r']) {
+        let mut out = String::with_capacity(safe.len() + 2);
+        out.push('"');
+        for ch in safe.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
+        out
+    } else {
+        safe
+    }
+}
+
 fn encode_text(value: &CodecValue) -> Vec<u8> {
     match value {
         CodecValue::Json(text) | CodecValue::Sse(text) => text.as_bytes().to_vec(),
         CodecValue::Ndjson(lines) => lines.join("\n").into_bytes(),
         CodecValue::Csv(rows) => rows
             .iter()
-            .map(|row| row.join(","))
+            .map(|row| {
+                row.iter()
+                    .map(|cell| encode_csv_cell(cell))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
             .collect::<Vec<_>>()
             .join("\n")
             .into_bytes(),
     }
 }
 
+fn parse_csv_records(text: &str) -> Result<Vec<Vec<String>>, DomainError> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bytes = text.as_bytes();
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut i = 0;
+    while i <= bytes.len() {
+        let mut cell = String::new();
+        if bytes.get(i) == Some(&b'"') {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        cell.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                let ch = text[i..].chars().next().ok_or_else(|| {
+                    DomainError::new(orion_contracts::ErrorKind::InvalidInput, "CODEC_UTF8", "invalid utf-8")
+                })?;
+                cell.push(ch);
+                i += ch.len_utf8();
+            }
+            if !closed {
+                return Err(DomainError::new(
+                    orion_contracts::ErrorKind::InvalidInput,
+                    "CODEC_CSV_UNCLOSED_QUOTE",
+                    "unclosed quoted csv field",
+                ));
+            }
+        } else {
+            while i < bytes.len() && !matches!(bytes[i], b',' | b'\n' | b'\r') {
+                let ch = text[i..].chars().next().ok_or_else(|| {
+                    DomainError::new(orion_contracts::ErrorKind::InvalidInput, "CODEC_UTF8", "invalid utf-8")
+                })?;
+                cell.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        row.push(cell);
+        match bytes.get(i) {
+            Some(&b',') => {
+                i += 1;
+                if i == bytes.len() {
+                    row.push(String::new());
+                    rows.push(row);
+                    break;
+                }
+            }
+            Some(&b'\r') => {
+                i += 1;
+                if bytes.get(i) == Some(&b'\n') {
+                    i += 1;
+                }
+                rows.push(core::mem::take(&mut row));
+                if i == bytes.len() {
+                    break;
+                }
+            }
+            Some(&b'\n') => {
+                i += 1;
+                rows.push(core::mem::take(&mut row));
+                if i == bytes.len() {
+                    break;
+                }
+            }
+            None => {
+                rows.push(row);
+                break;
+            }
+            Some(_) => {
+                return Err(DomainError::new(
+                    orion_contracts::ErrorKind::InvalidInput,
+                    "CODEC_CSV_INVALID",
+                    "unexpected trailing characters after quoted csv field",
+                ));
+            }
+        }
+    }
+    Ok(rows)
+}
+
 fn decode_csv(bytes: &[u8]) -> Result<CodecValue, DomainError> {
     let text = String::from_utf8(bytes.to_vec())
         .map_err(|_err| DomainError::new(orion_contracts::ErrorKind::InvalidInput, "CODEC_UTF8", "invalid utf-8"))?;
-    let rows = text
-        .lines()
-        .map(|line| line.split(',').map(String::from).collect())
-        .collect();
-    Ok(CodecValue::Csv(rows))
+    Ok(CodecValue::Csv(parse_csv_records(&text)?))
 }
 
 fn decode_ndjson(bytes: &[u8]) -> Result<CodecValue, DomainError> {
@@ -133,5 +256,25 @@ mod tests {
         assert!(select("application/x-ndjson").is_some());
         assert!(select("text/event-stream").is_some());
         assert!(select("application/xml").is_none());
+    }
+
+    #[test]
+    fn csv_codec_sanitizes_formula_prefixes_and_quotes_delimiters() {
+        let csv = select("text/csv").expect("csv codec");
+        let encoded = (csv.encode)(&CodecValue::Csv(alloc::vec![
+            alloc::vec![String::from("=CMD()"), String::from("+1"), String::from("-2"), String::from("@SUM")],
+            alloc::vec![String::from("\t=1"), String::from("\r=1"), String::from("a, \"b\""), String::from("safe")],
+        ]));
+        let text = String::from_utf8(encoded.clone()).expect("utf8");
+        assert_eq!(text, "'=CMD(),'+1,'-2,'@SUM\n'\t=1,\"'\r=1\",\"a, \"\"b\"\"\",safe");
+        let decoded = (csv.decode)(&encoded).expect("rfc 4180 roundtrip");
+        assert_eq!(
+            decoded,
+            CodecValue::Csv(alloc::vec![
+                alloc::vec![String::from("'=CMD()"), String::from("'+1"), String::from("'-2"), String::from("'@SUM")],
+                alloc::vec![String::from("'\t=1"), String::from("'\r=1"), String::from("a, \"b\""), String::from("safe")],
+            ])
+        );
+        assert!((csv.decode)(b"\"unclosed").is_err(), "unclosed quote must error");
     }
 }

@@ -6,11 +6,12 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use orion_contracts::{
     CallContext, CancellationToken, CorrelationId, DomainError, ErrorKind, OperationCall,
-    OperationInvoker, ProjectionRole, ReadConsistency, TenantScope, Uuid,
+    OperationInvoker, PeerCredentials, ProjectionRole, ReadConsistency, TenantScope, Uuid,
 };
 use orion_security::{HeaderSanitize, ProxyTrust, TrustedCidrs};
 use tokio::io::AsyncWriteExt;
@@ -24,7 +25,7 @@ use crate::http_targets::ConnectionTargets;
 use crate::http_util::fnv_digest;
 use crate::mux::{DetectedProtocol, ProtocolMux, sniff_preface};
 use crate::pipeline::{Pipeline, PipelineRequest};
-use crate::request_hooks::dispatch_with_hooks;
+use crate::request_hooks::dispatch_with_hooks_tracked;
 use crate::route_policies::RoutePolicies;
 
 /// Returns `true` when `peer` falls inside the configured trusted proxy CIDRs.
@@ -86,12 +87,14 @@ async fn dispatch_isolated(
     peer: SocketAddr,
     request_id: &str,
 ) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
-    let ConnectionTargets { mux, invoker, factory, admission: _, policies, cancellation, hooks, transport_security: _ } = targets;
+    let ConnectionTargets { mux, invoker, factory, admission: _, policies, cancellation, hooks, transport_security: _, peer_credentials } = targets;
     let started = std::time::Instant::now();
     let timeout_ms = policies.timeouts.request_ms.max(1);
     let hooks_ref = hooks.clone();
+    let destroy_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tracked_destroy = Arc::clone(&destroy_emitted);
     let joined_fut = tokio::spawn(async move {
-        dispatch_with_hooks(
+        dispatch_with_hooks_tracked(
             mux.as_ref(),
             invoker.as_ref(),
             factory.as_ref(),
@@ -100,14 +103,17 @@ async fn dispatch_isolated(
             &policies,
             &cancellation,
             hooks,
+            peer_credentials,
+            tracked_destroy,
         )
         .await
     });
+    let abort_handle = joined_fut.abort_handle();
     match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), joined_fut).await {
         Ok(Ok(output)) => output,
         Ok(Err(join)) if join.is_panic() => {
             crate::access_log::record_http_outcome(500, started);
-            crate::request_hooks::emit_panicked_dispatch(hooks_ref.as_ref(), request_id, 500, "HTTP_SERVER");
+            crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 500, "HTTP_SERVER", &destroy_emitted);
             Err(DomainError::new(
                 ErrorKind::Internal,
                 "HTTP_SERVER",
@@ -116,19 +122,20 @@ async fn dispatch_isolated(
         }
         Ok(Err(_)) => {
             crate::access_log::record_http_outcome(503, started);
-            crate::request_hooks::emit_panicked_dispatch(hooks_ref.as_ref(), request_id, 503, "HTTP_SERVER");
+            crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 503, "HTTP_SERVER", &destroy_emitted);
             Err(internal("request cancelled"))
         }
         Err(_) => {
+            abort_handle.abort();
             crate::access_log::record_http_outcome(504, started);
-            crate::request_hooks::emit_panicked_dispatch(hooks_ref.as_ref(), request_id, 504, "HTTP_REQUEST_TIMEOUT");
+            crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 504, "HTTP_REQUEST_TIMEOUT", &destroy_emitted);
             Err(DomainError::new(ErrorKind::Timeout, "HTTP_REQUEST_TIMEOUT", "request timed out"))
         }
     }
 }
 #[cfg(test)]
 pub(crate) async fn handle_connection<S>(mut stream: S, peer: SocketAddr, targets: ConnectionTargets, version: crate::HttpTransportVersion) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let started = std::time::Instant::now();
     let conn_guard = match targets.admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
@@ -149,7 +156,7 @@ pub(crate) async fn handle_connection_guarded<S>(
     version: crate::HttpTransportVersion,
     conn_guard: Option<crate::admission::ConnectionGuard>,
 ) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     crate::http_conn::handle_connection_loop(stream, peer, targets, version, conn_guard).await;
 }
@@ -245,6 +252,7 @@ pub(crate) async fn finish_connection<S>(
 }
 
 
+#[cfg(test)]
 pub(crate) async fn dispatch(
     mux: &ProtocolMux,
     invoker: &dyn OperationInvoker,
@@ -254,12 +262,26 @@ pub(crate) async fn dispatch(
     policies: &RoutePolicies,
     cancellation: &CancellationToken,
 ) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
+    dispatch_with_peer(mux, invoker, factory, request, peer, policies, cancellation, None).await
+}
+
+#[expect(clippy::too_many_arguments, reason = "forwards request context and optional UDS peer credentials")]
+pub(crate) async fn dispatch_with_peer(
+    mux: &ProtocolMux,
+    invoker: &dyn OperationInvoker,
+    factory: &(dyn Fn() -> Pipeline + Send + Sync),
+    request: &HttpRequest,
+    peer: SocketAddr,
+    policies: &RoutePolicies,
+    cancellation: &CancellationToken,
+    peer_credentials: Option<PeerCredentials>,
+) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
     #[cfg(feature = "rest-formats")]
     let version_headers = match crate::formats::evaluate_version(request) {
         crate::formats::VersionOutcome::Accepted(hdrs) => hdrs,
         _ => BTreeMap::new(),
     };
-    let mut reply = dispatch_inner(mux, invoker, factory, request, peer, policies, cancellation).await?;
+    let mut reply = dispatch_inner(mux, invoker, factory, request, peer, policies, cancellation, peer_credentials).await?;
     #[cfg(feature = "rest-formats")]
     for (name, value) in version_headers {
         reply.2.entry(name).or_insert(value);
@@ -267,6 +289,7 @@ pub(crate) async fn dispatch(
     Ok(reply)
 }
 
+#[expect(clippy::too_many_arguments, reason = "internal dispatch stage takes request, peer and optional credentials")]
 async fn dispatch_inner(
     mux: &ProtocolMux,
     invoker: &dyn OperationInvoker,
@@ -275,6 +298,7 @@ async fn dispatch_inner(
     peer: SocketAddr,
     policies: &RoutePolicies,
     cancellation: &CancellationToken,
+    peer_credentials: Option<PeerCredentials>,
 ) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
     let started = std::time::Instant::now();
     if let Some(early) = dispatch_early(mux, invoker, request, policies, cancellation).await {
@@ -293,13 +317,16 @@ async fn dispatch_inner(
             || CorrelationId::new(Uuid::from_bytes(id_bytes)),
             CorrelationId::new,
         );
-    let ctx = CallContext::new(
+    let mut ctx = CallContext::new(
         TenantScope::Global,
         correlation,
-        CancellationToken::new(),
+        cancellation.child(),
         ReadConsistency::Primary,
         ProjectionRole::Public,
     );
+    if let Some(creds) = peer_credentials {
+        ctx = ctx.with_peer_credentials(creds);
+    }
     let call = OperationCall {
         operation: format!("{} {}", request.method, request.path),
         payload: request.body.clone(),
@@ -308,7 +335,18 @@ async fn dispatch_inner(
     let proxies = effective_proxies(policies);
     let ip = effective_client_ip(peer, request, &proxies);
     let view = pipeline_view(&ctx, &call, invoker, request, &ip);
-    let output = factory().invoke(view).await?;
+    let mut pipeline = factory();
+    let max_resp = pipeline.effective_max_response_bytes();
+    let output = pipeline.invoke(view).await?;
+    if let Some(cap) = max_resp
+        && u64::try_from(output.payload.len()).unwrap_or(u64::MAX) > cap
+    {
+        return Err(DomainError::new(
+            ErrorKind::PayloadTooLarge,
+            "RESPONSE_CEILING_EXCEEDED",
+            "response exceeded MaxResponseBytes",
+        ));
+    }
     Ok((output.status, output.payload, output.metadata))
 }
 

@@ -50,7 +50,7 @@ impl VersionStrategy {
     pub fn from_path(path: &str) -> Option<ApiVersion> {
         let without_query = path.split('?').next().unwrap_or(path);
         let canonical = canonicalize_path(without_query).ok()?;
-        canonical.split('/').find_map(parse_version)
+        canonical.split('/').find_map(parse_uri_version_segment)
     }
 
     /// Extracts `version=` from a media type value.
@@ -108,6 +108,19 @@ impl VersionStrategy {
         }
         Self::from_path(path)
     }
+}
+
+fn parse_uri_version_segment(segment: &str) -> Option<ApiVersion> {
+    let digits = segment
+        .strip_prefix('v')
+        .or_else(|| segment.strip_prefix('V'))?;
+    if digits.is_empty()
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    parse_version(segment)
 }
 
 fn parse_version(value: &str) -> Option<ApiVersion> {

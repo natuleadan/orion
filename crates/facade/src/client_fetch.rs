@@ -52,6 +52,103 @@ impl OutboundHttpClient {
         self.request_pinned(target, verb.as_str(), body, headers, max_response_bytes, timeout_ms)
     }
 
+    /// Performs a bounded HTTP request over a local Unix domain socket when
+    /// [`Self::allow_unix_sockets`] is enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] if Unix sockets are disallowed, inputs are unsafe,
+    /// the socket exchange fails, or the response is rejected.
+    #[expect(clippy::too_many_arguments, reason = "explicit UDS request path preserves OutboundHttpClient parameter style")]
+    pub fn fetch_unix_method(
+        &self,
+        socket_path: &std::path::Path,
+        verb: &str,
+        request_path: &str,
+        body: &[u8],
+        headers: &[(String, String)],
+        max_response_bytes: u64,
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>, DomainError> {
+        let target = ClientTarget::Unix(socket_path.to_path_buf());
+        self.validate_target(&target)?;
+        let verb = crate::request_descriptor::OutboundVerb::parse(verb)?;
+        if !request_path.starts_with('/')
+            || request_path
+                .bytes()
+                .any(|b| b <= 0x20 || b >= 0x7f || b == b'#')
+        {
+            return Err(Self::error(
+                ErrorKind::InvalidInput,
+                "FACADE_INVALID_URL",
+                "unix request path must be ASCII starting with '/' without controls or fragments",
+            ));
+        }
+        let wire = Self::build_wire_request(verb.as_str(), "localhost", request_path, body, headers)?;
+        let max_header_bytes: usize = 16_384;
+        let body_cap = usize::try_from(max_response_bytes).unwrap_or(usize::MAX);
+        let total_cap = max_header_bytes.saturating_add(body_cap);
+        let timeout = Duration::from_millis(timeout_ms);
+        let received = crate::client_fetch_io::unix_roundtrip(socket_path, &wire, timeout, total_cap)?;
+        Self::finalize_response(&received, max_header_bytes, body_cap)
+    }
+
+    fn build_wire_request(
+        verb: &str,
+        authority: &str,
+        path: &str,
+        body: &[u8],
+        headers: &[(String, String)],
+    ) -> Result<Vec<u8>, DomainError> {
+        if headers.iter().any(|(name, value)| {
+            !valid_header_name(name)
+                || !valid_header_value(value)
+                || name.eq_ignore_ascii_case("host")
+                || name.eq_ignore_ascii_case("transfer-encoding")
+        }) {
+            return Err(Self::error(
+                ErrorKind::InvalidInput,
+                "FACADE_HEADER_INVALID",
+                "outbound header is not permitted or not a safe header value",
+            ));
+        }
+        let mut declared_lengths = headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+        if let Some((_, declared)) = declared_lengths.next() {
+            let mismatch = declared_lengths.next().is_some()
+                || declared.trim().parse::<usize>() != Ok(body.len());
+            if mismatch {
+                return Err(Self::error(
+                    ErrorKind::InvalidInput,
+                    "FACADE_HEADER_INVALID",
+                    "declared content-length does not match the body",
+                ));
+            }
+        }
+        let mut head = format!(
+            "{verb} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nAccept: */*\r\n"
+        );
+        for (name, value) in headers {
+            head.push_str(name);
+            head.push_str(": ");
+            head.push_str(value);
+            head.push_str("\r\n");
+        }
+        let declared_length =
+            headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+        if !declared_length && (!body.is_empty() || verb != "GET") {
+            let _ = core::fmt::Write::write_fmt(
+                &mut head,
+                core::format_args!("Content-Length: {}\r\n", body.len()),
+            );
+        }
+        head.push_str("\r\n");
+        let mut wire = head.into_bytes();
+        wire.extend_from_slice(body);
+        Ok(wire)
+    }
+
     fn request_pinned(
         &self,
         target: &ClientTarget,
@@ -61,9 +158,24 @@ impl OutboundHttpClient {
         max_response_bytes: u64,
         timeout_ms: u64,
     ) -> Result<Vec<u8>, DomainError> {
+        if let ClientTarget::Unix(socket_path) = target {
+            return self.fetch_unix_method(
+                socket_path,
+                verb,
+                "/",
+                body,
+                headers,
+                max_response_bytes,
+                timeout_ms,
+            );
+        }
         self.validate_target(target)?;
         let ClientTarget::Url(url) = target else {
-            return Err(Self::error(ErrorKind::InvalidInput, "FACADE_UNSUPPORTED_FETCH", "unix sockets require a dedicated transport"));
+            return Err(Self::error(
+                ErrorKind::InvalidInput,
+                "FACADE_UNSUPPORTED_FETCH",
+                "unix sockets require a dedicated transport",
+            ));
         };
         let (scheme, authority, path) = Self::split_target(url)?;
         let ca_pem = self.tls.ca_pem.as_deref();
@@ -85,74 +197,37 @@ impl OutboundHttpClient {
             ));
         }
         self.validate_addresses(&addresses)?;
-        let mut declared_lengths = headers
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"));
-        if headers.iter().any(|(name, value)| {
-            !valid_header_name(name) || !valid_header_value(value)
-        }) {
-            return Err(Self::error(
-                ErrorKind::InvalidInput,
-                "FACADE_HEADER_INVALID",
-                "outbound header is not a safe header value",
-            ));
-        }
-        if let Some((_, declared)) = declared_lengths.next() {
-            let mismatch = declared_lengths.next().is_some()
-                || declared.trim().parse::<usize>() != Ok(body.len());
-            if mismatch {
-                return Err(Self::error(
-                    ErrorKind::InvalidInput,
-                    "FACADE_HEADER_INVALID",
-                    "declared content-length does not match the body",
-                ));
-            }
-        }
+        let wire = Self::build_wire_request(verb, &authority, &path, body, headers)?;
         let timeout = Duration::from_millis(timeout_ms);
-        let mut head = format!(
-            "{verb} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nAccept: */*\r\n"
-        );
-        for (name, value) in headers {
-            head.push_str(name);
-            head.push_str(": ");
-            head.push_str(value);
-            head.push_str("\r\n");
-        }
-        let declared_length =
-            headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-length"));
-        if !declared_length && (!body.is_empty() || verb != "GET") {
-            let _ = core::fmt::Write::write_fmt(
-                &mut head,
-                core::format_args!("Content-Length: {}\r\n", body.len()),
-            );
-        }
-        head.push_str("\r\n");
         let max_header_bytes: usize = 16_384;
         let body_cap = usize::try_from(max_response_bytes).unwrap_or(usize::MAX);
         let total_cap = max_header_bytes.saturating_add(body_cap);
         let mut received: Vec<u8> = Vec::new();
         if scheme == OutboundScheme::Https {
-            let mut wire = head.into_bytes();
-            wire.extend_from_slice(body);
             let sni = authority_host(&authority);
-            received = https_roundtrip(addresses[0], &sni, ca_pem, timeout, &wire, total_cap)?;
+            received = crate::client_fetch_io::https_roundtrip_pinned(
+                addresses[0],
+                &sni,
+                ca_pem,
+                self.tls.spki_pins.as_ref(),
+                timeout,
+                &wire,
+                total_cap,
+            )?;
         } else {
             let mut stream = TcpStream::connect_timeout(&addresses[0], timeout).map_err(|_e| {
                 Self::error(ErrorKind::Unavailable, "FACADE_CONNECT_FAILED", "outbound connect failed")
             })?;
             let _ = stream.set_read_timeout(Some(timeout));
             let _ = stream.set_write_timeout(Some(timeout));
-            stream.write_all(head.as_bytes()).map_err(|_e| {
+            stream.write_all(&wire).map_err(|_e| {
                 Self::error(ErrorKind::Unavailable, "FACADE_WRITE_FAILED", "outbound request failed")
             })?;
-            if !body.is_empty() {
-                stream.write_all(body).map_err(|_e| {
-                    Self::error(ErrorKind::Unavailable, "FACADE_WRITE_FAILED", "outbound request failed")
-                })?;
-            }
+            let probe_cap = total_cap.saturating_add(1);
             let mut chunk = [0_u8; 8_192];
-            while received.len() < total_cap {
-                let read = stream.read(&mut chunk).map_err(|_e| {
+            while received.len() < probe_cap {
+                let cap = (probe_cap - received.len()).min(chunk.len());
+                let read = stream.read(&mut chunk[..cap]).map_err(|_e| {
                     Self::error(ErrorKind::Unavailable, "FACADE_READ_FAILED", "outbound response failed")
                 })?;
                 if read == 0 {
@@ -161,12 +236,31 @@ impl OutboundHttpClient {
                 received.extend_from_slice(&chunk[..read]);
             }
         }
-        let split = received
+        Self::finalize_response(&received, max_header_bytes, body_cap)
+    }
+
+    fn finalize_response(
+        received: &[u8],
+        max_header_bytes: usize,
+        body_cap: usize,
+    ) -> Result<Vec<u8>, DomainError> {
+        let Some(split) = received
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
-            .ok_or_else(|| {
-                Self::error(ErrorKind::InvalidInput, "FACADE_MALFORMED_RESPONSE", "missing header terminator")
-            })?;
+        else {
+            if received.len() > max_header_bytes {
+                return Err(Self::error(
+                    ErrorKind::InvalidInput,
+                    "FACADE_HEADER_TOO_LARGE",
+                    "outbound response headers exceed cap",
+                ));
+            }
+            return Err(Self::error(
+                ErrorKind::InvalidInput,
+                "FACADE_MALFORMED_RESPONSE",
+                "missing header terminator",
+            ));
+        };
         if split > max_header_bytes {
             return Err(Self::error(
                 ErrorKind::InvalidInput,
@@ -175,6 +269,8 @@ impl OutboundHttpClient {
             ));
         }
         let head = String::from_utf8_lossy(&received[..split]);
+        let body = &received[split + 4..];
+        crate::client_fetch_io::validate_body_framing(&head, body)?;
         let status = head
             .split_whitespace()
             .nth(1)
@@ -361,37 +457,6 @@ fn authority_host(authority: &str) -> String {
 
 const fn https_available() -> bool {
     cfg!(all(feature = "rest", feature = "tls"))
-}
-
-#[cfg(all(feature = "rest", feature = "tls"))]
-fn https_roundtrip(
-    addr: SocketAddr,
-    sni: &str,
-    ca_pem: Option<&[u8]>,
-    timeout: Duration,
-    wire: &[u8],
-    cap: usize,
-) -> Result<Vec<u8>, DomainError> {
-    let ca = ca_pem.unwrap_or_default();
-    orion_transport_rest::https_exchange_blocking(addr, sni, ca, timeout, wire, cap).map_err(|_e| {
-        OutboundHttpClient::error(ErrorKind::Unavailable, "FACADE_TLS_FAILED", "outbound tls exchange failed")
-    })
-}
-
-#[cfg(not(all(feature = "rest", feature = "tls")))]
-fn https_roundtrip(
-    _addr: SocketAddr,
-    _sni: &str,
-    _ca_pem: Option<&[u8]>,
-    _timeout: Duration,
-    _wire: &[u8],
-    _cap: usize,
-) -> Result<Vec<u8>, DomainError> {
-    Err(OutboundHttpClient::error(
-        ErrorKind::Forbidden,
-        "FACADE_TLS_DELEGATED",
-        "tls transport requires a configured ca bundle or a trusted proxy",
-    ))
 }
 
 pub(crate) fn valid_header_name(name: &str) -> bool {

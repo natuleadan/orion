@@ -66,7 +66,12 @@ pub(crate) struct OwnedBody {
 
 impl OwnedBody {
     fn new(body: Vec<u8>) -> Self {
-        Self { chunks: VecDeque::from([Bytes::from(body)]) }
+        let chunks = if body.is_empty() {
+            VecDeque::new()
+        } else {
+            VecDeque::from([Bytes::from(body)])
+        };
+        Self { chunks }
     }
 }
 
@@ -206,14 +211,18 @@ impl Service<hyper::Request<Incoming>> for H2Service {
 fn hyper_headers_to_map(headers: &hyper::HeaderMap) -> BTreeMap<String, String> {
     let mut folded: BTreeMap<String, String> = BTreeMap::new();
     for (name, value) in headers {
-        let text = value.to_str().unwrap_or_default();
+        let text = String::from_utf8_lossy(value.as_bytes());
         match folded.get_mut(name.as_str()) {
             Some(existing) => {
-                existing.push(',');
-                existing.push_str(text);
+                if name.as_str().eq_ignore_ascii_case("cookie") {
+                    existing.push_str("; ");
+                } else {
+                    existing.push(',');
+                }
+                existing.push_str(&text);
             }
             None => {
-                folded.insert(name.as_str().to_owned(), text.to_owned());
+                folded.insert(name.as_str().to_owned(), text.into_owned());
             }
         }
     }
@@ -286,6 +295,26 @@ impl H2Service {
         }
     }
 
+    fn emit_pre_dispatch_access_log(
+        &self,
+        request: Option<&HttpRequest>,
+        status: u16,
+        started: std::time::Instant,
+        response_bytes: usize,
+        error_code: &str,
+    ) {
+        if let Some(runtime) = &self.policies.access_log {
+            let captured = request.map(crate::access_log::capture_log_fields);
+            runtime.emit_captured(
+                captured.as_ref(),
+                status,
+                crate::access_log::elapsed_ms(started),
+                u64::try_from(response_bytes).unwrap_or(u64::MAX),
+                Some(error_code),
+            );
+        }
+    }
+
     async fn handle(&self, request: hyper::Request<Incoming>) -> hyper::Response<OwnedBody> {
         let started = std::time::Instant::now();
         let ts_ms = crate::access_log::unix_ms_u64();
@@ -297,6 +326,8 @@ impl H2Service {
                 let req_id = format!("req-{ts_ms:016x}");
                 crate::access_log::record_http_outcome(status, started);
                 crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(&req_id), status, &error);
+                let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
+                self.emit_pre_dispatch_access_log(None, status, started, resp_len, error.code());
                 return problem_response(status, &error, &req_id, ts_ms, self.transport_security);
             }
             None => None,
@@ -318,6 +349,8 @@ impl H2Service {
                 let status = error.kind().http_status();
                 crate::access_log::record_http_outcome(status, started);
                 crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(&req_id), status, &error);
+                let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
+                self.emit_pre_dispatch_access_log(Some(&req_id_probe), status, started, resp_len, error.code());
                 return problem_response(status, &error, &req_id, ts_ms, self.transport_security);
             }
         };
@@ -333,13 +366,16 @@ impl H2Service {
             let status = error.kind().http_status();
             crate::access_log::record_http_outcome(status, started);
             crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(&req_id), status, &error);
+            let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
+            self.emit_pre_dispatch_access_log(Some(&http_request), status, started, resp_len, error.code());
             return problem_response(status, &error, &req_id, ts_ms, self.transport_security);
         }
         let observability = self.begin_observability(&http_request);
         let req_budget = Duration::from_millis(self.policies.timeouts.request_ms.max(1));
+        let destroy_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let outcome = if let Ok(res) = tokio::time::timeout(
             req_budget,
-            crate::request_hooks::dispatch_with_hooks(
+            crate::request_hooks::dispatch_with_hooks_tracked(
                 &self.mux,
                 self.invoker.as_ref(),
                 self.factory.as_ref(),
@@ -348,6 +384,8 @@ impl H2Service {
                 &self.policies,
                 &self.cancellation,
                 self.hooks.clone(),
+                None,
+                Arc::clone(&destroy_emitted),
             ),
         )
         .await
@@ -355,7 +393,13 @@ impl H2Service {
             res
         } else {
             crate::access_log::record_http_outcome(504, started);
-            crate::request_hooks::emit_panicked_dispatch(self.hooks.as_ref(), &req_id, 504, "H2C_REQUEST_TIMEOUT");
+            crate::request_hooks::emit_panicked_dispatch_once(
+                self.hooks.as_ref(),
+                &req_id,
+                504,
+                "H2C_REQUEST_TIMEOUT",
+                &destroy_emitted,
+            );
             Err(DomainError::new(orion_contracts::ErrorKind::Timeout, "H2C_REQUEST_TIMEOUT", "request timed out"))
         };
         let (response, status, response_bytes, error_code) =
@@ -392,6 +436,11 @@ impl H2Service {
                     self.transport_security,
                 );
                 for (name, value) in &response_headers {
+                    if name.eq_ignore_ascii_case("content-length")
+                        && (!body.is_empty() || value.trim().parse::<usize>().is_err())
+                    {
+                        continue;
+                    }
                     if let (Ok(name), Ok(value)) =
                         (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value))
                     {

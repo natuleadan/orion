@@ -248,6 +248,7 @@ impl PortableAtomicU64 {
 #[derive(Debug, Clone)]
 pub struct CancellationToken {
     cancelled: Arc<AtomicBool>,
+    parent: Option<Arc<Self>>,
 }
 
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
@@ -256,6 +257,17 @@ impl CancellationToken {
     pub fn new() -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
+            parent: None,
+        }
+    }
+
+ /// Creates an isolated child token that observes cancellation from `self`
+ /// without propagating child cancellations back up to the parent or siblings.
+    #[must_use]
+    pub fn child(&self) -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            parent: Some(Arc::new(self.clone())),
         }
     }
 
@@ -270,9 +282,16 @@ impl CancellationToken {
         Arc::ptr_eq(&self.cancelled, &other.cancelled)
     }
 
- /// Returns `true` if cancellation has been requested.
+ /// Returns `true` if cancellation has been requested on this token or an ancestor.
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        let mut current = Some(self);
+        while let Some(token) = current {
+            if token.cancelled.load(Ordering::Acquire) {
+                return true;
+            }
+            current = token.parent.as_deref();
+        }
+        false
     }
 }
 
@@ -296,6 +315,7 @@ pub struct CallContext {
     role: ProjectionRole,
     authenticated_subject: Option<alloc::sync::Arc<str>>,
     authenticated_roles: Option<alloc::sync::Arc<[alloc::string::String]>>,
+    peer_credentials: Option<crate::protocol::PeerCredentials>,
 }
 
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
@@ -316,6 +336,7 @@ impl CallContext {
             role,
             authenticated_subject: None,
             authenticated_roles: None,
+            peer_credentials: None,
         }
     }
 
@@ -394,5 +415,42 @@ impl CallContext {
             Some(alloc::sync::Arc::from(items))
         };
         self
+    }
+
+    /// Returns verified Unix domain socket peer credentials when present.
+    #[must_use]
+    pub const fn peer_credentials(&self) -> Option<crate::protocol::PeerCredentials> {
+        self.peer_credentials
+    }
+
+    /// Attaches verified transport peer credentials to this context.
+    #[must_use]
+    pub const fn with_peer_credentials(mut self, creds: crate::protocol::PeerCredentials) -> Self {
+        self.peer_credentials = Some(creds);
+        self
+    }
+}
+
+#[cfg(all(test, feature = "alloc", target_has_atomic = "ptr"))]
+mod tests {
+    use super::CancellationToken;
+
+    #[test]
+    fn child_token_propagates_parent_cancellation_without_aliasing_siblings() {
+        let parent = CancellationToken::new();
+        let child_a = parent.child();
+        let child_b = parent.child();
+        assert!(!child_a.same_token(&child_b));
+        assert!(!parent.same_token(&child_a));
+        assert!(!child_a.is_cancelled());
+
+        child_a.cancel();
+        assert!(child_a.is_cancelled());
+        assert!(!parent.is_cancelled());
+        assert!(!child_b.is_cancelled());
+
+        parent.cancel();
+        assert!(parent.is_cancelled());
+        assert!(child_b.is_cancelled());
     }
 }
