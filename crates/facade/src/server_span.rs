@@ -159,6 +159,29 @@ impl SpanRuntime {
         self.export_failures.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Spawns a background task flushing buffered spans every `interval` until `cancel` fires.
+    ///
+    /// Performs one final flush when `cancel` is triggered before exiting.
+    #[must_use]
+    pub fn spawn_periodic_flush(
+        &self,
+        interval: std::time::Duration,
+        cancel: orion_contracts::CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let period = interval.max(std::time::Duration::from_millis(1));
+            loop {
+                if cancel.is_cancelled() {
+                    runtime.flush();
+                    break;
+                }
+                tokio::time::sleep(period).await;
+                runtime.flush();
+            }
+        })
+    }
+
     /// Returns whether `span` is sampled under the configured rate without sequential clustering.
     pub(crate) fn should_sample(&self, span: &FinishedSpan) -> bool {
         self.sample_rate.should_sample_mixed(u64::from_le_bytes(span.context.span_id))
@@ -206,11 +229,53 @@ pub fn export_user_span(runtime: &SpanRuntime, span: FinishedSpan) {
     }
 }
 
+struct UserSpanGuard<'a> {
+    runtime: &'a SpanRuntime,
+    parent: &'a TraceContext,
+    name: &'static str,
+    seed: u64,
+    start: u64,
+    finished: bool,
+}
+
+impl<'a> UserSpanGuard<'a> {
+    fn new(runtime: &'a SpanRuntime, parent: &'a TraceContext, name: &'static str, seed: u64) -> Self {
+        Self {
+            runtime,
+            parent,
+            name,
+            seed,
+            start: unix_nano_now(),
+            finished: false,
+        }
+    }
+
+    fn finish(mut self, status: u16) {
+        self.finished = true;
+        export_user_span(
+            self.runtime,
+            user_span(self.parent, self.name, self.start, unix_nano_now(), status, self.seed),
+        );
+    }
+}
+
+impl Drop for UserSpanGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            export_user_span(
+                self.runtime,
+                user_span(self.parent, self.name, self.start, unix_nano_now(), 500, self.seed),
+            );
+        }
+    }
+}
+
 /// Runs `work`, exports its user span, and returns the work result.
 ///
 /// The closure returns the terminal status alongside its value; the
 /// span instants are measured around the call, so the consumer only
-/// chooses the parent, name, and seed.
+/// chooses the parent, name, and seed. If `work` unwinds on panic, the
+/// RAII guard still exports the span with status `500`.
 pub fn with_user_span<R>(
     runtime: &SpanRuntime,
     parent: &TraceContext,
@@ -218,16 +283,17 @@ pub fn with_user_span<R>(
     seed: u64,
     work: impl FnOnce() -> (R, u16),
 ) -> R {
-    let start = unix_nano_now();
+    let guard = UserSpanGuard::new(runtime, parent, name, seed);
     let (value, status) = work();
-    export_user_span(runtime, user_span(parent, name, start, unix_nano_now(), status, seed));
+    guard.finish(status);
     value
 }
 
 /// Runs async `work`, exports its user span, and returns the result.
 ///
 /// The async counterpart of [`with_user_span`] for handlers whose
-/// work suspends: instants are measured around the awaited future.
+/// work suspends: instants are measured around the awaited future, and
+/// dropping or panicking before completion still exports status `500`.
 pub async fn with_user_span_async<R>(
     runtime: &SpanRuntime,
     parent: &TraceContext,
@@ -235,9 +301,9 @@ pub async fn with_user_span_async<R>(
     seed: u64,
     work: impl std::future::Future<Output = (R, u16)>,
 ) -> R {
-    let start = unix_nano_now();
+    let guard = UserSpanGuard::new(runtime, parent, name, seed);
     let (value, status) = work.await;
-    export_user_span(runtime, user_span(parent, name, start, unix_nano_now(), status, seed));
+    guard.finish(status);
     value
 }
 

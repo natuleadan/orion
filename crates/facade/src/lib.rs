@@ -176,6 +176,10 @@ pub mod server_span;
 #[cfg(feature = "resilience")]
 pub use server_span::{SpanRuntime, export_user_span, user_span, with_user_span, with_user_span_async};
 #[cfg(feature = "resilience")]
+pub mod trace_scope;
+#[cfg(feature = "resilience")]
+pub use trace_scope::{current_ambient_request_id, current_ambient_trace, with_ambient_trace};
+#[cfg(feature = "resilience")]
 pub mod observability;
 #[cfg(feature = "resilience")]
 pub mod app_logger;
@@ -232,6 +236,10 @@ pub use client::{ClientTarget, ClientTlsConfig, OutboundHttpClient};
 pub use request_descriptor::{OutboundVerb, RequestDescriptor};
 pub use outbound::PinConfig;
 #[cfg(feature = "rest-formats")]
+pub mod formats_policy;
+#[cfg(feature = "rest-formats")]
+pub use formats_policy::{BuiltinFormats, FormatsPolicy};
+#[cfg(feature = "rest-formats")]
 pub use formats::dispatch_formats;
 #[cfg(feature = "toml-config")]
 pub use config_reload::{
@@ -254,7 +262,7 @@ mod http_version;
 pub use http_version::HttpTransportVersion;
 #[cfg(feature = "resilience")]
 pub use http_server::{
-    HttpRequest, read_request, serve_admin, write_response,
+    HttpRequest, append_set_cookie, read_request, serve_admin, write_response,
 };
 #[cfg(all(feature = "resilience", feature = "rest", feature = "tls"))]
 pub use https_server::serve_https;
@@ -313,7 +321,7 @@ pub use identity_store::{
 #[cfg(feature = "resilience")]
 pub use pipeline::{AuthHook, AuthIdentity, RouteGuard, Pipeline};
 #[cfg(feature = "resilience")]
-pub use interceptor::{InvocationInterceptor, ErrorRecoverer, InterceptDecision, intercept_both_fn, intercept_fn};
+pub use interceptor::{InvocationInterceptor, ErrorRecoverer, InterceptDecision, intercept_around_fn, intercept_both_fn, intercept_fn};
 pub use job_routes::JobRoutes;
 #[cfg(feature = "resilience")]
 pub use body_encryption::{BodyEncryption, SealingErrorRecoverer};
@@ -330,9 +338,18 @@ pub use reload::{
     ReloadSource, Reloadable, SignalReceiver,
 };
 pub use server_config::{HostSettings, ServerListener, ServerTimeouts, TlsPaths};
-pub use orion_contracts::error_codes;
+pub use orion_codec::CompressionLevel;
+pub use orion_contracts::{AuthPrincipal, error_codes};
 pub use orion_runtime::HookEvent;
 pub use deterministic::order_jobs_for_tick;
+pub mod extractors;
+pub use extractors::{
+    BearerToken, CallExtractor, JsonPayload, PageParams, PrincipalExtractor, TenantExtractor, extract,
+};
+#[cfg(feature = "rest")]
+pub mod rest_router;
+#[cfg(feature = "rest")]
+pub use rest_router::{RestRequest, RestRouterInvoker};
 pub use test_client::TestClient;
 pub use harness_stub::{RecordedCall, StubInvoker};
 pub use harness_response::FromJsonValue;

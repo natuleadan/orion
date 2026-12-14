@@ -58,8 +58,12 @@ fn call_context_body_is_immutable_and_has_no_persistence() {
         .collect();
     assert_eq!(
         fields.len(),
-        8,
-        "CallContext must declare exactly eight immutable fields (including subject, roles, and peer credentials)"
+        9,
+        "CallContext must declare exactly nine immutable fields (including subject, roles, principal, and peer credentials)"
+    );
+    assert!(
+        body.contains("principal"),
+        "CallContext must carry the additive typed principal field"
     );
     assert!(
         body.contains("authenticated_subject"),

@@ -315,6 +315,7 @@ pub struct CallContext {
     role: ProjectionRole,
     authenticated_subject: Option<alloc::sync::Arc<str>>,
     authenticated_roles: Option<alloc::sync::Arc<[alloc::string::String]>>,
+    principal: Option<alloc::sync::Arc<crate::principal::AuthPrincipal>>,
     peer_credentials: Option<crate::protocol::PeerCredentials>,
 }
 
@@ -336,6 +337,7 @@ impl CallContext {
             role,
             authenticated_subject: None,
             authenticated_roles: None,
+            principal: None,
             peer_credentials: None,
         }
     }
@@ -414,6 +416,25 @@ impl CallContext {
         } else {
             Some(alloc::sync::Arc::from(items))
         };
+        self
+    }
+
+    /// Returns the typed authenticated principal attached by the pipeline, if any.
+    #[must_use]
+    pub fn principal(&self) -> Option<&crate::principal::AuthPrincipal> {
+        self.principal.as_deref()
+    }
+
+    /// Attaches a typed [`crate::principal::AuthPrincipal`] to this context.
+    #[must_use]
+    pub fn with_principal(mut self, principal: crate::principal::AuthPrincipal) -> Self {
+        self.authenticated_subject = Some(alloc::sync::Arc::from(principal.subject()));
+        self.authenticated_roles = if principal.roles().is_empty() {
+            None
+        } else {
+            Some(alloc::sync::Arc::from(principal.roles().to_vec()))
+        };
+        self.principal = Some(alloc::sync::Arc::new(principal));
         self
     }
 

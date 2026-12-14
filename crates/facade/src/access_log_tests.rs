@@ -385,3 +385,100 @@ fn query_secrets_are_redacted_in_access_log_paths() {
         assert!(lines[0].contains("path=/callback?token=[REDACTED]&page=2&secret=[REDACTED]"), "path redacted: {}", lines[0]);
     });
 }
+
+#[test]
+fn access_log_omits_subject_by_default_and_includes_when_enabled() {
+    use orion_contracts::{AccessLogMode, LogSink};
+    use std::sync::{Arc, Mutex};
+
+    struct Collect(Arc<Mutex<Vec<String>>>);
+    impl LogSink for Collect {
+        fn emit(&self, line: &str) {
+            self.0.lock().expect("lock").push(line.to_owned());
+        }
+    }
+
+    let omitted = Arc::new(Mutex::new(Vec::new()));
+    let rt_omit = super::access_log::AccessLogRuntime::new(
+        Arc::new(Collect(Arc::clone(&omitted))),
+        AccessLogMode::All,
+        1_000,
+    );
+    let mut cap = super::access_log::LogCapture {
+        method: String::from("GET"),
+        path: String::from("/orders"),
+        request_id: String::from("req-1"),
+        trace_id: String::new(),
+        span_id: String::new(),
+        request_body_bytes: 0,
+        subject: Some(String::from("user-42")),
+    };
+    rt_omit.maybe_emit(&cap, 200, 1, 2, None);
+    let omit_lines = omitted.lock().expect("lock");
+    assert!(!omit_lines[0].contains("subject="), "subject omitted by default: {}", omit_lines[0]);
+
+    let included = Arc::new(Mutex::new(Vec::new()));
+    let rt_inc = super::access_log::AccessLogRuntime::new(
+        Arc::new(Collect(Arc::clone(&included))),
+        AccessLogMode::All,
+        1_000,
+    )
+    .with_subject_mode(super::access_log::AccessLogSubjectMode::Include);
+    cap.subject = Some(String::from("user-42"));
+    rt_inc.maybe_emit(&cap, 200, 1, 2, None);
+    let inc_lines = included.lock().expect("lock");
+    assert!(inc_lines[0].contains("subject=user-42"), "subject included opt-in: {}", inc_lines[0]);
+}
+
+#[test]
+fn dispatch_populates_subject_and_builder_order_is_independent() {
+    use orion_contracts::{AccessLogMode, LogSink};
+    use std::sync::{Arc, Mutex};
+
+    struct Collect(Arc<Mutex<Vec<String>>>);
+    impl LogSink for Collect {
+        fn emit(&self, line: &str) {
+            self.0.lock().expect("lock").push(line.to_owned());
+        }
+    }
+    struct FixedAuth;
+    impl crate::pipeline::AuthHook for FixedAuth {
+        fn authenticate(
+            &self,
+            _headers: &std::collections::BTreeMap<String, String>,
+        ) -> Result<Option<String>, orion_contracts::DomainError> {
+            Ok(Some(String::from("svc-99")))
+        }
+    }
+
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let builder = crate::builder::AppBuilder::new()
+        .with_access_log_subject_mode(super::access_log::AccessLogSubjectMode::Include)
+        .with_access_log(Arc::new(Collect(Arc::clone(&lines))), AccessLogMode::All);
+    assert!(builder.access_log.as_ref().is_some_and(super::access_log::AccessLogRuntime::includes_subject));
+    let runtime = builder.access_log.expect("access_log configured");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+    rt.block_on(async {
+        let targets = crate::http_targets::ConnectionTargets {
+            mux: Arc::new(ProtocolMux::new()),
+            invoker: Arc::new(Echo),
+            factory: Arc::new(|| crate::pipeline::Pipeline::new().with_auth(Box::new(FixedAuth))),
+            admission: None,
+            policies: crate::route_policies::RoutePolicies { access_log: Some(runtime), ..crate::route_policies::RoutePolicies::default() },
+            cancellation: CancellationToken::new(),
+            hooks: None,
+            transport_security: crate::http_version::TransportSecurity::Plain,
+            peer_credentials: None,
+        };
+        let (mut client_side, mut server_side) = tokio::io::duplex(4_096);
+        let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 12345));
+        let req = crate::http_server::HttpRequest { method: String::from("GET"), path: String::from("/ok"), headers: std::collections::BTreeMap::new(), body: Vec::new(), is_http2: false };
+        let _ = crate::http_dispatch::finish_connection(&mut server_side, targets, req, peer, crate::http_io::ConnectionDisposition::Close).await;
+        drop(server_side);
+        let mut sink_buf = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut client_side, &mut sink_buf).await;
+    });
+    let logged = lines.lock().expect("lock");
+    assert_eq!(logged.len(), 1);
+    assert!(logged[0].contains("subject=svc-99"), "real dispatch emitted subject: {}", logged[0]);
+}

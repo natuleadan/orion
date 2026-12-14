@@ -17,6 +17,8 @@ pub mod log_level;
 pub mod metrics;
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
 pub mod metrics_slo;
+#[cfg(feature = "alloc")]
+pub mod metrics_summary;
 #[cfg(all(feature = "alloc", any(target_has_atomic = "64", feature = "std")))]
 pub mod metrics_text;
 #[cfg(all(feature = "alloc", feature = "std"))]
@@ -26,6 +28,8 @@ pub mod observe;
 pub mod pagination;
 pub mod patch;
 pub mod ports;
+#[cfg(feature = "alloc")]
+pub mod principal;
 #[cfg(feature = "alloc")]
 pub mod pubsub;
 #[cfg(feature = "alloc")]
@@ -54,6 +58,8 @@ pub use error::{DomainError, ErrorKind, ErrorText, DomainErrorExt, error_codes};
 pub use limits::{ByteQuota, MaxBytes, Offset64, PageRequest};
 pub use log_level::LogLevel;
 pub use pagination::{CursorEnvelope, PageEnvelope};
+#[cfg(feature = "alloc")]
+pub use principal::AuthPrincipal;
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
 pub use metrics::{
     HTTP_ENDPOINT_STATUS_TOTAL, HTTP_ERRORS_TOTAL, HTTP_REQUEST_DURATION_SECONDS,
@@ -72,6 +78,8 @@ pub use metrics_text::{
 };
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
 pub use metrics_slo::{SloReport, error_budget};
+#[cfg(feature = "alloc")]
+pub use metrics_summary::{BoundedSummary, SUMMARY_BUCKET_BOUNDS_MS};
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
 pub use observe::{
     RED_SHARDS, SPAN_EXPORT_FAILURES_TOTAL, UNMATCHED_TOTAL, SampleRate, ShardedRedMetrics,

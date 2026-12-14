@@ -148,6 +148,11 @@ fn https_redirect_is_canonical_and_rejects_hostile_hosts() {
         let token = CancellationToken::new();
         let app = AppBuilder::new()
             .with_mode(StartMode::Serve)
+            .with_formats_policy(
+                orion_facade::FormatsPolicy::new()
+                    .with_supported_versions(&[2, 3])
+                    .with_deprecated_version(2, 1_900_000_000),
+            )
             .with_bind(orion_facade::BindAddress::Tcp(addr))
             .with_invoker(Arc::new(EchoInvoker))
             .with_https_redirect()
@@ -188,6 +193,11 @@ fn operational_config_limits_concurrent_connections() {
         let token = CancellationToken::new();
         let app = AppBuilder::new()
             .with_mode(StartMode::Serve)
+            .with_formats_policy(
+                orion_facade::FormatsPolicy::new()
+                    .with_supported_versions(&[2, 3])
+                    .with_deprecated_version(2, 1_900_000_000),
+            )
             .with_bind(orion_facade::BindAddress::Tcp(addr))
             .with_invoker(Arc::new(EchoInvoker))
             .with_operational_config(config)
@@ -239,6 +249,11 @@ fn versioned_request_invokes_real_handler_and_attaches_version_and_deprecation_h
         let token = CancellationToken::new();
         let app = AppBuilder::new()
             .with_mode(StartMode::Serve)
+            .with_formats_policy(
+                orion_facade::FormatsPolicy::new()
+                    .with_supported_versions(&[2, 3])
+                    .with_deprecated_version(2, 1_900_000_000),
+            )
             .with_bind(orion_facade::BindAddress::Tcp(addr))
             .with_invoker(Arc::new(HandlerEcho))
             .with_cancellation(token.clone())

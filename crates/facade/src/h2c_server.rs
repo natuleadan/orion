@@ -386,6 +386,7 @@ impl H2Service {
                 self.hooks.clone(),
                 None,
                 Arc::clone(&destroy_emitted),
+                None,
             ),
         )
         .await
@@ -420,13 +421,18 @@ impl H2Service {
                 for (k, v) in correlation_headers(req_id, ts_ms) {
                     response_headers.entry(k).or_insert(v);
                 }
-                let body = crate::http_server::maybe_compress_response(
-                    Some(&self.policies),
-                    status,
-                    accept_encoding,
-                    &mut response_headers,
-                    body,
-                );
+                let forbids_body = crate::http_io::status_forbids_body(status);
+                let body = if forbids_body {
+                    Vec::new()
+                } else {
+                    crate::http_server::maybe_compress_response(
+                        Some(&self.policies),
+                        status,
+                        accept_encoding,
+                        &mut response_headers,
+                        body,
+                    )
+                };
                 let bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
                 let status_code = hyper::StatusCode::from_u16(status)
                     .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
@@ -436,9 +442,24 @@ impl H2Service {
                     self.transport_security,
                 );
                 for (name, value) in &response_headers {
+                    if forbids_body
+                        && (name.eq_ignore_ascii_case("content-type")
+                            || name.eq_ignore_ascii_case("content-length")
+                            || name.eq_ignore_ascii_case("transfer-encoding"))
+                    {
+                        continue;
+                    }
                     if name.eq_ignore_ascii_case("content-length")
                         && (!body.is_empty() || value.trim().parse::<usize>().is_err())
                     {
+                        continue;
+                    }
+                    if name.eq_ignore_ascii_case("set-cookie") {
+                        for cookie in value.split('\n').filter(|part| !part.is_empty()) {
+                            if let Ok(hval) = HeaderValue::from_str(cookie) {
+                                builder = builder.header(HeaderName::from_static("set-cookie"), hval);
+                            }
+                        }
                         continue;
                     }
                     if let (Ok(name), Ok(value)) =

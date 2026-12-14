@@ -269,6 +269,10 @@ fn parse_head_lines(head: &str) -> Result<(String, String, BTreeMap<String, Stri
 /// Maximum bytes written in a single `write_chunk_ms` budget window.
 pub(crate) const WRITE_CHUNK_SIZE: usize = 16 * 1024;
 
+pub(crate) const fn status_forbids_body(status: u16) -> bool {
+    status == 204 || status == 304 || (status >= 100 && status < 200)
+}
+
 /// Formats an HTTP/1.1 response head (`Some(len)` -> `content-length`, `None` -> `transfer-encoding: chunked`).
 pub(crate) fn format_response_head(
     status: u16,
@@ -278,29 +282,33 @@ pub(crate) fn format_response_head(
     disposition: ConnectionDisposition,
 ) -> String {
     let reason = reason_phrase(status);
-    let content_type = extra
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        .map_or_else(
-            || String::from("application/json"),
-            |(_, value)| HeaderSanitize::sanitize_component(value),
-        );
-    let content_type = if content_type.is_empty() {
-        String::from("application/json")
-    } else {
-        content_type
-    };
     let conn_val = match disposition {
         ConnectionDisposition::KeepAlive => "keep-alive",
         ConnectionDisposition::Close => "close",
     };
-    let framing = match content_len {
-        Some(len) => format!("content-length: {len}"),
-        None => String::from("transfer-encoding: chunked"),
+    let mut head = if status_forbids_body(status) {
+        format!("HTTP/1.1 {status} {reason}\r\nconnection: {conn_val}\r\n")
+    } else {
+        let content_type = extra
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map_or_else(
+                || String::from("application/json"),
+                |(_, value)| HeaderSanitize::sanitize_component(value),
+            );
+        let content_type = if content_type.is_empty() {
+            String::from("application/json")
+        } else {
+            content_type
+        };
+        let framing = match content_len {
+            Some(len) => format!("content-length: {len}"),
+            None => String::from("transfer-encoding: chunked"),
+        };
+        format!(
+            "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\n{framing}\r\nconnection: {conn_val}\r\n"
+        )
     };
-    let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\n{framing}\r\nconnection: {conn_val}\r\n"
-    );
     let defaults = orion_security::SecurityHeadersPolicy {
         hsts_max_age_secs: matches!(security, TransportSecurity::Tls).then_some(31_536_000),
         ..orion_security::SecurityHeadersPolicy::default()
@@ -325,6 +333,15 @@ pub(crate) fn format_response_head(
             continue;
         }
         let safe_name = HeaderSanitize::sanitize_component(name);
+        if safe_name.eq_ignore_ascii_case("set-cookie") {
+            for cookie in value.split('\n').filter(|part| !part.is_empty()) {
+                let safe_cookie = HeaderSanitize::sanitize_component(cookie);
+                if !safe_cookie.is_empty() {
+                    let _ = write!(head, "set-cookie: {safe_cookie}\r\n");
+                }
+            }
+            continue;
+        }
         let safe_value = HeaderSanitize::sanitize_component(value);
         let _ = write!(head, "{safe_name}: {safe_value}\r\n");
     }
@@ -346,14 +363,15 @@ pub(crate) async fn write_response_with_disposition<S: tokio::io::AsyncWrite + U
     timeouts: ServerTimeouts,
     disposition: ConnectionDisposition,
 ) -> Result<(), DomainError> {
-    let content_len = if body.is_empty() {
+    let effective_body = if status_forbids_body(status) { &[][..] } else { body };
+    let content_len = if effective_body.is_empty() {
         extra
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
             .and_then(|(_, val)| val.trim().parse::<usize>().ok())
             .unwrap_or(0)
     } else {
-        body.len()
+        effective_body.len()
     };
     let head = format_response_head(status, Some(content_len), extra, security, disposition);
     let write_budget = Duration::from_millis(timeouts.write_chunk_ms.max(1));
@@ -361,7 +379,7 @@ pub(crate) async fn write_response_with_disposition<S: tokio::io::AsyncWrite + U
         .await
         .map_err(|_elapsed| internal("write timeout"))?
         .map_err(|_err| internal("write failed"))?;
-    for chunk in body.chunks(WRITE_CHUNK_SIZE) {
+    for chunk in effective_body.chunks(WRITE_CHUNK_SIZE) {
         tokio::time::timeout(write_budget, stream.write_all(chunk))
             .await
             .map_err(|_elapsed| internal("write timeout"))?

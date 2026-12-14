@@ -99,7 +99,22 @@ pub(crate) fn maybe_compress_response(
         return body;
     }
     extra.insert(String::from("content-encoding"), String::from("gzip"));
-    orion_codec::gzip_compress(&body)
+    let level = policies.map_or(orion_codec::CompressionLevel::Default, |p| p.compression_level);
+    orion_codec::gzip_compress_with_level(&body, level)
+}
+
+#[cfg(feature = "resilience")]
+impl crate::builder::AppBuilder {
+    /// Enables gzip response compression at an explicit effort level.
+    #[must_use]
+    pub fn with_response_compression_level(
+        mut self,
+        level: orion_codec::CompressionLevel,
+    ) -> Self {
+        self.response_compression = true;
+        self.compression_level = level;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -125,5 +140,26 @@ mod tests {
         assert_eq!(extra.get("vary").map(String::as_str), Some("Origin, Accept-Encoding"));
         ensure_vary_accept_encoding(&mut extra);
         assert_eq!(extra.get("vary").map(String::as_str), Some("Origin, Accept-Encoding"));
+    }
+
+    #[test]
+    fn response_compression_respects_configured_level() {
+        let mut policies = RoutePolicies::new();
+        policies.response_compression = true;
+        policies.compression_level = orion_codec::CompressionLevel::Best;
+        let payload = b"orion-compression-level-check-".repeat(40);
+        let mut extra = BTreeMap::new();
+        let compressed = maybe_compress_response(
+            Some(&policies),
+            200,
+            Some("gzip"),
+            &mut extra,
+            payload.clone(),
+        );
+        assert_eq!(extra.get("content-encoding").map(String::as_str), Some("gzip"));
+        assert_eq!(
+            orion_codec::gzip_decompress_bounded(&compressed, 4096).expect("decompress"),
+            payload
+        );
     }
 }

@@ -29,6 +29,10 @@ use orion_resilience::{
 pub type RateKeyResolver =
     Arc<dyn Fn(&orion_contracts::CallContext, &BTreeMap<String, String>) -> Option<String> + Send + Sync>;
 
+/// Consumer rate-limit key resolver receiving `(ctx, headers, path)`.
+pub type RateKeyPathResolver =
+    Arc<dyn Fn(&orion_contracts::CallContext, &BTreeMap<String, String>, &str) -> Option<String> + Send + Sync>;
+
 /// Policy state owned privately or borrowed from a shared listener bundle.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_enums, reason = "owned-or-shared is the complete sharing ontology")]
@@ -147,6 +151,7 @@ pub struct SharedGuards {
     bruteforce: Option<Arc<Mutex<BruteForceProtector>>>,
     kv_ref: Option<KvRef>,
     rate_key_resolver: Option<RateKeyResolver>,
+    rate_key_path_resolver: Option<RateKeyPathResolver>,
 }
 
 impl core::fmt::Debug for SharedGuards {
@@ -162,6 +167,7 @@ impl core::fmt::Debug for SharedGuards {
             .field("bruteforce", &self.bruteforce.is_some())
             .field("kv_ref", &self.kv_ref.is_some())
             .field("rate_key_resolver", &self.rate_key_resolver.is_some())
+            .field("rate_key_path_resolver", &self.rate_key_path_resolver.is_some())
             .finish()
     }
 }
@@ -248,6 +254,24 @@ impl SharedGuards {
     pub(crate) fn rate_key_resolver(&self) -> Option<RateKeyResolver> {
         self.rate_key_resolver.as_ref().map(Arc::clone)
     }
+
+    /// Installs a consumer rate-limit key resolver receiving `(ctx, headers, path)`.
+    #[must_use]
+    pub fn with_rate_key_path_resolver(
+        mut self,
+        resolver: impl Fn(&orion_contracts::CallContext, &BTreeMap<String, String>, &str) -> Option<String>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.rate_key_path_resolver = Some(Arc::new(resolver));
+        self
+    }
+
+    /// Returns the shared path-aware rate-key resolver, if configured.
+    pub(crate) fn rate_key_path_resolver(&self) -> Option<RateKeyPathResolver> {
+        self.rate_key_path_resolver.as_ref().map(Arc::clone)
+    }
     /// Returns the bound external KV reference, if any.
     #[must_use]
     pub fn kv_ref(&self) -> Option<&KvRef> {
@@ -285,6 +309,9 @@ impl SharedGuards {
         }
         if self.rate_key_resolver.is_none() {
             self.rate_key_resolver = other.rate_key_resolver;
+        }
+        if self.rate_key_path_resolver.is_none() {
+            self.rate_key_path_resolver = other.rate_key_path_resolver;
         }
     }
 

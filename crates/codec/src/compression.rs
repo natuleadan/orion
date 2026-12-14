@@ -4,9 +4,46 @@ use alloc::vec::Vec;
 
 use crate::error::CodecError;
 
-/// Compresses `input` into a minimal RFC 1952 `gzip` container.
-pub fn gzip_compress(input: &[u8]) -> Vec<u8> {
-    let compressed = miniz_oxide::deflate::compress_to_vec(input, 6);
+/// Compression effort level for `gzip` encoding (`1` fastest ..= `9` smallest).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum CompressionLevel {
+    /// Fastest compression (`level 1`).
+    Fast,
+    /// Balanced default compression (`level 6`).
+    #[default]
+    Default,
+    /// Maximum compression ratio (`level 9`).
+    Best,
+    /// Explicit level clamped to `1..=9`.
+    Custom(u8),
+}
+
+impl CompressionLevel {
+    /// Converts this policy into a `miniz_oxide` level in `1..=9`.
+    #[must_use]
+    pub const fn to_level(self) -> u8 {
+        match self {
+            Self::Fast => 1,
+            Self::Default => 6,
+            Self::Best => 9,
+            Self::Custom(level) => {
+                if level < 1 {
+                    1
+                } else if level > 9 {
+                    9
+                } else {
+                    level
+                }
+            }
+        }
+    }
+}
+
+/// Compresses `input` into a minimal RFC 1952 `gzip` container at `level`.
+#[must_use]
+pub fn gzip_compress_with_level(input: &[u8], level: CompressionLevel) -> Vec<u8> {
+    let compressed = miniz_oxide::deflate::compress_to_vec(input, level.to_level());
     let crc = crc32_ieee(input);
     let isize_le =
         u32::try_from(u64::try_from(input.len()).unwrap_or(0) % 0x1_0000_0000).unwrap_or(u32::MAX);
@@ -17,6 +54,11 @@ pub fn gzip_compress(input: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&crc.to_le_bytes());
     out.extend_from_slice(&isize_le.to_le_bytes());
     out
+}
+
+/// Compresses `input` into a minimal RFC 1952 `gzip` container.
+pub fn gzip_compress(input: &[u8]) -> Vec<u8> {
+    gzip_compress_with_level(input, CompressionLevel::Default)
 }
 
 /// Decompresses an RFC 1952 `gzip` payload with an explicit anti-bomb output cap.
@@ -158,5 +200,26 @@ impl GzipStreamDecoder {
             .saturating_mul(self.max_expansion_ratio.max(1));
         let cap = self.max_output_bytes.min(ratio_cap);
         gzip_decompress_bounded(&self.buffer, cap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CompressionLevel, gzip_compress_with_level, gzip_decompress_bounded};
+
+    #[test]
+    fn compression_levels_roundtrip_and_clamp() {
+        assert_eq!(CompressionLevel::Fast.to_level(), 1);
+        assert_eq!(CompressionLevel::Default.to_level(), 6);
+        assert_eq!(CompressionLevel::Best.to_level(), 9);
+        assert_eq!(CompressionLevel::Custom(0).to_level(), 1);
+        assert_eq!(CompressionLevel::Custom(42).to_level(), 9);
+
+        let sample = b"repeated-orion-payload-".repeat(40);
+        let fast = gzip_compress_with_level(&sample, CompressionLevel::Fast);
+        let best = gzip_compress_with_level(&sample, CompressionLevel::Best);
+        assert!(best.len() <= fast.len());
+        assert_eq!(gzip_decompress_bounded(&fast, 4096).expect("fast"), sample);
+        assert_eq!(gzip_decompress_bounded(&best, 4096).expect("best"), sample);
     }
 }

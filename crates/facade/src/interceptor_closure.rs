@@ -8,7 +8,7 @@
 //! `Arc` captures, exactly as a named interceptor would.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use orion_contracts::{BoxFuture, CallContext, DomainError, OperationCall, OperationOutput};
 
@@ -55,6 +55,39 @@ where
         + 'static,
 {
     Arc::new(BothClosureInterceptor { before: Arc::new(before), after: Arc::new(after) })
+}
+
+/// Builds a [`InvocationInterceptor`] passing typed per-call state `S` from `before` to `after`.
+///
+/// State is correlated by [`orion_contracts::CorrelationId`] in a stack so nested or
+/// concurrent dispatches receive their matching state without leaks.
+pub fn intercept_around_fn<S, B, A>(before: B, after: A) -> Arc<dyn InvocationInterceptor>
+where
+    S: Send + 'static,
+    B: Fn(
+            &CallContext,
+            &OperationCall,
+            &BTreeMap<String, String>,
+        ) -> Result<(InterceptDecision, S), DomainError>
+        + Send
+        + Sync
+        + 'static,
+    A: Fn(
+            &CallContext,
+            &OperationCall,
+            &BTreeMap<String, String>,
+            Option<S>,
+            &mut Result<OperationOutput, DomainError>,
+        ) -> Result<(), DomainError>
+        + Send
+        + Sync
+        + 'static,
+{
+    Arc::new(AroundClosureInterceptor {
+        before: Arc::new(before),
+        after: Arc::new(after),
+        states: Mutex::new(BTreeMap::new()),
+    })
 }
 
 struct ClosureInterceptor<F>
@@ -147,6 +180,75 @@ where
         outcome: &'a mut Result<OperationOutput, DomainError>,
     ) -> BoxFuture<'a, Result<(), DomainError>> {
         Box::pin(async move { (self.after)(ctx, call, headers, outcome) })
+    }
+}
+
+const MAX_AROUND_STATES: usize = 1_024;
+
+struct AroundClosureInterceptor<S, B, A> {
+    before: Arc<B>,
+    after: Arc<A>,
+    states: Mutex<BTreeMap<[u8; 16], Vec<S>>>,
+}
+
+impl<S, B, A> InvocationInterceptor for AroundClosureInterceptor<S, B, A>
+where
+    S: Send + 'static,
+    B: Fn(
+            &CallContext,
+            &OperationCall,
+            &BTreeMap<String, String>,
+        ) -> Result<(InterceptDecision, S), DomainError>
+        + Send
+        + Sync,
+    A: Fn(
+            &CallContext,
+            &OperationCall,
+            &BTreeMap<String, String>,
+            Option<S>,
+            &mut Result<OperationOutput, DomainError>,
+        ) -> Result<(), DomainError>
+        + Send
+        + Sync,
+{
+    fn before<'a>(
+        &'a self,
+        ctx: &'a CallContext,
+        call: &'a OperationCall,
+        headers: &'a BTreeMap<String, String>,
+    ) -> BoxFuture<'a, Result<InterceptDecision, DomainError>> {
+        Box::pin(async move {
+            let (decision, state) = (self.before)(ctx, call, headers)?;
+            let key = *ctx.correlation_id().get().as_bytes();
+            if let Ok(mut map) = self.states.lock() {
+                if map.len() >= MAX_AROUND_STATES && !map.contains_key(&key) {
+                    let _ = map.pop_first();
+                }
+                map.entry(key).or_default().push(state);
+            }
+            Ok(decision)
+        })
+    }
+
+    fn after<'a>(
+        &'a self,
+        ctx: &'a CallContext,
+        call: &'a OperationCall,
+        headers: &'a BTreeMap<String, String>,
+        outcome: &'a mut Result<OperationOutput, DomainError>,
+    ) -> BoxFuture<'a, Result<(), DomainError>> {
+        Box::pin(async move {
+            let key = *ctx.correlation_id().get().as_bytes();
+            let state = self.states.lock().ok().and_then(|mut map| {
+                let stack = map.get_mut(&key)?;
+                let item = stack.pop();
+                if stack.is_empty() {
+                    map.remove(&key);
+                }
+                item
+            });
+            (self.after)(ctx, call, headers, state, outcome)
+        })
     }
 }
 
@@ -273,5 +375,55 @@ mod tests {
             "AFTER_FAIL",
             "outbound closure error became the outcome"
         );
+    }
+
+    #[tokio::test]
+    async fn around_closure_passes_correlated_state_to_after() {
+        let pair = super::intercept_around_fn(
+            |_ctx, call, _headers| Ok((InterceptDecision::Continue, call.operation.len())),
+            |_ctx, _call, _headers, state, outcome| {
+                if let (Some(len), Ok(output)) = (state, outcome.as_mut()) {
+                    output.metadata.insert(String::from("op_len"), len.to_string());
+                }
+                Ok(())
+            },
+        );
+        let chain = vec![pair];
+        let ctx = context();
+        let request = call();
+        let headers = BTreeMap::new();
+        let before = run_before_chain(&chain, &ctx, &request, &headers).await;
+        let mut outcome = Ok(output(200));
+        run_after_chain(&chain, before.entered, &ctx, &request, &headers, &mut outcome).await;
+        let out = outcome.expect("around ok");
+        assert_eq!(out.metadata.get("op_len").map(String::as_str), Some("13"));
+    }
+
+    #[tokio::test]
+    async fn around_closure_bounds_state_map_when_after_is_skipped() {
+        use crate::interceptor::InvocationInterceptor as _;
+        let interceptor = super::AroundClosureInterceptor {
+            before: Arc::new(|_ctx: &CallContext, _call: &OperationCall, _headers: &BTreeMap<String, String>| {
+                Ok((InterceptDecision::Continue, 1_u8))
+            }),
+            after: Arc::new(|_ctx: &CallContext, _call: &OperationCall, _headers: &BTreeMap<String, String>, _state: Option<u8>, _out: &mut Result<OperationOutput, DomainError>| Ok(())),
+            states: Mutex::new(BTreeMap::new()),
+        };
+        let request = call();
+        let headers = BTreeMap::new();
+        for idx in 0..(super::MAX_AROUND_STATES + 16) {
+            let mut bytes = [0_u8; 16];
+            bytes[..8].copy_from_slice(&idx.to_le_bytes());
+            let ctx = CallContext::new(
+                TenantScope::Global,
+                CorrelationId::new(Uuid::from_bytes(bytes)),
+                CancellationToken::new(),
+                ReadConsistency::Primary,
+                ProjectionRole::Authenticated,
+            );
+            let _ = interceptor.before(&ctx, &request, &headers).await.expect("before ok");
+        }
+        let map_len = interceptor.states.lock().expect("states lock").len();
+        assert_eq!(map_len, super::MAX_AROUND_STATES);
     }
 }

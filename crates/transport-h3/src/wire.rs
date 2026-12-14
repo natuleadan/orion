@@ -142,18 +142,33 @@ where
 ///
 /// # Errors
 /// Returns [`DomainError`] if building or transmitting the HTTP/3 response fails.
-pub async fn send_h3_response<S>(
-    stream: &mut h3::server::RequestStream<S, Bytes>,
+const fn status_forbids_body(status: u16) -> bool {
+    status == 204 || status == 304 || (status >= 100 && status < 200)
+}
+
+fn build_h3_response(
     status: u16,
     headers: &BTreeMap<String, String>,
-    body: &[u8],
-) -> Result<(), DomainError>
-where
-    S: h3::quic::SendStream<Bytes>,
-{
+) -> Result<(Response<()>, bool), DomainError> {
+    let forbids_body = status_forbids_body(status);
     let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut builder = Response::builder().status(status_code);
     for (name, value) in headers {
+        if forbids_body
+            && (name.eq_ignore_ascii_case("content-type")
+                || name.eq_ignore_ascii_case("content-length")
+                || name.eq_ignore_ascii_case("transfer-encoding"))
+        {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("set-cookie") {
+            for cookie in value.split('\n').filter(|part| !part.is_empty()) {
+                if let Ok(hval) = HeaderValue::from_str(cookie) {
+                    builder = builder.header(HeaderName::from_static("set-cookie"), hval);
+                }
+            }
+            continue;
+        }
         if let (Ok(hname), Ok(hval)) = (
             HeaderName::from_bytes(name.as_bytes()),
             HeaderValue::from_str(value),
@@ -168,6 +183,24 @@ where
             "failed to build HTTP/3 response",
         )
     })?;
+    Ok((resp, forbids_body))
+}
+
+/// Sends an HTTP/3 response head and optional body bytes on `stream`.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] if building or writing the HTTP/3 response fails.
+pub async fn send_h3_response<S>(
+    stream: &mut h3::server::RequestStream<S, Bytes>,
+    status: u16,
+    headers: &BTreeMap<String, String>,
+    body: &[u8],
+) -> Result<(), DomainError>
+where
+    S: h3::quic::SendStream<Bytes>,
+{
+    let (resp, forbids_body) = build_h3_response(status, headers)?;
     stream.send_response(resp).await.map_err(|_e| {
         DomainError::new(
             ErrorKind::Unavailable,
@@ -175,7 +208,7 @@ where
             "failed to send HTTP/3 response headers",
         )
     })?;
-    if !body.is_empty() {
+    if !forbids_body && !body.is_empty() {
         stream
             .send_data(Bytes::copy_from_slice(body))
             .await
@@ -214,5 +247,38 @@ mod tests {
         assert_eq!(decoded.get("x-custom").map(String::as_str), Some("one, two"), "generic headers fold with ', '");
         assert_eq!(decoded.get("x-bidi").map(String::as_str), Some("a\u{202e}b"), "UTF-8 bytes preserved");
         assert!(size >= 5 * 32, "header size includes RFC field overhead");
+    }
+}
+
+#[cfg(test)]
+mod response_header_tests {
+    use std::collections::BTreeMap;
+
+    use super::build_h3_response;
+
+    #[test]
+    fn h3_response_splits_set_cookies_and_strips_204_headers() {
+        let headers = BTreeMap::from([(
+            String::from("set-cookie"),
+            String::from("a=1; Path=/\nb=2; HttpOnly"),
+        )]);
+        let (resp, forbids_body) = build_h3_response(201, &headers).expect("201");
+        assert!(!forbids_body);
+        let cookies: Vec<&str> = resp
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(cookies, vec!["a=1; Path=/", "b=2; HttpOnly"]);
+
+        let headers_204 = BTreeMap::from([
+            (String::from("content-type"), String::from("application/json")),
+            (String::from("content-length"), String::from("10")),
+        ]);
+        let (resp_204, forbids_204) = build_h3_response(204, &headers_204).expect("204");
+        assert!(forbids_204);
+        assert!(resp_204.headers().get("content-type").is_none());
+        assert!(resp_204.headers().get("content-length").is_none());
     }
 }

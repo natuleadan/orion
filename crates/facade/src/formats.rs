@@ -5,15 +5,19 @@ use std::collections::BTreeMap;
 use orion_contracts::DomainError;
 use orion_codec::{CodecValue, select_content_codec};
 use orion_transport_rest::{
-    ApiVersion, MultipartLimits, SpoolStorage, SseEvent, StreamingMultipartParser,
-    deprecation_headers, negotiate_accept, negotiate_version, parse_post_sse, sse_response,
-    verify_asset_signature,
+    MultipartLimits, SpoolStorage, SseEvent, StreamingMultipartParser, deprecation_headers,
+    negotiate_accept, negotiate_version, parse_post_sse, sse_response, verify_asset_signature,
 };
 
+use crate::formats_policy::{BuiltinFormats, FormatsPolicy};
 use crate::http_server::HttpRequest;
 use crate::mux::HttpAdapterResponse;
 
-const SUPPORTED: [ApiVersion; 2] = [ApiVersion::new(2), ApiVersion::new(3)];
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
 
 /// Authenticates before dispatching formats when an `AuthRouter` is supplied.
 #[cfg(feature = "auth")]
@@ -21,18 +25,7 @@ pub fn dispatch_formats_with_auth(
     request: &HttpRequest,
     auth: Option<&orion_auth::AuthRouter>,
 ) -> Option<Result<HttpAdapterResponse, DomainError>> {
-    if let Some(router) = auth {
-        let bearer = request
-            .headers
-            .get("authorization")
-            .and_then(|value| value.strip_prefix("Bearer "));
-        let api_key = request.headers.get("x-api-key").map(String::as_str);
-        let internal = request.headers.get("x-internal-token").map(String::as_str);
-        if let Err(error) = router.authenticate(bearer, None, api_key, internal, None, 0) {
-            return Some(Err(DomainError::from(error)));
-        }
-    }
-    dispatch_formats(request)
+    dispatch_formats_with_policy(request, auth, &FormatsPolicy::legacy_builtins())
 }
 
 /// Result of API version negotiation before continuing to format or handler dispatch.
@@ -45,61 +38,73 @@ pub(crate) enum VersionOutcome {
     Rejected(HttpAdapterResponse),
 }
 
-/// Resolves version headers without short-circuiting valid versioned requests.
-pub(crate) fn evaluate_version(request: &HttpRequest) -> VersionOutcome {
+/// Resolves version headers against `policy` without short-circuiting valid versioned requests.
+pub(crate) fn evaluate_version_with_policy(
+    request: &HttpRequest,
+    policy: &FormatsPolicy,
+) -> VersionOutcome {
     if request.path.contains("/mcp") {
         return VersionOutcome::NotVersioned;
     }
     let Some(version) = crate::version_negotiation::resolve_version(request) else {
         return VersionOutcome::NotVersioned;
     };
-    let requested = version.to_string();
-    match negotiate_version(Some(&requested), &SUPPORTED) {
-        Ok(negotiated) => {
-            let mut headers =
-                BTreeMap::from([(String::from("x-api-version"), negotiated.to_string())]);
-            if negotiated == ApiVersion::new(2) {
-                headers.extend(deprecation_headers(ApiVersion::new(2), 1_900_000_000));
+    let supported = policy.supported_versions();
+    let negotiated = if supported.is_empty() {
+        version
+    } else {
+        let requested = version.to_string();
+        match negotiate_version(Some(&requested), supported) {
+            Ok(negotiated) => negotiated,
+            Err(err) => {
+                let allowed = supported
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return VersionOutcome::Rejected(HttpAdapterResponse {
+                    status: err.status_code(),
+                    body: err.to_problem_json().into_bytes(),
+                    headers: BTreeMap::from([(String::from("accept-version"), allowed)]),
+                });
             }
-            VersionOutcome::Accepted(headers)
         }
-        Err(err) => VersionOutcome::Rejected(HttpAdapterResponse {
-            status: err.status_code(),
-            body: err.to_problem_json().into_bytes(),
-            headers: BTreeMap::from([(String::from("accept-version"), String::from("v2, v3"))]),
-        }),
+    };
+    let mut headers =
+        BTreeMap::from([(String::from("x-api-version"), negotiated.to_string())]);
+    if let Some(&sunset) = policy.deprecated_versions().get(&negotiated) {
+        headers.extend(deprecation_headers(negotiated, sunset));
+    }
+    VersionOutcome::Accepted(headers)
+}
+
+/// Unit-test helper using the sample `v2`/`v3` fixture policy (production [`FormatsPolicy`] accepts any `ApiVersion(u16)`).
+#[cfg(test)]
+pub(crate) fn evaluate_version(request: &HttpRequest) -> VersionOutcome {
+    evaluate_version_with_policy(request, &FormatsPolicy::legacy_builtins())
+}
+
+fn rest_error_response(err: &orion_transport_rest::RestError) -> HttpAdapterResponse {
+    HttpAdapterResponse {
+        status: err.status_code(),
+        body: err.to_problem_json().into_bytes(),
+        headers: BTreeMap::new(),
     }
 }
 
 fn handle_multipart_spooled(request: &HttpRequest, content_type: &str) -> HttpAdapterResponse {
     let mut parser = match StreamingMultipartParser::new(content_type, MultipartLimits::default(), 64 * 1024) {
         Ok(parser) => parser,
-        Err(err) => {
-            return HttpAdapterResponse {
-                status: err.status_code(),
-                body: err.to_problem_json().into_bytes(),
-                headers: BTreeMap::new(),
-            };
-        }
+        Err(err) => return rest_error_response(&err),
     };
     for chunk in request.body.chunks(8 * 1024) {
         if let Err(err) = parser.feed(chunk) {
-            return HttpAdapterResponse {
-                status: err.status_code(),
-                body: err.to_problem_json().into_bytes(),
-                headers: BTreeMap::new(),
-            };
+            return rest_error_response(&err);
         }
     }
     let parts = match parser.finish() {
         Ok(parts) => parts,
-        Err(err) => {
-            return HttpAdapterResponse {
-                status: err.status_code(),
-                body: err.to_problem_json().into_bytes(),
-                headers: BTreeMap::new(),
-            };
-        }
+        Err(err) => return rest_error_response(&err),
     };
     let _disk_parts = parts
         .iter()
@@ -109,21 +114,61 @@ fn handle_multipart_spooled(request: &HttpRequest, content_type: &str) -> HttpAd
     json_response(200, body, &BTreeMap::new())
 }
 
-/// Handles version rejections, multipart, `POST-SSE` and presigned asset requests.
-pub fn dispatch_formats(request: &HttpRequest) -> Option<Result<HttpAdapterResponse, DomainError>> {
-    if let VersionOutcome::Rejected(response) = evaluate_version(request) {
+/// Handles version rejections, media-type negotiation, and opt-in built-in formats.
+pub(crate) fn dispatch_formats_with_policy(
+    request: &HttpRequest,
+    #[cfg(feature = "auth")] auth: Option<&orion_auth::AuthRouter>,
+    policy: &FormatsPolicy,
+) -> Option<Result<HttpAdapterResponse, DomainError>> {
+    if let VersionOutcome::Rejected(response) = evaluate_version_with_policy(request, policy) {
         return Some(Ok(response));
     }
-    if let Err(error) = negotiate_accept(
-        request.headers.get("accept").map(String::as_str),
-        &["application/json", "text/event-stream"],
-    ) {
-        return Some(Ok(HttpAdapterResponse {
-            status: error.status_code(),
-            body: error.to_problem_json().into_bytes(),
-            headers: BTreeMap::new(),
-        }));
+    if !policy.accepted_media_types().is_empty() {
+        let refs: Vec<&str> = policy
+            .accepted_media_types()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if let Err(error) = negotiate_accept(
+            request.headers.get("accept").map(String::as_str),
+            &refs,
+        ) {
+            return Some(Ok(rest_error_response(&error)));
+        }
     }
+    if policy.builtin_endpoints() == BuiltinFormats::Disabled {
+        return None;
+    }
+    #[cfg(feature = "auth")]
+    if let Some(router) = auth {
+        let bearer = request
+            .headers
+            .get("authorization")
+            .and_then(|value| value.strip_prefix("Bearer "));
+        let api_key = request.headers.get("x-api-key").map(String::as_str);
+        let internal = request.headers.get("x-internal-token").map(String::as_str);
+        if let Err(error) =
+            router.authenticate(bearer, None, api_key, internal, None, now_unix_secs())
+        {
+            return Some(Err(DomainError::from(error)));
+        }
+    }
+    dispatch_builtin_endpoints(request)
+}
+
+/// Handles version rejections, multipart, `POST-SSE` and presigned asset requests.
+pub fn dispatch_formats(request: &HttpRequest) -> Option<Result<HttpAdapterResponse, DomainError>> {
+    dispatch_formats_with_policy(
+        request,
+        #[cfg(feature = "auth")]
+        None,
+        &FormatsPolicy::legacy_builtins(),
+    )
+}
+
+fn dispatch_builtin_endpoints(
+    request: &HttpRequest,
+) -> Option<Result<HttpAdapterResponse, DomainError>> {
 
     let content_type = request
         .headers
@@ -156,13 +201,7 @@ pub fn dispatch_formats(request: &HttpRequest) -> Option<Result<HttpAdapterRespo
             );
         let parsed = match parse_post_sse(&body, content_type, None, 64 * 1024) {
             Ok(parsed) => parsed,
-            Err(err) => {
-                return Some(Ok(HttpAdapterResponse {
-                    status: err.status_code(),
-                    body: err.to_problem_json().into_bytes(),
-                    headers: BTreeMap::new(),
-                }));
-            }
+            Err(err) => return Some(Ok(rest_error_response(&err))),
         };
         let frame = SseEvent::data(parsed.json).with_id("0").encode();
         let sse = sse_response(frame.into_bytes());
@@ -232,11 +271,7 @@ fn dispatch_asset_with_secret(
         }));
     };
     if let Err(err) = verify_asset_signature(key, expires, &signature, secret, now_ms()) {
-        return Some(Ok(HttpAdapterResponse {
-            status: err.status_code(),
-            body: err.to_problem_json().into_bytes(),
-            headers: BTreeMap::new(),
-        }));
+        return Some(Ok(rest_error_response(&err)));
     }
     let body = format!("{{\"asset\":\"{key}\"}}").into_bytes();
     Some(Ok(json_response(200, body, &BTreeMap::new())))

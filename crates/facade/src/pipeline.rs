@@ -98,7 +98,7 @@ pub struct Pipeline {
     bruteforce: Option<Shared<BruteForceProtector>>,
     retry: Option<RetryPolicy>,
     failure_policy: FailurePolicy,
-    timeout_ms: Option<u64>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, rate_key_resolver: Option<crate::shared::RateKeyResolver>,
+    timeout_ms: Option<u64>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, rate_key_resolver: Option<crate::shared::RateKeyResolver>, rate_key_path_resolver: Option<crate::shared::RateKeyPathResolver>,
     pub(crate) route_table: Option<RouteTable>,
     features: BTreeSet<String>,
     feature_checker: Option<FeatureChecker>,
@@ -108,9 +108,10 @@ pub struct Pipeline {
     lifecycle_hooks: Option<std::sync::Arc<HookRegistry>>,
     guard_denied_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     interceptors: Vec<Arc<dyn crate::interceptor::InvocationInterceptor>>,
+    route_interceptors: Vec<(String, Arc<dyn crate::interceptor::InvocationInterceptor>)>,
     stages: Vec<PipelineStage>,
     keepalive: HttpKeepAliveBuffer,
-    csrf_cookie_mode: Option<orion_security::CsrfCookieMode>,
+    csrf_cookie_mode: Option<orion_security::CsrfCookieMode>, subject_slot: Option<Arc<std::sync::Mutex<Option<String>>>>,
 }
 impl Default for Pipeline {
     fn default() -> Self {
@@ -136,7 +137,7 @@ impl Default for Pipeline {
             bruteforce: None,
             retry: None,
             failure_policy: FailurePolicy::FailClosed,
-            timeout_ms: None, request_scope: None, rate_key_resolver: None,
+            timeout_ms: None, request_scope: None, rate_key_resolver: None, rate_key_path_resolver: None,
             route_table: None,
             features: BTreeSet::new(),
             feature_checker: None,
@@ -146,9 +147,10 @@ impl Default for Pipeline {
             lifecycle_hooks: None,
             guard_denied_flag: None,
             interceptors: Vec::new(),
+            route_interceptors: Vec::new(),
             stages: Vec::new(),
             keepalive: HttpKeepAliveBuffer::new(),
-            csrf_cookie_mode: None,
+            csrf_cookie_mode: None, subject_slot: None,
         }
     }
 }
@@ -314,6 +316,9 @@ impl Pipeline {
         if let Some(resolver) = bundle.rate_key_resolver() {
             self.rate_key_resolver = Some(resolver);
         }
+        if let Some(resolver) = bundle.rate_key_path_resolver() {
+            self.rate_key_path_resolver = Some(resolver);
+        }
         if let Some(shared) = bundle.brute_force_protector() {
             self.bruteforce = Some(shared);
         }
@@ -397,6 +402,13 @@ impl Pipeline {
     /// Installs a consumer rate-limit key resolver for this pipeline.
     #[must_use]
     pub fn with_rate_key_resolver(mut self, resolver: impl Fn(&orion_contracts::CallContext, &std::collections::BTreeMap<String, String>) -> Option<String> + Send + Sync + 'static) -> Self { self.rate_key_resolver = Some(Arc::new(resolver)); self }
+    /// Installs a consumer rate-limit key resolver receiving `(ctx, headers, path)`.
+    #[must_use]
+    pub fn with_rate_key_path_resolver(mut self, resolver: impl Fn(&orion_contracts::CallContext, &std::collections::BTreeMap<String, String>, &str) -> Option<String> + Send + Sync + 'static) -> Self { self.rate_key_path_resolver = Some(Arc::new(resolver)); self }
+    /// Registers an interceptor scoped to request paths matching `prefix`.
+    #[must_use]
+    pub fn with_route_interceptor(mut self, prefix: impl Into<String>, interceptor: Arc<dyn crate::interceptor::InvocationInterceptor>) -> Self { self.route_interceptors.push((prefix.into(), interceptor)); self }
+    pub(crate) fn with_subject_slot(mut self, slot: Option<Arc<std::sync::Mutex<Option<String>>>>) -> Self { self.subject_slot = slot; self }
     /// Runs all seven stages and returns the operation output.
     ///
     /// # Errors

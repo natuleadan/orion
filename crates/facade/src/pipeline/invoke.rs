@@ -1,6 +1,7 @@
 //! Handler invocation with timeout, bounded retries and breaker accounting.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use orion_contracts::{CallContext, DomainError, ErrorKind, OperationOutput, SchemaDescriptor};
 use orion_resilience::{TripPhase, FailurePolicy, RateLimitDimension, decide};
@@ -303,16 +304,42 @@ impl Pipeline {
         now_ms: u64,
         budget: DispatchBudget,
     ) -> Result<OperationOutput, DomainError> {
+        if let (Some(slot), Some(sub)) = (&self.subject_slot, subject)
+            && let Ok(mut guard) = slot.lock()
+        {
+            *guard = Some(sub.to_owned());
+        }
         let effective_ctx_storage;
         let effective_ctx: &CallContext = match subject.filter(|_| req.ctx().authenticated_subject().is_none()) {
             Some(subject) => {
-                effective_ctx_storage = req.ctx().clone().with_authenticated_subject(subject);
+                let principal = orion_contracts::AuthPrincipal::new(subject);
+                effective_ctx_storage = req.ctx().clone().with_principal(principal);
                 &effective_ctx_storage
             }
             None => req.ctx(),
         };
+        let has_route_match = self
+            .route_interceptors
+            .iter()
+            .any(|(prefix, _)| req.path().starts_with(prefix.as_str()));
+        let active_interceptors: Vec<Arc<dyn crate::interceptor::InvocationInterceptor>> =
+            if has_route_match {
+                let mut combined = self.interceptors.clone();
+                for (prefix, interceptor) in &self.route_interceptors {
+                    if req.path().starts_with(prefix.as_str()) {
+                        combined.push(Arc::clone(interceptor));
+                    }
+                }
+                combined
+            } else {
+                Vec::new()
+            };
         let before = crate::interceptor::run_before_chain(
-            &self.interceptors,
+            if has_route_match {
+                &active_interceptors
+            } else {
+                &self.interceptors
+            },
             effective_ctx,
             req.call(),
             req.headers(),
@@ -356,7 +383,11 @@ impl Pipeline {
             self.release_uniform_ingress(req.call().payload.len());
         }
         crate::interceptor::run_after_chain(
-            &self.interceptors,
+            if has_route_match {
+                &active_interceptors
+            } else {
+                &self.interceptors
+            },
             before.entered,
             effective_ctx,
             req.call(),

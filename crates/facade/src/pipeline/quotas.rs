@@ -84,6 +84,11 @@ impl Pipeline {
 
     /// Returns the consumer-resolved custom rate key for this request, if any.
     pub(super) fn custom_rate_key(&self, req: &super::PipelineRequest<'_>) -> Option<String> {
+        if let Some(resolver) = self.rate_key_path_resolver.as_ref()
+            && let Some(value) = resolver(req.ctx(), req.headers(), req.path()).filter(|v| !v.is_empty())
+        {
+            return Some(format!("custom:{value}"));
+        }
         let resolver = self.rate_key_resolver.as_ref()?;
         resolver(req.ctx(), req.headers())
             .filter(|value| !value.is_empty())

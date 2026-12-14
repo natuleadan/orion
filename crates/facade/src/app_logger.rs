@@ -121,8 +121,13 @@ impl AppLogger {
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX));
-        let trace_id = self.trace.map_or_else(String::new, |ctx| hex_bytes(&ctx.trace_id));
-        let span_id = self.trace.map_or_else(String::new, |ctx| hex_bytes(&ctx.span_id));
+        let effective_trace = self.trace.or_else(crate::trace_scope::current_ambient_trace);
+        let effective_request_id = self
+            .request_id
+            .clone()
+            .or_else(crate::trace_scope::current_ambient_request_id);
+        let trace_id = effective_trace.map_or_else(String::new, |ctx| hex_bytes(&ctx.trace_id));
+        let span_id = effective_trace.map_or_else(String::new, |ctx| hex_bytes(&ctx.span_id));
         let mut entries: Vec<(&str, LogValue)> = Vec::with_capacity(7 + fields.len());
         entries.push(("timestamp_ms", LogValue::Number(timestamp_ms)));
         entries.push(("level", LogValue::Text(String::from(level.as_str()))));
@@ -130,7 +135,7 @@ impl AppLogger {
         entries.push(("message", LogValue::Text(String::from(message))));
         entries.push((
             "request_id",
-            LogValue::Text(self.request_id.clone().unwrap_or_default()),
+            LogValue::Text(effective_request_id.unwrap_or_default()),
         ));
         entries.push(("trace_id", LogValue::Text(trace_id)));
         entries.push(("span_id", LogValue::Text(span_id)));

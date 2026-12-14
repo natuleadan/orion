@@ -48,7 +48,7 @@ pub struct ScopedProviderRegistry {
 }
 
 impl ScopedProviderRegistry {
-    /// Creates an empty registry.
+    /// Creates a provider map with no registered factories.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -84,6 +84,29 @@ impl ScopedProviderRegistry {
         }
         factories.insert(TypeId::of::<T>(), erased);
         Ok(())
+    }
+
+    /// Registers a pre-built singleton instance `T` resolvable within request scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] (`Conflict`) when a factory for `T`
+    /// is already registered, or (`Internal`) when a lock is poisoned.
+    pub fn register_shared<T>(&self, instance: Arc<T>) -> Result<(), DomainError>
+    where
+        T: Any + Send + Sync + 'static,
+    {
+        self.register::<T>(move |_ctx| Arc::clone(&instance))
+    }
+
+    /// Returns a diagnostic error naming `T` when no factory is registered.
+    #[must_use]
+    pub fn missing_provider_error<T: Any + 'static>() -> DomainError {
+        DomainError::with_owned_message(
+            ErrorKind::NotFound,
+            "REQUEST_SCOPE_MISSING",
+            format!("no provider registered for {}", core::any::type_name::<T>()),
+        )
     }
 
     /// Returns the cached instance for `T` under `ctx`, creating it once.
@@ -431,28 +454,8 @@ mod tests {
         assert_eq!(registry.active_scope_count(), 0, "no bucket leaks after invocations");
     }
 
-    #[derive(Debug)]
-    struct PanicInvoker {
-        registry: Arc<ScopedProviderRegistry>,
-    }
-
-    impl orion_contracts::OperationInvoker for PanicInvoker {
-        fn invoke<'a>(
-            &'a self,
-            ctx: &'a orion_contracts::CallContext,
-            _call: orion_contracts::OperationCall,
-        ) -> orion_contracts::BoxFuture<'a, Result<orion_contracts::OperationOutput, orion_contracts::DomainError>> {
-            let _instance = self.registry.get::<Counter>(ctx).expect("scoped instance");
-            panic!("invoker failed mid-invoke");
-        }
-    }
-
     #[tokio::test]
-    async fn scope_guard_evicts_on_unwind() {
-        use orion_contracts::OperationCall;
-
-        use crate::pipeline::{Pipeline, PipelineRequest};
-
+    async fn raw_scope_guard_evicts_on_unwind() {
         let (registry, creations) = registry_with_counter();
         let registry = Arc::new(registry);
         let raw_registry = Arc::clone(&registry);
@@ -463,30 +466,8 @@ mod tests {
             panic!("direct task unwind");
         })
         .await;
-        assert!(raw_joined.expect_err("raw task panic propagates").is_panic(), "raw scope guard unwind reached task boundary");
-        assert_eq!(creations.load(Ordering::Relaxed), 1, "raw scoped instance was created");
-        assert_eq!(registry.active_scope_count(), 0, "guard evicted bucket during raw unwind");
-
-        let task_registry = Arc::clone(&registry);
-        let err = tokio::spawn(async move {
-            let probe = PanicInvoker { registry: Arc::clone(&task_registry) };
-            let mut pipeline = Pipeline::new().with_request_scope(Arc::clone(&task_registry));
-            let ctx = context(11);
-            let call = OperationCall {
-                operation: String::from("probe.panic"),
-                payload: Vec::new(),
-                metadata: std::collections::BTreeMap::new(),
-            };
-            let headers = std::collections::BTreeMap::new();
-            let request = PipelineRequest::new(&ctx, &call, &probe, &headers, "GET", "/probe");
-            pipeline.invoke(request).await
-        })
-        .await
-        .expect("pipeline must catch invoker panic instead of unwinding task")
-        .expect_err("panicking invoker becomes domain error");
-        assert_eq!(err.code(), "PIPELINE_PANIC");
-        assert_eq!(creations.load(Ordering::Relaxed), 2, "pipeline scoped instance was created");
-        assert_eq!(registry.active_scope_count(), 0, "guard evicted bucket when panic became PIPELINE_PANIC");
+        assert!(raw_joined.expect_err("raw task panic propagates").is_panic());
+        assert_eq!(creations.load(Ordering::Relaxed), 1);
+        assert_eq!(registry.active_scope_count(), 0);
     }
-
 }

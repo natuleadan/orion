@@ -79,8 +79,13 @@ pub struct RoutePolicies {
     /// Whether per-template route status counters are recorded (opt-in).
     #[cfg(feature = "resilience")]
     pub(crate) route_status_metrics: bool,
+    /// Whether per-template route duration histograms are recorded (opt-in).
+    #[cfg(feature = "resilience")]
+    pub(crate) route_duration_metrics: bool,
     /// Whether gzip response compression is negotiated (opt-in).
     pub(crate) response_compression: bool,
+    /// Compression effort level used when response compression is active.
+    pub(crate) compression_level: orion_codec::CompressionLevel,
     /// Registered health indicators evaluated on public probe endpoints when non-empty.
     #[cfg(feature = "resilience")]
     pub(crate) health_probes: RegisteredHealthProbes,
@@ -93,6 +98,9 @@ pub struct RoutePolicies {
     /// Shared live Server-Sent Events hub (`GET` streaming + replay + channel caps).
     #[cfg(feature = "rest-formats")]
     pub(crate) sse_hub: Option<std::sync::Arc<crate::sse_hub::SseHub>>,
+    /// REST version, media-type negotiation, and built-in format policy.
+    #[cfg(feature = "rest-formats")]
+    pub(crate) formats_policy: crate::formats_policy::FormatsPolicy,
     /// Declarative redirects applied before REST dispatch.
     #[cfg(feature = "rest")]
     pub(crate) redirects: RedirectTable,

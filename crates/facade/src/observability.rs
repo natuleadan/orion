@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use orion_contracts::{BoxFuture, DomainError, EmailMessage, EmailPort, ErrorKind};
 
+pub use orion_contracts::{BoundedSummary, SUMMARY_BUCKET_BOUNDS_MS};
 pub use orion_contracts::metrics_registry::{
     MetricCounter, MetricGauge, MetricHistogram, InstrumentCatalog,
 };
@@ -60,13 +61,20 @@ impl EmailPort for InMemoryEmailSink {
     }
 }
 
+pub use crate::access_log::{AccessLogSubjectMode, RedirectLogLevel};
 pub use crate::app_logger::AppLogger;
 pub use crate::file_log_sink::FileLogSink;
+#[path = "otlp_http_sink.rs"]
+mod otlp_http_sink;
+pub use otlp_http_sink::OtlpHttpSink;
 pub use crate::health_probes::{
     CgroupMemoryIndicator, PoolHealthProbe, ProcessLivenessIndicator,
 };
 pub use crate::server_span::{
     SpanRuntime, export_user_span, user_span, with_user_span, with_user_span_async,
+};
+pub use crate::trace_scope::{
+    current_ambient_request_id, current_ambient_trace, with_ambient_trace,
 };
 
 impl crate::builder::AppBuilder {
@@ -128,6 +136,16 @@ impl crate::builder::AppBuilder {
         self
     }
 
+    /// Records duration histograms per route template (opt-in).
+    ///
+    /// Uses bounded millisecond buckets over mux route templates so
+    /// cardinality stays bounded by declared routes.
+    #[must_use]
+    pub fn with_route_duration_metrics(mut self) -> Self {
+        self.route_duration_metrics = true;
+        self
+    }
+
     /// Attaches a structured application logger flushed and closed on shutdown.
     #[must_use]
     pub fn with_app_logger(mut self, logger: AppLogger) -> Self {
@@ -143,6 +161,26 @@ impl crate::builder::AppBuilder {
         indicator: Arc<dyn orion_contracts::HealthProbe + Send + Sync>,
     ) -> Self {
         self.health_probes.push((name.into(), indicator));
+        self
+    }
+
+    /// Configures whether authenticated subjects are included in access-log lines.
+    #[must_use]
+    pub fn with_access_log_subject_mode(mut self, mode: AccessLogSubjectMode) -> Self {
+        self.access_log_subject_mode = mode;
+        if let Some(rt) = self.access_log.take() {
+            self.access_log = Some(rt.with_subject_mode(mode));
+        }
+        self
+    }
+
+    /// Configures the access-log severity emitted for `3xx` redirect responses.
+    #[must_use]
+    pub fn with_access_log_redirect_level(mut self, level: RedirectLogLevel) -> Self {
+        self.access_log_redirect_level = level;
+        if let Some(rt) = self.access_log.take() {
+            self.access_log = Some(rt.with_redirect_level(level));
+        }
         self
     }
 }

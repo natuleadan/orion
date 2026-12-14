@@ -86,6 +86,7 @@ async fn dispatch_isolated(
     request: HttpRequest,
     peer: SocketAddr,
     request_id: &str,
+    subject_slot: Option<Arc<std::sync::Mutex<Option<String>>>>,
 ) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
     let ConnectionTargets { mux, invoker, factory, admission: _, policies, cancellation, hooks, transport_security: _, peer_credentials } = targets;
     let started = std::time::Instant::now();
@@ -105,6 +106,7 @@ async fn dispatch_isolated(
             hooks,
             peer_credentials,
             tracked_destroy,
+            subject_slot,
         )
         .await
     });
@@ -183,9 +185,13 @@ pub(crate) async fn finish_connection<S>(
         captured.span_id = crate::access_log::hex_bytes(&span.context().span_id);
         if captured.trace_id.is_empty() { captured.trace_id = crate::access_log::hex_bytes(&span.context().trace_id); }
     }
-    let route_template = if targets.policies.route_status_metrics { crate::server_span::route_template(&targets.mux, &request.method, &request.path) } else { None }; let compression_policies = targets.policies.response_compression.then(|| targets.policies.clone()); let accept_encoding = request.headers.get("accept-encoding").cloned();
+    let record_status = targets.policies.route_status_metrics; let record_duration = targets.policies.route_duration_metrics; let route_template = if record_status || record_duration { crate::server_span::route_template(&targets.mux, &request.method, &request.path) } else { None }; let compression_policies = targets.policies.response_compression.then(|| targets.policies.clone()); let accept_encoding = request.headers.get("accept-encoding").cloned();
     let path_has_template = route_template.is_some() || targets.mux.has_route_template(&request.method, &request.path); let request_method = crate::server_span::static_method(&request.method);
-    let response = dispatch_isolated(targets, request, peer, &request_id).await;
+    let subject_slot = access_log.as_ref().is_some_and(crate::access_log::AccessLogRuntime::includes_subject).then(|| Arc::new(std::sync::Mutex::new(None)));
+    let response = dispatch_isolated(targets, request, peer, &request_id, subject_slot.clone()).await;
+    if let (Some(captured), Some(slot)) = (&mut log_capture, &subject_slot) && let Ok(mut guard) = slot.lock() {
+        captured.subject = guard.take();
+    }
     let status = match &response {
         Ok((status, _, _)) => *status,
         Err(error) => error.kind().http_status(),
@@ -203,7 +209,8 @@ pub(crate) async fn finish_connection<S>(
                     capture.finish(status);
                 }
                 if let Some(template) = route_template {
-                    crate::http_metrics::record_route_status(template, request_method, status);
+                    if record_status { crate::http_metrics::record_route_status(template, request_method, status); }
+                    if record_duration { crate::http_metrics::record_route_duration(template, request_method, elapsed_ms(started)); }
                 } else if status == 404 && !path_has_template {
                     orion_contracts::record_unmatched();
                 }
@@ -244,7 +251,8 @@ pub(crate) async fn finish_connection<S>(
         capture.finish(status);
     }
     if let Some(template) = route_template {
-        crate::http_metrics::record_route_status(template, request_method, status);
+        if record_status { crate::http_metrics::record_route_status(template, request_method, status); }
+        if record_duration { crate::http_metrics::record_route_duration(template, request_method, elapsed_ms(started)); }
     } else if status == 404 && !path_has_template {
         orion_contracts::record_unmatched();
     }
@@ -277,7 +285,7 @@ pub(crate) async fn dispatch_with_peer(
     peer_credentials: Option<PeerCredentials>,
 ) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
     #[cfg(feature = "rest-formats")]
-    let version_headers = match crate::formats::evaluate_version(request) {
+    let version_headers = match crate::formats::evaluate_version_with_policy(request, &policies.formats_policy) {
         crate::formats::VersionOutcome::Accepted(hdrs) => hdrs,
         _ => BTreeMap::new(),
     };
@@ -330,7 +338,7 @@ async fn dispatch_inner(
     let call = OperationCall {
         operation: format!("{} {}", request.method, request.path),
         payload: request.body.clone(),
-        metadata: crate::server_span::ambient_trace_metadata(&request.headers),
+        metadata: crate::extractors::populate_call_metadata(&request.path, &request.headers),
     };
     let proxies = effective_proxies(policies);
     let ip = effective_client_ip(peer, request, &proxies);
@@ -400,9 +408,9 @@ async fn dispatch_early(
     }
     #[cfg(feature = "rest-formats")]
     #[cfg(feature = "auth")]
-    let dispatched = crate::formats::dispatch_formats_with_auth(request, policies.auth.as_deref());
+    let dispatched = crate::formats::dispatch_formats_with_policy(request, policies.auth.as_deref(), &policies.formats_policy);
     #[cfg(all(feature = "rest-formats", not(feature = "auth")))]
-    let dispatched = crate::formats::dispatch_formats(request);
+    let dispatched = crate::formats::dispatch_formats_with_policy(request, &policies.formats_policy);
     #[cfg(feature = "rest-formats")]
     if let Some(response) = dispatched {
         return Some(response.map(|out| (out.status, out.body, out.headers)));

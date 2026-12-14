@@ -70,5 +70,6 @@ pub use toml_config::{
 };
 #[cfg(feature = "compression")]
 pub use compression::{
-    GzipStreamDecoder, GzipStreamEncoder, fuzz_parse_gzip, gzip_compress, gzip_decompress_bounded,
+    CompressionLevel, GzipStreamDecoder, GzipStreamEncoder, fuzz_parse_gzip, gzip_compress,
+    gzip_compress_with_level, gzip_decompress_bounded,
 };

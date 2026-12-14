@@ -71,7 +71,40 @@ pub(crate) fn prometheus_body_with(
     if let Some((window, target)) = slo {
         body.extend_from_slice(render_slo_section(window, target).as_bytes());
     }
+    body.extend_from_slice(render_route_duration().as_bytes());
     (status, body)
+}
+
+static ROUTE_DURATION: OnceLock<Mutex<BTreeMap<(String, String), orion_contracts::BoundedSummary>>> =
+    OnceLock::new();
+
+/// Records one observed request duration under its method and route template.
+pub(crate) fn record_route_duration(template: &str, method: &str, duration_ms: u64) {
+    let summaries = ROUTE_DURATION.get_or_init(|| Mutex::new(BTreeMap::new()));
+    summaries
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry((String::from(method), String::from(template)))
+        .or_default()
+        .observe(duration_ms);
+}
+
+/// Renders recorded per-template route duration histograms, or nothing when empty.
+pub(crate) fn render_route_duration() -> String {
+    let Some(summaries) = ROUTE_DURATION.get() else { return String::new() };
+    let summaries = summaries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if summaries.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "# HELP orion_http_route_duration_ms Observed HTTP request duration in milliseconds by route template and method.\n# TYPE orion_http_route_duration_ms histogram\n",
+    );
+    for ((method, template), summary) in summaries.iter() {
+        let escaped = template.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+        let labels = format!("route=\"{escaped}\",method=\"{method}\"");
+        out.push_str(&summary.render_prometheus("orion_http_route_duration_ms", &labels));
+    }
+    out
 }
 
 static ROUTE_STATUS: OnceLock<Mutex<BTreeMap<(String, String), StatusClassCounts>>> = OnceLock::new();
@@ -155,7 +188,10 @@ mod tests {
 
     use orion_contracts::metrics_registry::InstrumentCatalog;
 
-    use super::{prometheus_body_with, record_route_status, render_route_status};
+    use super::{
+        prometheus_body_with, record_route_duration, record_route_status, render_route_duration,
+        render_route_status,
+    };
 
     #[test]
     fn registry_families_append_to_the_admin_exposition() {
@@ -211,6 +247,22 @@ mod tests {
         assert!(
             rendered.contains("orion_http_route_status_total{route=\"/items/{id}\",method=\"GET\",class=\"5xx\"} 1\n"),
             "template server error counted: {rendered}"
+        );
+    }
+
+    #[test]
+    fn route_duration_histograms_render_bounded_buckets() {
+        record_route_duration("/orders/{id}", "POST", 12);
+        record_route_duration("/orders/{id}", "POST", 420);
+        let rendered = render_route_duration();
+        assert!(rendered.contains("# TYPE orion_http_route_duration_ms histogram"), "{rendered}");
+        assert!(
+            rendered.contains("orion_http_route_duration_ms_bucket{route=\"/orders/{id}\",method=\"POST\",le=\"25\"} 1\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("orion_http_route_duration_ms_count{route=\"/orders/{id}\",method=\"POST\"} 2\n"),
+            "{rendered}"
         );
     }
 }

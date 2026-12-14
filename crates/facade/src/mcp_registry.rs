@@ -30,6 +30,8 @@ pub struct McpPrompt {
 }
 
 type ToolClosure = dyn Fn(&JsonValue) -> Result<JsonValue, DomainError> + Send + Sync;
+pub(crate) type ResourceReader = Box<dyn Fn(&str) -> Result<String, DomainError> + Send + Sync>;
+pub(crate) type PromptRenderer = Box<dyn Fn(&JsonValue) -> Result<String, DomainError> + Send + Sync>;
 
 /// Adapter bridging closures into [`ToolHandler`].
 pub(crate) struct ClosureToolHandler {
@@ -132,4 +134,81 @@ pub(crate) fn render_prompts(prompts: &[McpPrompt]) -> JsonValue {
     let mut wrapper = BTreeMap::new();
     wrapper.insert(String::from("prompts"), JsonValue::Array(entries));
     JsonValue::Object(wrapper)
+}
+
+pub(crate) fn render_resource_read(uri: &str, mime_type: Option<&str>, text: &str) -> JsonValue {
+    let mut item = BTreeMap::new();
+    item.insert(String::from("uri"), JsonValue::String(String::from(uri)));
+    if let Some(mime) = mime_type {
+        item.insert(String::from("mimeType"), JsonValue::String(String::from(mime)));
+    }
+    item.insert(String::from("text"), JsonValue::String(String::from(text)));
+    let mut wrapper = BTreeMap::new();
+    wrapper.insert(String::from("contents"), JsonValue::Array(vec![JsonValue::Object(item)]));
+    JsonValue::Object(wrapper)
+}
+
+pub(crate) fn render_prompt_get(description: &str, text: &str) -> JsonValue {
+    let mut content = BTreeMap::new();
+    content.insert(String::from("type"), JsonValue::String(String::from("text")));
+    content.insert(String::from("text"), JsonValue::String(String::from(text)));
+    let mut message = BTreeMap::new();
+    message.insert(String::from("role"), JsonValue::String(String::from("user")));
+    message.insert(String::from("content"), JsonValue::Object(content));
+    let mut wrapper = BTreeMap::new();
+    wrapper.insert(String::from("description"), JsonValue::String(String::from(description)));
+    wrapper.insert(String::from("messages"), JsonValue::Array(vec![JsonValue::Object(message)]));
+    JsonValue::Object(wrapper)
+}
+
+pub(crate) fn dispatch_resource_read(
+    params: &JsonValue,
+    resources: &[McpResource],
+    readers: &BTreeMap<String, ResourceReader>,
+) -> Result<JsonValue, (crate::mcp::JsonRpcErrorCode, &'static str)> {
+    let JsonValue::Object(obj) = params else {
+        return Err((crate::mcp::JsonRpcErrorCode::InvalidParams, "invalid params"));
+    };
+    if orion_codec::json::reject_unknown_fields(params, &["uri"]).is_err() {
+        return Err((crate::mcp::JsonRpcErrorCode::InvalidParams, "unknown resource field"));
+    }
+    let Some(JsonValue::String(uri)) = obj.get("uri") else {
+        return Err((crate::mcp::JsonRpcErrorCode::InvalidParams, "invalid params"));
+    };
+    let res = resources
+        .iter()
+        .find(|entry| entry.uri == *uri)
+        .ok_or((crate::mcp::JsonRpcErrorCode::MethodNotFound, "resource not found"))?;
+    let reader = readers
+        .get(uri)
+        .ok_or((crate::mcp::JsonRpcErrorCode::MethodNotFound, "no resource reader configured"))?;
+    let text = reader(uri).map_err(|_err| (crate::mcp::JsonRpcErrorCode::InternalError, "resource read failed"))?;
+    Ok(render_resource_read(uri, res.mime_type.as_deref(), &text))
+}
+
+pub(crate) fn dispatch_prompt_get(
+    params: &JsonValue,
+    prompts: &[McpPrompt],
+    renderers: &BTreeMap<String, PromptRenderer>,
+) -> Result<JsonValue, (crate::mcp::JsonRpcErrorCode, &'static str)> {
+    let JsonValue::Object(obj) = params else {
+        return Err((crate::mcp::JsonRpcErrorCode::InvalidParams, "invalid params"));
+    };
+    if orion_codec::json::reject_unknown_fields(params, &["name", "arguments"]).is_err() {
+        return Err((crate::mcp::JsonRpcErrorCode::InvalidParams, "unknown prompt field"));
+    }
+    let Some(JsonValue::String(name)) = obj.get("name") else {
+        return Err((crate::mcp::JsonRpcErrorCode::InvalidParams, "invalid params"));
+    };
+    let prompt = prompts
+        .iter()
+        .find(|entry| entry.name == *name)
+        .ok_or((crate::mcp::JsonRpcErrorCode::MethodNotFound, "prompt not found"))?;
+    let renderer = renderers
+        .get(name)
+        .ok_or((crate::mcp::JsonRpcErrorCode::MethodNotFound, "no prompt renderer configured"))?;
+    let arguments = obj.get("arguments").unwrap_or(&JsonValue::Null);
+    let text = renderer(arguments)
+        .map_err(|_err| (crate::mcp::JsonRpcErrorCode::InternalError, "prompt render failed"))?;
+    Ok(render_prompt_get(&prompt.description, &text))
 }

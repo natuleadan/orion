@@ -54,10 +54,12 @@ pub(crate) fn effective_call_context(
 ) -> CallContext {
     match identity {
         Some(id) => {
-            let mut ctx = base
-                .clone()
-                .with_authenticated_subject(id.subject.clone())
-                .with_authenticated_roles(id.roles.clone());
+            let mut principal = orion_contracts::AuthPrincipal::new(id.subject.clone())
+                .with_roles(id.roles.clone());
+            if let Some(tid) = id.tenant_id.as_deref() {
+                principal = principal.with_claim("tenant_id", tid);
+            }
+            let mut ctx = base.clone().with_principal(principal);
             if let Some(tid) = id.tenant_id.as_deref()
                 && let Ok(uuid) = Uuid::parse_str(tid)
             {

@@ -99,3 +99,20 @@ fn document_derives_from_routes_and_policy_schemas() {
     assert!(!bare_json.contains("BearerAuth"), "no scheme without a policy: {bare_json}");
     assert!(!bare_json.contains("parameters"), "no parameters without a schema: {bare_json}");
 }
+
+#[test]
+fn derive_openapi_extracts_path_params_and_rest_status_codes() {
+    let table = RouteTable::new();
+    let doc = orion_facade::openapi_derive::derive_openapi_document(
+        "Users",
+        "1.0.0",
+        &[("POST", "/users"), ("GET", "/users/:id"), ("DELETE", "/users/:id")],
+        &table,
+    );
+    let json = doc.to_json().expect("json");
+    assert!(json.contains("\"/users/{id}\""), "colon param normalized: {json}");
+    assert!(json.contains("\"in\":\"path\""), "path parameter emitted: {json}");
+    assert!(json.contains("\"201\""), "POST includes 201: {json}");
+    assert!(json.contains("\"204\""), "DELETE includes 204: {json}");
+    assert!(json.contains("\"404\""), "parameterized route includes 404: {json}");
+}

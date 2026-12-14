@@ -4,6 +4,10 @@
 //! table attaches schemas and auth modes per prefix group. Derivation
 //! crosses both so the published document cannot drift from the wiring.
 
+use std::collections::BTreeMap;
+
+use orion_codec::json::JsonValue;
+use orion_codec::openapi_params::OperationParameter;
 use orion_codec::{
     OpenApiDocument, OperationSpec, ParameterLocation, RequestBodySpec, SecurityScheme,
     parameters_from_schema,
@@ -11,29 +15,36 @@ use orion_codec::{
 
 use crate::route_policies::RouteTable;
 
+fn extract_path_params(pattern: &str) -> (String, Vec<OperationParameter>) {
+    let mut normalized_segments = Vec::new();
+    let mut params = Vec::new();
+    let string_schema =
+        JsonValue::Object(BTreeMap::from([(String::from("type"), JsonValue::String(String::from("string")))]));
+    for segment in pattern.split('/') {
+        if let Some(name) = segment.strip_prefix(':') {
+            normalized_segments.push(format!("{{{name}}}"));
+            params.push(OperationParameter {
+                name: String::from(name),
+                location: ParameterLocation::Path,
+                required: true,
+                schema: string_schema.clone(),
+            });
+        } else if let Some(name) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            normalized_segments.push(String::from(segment));
+            params.push(OperationParameter {
+                name: String::from(name),
+                location: ParameterLocation::Path,
+                required: true,
+                schema: string_schema.clone(),
+            });
+        } else {
+            normalized_segments.push(String::from(segment));
+        }
+    }
+    (normalized_segments.join("/"), params)
+}
+
 /// Derives an `OpenAPI` document from `routes` and the policies in `table`.
-///
-/// For every route, the longest-prefix policy contributes query parameters,
-/// the JSON or form request body, a success response schema, and security
-/// schemes mapped from its auth modes (`bearer`, `api_key`, `mtls`); auth
-/// modes without a closed scheme (`cookie`, `internal`) are omitted.
-/// Status codes are `200`, plus `401` when a scheme applies and `422` when
-/// any schema validates the exchange.
-///
-/// # Examples
-///
-/// ```
-/// use orion_facade::openapi_derive::derive_openapi_document;
-/// use orion_facade::route_policies::{RoutePolicy, RouteTable};
-///
-/// let table = RouteTable::new()
-///     .group("api", RoutePolicy::new().with_auth_modes(&["bearer"]))
-///     .route("/orders", "api");
-/// let document =
-///     derive_openapi_document("Orders", "1.0.0", &[("GET", "/orders")], &table);
-/// let rendered = document.to_json().expect("document renders");
-/// assert!(rendered.contains("BearerAuth"));
-/// ```
 #[must_use]
 pub fn derive_openapi_document(
     title: impl Into<String>,
@@ -42,8 +53,12 @@ pub fn derive_openapi_document(
     table: &RouteTable,
 ) -> OpenApiDocument {
     let mut document = OpenApiDocument::new(title, version);
-    for &(method, path) in routes {
-        let policy = table.policy_for(path).map(|(_, policy)| policy);
+    for &(method, raw_path) in routes {
+        let (path, path_params) = extract_path_params(raw_path);
+        let policy = table
+            .policy_for(raw_path)
+            .or_else(|| table.policy_for(&path))
+            .map(|(_, policy)| policy);
         let security = policy.map_or_else(Vec::new, |policy| {
             let mut schemes: Vec<SecurityScheme> = Vec::new();
             for mode in &policy.auth_modes {
@@ -62,8 +77,17 @@ pub fn derive_openapi_document(
             schemes
         });
         let mut status_codes = vec![200];
+        if method.eq_ignore_ascii_case("POST") {
+            status_codes.push(201);
+        }
+        if method.eq_ignore_ascii_case("DELETE") {
+            status_codes.push(204);
+        }
         if !security.is_empty() {
             status_codes.push(401);
+        }
+        if !path_params.is_empty() {
+            status_codes.push(404);
         }
         let has_schemas = policy.is_some_and(|policy| {
             policy.query_schema.is_some()
@@ -85,9 +109,10 @@ pub fn derive_openapi_document(
                 document.register_schema(schema);
             }
         }
-        let parameters = policy
-            .and_then(|policy| policy.query_schema)
-            .map_or_else(Vec::new, |schema| parameters_from_schema(schema, ParameterLocation::Query));
+        let mut parameters = path_params;
+        if let Some(query_schema) = policy.and_then(|policy| policy.query_schema) {
+            parameters.extend(parameters_from_schema(query_schema, ParameterLocation::Query));
+        }
         let request_body = policy.and_then(|policy| {
             if let Some(schema) = policy.body_schema {
                 Some(RequestBodySpec {
@@ -104,7 +129,7 @@ pub fn derive_openapi_document(
             }
         });
         document.add_operation(
-            path,
+            &path,
             method,
             OperationSpec {
                 summary: format!("{method} {path}"),

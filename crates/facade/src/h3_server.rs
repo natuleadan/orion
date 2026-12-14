@@ -405,6 +405,7 @@ async fn dispatch_h3_isolated(
             hooks,
             None,
             tracked_destroy,
+            None,
         )
         .await
     });

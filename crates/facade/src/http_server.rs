@@ -84,6 +84,37 @@ pub async fn write_response<S: tokio::io::AsyncWrite + Unpin>(
     write_response_with_security(stream, status, body, extra, TransportSecurity::Plain).await
 }
 
+/// Appends a `Set-Cookie` header value without overwriting earlier cookies.
+///
+/// Multiple `Set-Cookie` headers cannot be folded with commas per RFC 6265;
+/// they are stored newline-separated and emitted as distinct header lines.
+pub fn append_set_cookie(headers: &mut BTreeMap<String, String>, cookie: &str) {
+    let safe: String = cookie
+        .chars()
+        .filter(|&ch| ch != '\r' && ch != '\n' && ch != '\0')
+        .collect();
+    if safe.is_empty() {
+        return;
+    }
+    let existing_key = headers
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case("set-cookie"))
+        .cloned();
+    match existing_key {
+        Some(key) => {
+            if let Some(slot) = headers.get_mut(&key) {
+                if !slot.is_empty() {
+                    slot.push('\n');
+                }
+                slot.push_str(&safe);
+            }
+        }
+        None => {
+            headers.insert(String::from("set-cookie"), safe);
+        }
+    }
+}
+
 /// Writes a canonical HTTP/1.1 response applying default security headers for `security`.
 ///
 /// # Errors
@@ -214,7 +245,16 @@ pub(crate) async fn wait_cancelled(token: &CancellationToken) {
 pub(crate) fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
         202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        207 => "Multi-Status",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -222,15 +262,19 @@ pub(crate) fn reason_phrase(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         406 => "Not Acceptable",
         408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        412 => "Precondition Failed",
+        413 => "Content Too Large",
         414 => "URI Too Long",
         415 => "Unsupported Media Type",
-        431 => "Request Header Fields Too Large",
-        409 => "Conflict",
-        413 => "Content Too Large",
-        410 => "Gone",
+        416 => "Range Not Satisfiable",
         422 => "Unprocessable Content",
         429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "Unknown",

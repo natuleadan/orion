@@ -45,20 +45,19 @@ pub struct AppBuilder {
     https_policy: HttpsPolicy,
     metrics: Option<Arc<crate::admission::ProviderVitals>>,
     #[cfg(feature = "resilience")]
-    access_log: Option<crate::access_log::AccessLogRuntime>,
-    #[cfg(feature = "resilience")]
-    pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
+    pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>, #[cfg(feature = "resilience")] pub(crate) access_log_subject_mode: crate::access_log::AccessLogSubjectMode, #[cfg(feature = "resilience")] pub(crate) access_log_redirect_level: crate::access_log::RedirectLogLevel,
+    #[cfg(feature = "rest-formats")] pub(crate) formats_policy: crate::formats_policy::FormatsPolicy, #[cfg(feature = "resilience")] pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
     #[cfg(feature = "resilience")]
     pub(crate) logger: Option<crate::app_logger::AppLogger>,
     #[cfg(feature = "resilience")]
     pub(crate) health_probes: Vec<(String, Arc<dyn orion_contracts::HealthProbe + Send + Sync>)>,
-    pub(crate) metrics_registry: Option<Arc<orion_contracts::metrics_registry::InstrumentCatalog>>, pub(crate) route_status_metrics: bool, pub(crate) slo_window: Option<(u64, u32)>,
+    pub(crate) metrics_registry: Option<Arc<orion_contracts::metrics_registry::InstrumentCatalog>>, pub(crate) route_status_metrics: bool, pub(crate) route_duration_metrics: bool, pub(crate) slo_window: Option<(u64, u32)>,
     mux: ProtocolMux, pub(crate) extra_http: Vec<Box<dyn crate::mux::HttpProtocolAdapter>>,
     pub(crate) invoker: Option<Arc<dyn OperationInvoker>>, pub(crate) streaming_invoker: Option<crate::route_policies::StreamingInvokerSlot>, factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
     shared_guards: crate::shared::SharedGuards,
     cancellation: CancellationToken, pub(crate) shutdown_drain_ms: u64,
     pub(crate) transport_family: Option<crate::transport_profile::TransportFamily>,
-    hooks: Option<Arc<orion_runtime::HookRegistry>>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, response_compression: bool,
+    hooks: Option<Arc<orion_runtime::HookRegistry>>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, pub(crate) response_compression: bool, pub(crate) compression_level: orion_codec::CompressionLevel,
     uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
     timeouts: crate::server_config::ServerTimeouts, pub(crate) h2_settings: crate::h2_settings::H2Settings,
     #[cfg(feature = "http3")]
@@ -86,14 +85,13 @@ impl Default for AppBuilder {
             operational: None,
             admin_bind: None,
             #[cfg(feature = "resilience")]
-            access_log: None,
-            #[cfg(feature = "resilience")]
-            span_exporter: None,
+            access_log: None, #[cfg(feature = "resilience")] access_log_subject_mode: crate::access_log::AccessLogSubjectMode::Omit, #[cfg(feature = "resilience")] access_log_redirect_level: crate::access_log::RedirectLogLevel::Info,
+            #[cfg(feature = "rest-formats")] formats_policy: crate::formats_policy::FormatsPolicy::default(), #[cfg(feature = "resilience")] span_exporter: None,
             #[cfg(feature = "resilience")]
             logger: None,
             #[cfg(feature = "resilience")]
             health_probes: Vec::new(),
-            metrics_registry: None, route_status_metrics: false, slo_window: None,
+            metrics_registry: None, route_status_metrics: false, route_duration_metrics: false, slo_window: None,
             mux: ProtocolMux::new(), extra_http: Vec::new(),
             invoker: None, streaming_invoker: None, factory: Arc::new(Pipeline::new),
             shared_guards: crate::shared::SharedGuards::new(),
@@ -105,7 +103,7 @@ impl Default for AppBuilder {
             tls: None,
             #[cfg(feature = "rest-formats")]
             sse_hub: None,
-            hooks: None, uds_peer_policy: None, request_scope: None, response_compression: false,
+            hooks: None, uds_peer_policy: None, request_scope: None, response_compression: false, compression_level: orion_codec::CompressionLevel::Default,
             container: None, transport_family: None,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             reload: None,
@@ -215,7 +213,7 @@ impl AppBuilder {
         sink: Arc<dyn LogSink>,
         mode: AccessLogMode,
     ) -> Self {
-        self.access_log = Some(crate::access_log::AccessLogRuntime::new(sink, mode, 1_000));
+        self.access_log = Some(crate::access_log::AccessLogRuntime::new(sink, mode, 1_000).with_subject_mode(self.access_log_subject_mode).with_redirect_level(self.access_log_redirect_level));
         self
     }
 
@@ -230,7 +228,7 @@ impl AppBuilder {
         sample_permille: u32,
     ) -> Self {
         self.access_log =
-            Some(crate::access_log::AccessLogRuntime::new(sink, mode, sample_permille));
+            Some(crate::access_log::AccessLogRuntime::new(sink, mode, sample_permille).with_subject_mode(self.access_log_subject_mode).with_redirect_level(self.access_log_redirect_level));
         self
     }
 
@@ -358,7 +356,7 @@ impl AppBuilder {
             span_exporter: self.span_exporter.clone(),
             logger: self.logger.clone(),
             health_probes: crate::route_policies::RegisteredHealthProbes(Arc::from(self.health_probes)),
-            metrics_registry: self.metrics_registry.clone(), route_status_metrics: self.route_status_metrics, response_compression: self.response_compression, slo_window: self.slo_window,
+            metrics_registry: self.metrics_registry.clone(), route_status_metrics: self.route_status_metrics, route_duration_metrics: self.route_duration_metrics, response_compression: self.response_compression, compression_level: self.compression_level, slo_window: self.slo_window,
             cancellation: self.cancellation,
             shutdown_drain_ms: self.shutdown_drain_ms,
             timeouts: self.timeouts,
@@ -367,8 +365,7 @@ impl AppBuilder {
             h3_tls: self.h3_tls,
             #[cfg(all(feature = "rest", feature = "tls"))]
             tls: self.tls,
-            #[cfg(feature = "rest-formats")]
-            sse_hub: self.sse_hub,
+            #[cfg(feature = "rest-formats")] formats_policy: self.formats_policy, #[cfg(feature = "rest-formats")] sse_hub: self.sse_hub,
             hooks: self.hooks,
             uds_peer_policy: self.uds_peer_policy,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]

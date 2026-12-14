@@ -78,6 +78,8 @@ pub struct McpAdapter {
     handler: Option<Box<dyn ToolHandler>>,
     resources: Vec<McpResource>,
     prompts: Vec<McpPrompt>,
+    resource_readers: BTreeMap<String, mcp_registry::ResourceReader>,
+    prompt_renderers: BTreeMap<String, mcp_registry::PromptRenderer>,
     session: Option<String>,
     limits: JsonLimits,
     schemas: BTreeMap<String, &'static SchemaDescriptor>,
@@ -96,6 +98,8 @@ impl McpAdapter {
             handler: None,
             resources: Vec::new(),
             prompts: Vec::new(),
+            resource_readers: BTreeMap::new(),
+            prompt_renderers: BTreeMap::new(),
             session: None,
             limits: JsonLimits::default(),
             schemas: BTreeMap::new(),
@@ -141,6 +145,34 @@ impl McpAdapter {
     #[must_use]
     pub fn with_prompt(mut self, prompt: McpPrompt) -> Self {
         self.prompts.push(prompt);
+        self
+    }
+
+    /// Registers a read-only resource together with its `resources/read` handler.
+    #[must_use]
+    pub fn with_resource_reader<F>(mut self, resource: McpResource, reader: F) -> Self
+    where
+        F: Fn(&str) -> Result<String, DomainError> + Send + Sync + 'static,
+    {
+        let uri = resource.uri.clone();
+        if !self.resources.iter().any(|existing| existing.uri == uri) {
+            self.resources.push(resource);
+        }
+        self.resource_readers.insert(uri, Box::new(reader));
+        self
+    }
+
+    /// Registers a prompt descriptor together with its `prompts/get` renderer.
+    #[must_use]
+    pub fn with_prompt_renderer<F>(mut self, prompt: McpPrompt, renderer: F) -> Self
+    where
+        F: Fn(&JsonValue) -> Result<String, DomainError> + Send + Sync + 'static,
+    {
+        let name = prompt.name.clone();
+        if !self.prompts.iter().any(|existing| existing.name == name) {
+            self.prompts.push(prompt);
+        }
+        self.prompt_renderers.insert(name, Box::new(renderer));
         self
     }
 
@@ -334,7 +366,9 @@ impl McpAdapter {
             "tools/list" => Ok(mcp_registry::render_tools(&self.tools, &self.schemas)),
             "tools/call" => self.call_tool(&params),
             "resources/list" => Ok(mcp_registry::render_resources(&self.resources)),
+            "resources/read" => mcp_registry::dispatch_resource_read(&params, &self.resources, &self.resource_readers),
             "prompts/list" => Ok(mcp_registry::render_prompts(&self.prompts)),
+            "prompts/get" => mcp_registry::dispatch_prompt_get(&params, &self.prompts, &self.prompt_renderers),
             _ => Err((JsonRpcErrorCode::MethodNotFound, "method not found")),
         };
         if notification {

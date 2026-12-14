@@ -163,7 +163,15 @@ fn real_listener_serves_admin_probe() {
         .expect("runtime");
     rt.block_on(async {
         let addr = ephemeral_addr();
-        let app = builder(addr).build().expect("built");
+        let app = builder(addr)
+            .with_formats_policy(
+                orion_facade::FormatsPolicy::new()
+                    .with_supported_versions(&[2, 3])
+                    .with_deprecated_version(2, 1_900_000_000)
+                    .with_builtin_endpoints(orion_facade::BuiltinFormats::Enabled),
+            )
+            .build()
+            .expect("built");
         let token = app.cancellation();
         let task = tokio::spawn(async move { app.run().await });
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -187,7 +195,15 @@ fn real_listener_dispatches_through_the_pipeline() {
         .expect("runtime");
     rt.block_on(async {
         let addr = ephemeral_addr();
-        let app = builder(addr).build().expect("built");
+        let app = builder(addr)
+            .with_formats_policy(
+                orion_facade::FormatsPolicy::new()
+                    .with_supported_versions(&[2, 3])
+                    .with_deprecated_version(2, 1_900_000_000)
+                    .with_builtin_endpoints(orion_facade::BuiltinFormats::Enabled),
+            )
+            .build()
+            .expect("built");
         let token = app.cancellation();
         let task = tokio::spawn(async move { app.run().await });
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -337,7 +353,15 @@ fn listener_integrates_multipart_versioning_and_post_sse() {
         .expect("runtime");
     rt.block_on(async {
         let addr = ephemeral_addr();
-        let app = builder(addr).build().expect("built");
+        let app = builder(addr)
+            .with_formats_policy(
+                orion_facade::FormatsPolicy::new()
+                    .with_supported_versions(&[2, 3])
+                    .with_deprecated_version(2, 1_900_000_000)
+                    .with_builtin_endpoints(orion_facade::BuiltinFormats::Enabled),
+            )
+            .build()
+            .expect("built");
         let token = app.cancellation();
         let task = tokio::spawn(async move { app.run().await });
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -386,7 +410,15 @@ fn malformed_request_gets_bad_request() {
         .expect("runtime");
     rt.block_on(async {
         let addr = ephemeral_addr();
-        let app = builder(addr).build().expect("built");
+        let app = builder(addr)
+            .with_formats_policy(
+                orion_facade::FormatsPolicy::new()
+                    .with_supported_versions(&[2, 3])
+                    .with_deprecated_version(2, 1_900_000_000)
+                    .with_builtin_endpoints(orion_facade::BuiltinFormats::Enabled),
+            )
+            .build()
+            .expect("built");
         let token = app.cancellation();
         let task = tokio::spawn(async move { app.run().await });
         tokio::time::sleep(Duration::from_millis(60)).await;

@@ -24,13 +24,35 @@ struct Stored {
 pub struct InMemoryDistributedQueue {
     topics: Arc<Mutex<BTreeMap<String, VecDeque<Stored>>>>,
     sequence: Arc<AtomicU64>,
+    max_attempts: Option<u32>,
+    dead_letters: Arc<Mutex<Vec<QueueMessage>>>,
 }
 
 impl InMemoryDistributedQueue {
     /// Creates an empty queue.
     #[must_use]
     pub fn new() -> Self {
-        Self { topics: Arc::new(Mutex::new(BTreeMap::new())), sequence: Arc::new(AtomicU64::new(0)) }
+        Self {
+            topics: Arc::new(Mutex::new(BTreeMap::new())),
+            sequence: Arc::new(AtomicU64::new(0)),
+            max_attempts: None,
+            dead_letters: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Bounds delivery attempts before moving exhausted messages to the DLQ.
+    #[must_use]
+    pub const fn with_max_attempts(mut self, max_attempts: u32) -> Self {
+        self.max_attempts = Some(max_attempts);
+        self
+    }
+
+    /// Drains all messages moved to the dead-letter queue.
+    #[must_use]
+    pub fn drain_failed(&self) -> Vec<QueueMessage> {
+        self.dead_letters
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut dlq| core::mem::take(&mut *dlq))
     }
 
     fn lock_topics(
@@ -82,12 +104,22 @@ impl DistributedQueuePort for InMemoryDistributedQueue {
         Box::pin(async move {
             let mut topics = self.lock_topics()?;
             let Some(queue) = topics.get_mut(topic) else { return Ok(None) };
-            let Some(stored) = queue.iter_mut().find(|entry| entry.visible_at_ms <= now_ms) else {
-                return Ok(None);
-            };
-            stored.message.attempts += 1;
-            stored.visible_at_ms = now_ms.saturating_add(visibility_ms);
-            Ok(Some(stored.message.clone()))
+            while let Some(pos) = queue.iter().position(|entry| entry.visible_at_ms <= now_ms) {
+                if let Some(limit) = self.max_attempts
+                    && queue[pos].message.attempts >= limit
+                {
+                    let dead = queue.remove(pos).expect("index valid");
+                    if let Ok(mut dlq) = self.dead_letters.lock() {
+                        dlq.push(dead.message);
+                    }
+                    continue;
+                }
+                let stored = &mut queue[pos];
+                stored.message.attempts += 1;
+                stored.visible_at_ms = now_ms.saturating_add(visibility_ms);
+                return Ok(Some(stored.message.clone()));
+            }
+            Ok(None)
         })
     }
 
@@ -170,5 +202,30 @@ mod tests {
         let again = queue.reserve("jobs", 100, 60_000).await.expect("reserve after nack");
         assert_eq!(again.expect("nacked message reservable").attempts, 2, "nack redelivery counts an attempt");
         assert!(queue.nack("missing", 100).await.is_err(), "nack of unknown id errors explicitly");
+    }
+
+    #[tokio::test]
+    async fn exhausted_attempts_move_message_to_dlq() {
+        let queue = InMemoryDistributedQueue::new().with_max_attempts(2);
+        let first = queue.enqueue("jobs", b"bad").await.expect("enqueue bad");
+        let second = queue.enqueue("jobs", b"good").await.expect("enqueue good");
+
+        let m1 = queue.reserve("jobs", 10, 50).await.expect("r1").expect("msg1");
+        assert_eq!(m1.id, first);
+        assert_eq!(m1.attempts, 1);
+        queue.nack(&first, 10).await.expect("nack1");
+
+        let m2 = queue.reserve("jobs", 20, 50).await.expect("r2").expect("msg1 again");
+        assert_eq!(m2.id, first);
+        assert_eq!(m2.attempts, 2);
+        queue.nack(&first, 20).await.expect("nack2");
+
+        let next = queue.reserve("jobs", 30, 50).await.expect("r3").expect("msg2 after dlq");
+        assert_eq!(next.id, second, "exhausted message moved to DLQ and skipped");
+        let dlq = queue.drain_failed();
+        assert_eq!(dlq.len(), 1);
+        assert_eq!(dlq[0].id, first);
+        assert_eq!(dlq[0].attempts, 2);
+        assert!(queue.drain_failed().is_empty(), "drain empties DLQ");
     }
 }

@@ -21,12 +21,51 @@ use orion_security::log::LogValue;
 
 use crate::http_server::{HttpRequest, TransportSecurity, write_response_with_security};
 
+/// Controls whether the authenticated subject is emitted in access-log lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum AccessLogSubjectMode {
+    /// Omit `subject` from access-log lines (default, PII-safe).
+    #[default]
+    Omit,
+    /// Include `subject` when available on the captured request.
+    Include,
+}
+
+/// Log severity emitted for `3xx` redirect responses in access logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum RedirectLogLevel {
+    /// Emit `info` (default).
+    #[default]
+    Info,
+    /// Emit `debug`.
+    Debug,
+    /// Emit `warn`.
+    Warn,
+    /// Emit `error`.
+    Error,
+}
+
+impl RedirectLogLevel {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
 /// Runtime access-log configuration shared across connections.
 #[derive(Clone)]
 pub(crate) struct AccessLogRuntime {
     sink: Arc<dyn LogSink>,
     mode: AccessLogMode,
     sample_permille: u32,
+    subject_mode: AccessLogSubjectMode,
+    redirect_level: RedirectLogLevel,
     counter: Arc<AtomicU64>,
 }
 
@@ -40,9 +79,10 @@ impl fmt::Debug for AccessLogRuntime {
 }
 
 /// Maps a terminal status onto its access-log level name.
-fn level_for_status(status: u16) -> &'static str {
+fn level_for_status(status: u16, redirect_level: RedirectLogLevel) -> &'static str {
     match status {
         200..=299 => "info",
+        300..=399 => redirect_level.as_str(),
         400..=499 => "warn",
         _ => "error",
     }
@@ -53,7 +93,24 @@ impl AccessLogRuntime {
     /// most `sample_permille` of every thousand eligible responses
     /// (values above 1000 behave as 1000).
     pub(crate) fn new(sink: Arc<dyn LogSink>, mode: AccessLogMode, sample_permille: u32) -> Self {
-        Self { sink, mode, sample_permille: sample_permille.min(1_000), counter: Arc::new(AtomicU64::new(0)) }
+        Self { sink, mode, sample_permille: sample_permille.min(1_000), subject_mode: AccessLogSubjectMode::Omit, redirect_level: RedirectLogLevel::Info, counter: Arc::new(AtomicU64::new(0)) }
+    }
+
+    /// Configures whether the authenticated subject is included in access logs.
+    pub(crate) const fn with_subject_mode(mut self, subject_mode: AccessLogSubjectMode) -> Self {
+        self.subject_mode = subject_mode;
+        self
+    }
+
+    /// Configures the access-log severity emitted for `3xx` responses.
+    pub(crate) const fn with_redirect_level(mut self, redirect_level: RedirectLogLevel) -> Self {
+        self.redirect_level = redirect_level;
+        self
+    }
+
+    /// Returns `true` when access-log lines should include the authenticated subject.
+    pub(crate) const fn includes_subject(&self) -> bool {
+        matches!(self.subject_mode, AccessLogSubjectMode::Include)
     }
 
     /// Emits one access-log line if policy and sampling admit it.
@@ -75,12 +132,12 @@ impl AccessLogRuntime {
                 return;
             }
         }
-        let line = orion_security::log::format_typed_log(&[
+        let mut fields = vec![
             ("timestamp_ms", LogValue::Number(unix_ms_now())),
             ("method", LogValue::Text(captured.method.clone())),
             ("path", LogValue::Text(captured.path.clone())),
             ("status", LogValue::Number(i64::from(status))),
-            ("level", LogValue::Text(String::from(level_for_status(status)))),
+            ("level", LogValue::Text(String::from(level_for_status(status, self.redirect_level)))),
             ("duration_ms", LogValue::Number(i64::try_from(duration_ms).unwrap_or(i64::MAX))),
             ("request_body_bytes", LogValue::Number(i64::try_from(captured.request_body_bytes).unwrap_or(i64::MAX))),
             ("response_body_bytes", LogValue::Number(i64::try_from(response_body_bytes).unwrap_or(i64::MAX))),
@@ -88,7 +145,14 @@ impl AccessLogRuntime {
             ("trace_id", LogValue::Text(captured.trace_id.clone())),
             ("span_id", LogValue::Text(captured.span_id.clone())),
             ("error_code", LogValue::Text(String::from(error_code.unwrap_or("")))),
-        ]);
+        ];
+        if matches!(self.subject_mode, AccessLogSubjectMode::Include) {
+            fields.push((
+                "subject",
+                LogValue::Text(captured.subject.clone().unwrap_or_default()),
+            ));
+        }
+        let line = orion_security::log::format_typed_log(&fields);
         self.sink.emit(&line);
     }
 
@@ -123,6 +187,7 @@ impl AccessLogRuntime {
             trace_id: String::new(),
             span_id: String::new(),
             request_body_bytes: 0,
+            subject: None,
         };
         self.maybe_emit(&empty, status, duration_ms, response_body_bytes, error_code);
     }
@@ -147,6 +212,8 @@ pub(crate) struct LogCapture {
     pub(crate) span_id: String,
     /// Request body size in bytes as read from the wire.
     pub(crate) request_body_bytes: u64,
+    /// Optional authenticated subject attached when opt-in logging is enabled.
+    pub(crate) subject: Option<String>,
 }
 
 /// Renders bytes as lowercase hex.
@@ -181,6 +248,7 @@ pub(crate) fn capture_log_fields(request: &HttpRequest) -> LogCapture {
         trace_id: trace_id_hex(request.headers.get("traceparent").map(String::as_str)),
         span_id: String::new(),
         request_body_bytes: u64::try_from(request.body.len()).unwrap_or(u64::MAX),
+        subject: None,
     }
 }
 
@@ -296,6 +364,7 @@ mod tests {
             trace_id: String::from(trace_id),
             span_id: String::from(span_id),
             request_body_bytes: 0,
+            subject: None,
         }
     }
 
@@ -363,5 +432,41 @@ mod tests {
         let (runtime, lines) = runtime(AccessLogMode::All, 5_000);
         runtime.maybe_emit(&captured("GET", "/x", "r", "", ""), 200, 1, 0, None);
         assert_eq!(lines.lock().expect("lines lock").len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod redirect_level_tests {
+    use std::sync::{Arc, Mutex};
+    use orion_contracts::{AccessLogMode, LogSink};
+    use super::{AccessLogRuntime, LogCapture, RedirectLogLevel};
+
+    struct Collect(Arc<Mutex<Vec<String>>>);
+    impl LogSink for Collect {
+        fn emit(&self, line: &str) { self.0.lock().expect("log lock").push(line.to_owned()); }
+    }
+
+    fn capture() -> LogCapture {
+        LogCapture { method: String::from("GET"), path: String::from("/old"), request_id: String::from("r1"), trace_id: String::new(), span_id: String::new(), request_body_bytes: 0, subject: None }
+    }
+
+    #[test]
+    fn redirect_responses_use_configured_redirect_log_level() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink: Arc<dyn LogSink> = Arc::new(Collect(Arc::clone(&lines)));
+        AccessLogRuntime::new(Arc::clone(&sink), AccessLogMode::All, 1_000).maybe_emit(&capture(), 302, 1, 0, None);
+        AccessLogRuntime::new(sink, AccessLogMode::All, 1_000).with_redirect_level(RedirectLogLevel::Warn).maybe_emit(&capture(), 302, 1, 0, None);
+        let recorded = lines.lock().expect("log lock");
+        assert!(recorded[0].contains("level=info ") && recorded[1].contains("level=warn "));
+    }
+
+    #[test]
+    fn builder_redirect_level_is_order_independent() {
+        let (lines_a, lines_b) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let builder_a = crate::builder::AppBuilder::new().with_access_log(Arc::new(Collect(Arc::clone(&lines_a))), AccessLogMode::All).with_access_log_redirect_level(RedirectLogLevel::Debug);
+        let builder_b = crate::builder::AppBuilder::new().with_access_log_redirect_level(RedirectLogLevel::Debug).with_access_log(Arc::new(Collect(Arc::clone(&lines_b))), AccessLogMode::All);
+        builder_a.access_log.expect("rt a").maybe_emit(&capture(), 301, 1, 0, None);
+        builder_b.access_log.expect("rt b").maybe_emit(&capture(), 301, 1, 0, None);
+        assert!(lines_a.lock().expect("a")[0].contains("level=debug ") && lines_b.lock().expect("b")[0].contains("level=debug "));
     }
 }

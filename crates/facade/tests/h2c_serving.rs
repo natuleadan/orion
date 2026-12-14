@@ -385,3 +385,98 @@ async fn h2c_honors_route_max_bytes_over_default_64kib() {
     cancellation.cancel();
     server.await.expect("server task").expect("run completes");
 }
+
+#[tokio::test]
+async fn h2c_preserves_multiple_set_cookies_and_rfc_204_no_content() {
+    struct CookieAnd204Invoker;
+    impl OperationInvoker for CookieAnd204Invoker {
+        fn invoke<'a>(
+            &'a self,
+            _ctx: &'a CallContext,
+            call: OperationCall,
+        ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+            Box::pin(async move {
+                if call.operation.starts_with("DELETE ") {
+                    return Ok(OperationOutput {
+                        status: 204,
+                        payload: b"ignored".to_vec(),
+                        metadata: BTreeMap::from([
+                            (String::from("content-type"), String::from("application/json")),
+                            (String::from("content-length"), String::from("7")),
+                        ]),
+                    });
+                }
+                let mut metadata = BTreeMap::new();
+                orion_facade::append_set_cookie(&mut metadata, "sid=h2-1; Path=/; HttpOnly");
+                orion_facade::append_set_cookie(&mut metadata, "csrf=h2-2; Path=/; SameSite=Lax");
+                Ok(OperationOutput {
+                    status: 201,
+                    payload: b"created".to_vec(),
+                    metadata,
+                })
+            })
+        }
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    drop(listener);
+    let cancellation = orion_contracts::CancellationToken::new();
+    let app = AppBuilder::new()
+        .with_mode(StartMode::Serve)
+        .with_bind(BindAddress::Tcp(addr))
+        .with_invoker(Arc::new(CookieAnd204Invoker))
+        .with_cancellation(cancellation.clone())
+        .build()
+        .expect("build");
+    let server = tokio::spawn(async move { app.run().await });
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect h2c");
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TestExecutor, TestIo(tcp))
+            .await
+            .expect("h2c handshake");
+    tokio::spawn(conn);
+
+    let post_req = hyper::Request::builder()
+        .method("POST")
+        .uri("/cookies")
+        .body(OwnedBody::new(Vec::new()))
+        .expect("post");
+    let post_resp = sender.send_request(post_req).await.expect("post resp");
+    assert_eq!(post_resp.status(), hyper::StatusCode::CREATED);
+    let cookies: Vec<&str> = post_resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    assert_eq!(cookies, vec!["sid=h2-1; Path=/; HttpOnly", "csrf=h2-2; Path=/; SameSite=Lax"]);
+
+    let del_req = hyper::Request::builder()
+        .method("DELETE")
+        .uri("/cookies")
+        .body(OwnedBody::new(Vec::new()))
+        .expect("del");
+    let del_resp = sender.send_request(del_req).await.expect("del resp");
+    assert_eq!(del_resp.status(), hyper::StatusCode::NO_CONTENT);
+    assert!(del_resp.headers().get("content-type").is_none());
+    assert!(del_resp.headers().get("content-length").is_none());
+    let mut del_body = del_resp.into_body();
+    let mut del_bytes = Vec::new();
+    while let Some(item) = std::future::poll_fn(|cx| Pin::new(&mut del_body).poll_frame(cx)).await {
+        if let Some(chunk) = item.expect("frame").data_ref() {
+            del_bytes.extend_from_slice(chunk);
+        }
+    }
+    assert!(del_bytes.is_empty(), "204 response must carry empty body");
+
+    cancellation.cancel();
+    let _ = server.await;
+}
