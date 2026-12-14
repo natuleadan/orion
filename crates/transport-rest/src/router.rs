@@ -152,7 +152,7 @@ impl<H> Router<H> {
             !self
                 .routes
                 .iter()
-                .any(|entry| entry.method == upper && entry.segments == segments),
+                .any(|entry| entry.method == upper && segments_conflict(&entry.segments, &segments)),
             "duplicate route: {upper} {pattern}"
         );
         self.routes.push(RouteEntry {
@@ -261,6 +261,16 @@ impl<H> Router<H> {
         }
         methods.into_iter().collect::<Vec<_>>().join(", ")
     }
+}
+
+fn segments_conflict(existing: &[Segment], candidate: &[Segment]) -> bool {
+    existing.len() == candidate.len()
+        && existing.iter().zip(candidate.iter()).all(|(a, b)| match (a, b) {
+            (Segment::Exact(x), Segment::Exact(y)) => x == y,
+            (Segment::Param(_), Segment::Param(_))
+            | (Segment::Wildcard(_), Segment::Wildcard(_)) => true,
+            _ => false,
+        })
 }
 
 fn split_path(path: &str) -> Vec<&str> {

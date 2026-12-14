@@ -108,7 +108,8 @@ async fn streaming_invoker_emits_chunked_wire_and_enforces_max_response_bytes() 
     let cut_second = send_raw(addr, b"GET /over-second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
     assert!(cut_second.contains("5\r\nabcde\r\n"), "{cut_second}");
     assert!(!cut_second.contains("0123456789"), "second chunk must never hit socket: {cut_second}");
-    assert!(!cut_second.contains("0\r\n\r\n"), "aborted stream must not emit clean terminator: {cut_second}");
+    let (_, cut_second_body) = cut_second.split_once("\r\n\r\n").expect("http head");
+    assert!(!cut_second_body.contains("0\r\n\r\n"), "aborted stream must not emit clean terminator: {cut_second}");
 
     cancel.cancel();
     let _ = server.await;

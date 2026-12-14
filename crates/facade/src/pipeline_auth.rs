@@ -8,6 +8,15 @@ use orion_contracts::{CallContext, DomainError, ErrorKind};
 
 use crate::pipeline::{AuthHook, AuthIdentity, RouteGuard};
 
+/// Extracts the token from an `Authorization` value whose scheme is
+/// `Bearer`, matched case-insensitively (RFC 7235 schemes are
+/// case-insensitive; a case-sensitive strip silently downgrades
+/// `bearer ...` to anonymous). Returns the remainder after the first
+/// space, verbatim.
+pub(crate) fn bearer_scheme_token(value: &str) -> Option<&str> {
+    orion_auth::parse_bearer_token(value)
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -15,7 +24,31 @@ fn now_unix() -> u64 {
         .as_secs()
 }
 
-/// Exposes an [`AuthRouter`] as an [`AuthHook`].
+/// Whether a credential for the mode's scheme is present but malformed
+    /// (Bearer with no token, or an empty `X-API-Key`). Only consulted on
+    /// router error/anonymous outcomes; legacy mode never fires.
+    pub(crate) fn presented_malformed(
+        headers: &BTreeMap<String, String>,
+        mode: crate::route_policies::AuthChallengeMode,
+    ) -> bool {
+        use crate::route_policies::AuthChallengeMode;
+        match mode {
+            AuthChallengeMode::LegacyBasicOnly => false,
+            AuthChallengeMode::BearerRealm => headers.get("authorization").is_some_and(|value| {
+                let trimmed = value.trim();
+                let bearer_scheme = trimmed.split_once(' ').map_or_else(
+                    || trimmed.eq_ignore_ascii_case("bearer"),
+                    |(scheme, _rest)| scheme.eq_ignore_ascii_case("bearer"),
+                );
+                bearer_scheme && orion_auth::parse_bearer_token(value).is_none()
+            }),
+            AuthChallengeMode::ApiKeyRealm => headers
+                .get("x-api-key")
+                .is_some_and(|value| value.trim().is_empty()),
+        }
+    }
+
+    /// Exposes an [`AuthRouter`] as an [`AuthHook`].
 #[derive(Debug)]
 pub struct RouterAuthHook {
     router: AuthRouter,
@@ -40,14 +73,14 @@ impl AuthHook for RouterAuthHook {
     ) -> Result<Option<AuthIdentity>, DomainError> {
         let bearer = headers
             .get("authorization")
-            .and_then(|v| v.strip_prefix("Bearer "));
+            .and_then(|v| bearer_scheme_token(v));
         let cookie = headers.get("cookie").map(String::as_str);
         let api_key = headers.get("x-api-key").map(String::as_str);
         let internal = headers.get("x-internal-token").map(String::as_str);
         let basic = headers
             .get("authorization")
             .map(String::as_str)
-            .filter(|v| v.starts_with("Basic "));
+            .filter(|v| v.split_once(' ').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("basic")));
         match self.router.authenticate_with_basic(bearer, cookie, api_key, internal, None, basic, now_unix()) {
             Ok(principal) => Ok(Some(AuthIdentity {
                 subject: principal.subject_id,

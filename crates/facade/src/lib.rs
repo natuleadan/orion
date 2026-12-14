@@ -350,6 +350,12 @@ pub use extractors::{
 pub mod rest_router;
 #[cfg(feature = "rest")]
 pub use rest_router::{RestRequest, RestRouterInvoker};
+pub mod idempotency;
+pub use idempotency::{IdempotencyConfig, IdempotencyInvoker};
+#[cfg(feature = "rest")]
+pub mod static_files;
+#[cfg(feature = "rest")]
+pub use static_files::{StaticFilesConfig, StaticFilesInvoker};
 pub use test_client::TestClient;
 pub use harness_stub::{RecordedCall, StubInvoker};
 pub use harness_response::FromJsonValue;
