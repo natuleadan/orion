@@ -281,8 +281,10 @@ mod tests {
         assert!(head.contains("content-type: application/jsonX: y\r\ncontent-length: 4"));
         assert!(head.contains("\r\nx-content-type-options: nosniff\r\n"));
         assert!(head.contains("\r\nx-frame-options: DENY\r\n"));
+        assert!(head.contains("\r\nreferrer-policy: strict-origin-when-cross-origin\r\n"));
+        assert!(head.contains("\r\npermissions-policy: geolocation=(), microphone=(), camera=()\r\n"));
         assert!(!head.contains("strict-transport-security"), "plain HTTP omits HSTS: {head}");
-        assert_eq!(head.matches("\r\n").count(), 11);
+        assert_eq!(head.matches("\r\n").count(), 13);
     }
 
     #[test]

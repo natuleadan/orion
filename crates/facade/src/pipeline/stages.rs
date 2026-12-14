@@ -388,7 +388,7 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
         match self.breaker.as_mut() {
             Some(shared) => {
                 let mut breaker = shared.lock();
-                match breaker.allow(now_ms, None) {
+                match breaker.allow(now_ms, self.breaker_observer.as_deref()) {
                     Ok(()) => Ok(()),
                     Err(error) => {
                         // FailOpen proceeds to the handler despite the open
@@ -412,7 +412,7 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
                 Err(err) if err.kind().http_status() < 500 => CallOutcome::ClientError,
                 Err(_) => CallOutcome::ServerFailure,
             };
-            breaker.record_outcome(call_outcome, now_ms, None);
+            breaker.record_outcome(call_outcome, now_ms, self.breaker_observer.as_deref());
         }
     }
     #[expect(clippy::unused_self, reason = "kept as instance stage for composition")]

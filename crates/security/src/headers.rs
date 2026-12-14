@@ -4,6 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::error::SecurityError;
+use crate::policies::{PermissionsPolicy, ReferrerPolicy};
 
 /// Host header allowlist supporting exact hosts and `*.domain` wildcard suffixes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -33,8 +34,12 @@ impl AllowedHosts {
         if has_crlf_or_nul(host_header) {
             return Err(SecurityError::CrlfInjection);
         }
-        let host = strip_port(host_header).to_ascii_lowercase();
-        if host.is_empty() {
+        let trimmed = host_header.trim();
+        if trimmed.contains('@') || trimmed.contains(',') || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(SecurityError::UntrustedHost);
+        }
+        let host = strip_port(trimmed).to_ascii_lowercase();
+        if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
             return Err(SecurityError::UntrustedHost);
         }
         let allowed = self.patterns.iter().any(|pat| {
@@ -174,6 +179,10 @@ pub struct SecurityHeadersPolicy {
     pub expose_headers: Vec<String>,
  /// Named `Reporting-Endpoints` (`endpoint="url"`, joined with `, `).
     pub reporting_endpoints: Vec<(String, String)>,
+ /// Optional `Referrer-Policy` header value.
+    pub referrer_policy: Option<ReferrerPolicy>,
+ /// Optional `Permissions-Policy` header builder.
+    pub permissions_policy: Option<PermissionsPolicy>,
 }
 
 impl Default for SecurityHeadersPolicy {
@@ -190,6 +199,8 @@ impl Default for SecurityHeadersPolicy {
             hsts_preload: false,
             expose_headers: Vec::new(),
             reporting_endpoints: Vec::new(),
+            referrer_policy: Some(ReferrerPolicy::StrictOriginWhenCrossOrigin),
+            permissions_policy: Some(PermissionsPolicy::restrictive()),
         }
     }
 }
@@ -242,6 +253,15 @@ impl SecurityHeadersPolicy {
                 .collect::<alloc::vec::Vec<_>>()
                 .join(", ");
             out.push((String::from("Reporting-Endpoints"), joined));
+        }
+        if let Some(ref referrer) = self.referrer_policy {
+            out.push((String::from("Referrer-Policy"), String::from(referrer.as_header_value())));
+        }
+        if let Some(ref permissions) = self.permissions_policy {
+            let value = permissions.build();
+            if !value.is_empty() {
+                out.push((String::from("Permissions-Policy"), value));
+            }
         }
         out
     }

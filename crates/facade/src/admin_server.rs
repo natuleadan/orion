@@ -258,6 +258,14 @@ async fn handle_admin_connection(
         );
     } else if request.path == "/metrics" {
         extra.insert(String::from("allow"), String::from("GET"));
+    } else if request.path == "/_version" && response.0 == 200 {
+        let trimmed = response.1.trim_ascii();
+        let content_type = if trimmed.starts_with(b"{") || trimmed.starts_with(b"[") {
+            "application/json; charset=utf-8"
+        } else {
+            "text/plain; charset=utf-8"
+        };
+        extra.insert(String::from("content-type"), String::from(content_type));
     }
     let _ = write_response_with_timeouts(&mut stream, response.0, &response.1, &extra, TransportSecurity::Plain, timeouts).await;
 }
@@ -355,5 +363,50 @@ mod tests {
         drop(stalled);
         cancellation.cancel();
         assert!(server.join().expect("join").is_ok());
+    }
+
+    #[test]
+    fn version_probe_negotiates_json_and_plain_text_content_type() {
+        for (payload, expected_ct) in [
+            ("0.2.0", "content-type: text/plain; charset=utf-8"),
+            ("{\"version\":\"0.2.0\"}", "content-type: application/json; charset=utf-8"),
+        ] {
+            let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe listener");
+            let addr = probe.local_addr().expect("probe addr");
+            drop(probe);
+            let cancellation = orion_contracts::CancellationToken::new();
+            let server_token = cancellation.clone();
+            let config = crate::mux::ProbeConfig::default().with_version_json(payload);
+            let server = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("rt");
+                runtime.block_on(super::serve_admin_with_config(
+                    addr,
+                    server_token,
+                    None,
+                    Some(&config),
+                ))
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut client = loop {
+                match TcpStream::connect(addr) {
+                    Ok(s) => break s,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(err) => panic!("connect client: {err}"),
+                }
+            };
+            client.write_all(b"GET /_version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").expect("write");
+            let mut out = Vec::new();
+            client.read_to_end(&mut out).expect("read");
+            let text = String::from_utf8_lossy(&out);
+            assert!(text.starts_with("HTTP/1.1 200"), "200 ok: {text}");
+            assert!(text.to_ascii_lowercase().contains(expected_ct), "expected {expected_ct} in {text}");
+            cancellation.cancel();
+            assert!(server.join().expect("join").is_ok());
+        }
     }
 }

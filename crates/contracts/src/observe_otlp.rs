@@ -28,6 +28,7 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 #[derive(Clone)]
 pub struct OtlpJsonSpanExporter {
     sink: Arc<dyn LogSink>,
+    service_name: Option<String>,
 }
 
 impl core::fmt::Debug for OtlpJsonSpanExporter {
@@ -67,7 +68,14 @@ impl OtlpJsonSpanExporter {
     /// ```
     #[must_use]
     pub fn new(sink: Arc<dyn LogSink>) -> Self {
-        Self { sink }
+        Self { sink, service_name: None }
+    }
+
+    /// Attaches a `service.name` resource attribute to exported batches.
+    #[must_use]
+    pub fn with_service_name(mut self, service_name: impl Into<String>) -> Self {
+        self.service_name = Some(service_name.into());
+        self
     }
 }
 
@@ -96,16 +104,33 @@ impl SpanExporter for OtlpJsonSpanExporter {
         if spans.is_empty() {
             return Ok(ExportOutcome::Accepted);
         }
-        self.sink.emit(&render_batch(spans, state));
+        self.sink.emit(&render_batch_with_service(
+            spans,
+            state,
+            self.service_name.as_deref(),
+        ));
         Ok(ExportOutcome::Accepted)
     }
 }
 
-/// Renders one batch as a compact OTLP/JSON `resourceSpans` document.
+#[cfg(test)]
 fn render_batch(spans: &[FinishedSpan], state: Option<&TraceState<'_>>) -> String {
-    let mut out = String::from(
-        "{\"resourceSpans\":[{\"resource\":{\"attributes\":[]},\"scopeSpans\":[{\"scope\":{\"name\":\"orion\"},\"spans\":[",
-    );
+    render_batch_with_service(spans, state, None)
+}
+
+/// Renders one batch as a compact OTLP/JSON `resourceSpans` document.
+fn render_batch_with_service(
+    spans: &[FinishedSpan],
+    state: Option<&TraceState<'_>>,
+    service_name: Option<&str>,
+) -> String {
+    let mut out = String::from("{\"resourceSpans\":[{\"resource\":{\"attributes\":[");
+    if let Some(name) = service_name.filter(|s| !s.is_empty()) {
+        out.push_str("{\"key\":\"service.name\",\"value\":{\"stringValue\":\"");
+        push_escaped(&mut out, name);
+        out.push_str("\"}}");
+    }
+    out.push_str("]},\"scopeSpans\":[{\"scope\":{\"name\":\"orion\"},\"spans\":[");
     let tracestate = state.map(TraceState::as_str).filter(|value| !value.is_empty());
     for (index, span) in spans.iter().enumerate() {
         if index > 0 {
@@ -320,5 +345,37 @@ mod tests {
             OtlpJsonSpanExporter::new(Arc::new(CountingSink { emissions: Arc::new(PortableAtomicU64::new(0)) }));
         let result: Result<ExportOutcome, DomainError> = exporter.export(&[span(200, 0)], None);
         assert_eq!(result.expect("export ok"), ExportOutcome::Accepted);
+    }
+
+    #[test]
+    fn exporter_renders_service_name_resource_attribute() {
+        struct CaptureSink(Arc<std::sync::Mutex<alloc::vec::Vec<alloc::string::String>>>);
+        impl crate::LogSink for CaptureSink {
+            fn emit(&self, line: &str) {
+                self.0.lock().expect("lock").push(alloc::string::String::from(line));
+            }
+        }
+        let rendered = super::render_batch_with_service(&[span(200, 1)], None, Some("orders\"svc"));
+        assert!(
+            rendered.contains("\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"orders\\\"svc\"}}]}"),
+            "service.name attribute rendered and escaped: {rendered}"
+        );
+        let empty_name = super::render_batch_with_service(&[span(200, 1)], None, Some(""));
+        assert!(
+            empty_name.contains("\"resource\":{\"attributes\":[]}"),
+            "empty service_name keeps empty resource attributes: {empty_name}"
+        );
+        let default_rendered = render_batch(&[span(200, 1)], None);
+        assert!(
+            default_rendered.contains("\"resource\":{\"attributes\":[]}"),
+            "unset service_name keeps empty resource attributes: {default_rendered}"
+        );
+        let captured = Arc::new(std::sync::Mutex::new(alloc::vec::Vec::new()));
+        let exporter = OtlpJsonSpanExporter::new(Arc::new(CaptureSink(Arc::clone(&captured))))
+            .with_service_name("billing");
+        assert_eq!(exporter.export(&[span(200, 1)], None).expect("export"), ExportOutcome::Accepted);
+        let lines = captured.lock().expect("lock");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("\"service.name\",\"value\":{\"stringValue\":\"billing\"}"));
     }
 }

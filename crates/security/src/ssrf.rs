@@ -51,21 +51,25 @@ impl SsrfPolicy {
         }
 
         let lower_host = host.to_ascii_lowercase();
+        let trimmed_host = lower_host.strip_suffix('.').unwrap_or(&lower_host);
+        if trimmed_host.is_empty() || trimmed_host.ends_with('.') {
+            return Err(SecurityError::SsrfBlocked);
+        }
         if !self.allow_loopback
-            && (lower_host == "localhost"
-                || lower_host.ends_with(".localhost")
-                || lower_host.rsplit('.').next() == Some("local")
-                || lower_host.ends_with(".internal"))
+            && (trimmed_host == "localhost"
+                || trimmed_host.ends_with(".localhost")
+                || trimmed_host.rsplit('.').next() == Some("local")
+                || trimmed_host.ends_with(".internal"))
         {
             return Err(SecurityError::SsrfBlocked);
         }
 
-        if let Ok(ip) = host.parse::<IpAddr>() {
+        if let Ok(ip) = trimmed_host.parse::<IpAddr>() {
             return self.validate_ip(ip);
         }
 
- // Reject octal, hex, or single-integer IPv4 obfuscation (e.g. 0177.0.0.1, 0x7f000001, 2130706433).
-        if is_obfuscated_ipv4_literal(&lower_host) {
+ // Reject octal, hex, short-form, or single-integer IPv4 obfuscation (e.g. 0177.0.0.1, 0x7f.0.0.1, 127.1, 2130706433).
+        if is_obfuscated_ipv4_literal(trimmed_host) {
             return Err(SecurityError::SsrfBlocked);
         }
 
@@ -211,25 +215,25 @@ fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
         || (segs[0] == 0x2001 && segs[1] == 0x0000)
 }
 
+fn is_ipv4_numeric_part(part: &str) -> bool {
+    if part.is_empty() {
+        return false;
+    }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    part.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn is_obfuscated_ipv4_literal(host: &str) -> bool {
-    if host.bytes().all(|b| b.is_ascii_digit()) {
-        return true;
-    }
-    if host.starts_with("0x") && host[2..].bytes().all(|b| b.is_ascii_hexdigit()) {
-        return true;
-    }
-    let parts: [&str; 4] = {
-        let mut iter = host.split('.');
-        let Some(p0) = iter.next() else { return false };
-        let Some(p1) = iter.next() else { return false };
-        let Some(p2) = iter.next() else { return false };
-        let Some(p3) = iter.next() else { return false };
-        if iter.next().is_some() {
+    let mut count = 0_usize;
+    for part in host.split('.') {
+        if count >= 4 || !is_ipv4_numeric_part(part) {
             return false;
         }
-        [p0, p1, p2, p3]
-    };
-    parts.iter().any(|p| p.starts_with('0') && p.len() > 1 && p.bytes().all(|b| b.is_ascii_digit()))
+        count += 1;
+    }
+    (1..=4).contains(&count)
 }
 
 /// Fuzz-target entry helper for `fuzz_ssrf_url`.

@@ -134,10 +134,14 @@ impl Drop for IdempotencyPermit<'_> {
     }
 }
 
+/// Default maximum response payload cached in [`IdempotencyGuard`] (`1 MiB`).
+pub const DEFAULT_MAX_IDEMPOTENCY_PAYLOAD_BYTES: usize = 1_048_576;
+
 /// Lease-TTL idempotency guard preventing duplicate execution under concurrent storms.
 #[derive(Debug, Clone)]
 pub struct IdempotencyGuard {
     lease_ttl_ms: u64,
+    max_payload_bytes: usize,
     entries: BTreeMap<String, IdempotencyEntry>,
 }
 
@@ -146,8 +150,16 @@ impl IdempotencyGuard {
     pub const fn new(lease_ttl_ms: u64) -> Self {
         Self {
             lease_ttl_ms,
+            max_payload_bytes: DEFAULT_MAX_IDEMPOTENCY_PAYLOAD_BYTES,
             entries: BTreeMap::new(),
         }
+    }
+
+ /// Bounds the maximum response payload size stored for replay.
+    #[must_use]
+    pub const fn with_max_payload_bytes(mut self, max_payload_bytes: usize) -> Self {
+        self.max_payload_bytes = max_payload_bytes;
+        self
     }
 
  /// Acquires an execution lease for `key` and `fingerprint`, or returns a cached response.
@@ -275,6 +287,10 @@ impl IdempotencyGuard {
     }
 
  /// Marks `key` completed and stores a full [`IdempotentReplay`] (status, body, and metadata).
+ ///
+ /// Payloads exceeding `max_payload_bytes` release the in-flight lease without
+ /// caching, and sensitive credential headers (`set-cookie`, `authorization`,
+ /// `proxy-authorization`, `cookie`) are excluded from stored metadata.
     pub fn complete_replay(
         &mut self,
         key: &str,
@@ -282,17 +298,33 @@ impl IdempotencyGuard {
         replay: IdempotentReplay,
         now_ms: u64,
     ) {
+        if replay.payload.len() > self.max_payload_bytes {
+            self.release(key);
+            return;
+        }
+        let metadata = replay
+            .metadata
+            .into_iter()
+            .filter(|(name, _)| !is_sensitive_replay_header(name))
+            .collect();
         self.entries.insert(
             String::from(key),
             IdempotencyEntry::Completed {
                 fingerprint,
                 status: replay.status,
                 response: replay.payload,
-                metadata: replay.metadata,
+                metadata,
                 expires_at_ms: now_ms.saturating_add(self.lease_ttl_ms),
             },
         );
     }
+}
+
+fn is_sensitive_replay_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("set-cookie")
+        || name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("cookie")
 }
 
 #[cfg(test)]
@@ -325,5 +357,52 @@ mod tests {
         assert_eq!(replayed.status, 201);
         assert_eq!(replayed.payload, b"{\"id\":42}");
         assert_eq!(replayed.metadata, metadata);
+    }
+
+    #[test]
+    fn replay_strips_sensitive_headers_and_skips_oversized_payloads() {
+        let mut guard = IdempotencyGuard::new(5_000).with_max_payload_bytes(16);
+        let fp = [3_u8; 32];
+        assert_eq!(guard.acquire_replay("k-sec", fp, 100), Ok(None));
+        let metadata = BTreeMap::from([
+            (String::from("Set-Cookie"), String::from("sid=secret")),
+            (String::from("Authorization"), String::from("Bearer secret")),
+            (String::from("Proxy-Authorization"), String::from("Basic abc")),
+            (String::from("Cookie"), String::from("a=b")),
+            (String::from("location"), String::from("/orders/7")),
+        ]);
+        guard.complete_replay(
+            "k-sec",
+            fp,
+            IdempotentReplay {
+                status: 201,
+                payload: b"ok".to_vec(),
+                metadata,
+            },
+            110,
+        );
+        let replayed = guard
+            .acquire_replay("k-sec", fp, 200)
+            .expect("replay succeeds")
+            .expect("cached entry exists");
+        assert_eq!(replayed.metadata.len(), 1, "only non-sensitive headers stay");
+        assert_eq!(replayed.metadata.get("location").map(String::as_str), Some("/orders/7"));
+
+        assert_eq!(guard.acquire_replay("k-big", fp, 100), Ok(None));
+        guard.complete_replay(
+            "k-big",
+            fp,
+            IdempotentReplay {
+                status: 200,
+                payload: alloc::vec![b'x'; 32],
+                metadata: BTreeMap::new(),
+            },
+            110,
+        );
+        assert_eq!(
+            guard.acquire_replay("k-big", fp, 200),
+            Ok(None),
+            "oversized payload is not cached and releases lease",
+        );
     }
 }

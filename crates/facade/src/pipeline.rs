@@ -93,6 +93,7 @@ pub struct Pipeline {
     exception_filters: Vec<Arc<dyn crate::interceptor::ErrorRecoverer>>,
     idempotency: Option<Shared<IdempotencyGuard>>,
     breaker: Option<Shared<TripGate>>, bulkhead: Option<Shared<Bulkhead>>,
+    breaker_observer: Option<Arc<dyn orion_resilience::BreakerObserver>>,
     shedder: Option<LoadShedder>,
     bruteforce: Option<Shared<BruteForceProtector>>,
     retry: Option<RetryPolicy>,
@@ -129,6 +130,7 @@ impl Default for Pipeline {
             exception_filters: Vec::new(),
             idempotency: None,
             breaker: None,
+            breaker_observer: None,
             bulkhead: None,
             shedder: None,
             bruteforce: None,
@@ -270,6 +272,9 @@ impl Pipeline {
     /// Sets the circuit breaker for stage 6.
     #[must_use]
     pub fn with_breaker(mut self, breaker: TripGate) -> Self { self.breaker = Some(Shared::Owned(breaker)); self }
+    /// Attaches a [`BreakerObserver`](orion_resilience::BreakerObserver) to observe breaker transitions.
+    #[must_use]
+    pub fn with_breaker_observer(mut self, observer: Arc<dyn orion_resilience::BreakerObserver>) -> Self { self.breaker_observer = Some(observer); self }
     /// Sets the concurrency bulkhead for stage 6.
     #[must_use]
     pub fn with_bulkhead(mut self, bulkhead: Bulkhead) -> Self { self.bulkhead = Some(Shared::Owned(bulkhead)); self }

@@ -436,3 +436,47 @@ fn cookie_csrf_check_blocks_state_change_without_token() {
         assert_eq!(err.kind(), ErrorKind::Forbidden);
     });
 }
+
+#[derive(Debug)]
+struct InternalFailureInvoker;
+
+impl OperationInvoker for InternalFailureInvoker {
+    fn invoke<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _call: OperationCall,
+    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+        Box::pin(async {
+            Err(DomainError::new(
+                ErrorKind::Internal,
+                "DOWNSTREAM_DOWN",
+                "backend failed",
+            ))
+        })
+    }
+}
+
+#[test]
+fn pipeline_breaker_observer_records_open_transition() {
+    use orion_resilience::{TripPhase, TripGate, TransitionCounter};
+
+    run(async {
+        let counter = std::sync::Arc::new(TransitionCounter::new());
+        let observer: std::sync::Arc<dyn orion_resilience::BreakerObserver> =
+            std::sync::Arc::<TransitionCounter>::clone(&counter);
+        let mut pipeline = Pipeline::new()
+            .with_breaker(TripGate::new(1, 60_000))
+            .with_breaker_observer(observer);
+        let ctx = context();
+        let c = call("orders.create", b"{}");
+        let hdrs = headers();
+        let invoker = InternalFailureInvoker;
+        let err = pipeline
+            .invoke(PipelineRequest::new(&ctx, &c, &invoker, &hdrs, "POST", "/orders"))
+            .await
+            .expect_err("internal failure trips breaker");
+        assert_eq!(err.code(), "DOWNSTREAM_DOWN");
+        assert_eq!(counter.state(), TripPhase::Open);
+        assert_eq!(counter.transitions_total(), 1);
+    });
+}

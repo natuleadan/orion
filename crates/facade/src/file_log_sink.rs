@@ -48,6 +48,9 @@ impl FileLogSink {
     fn writer_for<'a>(state: &'a mut FileState, dir: &Path) -> Option<&'a mut BufWriter<File>> {
         let today = utc_today_string(SystemTime::now());
         if state.writer.is_none() || state.day != today {
+            if let Some(mut prev) = state.writer.take() {
+                let _ = prev.flush();
+            }
             let _ = std::fs::create_dir_all(dir);
             let path = dir.join(format!("{today}.log"));
             match OpenOptions::new().create(true).append(true).open(path) {
@@ -158,6 +161,33 @@ mod tests {
         let path = dir.join(format!("{}.log", utc_today_string(SystemTime::now())));
         let content = std::fs::read_to_string(&path).expect("daily file exists");
         assert_eq!(content, "first=1\nsecond=2\nthird=3\n", "close flushes and emit reopens appending");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_flushes_previous_writer_before_opening_new_day() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("orion-filelog-rotate-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let prev_path = dir.join("1970-01-01.log");
+        let prev_file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&prev_path)
+            .expect("open previous day");
+        let mut prev_writer = std::io::BufWriter::new(prev_file);
+        writeln!(prev_writer, "buffered=before_rollover").expect("buffer line");
+        let mut state = super::FileState {
+            day: String::from("1970-01-01"),
+            writer: Some(prev_writer),
+        };
+        let next = FileLogSink::writer_for(&mut state, &dir).expect("opens today file");
+        writeln!(next, "today=after_rollover").expect("write today");
+        let _ = next.flush();
+        let prev_content = std::fs::read_to_string(&prev_path).expect("prev file readable");
+        assert_eq!(prev_content, "buffered=before_rollover\n");
+        assert_ne!(state.day, "1970-01-01");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
