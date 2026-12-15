@@ -88,3 +88,7 @@ must_use_candidate = "allow"
 needless_pass_by_value = "warn"
 module_inception = "allow"
 enum_glob_use = "allow"
+
+[profile.dev]
+debug = false
+incremental = false
