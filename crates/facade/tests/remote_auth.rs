@@ -314,3 +314,91 @@ fn jwks_provider_with_zero_ttl_fetches_every_call_without_failing() {
     assert_eq!(captured.lock().expect("captured").len(), 2, "ttl=0 fetches on every lookup");
     server.join().expect("server finished");
 }
+
+#[test]
+fn oauth2_authorization_code_pkce_loopback_roundtrip() {
+    use std::collections::BTreeMap;
+    use orion_contracts::{
+        CallContext, CancellationToken, CorrelationId, OperationCall, OutboundHttpPort,
+        ProjectionRole, ReadConsistency, TenantScope,
+    };
+
+    fn sha256_b64url(verifier: &str) -> String {
+        let digest = orion_crypto::sha256(verifier.as_bytes());
+        orion_auth::b64url_encode(&digest)
+    }
+
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let expected_challenge = sha256_b64url(verifier);
+
+    let auth_ok = http_response(r#"{"code":"auth-code-1","state":"st-9"}"#);
+    let token_ok = http_response(r#"{"access_token":"tok-pkce-ok","token_type":"Bearer"}"#);
+    let err_body = r#"{"error":"invalid_grant"}"#;
+    let token_bad = format!(
+        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+        err_body.len()
+    )
+    .into_bytes();
+
+    let (port, captured, server) = serve_queue(vec![auth_ok, token_ok, token_bad], 3);
+    let client = loopback_client();
+    let ctx = CallContext::new(
+        TenantScope::Global,
+        CorrelationId::default(),
+        CancellationToken::new(),
+        ReadConsistency::Primary,
+        ProjectionRole::Public,
+    );
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+    rt.block_on(async {
+        let auth_out = client
+            .send(
+                &ctx,
+                OperationCall {
+                    operation: format!(
+                        "http://127.0.0.1:{port}/authorize?response_type=code&code_challenge={expected_challenge}&code_challenge_method=S256&state=st-9"
+                    ),
+                    payload: Vec::new(),
+                    metadata: BTreeMap::new(),
+                },
+            )
+            .await
+            .expect("authorize");
+        assert_eq!(auth_out.status, 200);
+        assert!(String::from_utf8_lossy(&auth_out.payload).contains("auth-code-1"));
+
+        let tok_ok = client
+            .send(
+                &ctx,
+                OperationCall {
+                    operation: format!("http://127.0.0.1:{port}/token"),
+                    payload: format!("grant_type=authorization_code&code=auth-code-1&code_verifier={verifier}").into_bytes(),
+                    metadata: BTreeMap::new(),
+                },
+            )
+            .await
+            .expect("token ok");
+        assert_eq!(tok_ok.status, 200);
+        assert!(String::from_utf8_lossy(&tok_ok.payload).contains("tok-pkce-ok"));
+
+        let tok_bad = client
+            .send(
+                &ctx,
+                OperationCall {
+                    operation: format!("http://127.0.0.1:{port}/token"),
+                    payload: b"grant_type=authorization_code&code=auth-code-1&code_verifier=tampered-verifier".to_vec(),
+                    metadata: BTreeMap::new(),
+                },
+            )
+            .await
+            .expect("token bad");
+        assert_eq!(tok_bad.status, 401);
+    });
+    server.join().expect("server finished");
+    let reqs = captured.lock().expect("captured");
+    assert_eq!(reqs.len(), 3);
+    assert!(reqs[0].contains(&format!("code_challenge={expected_challenge}")), "{}", reqs[0]);
+    assert!(reqs[1].contains(&format!("code_verifier={verifier}")), "{}", reqs[1]);
+    assert_eq!(sha256_b64url(verifier), expected_challenge);
+    assert_ne!(sha256_b64url("tampered-verifier"), expected_challenge);
+}

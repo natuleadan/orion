@@ -50,5 +50,36 @@ pub(crate) fn bench_http(root: &Path) -> bool {
         println!("FAIL bench-http: metric lines missing");
         return false;
     }
-    true
+    let layers = Command::new("cargo")
+        .args([
+            "test",
+            "-p",
+            "orion-facade",
+            "--release",
+            "--test",
+            "bench_layers",
+            "--",
+            "--ignored",
+            "--nocapture",
+        ])
+        .current_dir(root)
+        .output();
+    match layers {
+        Ok(out) if out.status.success() => {
+            let ltext = String::from_utf8_lossy(&out.stdout);
+            for line in ltext.lines() {
+                if line.contains("METRIC") {
+                    println!("{line}");
+                }
+            }
+            ltext.contains("METRIC json_ops_per_sec")
+                && ltext.contains("METRIC router_ops_per_sec")
+                && ltext.contains("METRIC cache_ops_per_sec")
+                && ltext.contains("METRIC wire_ops_per_sec")
+        }
+        _ => {
+            println!("FAIL bench-http: layer benchmarks failed");
+            false
+        }
+    }
 }

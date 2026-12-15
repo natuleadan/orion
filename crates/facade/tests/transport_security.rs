@@ -270,3 +270,28 @@ fn invalid_job_payload_is_rejected_before_callback_dispatch() {
  assert_eq!(block_on_second(orion_facade::readiness_report(&[("db", &healthy)], 10)).0, 200, "doctor readiness healthy");
  // Limit: CLI doctor renderer is not linked; readiness report is the public equivalent.
 }
+
+#[test]
+fn raw_body_gunzip_max_bytes_and_json_body_compose() {
+    use orion_facade::extractors::{CallExtractor, JsonPayload};
+
+    let json_bytes = br#"{"sku":"item-7","qty":2}"#;
+    let compressed = orion_codec::gzip_compress(json_bytes);
+    let inflated = orion_codec::gzip_decompress_bounded(&compressed, 64)
+        .expect("gunzip within MaxBytes 64");
+
+    let call = OperationCall {
+        operation: String::from("POST /orders"),
+        payload: inflated,
+        metadata: BTreeMap::new(),
+    };
+    let headers = BTreeMap::from([(String::from("content-type"), String::from("application/json"))]);
+    let c = ctx();
+    assert_eq!(call.payload, json_bytes);
+    let parsed = JsonPayload::from_call(&c, &call, &headers).expect("JsonPayload");
+    assert!(matches!(parsed.0, orion_codec::JsonValue::Object(_)));
+
+    let err = orion_codec::gzip_decompress_bounded(&compressed, 12)
+        .expect_err("gunzip over MaxBytes 12 must reject");
+    assert_ne!(format!("{err:?}"), "");
+}

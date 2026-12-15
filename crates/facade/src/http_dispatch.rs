@@ -5,7 +5,7 @@
 //! sanitization, isolated dispatch and response error bodies.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -35,7 +35,7 @@ pub(crate) fn is_trusted_proxy(peer: std::net::IpAddr, proxies: &[String]) -> bo
     TrustedCidrs::try_from(refs.as_slice()).is_ok_and(|cidrs| cidrs.allows(peer))
 }
 
-/// Resolves the client IP, trusting `X-Forwarded-For` only from trusted proxies.
+/// Resolves the client IP right-to-left, skipping only trusted proxies.
 pub(crate) fn effective_client_ip(
     peer: SocketAddr,
     request: &HttpRequest,
@@ -43,8 +43,9 @@ pub(crate) fn effective_client_ip(
 ) -> String {
     if !is_trusted_proxy(peer.ip(), proxies) { return peer.ip().to_string(); }
     if let Some(forwarded) = request.headers.get("x-forwarded-for") {
-        if let Some(first) = forwarded.split(',').next().map(str::trim).filter(|hop| !hop.is_empty()) {
-            return String::from(first);
+        for hop in forwarded.rsplit(',').map(str::trim).filter(|h| !h.is_empty()) {
+            let Ok(ip) = hop.parse::<IpAddr>() else { return peer.ip().to_string(); };
+            if !is_trusted_proxy(ip, proxies) { return ip.to_string(); }
         }
     }
     peer.ip().to_string()
@@ -496,3 +497,4 @@ pub(crate) fn error_body(err: &DomainError) -> Vec<u8> {
     format_error_json(err, None)
 }
 pub(crate) fn internal(message: &'static str) -> DomainError { DomainError::new(ErrorKind::Unavailable, "HTTP_SERVER", message) }
+#[cfg(test)] #[path = "http_dispatch_tests.rs"] mod tests;

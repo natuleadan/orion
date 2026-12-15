@@ -136,8 +136,8 @@ fn trusted_proxy_cidrs_gate_forwarded_headers() {
     };
     assert_eq!(
         effective_client_ip(peer, &request, &lan),
-        "9.9.9.9",
-        "first hop wins when trusted"
+        "8.8.8.8",
+        "rightmost untrusted hop wins when trusted"
     );
     let untrusted: Vec<String> = Vec::new();
     assert_eq!(

@@ -261,7 +261,8 @@ fn gateway_error_mapping_deadline_cancel_and_utf8_truncation() {
     let err_env = Envelope::decode_framed_crc32c(&err_dec[..err_len], ProtocolVersion::CURRENT)
         .expect("env");
     assert_eq!(err_env.status, WireStatus::PermissionDenied);
-    assert_eq!(WireGateway::truncate_utf8_safe("holá", 4), "hol");
+    assert_eq!(WireGateway::truncate_utf8_safe("héllo", 2), "h");
+    assert_eq!(WireGateway::truncate_utf8_safe("héllo", 3), "hé");
 }
 
 #[test]
