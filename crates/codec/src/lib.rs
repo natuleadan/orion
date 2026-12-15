@@ -44,7 +44,9 @@ pub use safe::{SafeStr, escape_html};
 #[cfg(feature = "json")]
 pub use validate::{parse_pairs_strict, validate_json, validate_str_map};
 #[cfg(feature = "openapi")]
-pub use openapi::{OpenApiDocument, OperationSpec, SecurityScheme, project_param_kind};
+pub use openapi::{
+    OpenApiDocument, OperationSpec, ResponseSpec, SecurityScheme, project_param_kind,
+};
 #[cfg(feature = "openapi")]
 pub use openapi_params::{
     OperationParameter, ParameterLocation, RequestBodySpec, parameters_from_schema,

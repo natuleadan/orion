@@ -26,40 +26,15 @@ use orion_contracts::{DomainError, OperationInvoker};
 
 use crate::mux::{HttpAdapterResponse, HttpProtocolAdapter, MatchPriority};
 
+#[path = "openapi_reference.rs"]
+mod openapi_reference;
+
+pub use openapi_reference::{NEUTRAL_UI_HTML, ReferenceUiConfig};
+
 /// Path serving the rendered `OpenAPI` document.
 pub const OPENAPI_JSON_PATH: &str = "/openapi.json";
 /// Path serving the documentation page.
 pub const OPENAPI_UI_PATH: &str = "/openapi";
-
-/// Minimal sovereign documentation page: no external assets, renders
-/// the operation list from the sibling document at runtime.
-pub const NEUTRAL_UI_HTML: &str = r#"<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="utf-8"><title>API documentation</title></head>
-<body>
-<h1>API documentation</h1>
-<p id="status">Loading document…</p>
-<ul id="operations"></ul>
-<script>
-fetch("openapi.json").then(function (r) { return r.json(); }).then(function (doc) {
-  document.getElementById("status").textContent = doc.info.title + " v" + doc.info.version;
-  var list = document.getElementById("operations");
-  var verbs = ["get", "put", "post", "delete", "patch", "options", "head", "trace"];
-  Object.keys(doc.paths || {}).sort().forEach(function (path) {
-    Object.keys(doc.paths[path]).filter(function (m) { return verbs.indexOf(m.toLowerCase()) >= 0; }).sort().forEach(function (method) {
-      var op = doc.paths[path][method];
-      var li = document.createElement("li");
-      li.textContent = method.toUpperCase() + " " + path + (op.summary ? " — " + op.summary : "");
-      list.appendChild(li);
-    });
-  });
-}).catch(function (err) {
-  document.getElementById("status").textContent = "Failed to load document: " + err;
-});
-</script>
-</body>
-</html>
-"#;
 
 type DocsGuard =
     Arc<dyn Fn(&BTreeMap<String, String>) -> Result<(), DomainError> + Send + Sync>;
@@ -129,6 +104,59 @@ impl OpenApiAdapter {
         let mut adapter = Self::try_new(document, NEUTRAL_UI_HTML)?;
         adapter.neutral_ui = true;
         Ok(adapter)
+    }
+
+    /// Creates an adapter serving `document` with the self-contained
+    /// interactive reference UI (zero external assets).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError`] when the document cannot be rendered.
+    #[must_use = "rendered adapter must be registered to serve"]
+    pub fn try_with_reference_ui(document: &OpenApiDocument) -> Result<Self, CodecError> {
+        Self::try_with_reference_ui_with_logo(document, None)
+    }
+
+    /// Creates an adapter serving `document` with the self-contained
+    /// interactive reference UI and an optional external `logo_url`
+    /// (falls back to the inline constellation SVG when `None` or unreachable).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError`] when the document cannot be rendered.
+    #[must_use = "rendered adapter must be registered to serve"]
+    pub fn try_with_reference_ui_with_logo(
+        document: &OpenApiDocument,
+        logo_url: Option<&str>,
+    ) -> Result<Self, CodecError> {
+        Self::try_with_reference_ui_config(
+            document,
+            &ReferenceUiConfig {
+                logo_url: logo_url.map(String::from),
+                ..ReferenceUiConfig::default()
+            },
+        )
+    }
+
+    /// Creates an adapter serving `document` with the self-contained
+    /// interactive reference UI configured by `config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError`] when the document cannot be rendered.
+    #[must_use = "rendered adapter must be registered to serve"]
+    pub fn try_with_reference_ui_config(
+        document: &OpenApiDocument,
+        config: &ReferenceUiConfig,
+    ) -> Result<Self, CodecError> {
+        let document_json = document.to_json()?;
+        let ui_html = openapi_reference::render_reference_html(&document_json, config);
+        Ok(Self {
+            document_json,
+            ui_html,
+            neutral_ui: false,
+            guard: None,
+        })
     }
 
     /// Creates an adapter deriving the document from mux `routes` and the

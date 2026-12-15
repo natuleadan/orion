@@ -7,7 +7,10 @@ use alloc::vec::Vec;
 
 use crate::error::CodecError;
 use crate::json::{JsonValue, to_json_string};
-use crate::openapi_params::{OperationParameter, RequestBodySpec};
+use crate::openapi_params::{
+    OperationParameter, RequestBodySpec, register_nested_schemas, render_responses,
+};
+pub use crate::openapi_params::ResponseSpec;
 pub use crate::openapi_params::project_param_kind;
 use orion_contracts::{
     Constraint, FieldDescriptor, Presence, PrimitiveKind, SchemaDescriptor, SchemaNode,
@@ -75,18 +78,16 @@ pub struct OperationSpec {
     pub request_body: Option<RequestBodySpec>,
     /// Registered component schema returned on success responses, if any.
     pub response_schema: Option<String>,
-}
-
-/// Builds the exact `Cache-Control` response headers object for a header value.
-fn cache_headers(value: &str) -> JsonValue {
-    let mut schema = BTreeMap::new();
-    schema.insert(String::from("type"), JsonValue::String(String::from("string")));
-    schema.insert(String::from("const"), JsonValue::String(String::from(value)));
-    let mut header = BTreeMap::new();
-    header.insert(String::from("schema"), JsonValue::Object(schema));
-    let mut headers = BTreeMap::new();
-    headers.insert(String::from("Cache-Control"), JsonValue::Object(header));
-    JsonValue::Object(headers)
+    /// Grouping tags for sidebar organization.
+    pub tags: Vec<String>,
+    /// Detailed Markdown operation description.
+    pub description: Option<String>,
+    /// Stable operation identifier.
+    pub operation_id: Option<String>,
+    /// Whether this operation is marked deprecated.
+    pub deprecated: bool,
+    /// Per-status response definitions (description, schema `$ref`, example).
+    pub responses: BTreeMap<u16, ResponseSpec>,
 }
 
 /// `OpenAPI` 3.1 specification builder.
@@ -109,10 +110,18 @@ impl OpenApiDocument {
         }
     }
 
-    /// Projects a [`SchemaDescriptor`] and its [`Constraint`]s into `components.schemas`.
+    /// Projects a [`SchemaDescriptor`] and its nested object [`SchemaDescriptor`]s into `components.schemas`.
     pub fn register_schema(&mut self, schema: &SchemaDescriptor) {
         self.schemas
             .insert(String::from(schema.name), project_descriptor(schema));
+        for field in schema.fields {
+            register_nested_schemas(field.schema, &mut self.schemas, project_descriptor);
+        }
+    }
+
+    /// Registers a raw `OpenAPI` JSON Schema object under `components.schemas.<name>`.
+    pub fn add_raw_schema(&mut self, name: impl Into<String>, schema: JsonValue) {
+        self.schemas.insert(name.into(), schema);
     }
 
     /// Registers an operation, merging multiple HTTP methods under the same `PathItem`.
@@ -146,7 +155,22 @@ impl OpenApiDocument {
             let mut path_item = BTreeMap::new();
             for (method, spec) in methods {
                 let mut op = BTreeMap::new();
+                if !spec.tags.is_empty() {
+                    op.insert(
+                        String::from("tags"),
+                        JsonValue::Array(spec.tags.iter().cloned().map(JsonValue::String).collect()),
+                    );
+                }
                 op.insert(String::from("summary"), JsonValue::String(spec.summary.clone()));
+                if let Some(desc) = &spec.description {
+                    op.insert(String::from("description"), JsonValue::String(desc.clone()));
+                }
+                if let Some(op_id) = &spec.operation_id {
+                    op.insert(String::from("operationId"), JsonValue::String(op_id.clone()));
+                }
+                if spec.deprecated {
+                    op.insert(String::from("deprecated"), JsonValue::Bool(true));
+                }
                 if !spec.parameters.is_empty() {
                     op.insert(String::from("parameters"), crate::openapi_params::render_parameters(&spec.parameters));
                 }
@@ -170,37 +194,13 @@ impl OpenApiDocument {
                         JsonValue::Array(alloc::vec![JsonValue::Object(requirement)]),
                     );
                 }
-                let mut responses = BTreeMap::new();
-                for &code in &spec.status_codes {
-                    let mut resp = BTreeMap::new();
-                    resp.insert(
-                        String::from("description"),
-                        JsonValue::String(if code >= 400 {
-                            String::from("RFC 9457 problem response")
-                        } else {
-                            String::from("OK")
-                        }),
-                    );
-                    if !cache_value.is_empty() {
-                        resp.insert(String::from("headers"), cache_headers(&cache_value));
-                    }
-                    let reference = if code >= 400 { Some("ProblemDetails") } else { spec.response_schema.as_deref() };
-                    if let Some(reference) = reference {
-                        let mut ref_obj = BTreeMap::new();
-                        ref_obj.insert(
-                            String::from("$ref"),
-                            JsonValue::String(alloc::format!("#/components/schemas/{reference}")),
-                        );
-                        let mut media = BTreeMap::new();
-                        media.insert(String::from("schema"), JsonValue::Object(ref_obj));
-                        let mut content = BTreeMap::new();
-                        let media_type = if code >= 400 { "application/problem+json" } else { "application/json" };
-                        content.insert(String::from(media_type), JsonValue::Object(media));
-                        resp.insert(String::from("content"), JsonValue::Object(content));
-                    }
-                    responses.insert(alloc::format!("{code}"), JsonValue::Object(resp));
-                }
-                op.insert(String::from("responses"), JsonValue::Object(responses));
+                let responses = render_responses(
+                    &spec.status_codes,
+                    &spec.responses,
+                    spec.response_schema.as_deref(),
+                    &cache_value,
+                );
+                op.insert(String::from("responses"), responses);
                 path_item.insert(method.clone(), JsonValue::Object(op));
             }
             paths_obj.insert(path.clone(), JsonValue::Object(path_item));

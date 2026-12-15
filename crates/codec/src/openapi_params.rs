@@ -133,6 +133,143 @@ pub(crate) fn render_request_body(body: &RequestBodySpec) -> JsonValue {
     JsonValue::Object(object)
 }
 
+/// Detailed per-status `OpenAPI` response specification.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ResponseSpec {
+    /// Human-readable description of this status response.
+    pub description: String,
+    /// Optional component schema name (`#/components/schemas/<name>`).
+    pub schema_ref: Option<String>,
+    /// Optional explicit example JSON payload.
+    pub example: Option<JsonValue>,
+    /// Optional media type override (defaults to `application/json` or `application/problem+json` for `>= 400`).
+    pub media_type: Option<String>,
+}
+
+impl ResponseSpec {
+    /// Builds a JSON response specification referencing a registered component schema.
+    #[must_use]
+    pub fn json(description: impl Into<String>, schema_ref: impl Into<String>) -> Self {
+        Self {
+            description: description.into(),
+            schema_ref: Some(schema_ref.into()),
+            example: None,
+            media_type: None,
+        }
+    }
+}
+
+/// Builds the exact `Cache-Control` response headers object for a header value.
+fn cache_headers(value: &str) -> JsonValue {
+    let mut schema = BTreeMap::new();
+    schema.insert(String::from("type"), JsonValue::String(String::from("string")));
+    schema.insert(String::from("const"), JsonValue::String(String::from(value)));
+    let mut header = BTreeMap::new();
+    header.insert(String::from("schema"), JsonValue::Object(schema));
+    let mut headers = BTreeMap::new();
+    headers.insert(String::from("Cache-Control"), JsonValue::Object(header));
+    JsonValue::Object(headers)
+}
+
+/// Renders merged `responses` from `status_codes` and explicit `custom` per-status definitions.
+pub(crate) fn render_responses(
+    status_codes: &[u16],
+    custom: &BTreeMap<u16, ResponseSpec>,
+    fallback_schema: Option<&str>,
+    cache_value: &str,
+) -> JsonValue {
+    let mut codes: Vec<u16> = status_codes.to_vec();
+    for &c in custom.keys() {
+        if !codes.contains(&c) {
+            codes.push(c);
+        }
+    }
+    codes.sort_unstable();
+    let mut responses = BTreeMap::new();
+    for code in codes {
+        let mut resp = BTreeMap::new();
+        let spec = custom.get(&code);
+        let desc = spec.map_or_else(
+            || {
+                if code >= 400 {
+                    String::from("RFC 9457 problem response")
+                } else {
+                    String::from("OK")
+                }
+            },
+            |s| s.description.clone(),
+        );
+        resp.insert(String::from("description"), JsonValue::String(desc));
+        if !cache_value.is_empty() {
+            resp.insert(String::from("headers"), cache_headers(cache_value));
+        }
+        let reference = spec.and_then(|s| s.schema_ref.as_deref()).or(
+            if code >= 400 {
+                Some("ProblemDetails")
+            } else {
+                fallback_schema
+            },
+        );
+        let example = spec.and_then(|s| s.example.clone());
+        if reference.is_some() || example.is_some() {
+            let mut media = BTreeMap::new();
+            if let Some(reference) = reference {
+                let mut ref_obj = BTreeMap::new();
+                ref_obj.insert(
+                    String::from("$ref"),
+                    JsonValue::String(alloc::format!("#/components/schemas/{reference}")),
+                );
+                media.insert(String::from("schema"), JsonValue::Object(ref_obj));
+            }
+            if let Some(ex) = example {
+                media.insert(String::from("example"), ex);
+            }
+            let default_mt = if code >= 400 {
+                "application/problem+json"
+            } else {
+                "application/json"
+            };
+            let mt = spec.and_then(|s| s.media_type.as_deref()).unwrap_or(default_mt);
+            let mut content = BTreeMap::new();
+            content.insert(String::from(mt), JsonValue::Object(media));
+            resp.insert(String::from("content"), JsonValue::Object(content));
+        }
+        responses.insert(alloc::format!("{code}"), JsonValue::Object(resp));
+    }
+    JsonValue::Object(responses)
+}
+
+/// Recursively registers nested object [`SchemaDescriptor`]s referenced by `node`.
+pub(crate) fn register_nested_schemas(
+    node: &orion_contracts::SchemaNode,
+    schemas: &mut BTreeMap<String, JsonValue>,
+    project_desc: fn(&SchemaDescriptor) -> JsonValue,
+) {
+    use orion_contracts::SchemaNode;
+    match *node {
+        SchemaNode::Option(inner) | SchemaNode::Patch(inner) | SchemaNode::Sequence(inner) => {
+            register_nested_schemas(inner, schemas, project_desc);
+        }
+        SchemaNode::Map(_, val) => register_nested_schemas(val, schemas, project_desc),
+        SchemaNode::Object(desc) => {
+            if !schemas.contains_key(desc.name) {
+                schemas.insert(String::from(desc.name), project_desc(desc));
+                for f in desc.fields {
+                    register_nested_schemas(f.schema, schemas, project_desc);
+                }
+            }
+        }
+        SchemaNode::Enum(variants) => {
+            for v in variants {
+                if let Some(payload) = v.payload {
+                    register_nested_schemas(payload, schemas, project_desc);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::string::String;

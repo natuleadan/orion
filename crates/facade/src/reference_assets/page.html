@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<meta name="description" content="Interactive API reference without external dependencies.">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27 fill=%27none%27%3E%3Cpath d=%27M9 7L22 9L18 16L16 17L14 18L10 25L23 23L18 16M9 7L14 18M22 9L14 18%27 stroke=%27%23b32323%27 stroke-width=%271.5%27 stroke-linecap=%27round%27/%3E%3Ccircle cx=%279%27 cy=%277%27 r=%272%27 fill=%27%23b32323%27/%3E%3Ccircle cx=%2722%27 cy=%279%27 r=%271.7%27 fill=%27%23b32323%27/%3E%3Ccircle cx=%2716%27 cy=%2717%27 r=%272.2%27 fill=%27%23b32323%27/%3E%3Ccircle cx=%2710%27 cy=%2725%27 r=%271.6%27 fill=%27%23b32323%27/%3E%3Ccircle cx=%2723%27 cy=%2723%27 r=%272%27 fill=%27%23b32323%27/%3E%3C/svg%3E">
+<style>{{CRITICAL_CSS}}</style>
+<script>{{CRITICAL_JS}}</script>
+<script type="application/json" id="openapi-doc">{{OPENAPI_DOC}}</script>
+<script type="application/json" id="native-strings">{{NATIVE_STRINGS}}</script>
+</head>
+<body>
+<div class="backdrop" id="drawer-backdrop" hidden></div>
+<div class="layout">
+<nav class="sidebar" id="side-nav" aria-label="Operations">
+  <div id="side-nav-list"></div>
+</nav>
+<main id="content"></main>
+</div>
+<dialog id="search-dialog" aria-label="Search">
+  <form method="dialog" class="dialog search-dialog">
+    <div class="search-row">
+      <svg viewBox="0 0 256 256" fill="currentColor" width="1em" height="1em" aria-hidden="true"><g><path d="M229.66,218.34l-50.07-50.06a88.11,88.11,0,1,0-11.31,11.31l50.06,50.07a8,8,0,0,0,11.32-11.32ZM40,112a72,72,0,1,1,72,72A72.08,72.08,0,0,1,40,112Z"></path></g></svg>
+      <input type="search" id="search" data-i18n-attr="aria-label:search.label" data-i18n-attr-placeholder="search.placeholder" aria-label="Filter operations and models" placeholder="Filter operations and models…">
+      <kbd>⌃K</kbd>
+    </div>
+    <div id="search-results" role="listbox" aria-label="Results"></div>
+  </form>
+</dialog>
+<dialog id="try-dialog" aria-labelledby="try-dialog-title">
+  <form method="dialog" class="dialog">
+    <div class="address-bar">
+      <span class="method" id="dialog-method">get</span>
+      <code id="dialog-path">/healthz</code>
+      <button type="button" class="code-copy" id="url-copy" aria-label="Copy URL"><svg class="icon-copy" viewBox="0 0 256 256" fill="currentColor" width="1em" height="1em" aria-hidden="true"><g><path d="M216,32H88a8,8,0,0,0-8,8V80H40a8,8,0,0,0-8,8V216a8,8,0,0,0,8,8H168a8,8,0,0,0,8-8V176h40a8,8,0,0,0,8-8V40A8,8,0,0,0,216,32ZM160,208H48V96H160Zm48-48H176V88a8,8,0,0,0-8-8H96V48H208Z"></path></g></svg><svg class="icon-check" viewBox="0 0 256 256" fill="currentColor" width="1em" height="1em" aria-hidden="true"><g><path d="M229.66,77.66l-128,128a8,8,0,0,1-11.32,0l-56-56a8,8,0,0,1,11.32-11.32L96,188.69,218.34,66.34a8,8,0,0,1,11.32,11.32Z"></path></g></svg></button>
+      <button type="button" class="send" id="dialog-send" data-i18n="try.send">Send</button>
+      <button type="button" class="dialog-close" id="dialog-close" data-i18n-attr="aria-label:dialog.close" aria-label="Close">×</button>
+    </div>
+    <div class="dialog-body">
+      <div class="dialog-col" id="dialog-request">
+        <div class="request-card-head dialog-head">
+          <h2 class="section-title" id="try-dialog-title">Try operation</h2>
+        </div>
+        <div id="dialog-op"></div>
+      </div>
+      <div class="dialog-col" id="dialog-response">
+        <div class="request-card-head dialog-head">
+          <div class="resp-head">
+            <h2 class="section-title" data-i18n="dialog.response">Response</h2>
+            <p class="resp-info"><span class="resp-dot" id="resp-dot"></span><code id="resp-status"></code><span class="resp-sep" aria-hidden="true">·</span><span data-i18n="dialog.time">Time</span> <code id="resp-time"></code><span class="resp-sep" aria-hidden="true">·</span><code id="resp-size"></code></p>
+          </div>
+        </div>
+        <p class="muted" id="dialog-response-empty">—</p>
+        <div id="dialog-response-content" hidden>
+          <div class="dgroup" data-rfilter="cookies" hidden>
+            <button type="button" class="dgroup-head" data-rgroup="resp-cookies" aria-expanded="false"><svg class="dgroup-chev" viewBox="0 0 256 256" fill="currentColor" width="1em" height="1em" aria-hidden="true"><g><path d="M184.49,136.49l-80,80a12,12,0,0,1-17-17L159,128,87.51,56.49a12,12,0,1,1,17-17l80,80A12,12,0,0,1,184.49,136.49Z"></path></g></svg><h2 class="dgroup-title"><span data-i18n="resp.cookies">Cookies</span><span class="dgroup-meta" id="resp-cookies-count" data-count="0" data-fixed="1">0 Items</span></h2></button>
+            <div class="dbody" hidden><div class="kv-wrap" id="resp-cookies"></div></div>
+          </div>
+          <div class="dgroup" data-rfilter="headers" hidden>
+            <button type="button" class="dgroup-head" data-rgroup="resp-req" aria-expanded="false"><svg class="dgroup-chev" viewBox="0 0 256 256" fill="currentColor" width="1em" height="1em" aria-hidden="true"><g><path d="M184.49,136.49l-80,80a12,12,0,0,1-17-17L159,128,87.51,56.49a12,12,0,1,1,17-17l80,80A12,12,0,0,1,184.49,136.49Z"></path></g></svg><h2 class="dgroup-title"><span data-i18n="dialog.reqheaders">Request Headers</span><span class="dgroup-meta" id="resp-req-count" data-count="1" data-fixed="1">0 Items</span></h2></button>
+            <div class="dbody" hidden><div class="kv-wrap" id="resp-req-headers"></div></div>
+          </div>
+          <div class="dgroup" data-rfilter="headers" hidden>
+            <button type="button" class="dgroup-head" data-rgroup="resp-res" aria-expanded="false"><svg class="dgroup-chev" viewBox="0 0 256 256" fill="currentColor" width="1em" height="1em" aria-hidden="true"><g><path d="M184.49,136.49l-80,80a12,12,0,0,1-17-17L159,128,87.51,56.49a12,12,0,1,1,17-17l80,80A12,12,0,0,1,184.49,136.49Z"></path></g></svg><h2 class="dgroup-title"><span data-i18n="dialog.headers">Headers</span><span class="dgroup-meta" id="resp-res-count" data-count="1" data-fixed="1">0 Items</span></h2></button>
+            <div class="dbody" hidden><div class="kv-wrap" id="resp-res-headers"></div></div>
+          </div>
+          <div class="dgroup" data-rfilter="body">
+            <button type="button" class="dgroup-head" data-rgroup="resp-body" aria-expanded="true"><svg class="dgroup-chev open" viewBox="0 0 256 256" fill="currentColor" width="1em" height="1em" aria-hidden="true"><g><path d="M184.49,136.49l-80,80a12,12,0,0,1-17-17L159,128,87.51,56.49a12,12,0,1,1,17-17l80,80A12,12,0,0,1,184.49,136.49Z"></path></g></svg><h2 class="dgroup-title"><span data-i18n="dialog.body">Body</span><span class="dgroup-meta" id="resp-body-count" data-count="1" data-fixed="1">1 Item</span></h2></button>
+            <div class="dbody">
+            <div class="resp-body-tools">
+              <button type="button" role="tab" aria-selected="true" data-bodymode="preview" data-i18n="resp.preview">Preview</button>
+              <button type="button" role="tab" aria-selected="false" data-bodymode="raw" data-i18n="resp.raw">Raw</button>
+              <button type="button" class="code-copy" id="resp-copy" data-i18n-attr="aria-label:resp.copy" aria-label="Copy"><svg class="icon-copy" viewBox="0 0 256 256" fill="currentColor" width="1em" height="1em" aria-hidden="true"><g><path d="M216,32H88a8,8,0,0,0-8,8V80H40a8,8,0,0,0-8,8V216a8,8,0,0,0,8,8H168a8,8,0,0,0,8-8V176h40a8,8,0,0,0,8-8V40A8,8,0,0,0,216,32ZM160,208H48V96H160Zm48-48H176V88a8,8,0,0,0-8-8H96V48H208Z"></path></g></svg><svg class="icon-check" viewBox="0 0 256 256" fill="currentColor" width="1em" height="1em" aria-hidden="true"><g><path d="M229.66,77.66l-128,128a8,8,0,0,1-11.32,0l-56-56a8,8,0,0,1,11.32-11.32L96,188.69,218.34,66.34a8,8,0,0,1,11.32,11.32Z"></path></g></svg></button>
+              <button type="button" class="code-copy" id="resp-download" data-i18n-attr="aria-label:resp.download" aria-label="Download"><svg class="icon-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3v12m-4.5-4.5L12 15l4.5-4.5M4.5 16.5v1.5a3 3 0 0 0 3 3h9a3 3 0 0 0 3-3v-1.5"></path></svg><svg class="icon-check" viewBox="0 0 256 256" fill="currentColor" width="1em" height="1em" aria-hidden="true"><g><path d="M229.66,77.66l-128,128a8,8,0,0,1-11.32,0l-56-56a8,8,0,0,1,11.32-11.32L96,188.69,218.34,66.34a8,8,0,0,1,11.32,11.32Z"></path></g></svg></button>
+            </div>
+            <pre id="resp-body"></pre></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <footer class="dialog-foot">
+      <button type="button" class="ghost" id="dialog-cancel" data-i18n="dialog.close">Close</button>
+    </footer>
+  </form>
+</dialog>
+<style>{{COMPONENTS_CSS}}</style>
+<script>{{INTERACTIVE_JS}}</script>
+</body>
+</html>

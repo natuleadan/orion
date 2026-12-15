@@ -328,7 +328,9 @@ pub use body_encryption::{BodyEncryption, SealingErrorRecoverer};
 #[cfg(feature = "resilience")]
 pub use response_cache::ResponseCache;
 #[cfg(feature = "openapi")]
-pub use openapi_adapter::{NEUTRAL_UI_HTML, OpenApiAdapter, OPENAPI_JSON_PATH, OPENAPI_UI_PATH};
+pub use openapi_adapter::{
+    NEUTRAL_UI_HTML, OPENAPI_JSON_PATH, OPENAPI_UI_PATH, OpenApiAdapter, ReferenceUiConfig,
+};
 #[cfg(feature = "resilience")]
 pub use pipeline_hooks::StageHook;
 #[cfg(feature = "resilience")]

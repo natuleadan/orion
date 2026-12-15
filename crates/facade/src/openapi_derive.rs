@@ -44,6 +44,39 @@ fn extract_path_params(pattern: &str) -> (String, Vec<OperationParameter>) {
     (normalized_segments.join("/"), params)
 }
 
+fn infer_tag(path: &str, group_name: Option<&str>) -> String {
+    if let Some(g) = group_name {
+        let trimmed = g.trim();
+        if !trimmed.is_empty() && trimmed != "default" {
+            let mut chars = trimmed.chars();
+            if let Some(first) = chars.next() {
+                return format!("{}{}", first.to_uppercase(), chars.as_str());
+            }
+        }
+    }
+    let seg = path
+        .split('/')
+        .find(|s| !s.is_empty() && !matches!(*s, "v1" | "v2" | "api") && !s.starts_with('{') && !s.starts_with(':'))
+        .unwrap_or("General");
+    let mut chars = seg.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::from("General"),
+    }
+}
+
+fn register_policy_schemas(document: &mut OpenApiDocument, policy: &crate::route_policies::RoutePolicy) {
+    if let Some(schema) = policy.body_schema {
+        document.register_schema(schema);
+    }
+    if let Some(schema) = policy.form_schema {
+        document.register_schema(schema);
+    }
+    if let Some(schema) = policy.output_schema {
+        document.register_schema(schema);
+    }
+}
+
 /// Derives an `OpenAPI` document from `routes` and the policies in `table`.
 #[must_use]
 pub fn derive_openapi_document(
@@ -55,10 +88,12 @@ pub fn derive_openapi_document(
     let mut document = OpenApiDocument::new(title, version);
     for &(method, raw_path) in routes {
         let (path, path_params) = extract_path_params(raw_path);
-        let policy = table
+        let matched = table
             .policy_for(raw_path)
-            .or_else(|| table.policy_for(&path))
-            .map(|(_, policy)| policy);
+            .or_else(|| table.policy_for(&path));
+        let group_name = matched.map(|(g, _)| g);
+        let policy = matched.map(|(_, policy)| policy);
+        let tag = infer_tag(&path, group_name);
         let security = policy.map_or_else(Vec::new, |policy| {
             let mut schemes: Vec<SecurityScheme> = Vec::new();
             for mode in &policy.auth_modes {
@@ -99,15 +134,7 @@ pub fn derive_openapi_document(
             status_codes.push(422);
         }
         if let Some(policy) = policy {
-            if let Some(schema) = policy.body_schema {
-                document.register_schema(schema);
-            }
-            if let Some(schema) = policy.form_schema {
-                document.register_schema(schema);
-            }
-            if let Some(schema) = policy.output_schema {
-                document.register_schema(schema);
-            }
+            register_policy_schemas(&mut document, policy);
         }
         let mut parameters = path_params;
         if let Some(query_schema) = policy.and_then(|policy| policy.query_schema) {
@@ -132,7 +159,13 @@ pub fn derive_openapi_document(
             &path,
             method,
             OperationSpec {
+                tags: vec![tag],
                 summary: format!("{method} {path}"),
+                operation_id: Some(format!(
+                    "{}_{}",
+                    method.to_ascii_lowercase(),
+                    path.trim_matches('/').replace(['/', '{', '}', ':'], "_")
+                )),
                 status_codes,
                 security,
                 parameters,
