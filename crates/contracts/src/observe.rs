@@ -29,7 +29,7 @@ pub use channel::{
 pub use span::{
     FINISHED_SPAN_MAX_ATTRIBUTES, FinishedSpan, FinishedSpanAttribute, FinishedSpanAttributeValue,
 };
-use text::{mix_u64, parse_traceparent_parts, valid_tracestate_key, valid_tracestate_value};
+use text::{mix_u64, parse_traceparent_parts};
 
 /// Number of RED shards bounding contention on hot paths.
 pub const RED_SHARDS: usize = 8;
@@ -248,84 +248,21 @@ impl TraceContext {
     pub fn parse_tracestate(header: &str) -> Option<TraceState<'_>> {
         TraceState::parse(header)
     }
-}
 
-/// Maximum number of members in a W3C `tracestate` header.
-pub const TRACESTATE_MAX_ENTRIES: usize = 32;
-
-/// Maximum byte length of a W3C `tracestate` header.
-pub const TRACESTATE_MAX_LEN: usize = 512;
-
-/// Maximum byte length of a single `tracestate` value.
-pub const TRACESTATE_MAX_VALUE_LEN: usize = 256;
-
-/// Validated, borrowed view of a W3C `tracestate` header.
-///
-/// Parsing keeps the original slice, so no heap allocation or dependency is
-/// needed. Duplicate keys are rejected to keep lookup deterministic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TraceState<'a> {
-    raw: &'a str,
-    count: usize,
-}
-
-impl<'a> TraceState<'a> {
-    /// Validates a `tracestate` header, returning `None` when malformed.
-    ///
-    /// An empty header represents a valid empty state. Keys are case-sensitive.
+    /// Parses a W3C `baggage` header carried alongside `traceparent`.
     #[must_use]
-    pub fn parse(header: &'a str) -> Option<Self> {
-        if header.len() > TRACESTATE_MAX_LEN {
-            return None;
-        }
-        let mut count = 0_usize;
-        let mut seen = [None; TRACESTATE_MAX_ENTRIES];
-        for member in header.split(',') {
-            let member = member.trim();
-            if member.is_empty() && header.is_empty() {
-                continue;
-            }
-            let (key, value) = member.split_once('=')?;
-            if !valid_tracestate_key(key) || !valid_tracestate_value(value) {
-                return None;
-            }
-            if seen[..count].contains(&Some(key)) || count == TRACESTATE_MAX_ENTRIES {
-                return None;
-            }
-            seen[count] = Some(key);
-            count += 1;
-        }
-        Some(Self { raw: header, count })
-    }
-
-    /// Returns the value for `key`, or `None` when the key is absent.
-    #[must_use]
-    pub fn get(&self, key: &str) -> Option<&'a str> {
-        self.raw
-            .split(',')
-            .filter_map(|member| member.trim().split_once('='))
-            .find(|(candidate, _)| *candidate == key)
-            .map(|(_, value)| value)
-    }
-
-    /// Returns the number of validated members.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.count
-    }
-
-    /// Returns whether the state has no members.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    /// Returns the original header text.
-    #[must_use]
-    pub const fn as_str(&self) -> &'a str {
-        self.raw
+    pub fn parse_baggage(header: &str) -> Option<Baggage<'_>> {
+        Baggage::parse(header)
     }
 }
+
+#[path = "observe_header.rs"]
+mod header_impl;
+
+pub use header_impl::{
+    BAGGAGE_MAX_ENTRIES, BAGGAGE_MAX_KEY_LEN, BAGGAGE_MAX_LEN, BAGGAGE_MAX_VALUE_LEN, Baggage,
+    TRACESTATE_MAX_ENTRIES, TRACESTATE_MAX_LEN, TRACESTATE_MAX_VALUE_LEN, TraceState,
+};
 
 /// Outcome reported by a [`SpanExporter`] after a batch is offered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -438,6 +375,32 @@ mod tests {
         assert!(TraceState::parse(oversized).is_none(), "value too long");
         let long = core::str::from_utf8(&[b'x'; TRACESTATE_MAX_LEN + 1]).expect("ascii header");
         assert!(TraceState::parse(long).is_none(), "header too long");
+    }
+
+    #[test]
+    fn baggage_round_trips_values_properties_and_rejects_malformed() {
+        let raw = "sessionId=abc123;Secure, userId=42, theme=dark%20mode";
+        let baggage = Baggage::parse(raw).expect("valid baggage");
+        assert_eq!(baggage.len(), 3, "member count");
+        assert_eq!(baggage.get("sessionId"), Some("abc123"), "value drops properties");
+        assert_eq!(baggage.get("theme"), Some("dark%20mode"), "percent-encoding kept");
+        assert_eq!(baggage.get("absent"), None, "absent key");
+        let mut entries = baggage.entries();
+        assert_eq!(entries.next(), Some(("sessionId", "abc123")), "first entry");
+        assert_eq!(entries.next(), Some(("userId", "42")), "second entry");
+        assert_eq!(entries.next(), Some(("theme", "dark%20mode")), "third entry");
+        assert_eq!(entries.next(), None, "entries exhausted");
+        assert!(Baggage::parse("").expect("empty baggage").is_empty(), "empty is valid");
+        assert!(TraceContext::parse_baggage("k=v").is_some(), "via trace context");
+        assert!(Baggage::parse("k=a,k=b").is_none(), "duplicate key");
+        assert!(Baggage::parse("k").is_none(), "missing equals");
+        assert!(Baggage::parse("k=").is_none(), "empty value");
+        assert!(Baggage::parse("=v").is_none(), "empty key");
+        assert!(Baggage::parse("bad key=v").is_none(), "space in key");
+        assert!(Baggage::parse("k=a;b").is_some(), "bare property allowed");
+        assert!(Baggage::parse("k=a;").is_none(), "empty property");
+        assert!(Baggage::parse("k=a b").is_none(), "space in value");
+        assert!(Baggage::parse(&"x".repeat(BAGGAGE_MAX_LEN + 1)).is_none(), "header too long");
     }
 
     #[test]

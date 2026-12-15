@@ -12,6 +12,8 @@ pub mod content_codec;
 pub mod error;
 #[cfg(feature = "json")]
 pub mod json;
+#[cfg(feature = "json5")]
+pub mod json5;
 #[cfg(feature = "json")]
 pub mod validate;
 #[cfg(feature = "json")]
@@ -34,6 +36,8 @@ pub mod compression;
 #[cfg(feature = "alloc")]
 pub use content_codec::{CodecEntry, CodecValue, sanitize_csv_cell, select as select_content_codec};
 pub use error::CodecError;
+#[cfg(feature = "json5")]
+pub use json5::{parse_json5, parse_json5_with_limits};
 #[cfg(feature = "json")]
 pub use json::{
     JsonLimits, JsonValue, NdjsonDecoder, fuzz_parse_json, parse_json, parse_json_with_limits,

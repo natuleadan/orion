@@ -34,7 +34,10 @@ pub use csrf_rules::{
     CsrfBody, CsrfCookieMode, CsrfRoute, generate_csrf_token, is_exempt_path, issue_csrf_cookie,
     issue_csrf_cookie_with_mode, verify_csrf_request,
 };
-pub use log::{escape_json_string, escape_log_value, format_structured_log};
+pub use log::{
+    LogValue, escape_json_string, escape_log_value, format_structured_log,
+    format_typed_log, format_typed_log_json,
+};
 pub use outbound::HeaderSanitize;
 pub use policies::{
     AuthTransport, CorsOutcome, CorsPolicy, CredentialsMode, CspBuilder, CsrfGuard, HstsOptions,

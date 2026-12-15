@@ -3,7 +3,7 @@
 //! Kept dependency-free and allocation-free so `observe` stays usable on
 //! `no_std` targets with 64-bit atomics.
 
-use super::TRACESTATE_MAX_VALUE_LEN;
+use super::{BAGGAGE_MAX_KEY_LEN, BAGGAGE_MAX_VALUE_LEN, TRACESTATE_MAX_VALUE_LEN};
 
 /// Validates a W3C `tracestate` key without allocating.
 pub(super) fn valid_tracestate_key(key: &str) -> bool {
@@ -33,6 +33,30 @@ pub(super) fn valid_tracestate_value(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| (0x20..=0x7e).contains(&byte) && byte != b',' && byte != b'=')
+}
+
+/// Validates a W3C `baggage` key (an RFC 9110 token) without allocating.
+pub(super) fn valid_baggage_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= BAGGAGE_MAX_KEY_LEN
+        && key.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
+                        | b'_' | b'`' | b'|' | b'~'
+                )
+        })
+}
+
+/// Validates a W3C `baggage` value: visible ASCII except quote, comma,
+/// semicolon, and backslash (percent-encoding stays allowed).
+pub(super) fn valid_baggage_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= BAGGAGE_MAX_VALUE_LEN
+        && value
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte) && !matches!(byte, b'"' | b',' | b';' | b'\\'))
 }
 
 /// Decodes one hexadecimal byte pair.

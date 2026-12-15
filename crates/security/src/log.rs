@@ -317,6 +317,37 @@ pub fn format_typed_log(fields: &[(&str, LogValue)]) -> String {
     line
 }
 
+/// Builds a single-line JSON log record from typed field values.
+///
+/// Redaction matches [`format_typed_log`]: sensitive field names mask
+/// `Text` values, `Redacted` always renders `"***"`, numbers and booleans
+/// render bare, and keys keep caller order. Keys are JSON-escaped verbatim.
+#[must_use]
+pub fn format_typed_log_json(fields: &[(&str, LogValue)]) -> String {
+    let mut line = String::from("{");
+    for (index, (key, value)) in fields.iter().enumerate() {
+        if index > 0 {
+            line.push(',');
+        }
+        line.push('"');
+        line.push_str(&escape_json_string(key));
+        line.push_str("\":");
+        match value {
+            LogValue::Text(text) if is_sensitive_name(key) => line.push_str("\"***\""),
+            LogValue::Text(text) => {
+                line.push('"');
+                line.push_str(&escape_json_string(&redact_pii(text)));
+                line.push('"');
+            }
+            LogValue::Redacted => line.push_str("\"***\""),
+            LogValue::Number(number) => line.push_str(&number.to_string()),
+            LogValue::Bool(flag) => line.push_str(if *flag { "true" } else { "false" }),
+        }
+    }
+    line.push('}');
+    line
+}
+
 /// Builds a structured log line, redacting PII and escaping every value.
 #[must_use]
 pub fn format_structured_log(fields: &[(&str, &str)]) -> String {
@@ -334,6 +365,26 @@ mod tests {
         assert!(!redacted.contains("abc123"), "token removed");
         assert!(!redacted.contains("5551234567"), "digits removed");
         assert_eq!(redacted.matches(PII_REDACTION).count(), 3, "three spans");
+    }
+
+    #[test]
+    fn typed_log_json_renders_typed_values_with_redaction() {
+        let line = format_typed_log_json(&[
+            ("message", LogValue::Text(String::from("he said \"hi\""))),
+            ("count", LogValue::Number(-42)),
+            ("ok", LogValue::Bool(true)),
+            ("password", LogValue::Text(String::from("hunter2"))),
+            ("token", LogValue::Redacted),
+            ("mail", LogValue::Text(String::from("user@example.com"))),
+        ]);
+        assert!(line.starts_with('{') && line.ends_with('}'), "object shape: {line}");
+        assert!(line.contains("\"message\":\"he said \\\"hi\\\"\""), "escaped text: {line}");
+        assert!(line.contains("\"count\":-42"), "bare number: {line}");
+        assert!(line.contains("\"ok\":true"), "bare bool: {line}");
+        assert!(line.contains("\"password\":\"***\""), "sensitive masked: {line}");
+        assert!(line.contains("\"token\":\"***\""), "redacted variant: {line}");
+        assert!(!line.contains("example.com"), "pii redacted: {line}");
+        assert!(!line.contains('\n'), "single line: {line}");
     }
 
     #[test]
