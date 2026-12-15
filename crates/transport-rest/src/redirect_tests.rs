@@ -155,3 +155,87 @@
         assert_eq!(head.header("content-length"), get.header("content-length"));
         assert_eq!(head.header("content-length"), Some("2"));
     }
+
+    #[test]
+    fn redirect_307_wildcards_params_query_preservation_and_rule_methods() {
+        let mut table = RedirectTable::new();
+        table
+            .insert_rule(
+                "/old/*",
+                RedirectStatus::MovedPermanently,
+                "/new/*",
+                &[],
+                RedirectQueryPolicy::Drop,
+            )
+            .expect("wildcard");
+        table
+            .insert_rule(
+                "/user/:id",
+                RedirectStatus::TemporaryRedirect,
+                "/profile/:id",
+                &["GET", "POST"],
+                RedirectQueryPolicy::Preserve,
+            )
+            .expect("param");
+        table
+            .insert_rule(
+                "/search",
+                RedirectStatus::PermanentRedirect,
+                "/api/search",
+                &[],
+                RedirectQueryPolicy::Preserve,
+            )
+            .expect("query");
+
+        let (st1, hdr1, _) = table.response_for("/old/docs/v2").expect("wildcard hit");
+        assert_eq!(st1, 301);
+        assert_eq!(hdr1[0].1, "/new/docs/v2");
+
+        let (st2, hdr2, _) = table
+            .response_for_method("/user/42?tab=bio", "POST")
+            .expect("307 post");
+        assert_eq!(st2, 307);
+        assert_eq!(hdr2[0].1, "/profile/42?tab=bio");
+        assert!(table.response_for_method("/user/42", "DELETE").is_none());
+
+        let (st3, hdr3, _) = table.response_for("/search?q=orion").expect("308 query");
+        assert_eq!(st3, 308);
+        assert_eq!(hdr3[0].1, "/api/search?q=orion");
+    }
+
+    #[test]
+    fn redirect_patterns_prefer_longest_prefix() {
+        let mut table = RedirectTable::new();
+        table
+            .insert("/old/*", RedirectStatus::TemporaryRedirect, "/generic/*")
+            .expect("generic pattern");
+        table
+            .insert("/old/special/*", RedirectStatus::MovedPermanently, "/specific/*")
+            .expect("specific pattern");
+        let (status, headers, _) = table.response_for("/old/special/page").expect("specific resolves");
+        assert_eq!(status, 301);
+        assert_eq!(headers[0].1, "/specific/page");
+        let (status, headers, _) = table.response_for("/old/other").expect("generic resolves");
+        assert_eq!(status, 307);
+        assert_eq!(headers[0].1, "/generic/other");
+    }
+
+    #[test]
+    fn redirect_param_substitution_respects_name_boundaries() {
+        let mut table = RedirectTable::new();
+        table
+            .insert("/users/:id/:id2", RedirectStatus::Found, "/target/:id2/:id")
+            .expect("param pattern");
+        let (_, headers, _) = table.response_for("/users/7/9").expect("params resolve");
+        assert_eq!(headers[0].1, "/target/9/7");
+    }
+
+    #[test]
+    fn redirect_resolved_location_is_revalidated() {
+        let mut table = RedirectTable::new();
+        table
+            .insert("/jump/:next", RedirectStatus::Found, "/go/:next")
+            .expect("param rule");
+        assert!(table.response_for("/jump/a@b").is_none(), "resolved location with authority marker is rejected");
+    }
+

@@ -8,6 +8,8 @@ use crate::error::RestError;
 use crate::extract::query_is_safe;
 use crate::http_types::{HttpRequest, HttpResponse};
 use crate::method::HttpMethod;
+#[path = "redirect_match.rs"]
+mod redirect_match;
 use crate::pipeline::{HttpPipeline, PipelinePolicy};
 use crate::router::{
     RouteMatch, RoutePolicy, RouteResolution, Router, https_redirect_location,
@@ -180,6 +182,8 @@ pub enum RedirectStatus {
     MovedPermanently,
     /// `302 Found`.
     Found,
+    /// `307 Temporary Redirect`.
+    TemporaryRedirect,
     /// `308 Permanent Redirect`.
     PermanentRedirect,
 }
@@ -191,16 +195,30 @@ impl RedirectStatus {
         match self {
             Self::MovedPermanently => 301,
             Self::Found => 302,
+            Self::TemporaryRedirect => 307,
             Self::PermanentRedirect => 308,
         }
     }
 }
 
-/// A validated redirect destination and its status.
+/// Policy controlling whether inbound query parameters are forwarded on redirect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum RedirectQueryPolicy {
+    /// Drop inbound query parameters and emit the static rule target.
+    #[default]
+    Drop,
+    /// Append validated inbound query parameters to the resolved target.
+    Preserve,
+}
+
+/// A validated redirect destination, status, and optional method/query policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedirectRule {
     status: RedirectStatus,
     target: String,
+    methods: Vec<String>,
+    query_policy: RedirectQueryPolicy,
 }
 
 impl RedirectRule {
@@ -217,10 +235,11 @@ impl RedirectRule {
     }
 }
 
-/// Declarative redirects keyed by canonical source path.
+/// Declarative redirects supporting exact, `:param`, and `/*` wildcard patterns.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RedirectTable {
     rules: BTreeMap<String, RedirectRule>,
+    patterns: Vec<(String, RedirectRule)>,
 }
 
 impl RedirectTable {
@@ -229,6 +248,7 @@ impl RedirectTable {
     pub fn new() -> Self {
         Self {
             rules: BTreeMap::new(),
+            patterns: Vec::new(),
         }
     }
 
@@ -257,6 +277,26 @@ impl RedirectTable {
         status: RedirectStatus,
         target: &str,
     ) -> Result<(), RestError> {
+        self.insert_rule(source, status, target, &[], RedirectQueryPolicy::Drop)
+    }
+
+    /// Registers a redirect rule with explicit allowed `methods` and [`RedirectQueryPolicy`].
+    ///
+    /// Supports exact paths (`/old`), `:param` segments (`/user/:id`), and trailing
+    /// wildcard suffixes (`/old/*`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::BadRequest`] on an unsafe source, open-redirect target,
+    /// insecure query, fragment, or duplicate source.
+    pub fn insert_rule(
+        &mut self,
+        source: &str,
+        status: RedirectStatus,
+        target: &str,
+        methods: &[&str],
+        query_policy: RedirectQueryPolicy,
+    ) -> Result<(), RestError> {
         if !source.starts_with('/')
             || source.contains('?')
             || source.contains('#')
@@ -273,26 +313,31 @@ impl RedirectTable {
         if checked.contains('@') || checked.contains('#') {
             return Err(RestError::BadRequest("unsafe redirect target"));
         }
-        if self.rules.contains_key(source) {
+        let is_pattern = source.contains(':') || source.ends_with("/*");
+        if self.rules.contains_key(source) || self.patterns.iter().any(|(s, _)| s == source) {
             return Err(RestError::BadRequest("duplicate redirect source"));
         }
-        let _previous = self.rules.insert(
-            String::from(source),
-            RedirectRule {
-                status,
-                target: String::from(checked),
-            },
-        );
+        let rule = RedirectRule {
+            status,
+            target: String::from(checked),
+            methods: methods.iter().map(|m| m.to_ascii_uppercase()).collect(),
+            query_policy,
+        };
+        if is_pattern {
+            self.patterns.push((String::from(source), rule));
+        } else {
+            let _previous = self.rules.insert(String::from(source), rule);
+        }
         Ok(())
     }
 
-    /// Returns the rule registered for `path`, if any.
+    /// Returns the exact rule registered for `path`, if any.
     #[must_use]
     pub fn rule_for(&self, path: &str) -> Option<&RedirectRule> {
         self.rules.get(path)
     }
 
-    /// Builds a redirect reply for `path` only when `method` may follow it.
+    /// Builds a redirect reply for `path` only when `method` is permitted by the rule.
     #[must_use]
     #[expect(clippy::type_complexity, reason = "same reply shape as response_for")]
     pub fn response_for_method(
@@ -300,26 +345,69 @@ impl RedirectTable {
         path: &str,
         method: &str,
     ) -> Option<(u16, Vec<(String, String)>, Vec<u8>)> {
-        if !redirect_method_allowed(method) {
+        let (clean_path, inbound_query) = path.split_once('?').unwrap_or((path, ""));
+        let (rule, resolved) = self.resolve_rule(clean_path)?;
+        let allowed = if rule.methods.is_empty() {
+            redirect_method_allowed(method)
+        } else {
+            rule.methods.iter().any(|m| m.eq_ignore_ascii_case(method))
+        };
+        if !allowed {
             return None;
         }
-        self.response_for(path)
+        let location = append_query_if_preserved(&resolved, inbound_query, rule.query_policy);
+        Some(build_redirect_reply(rule.status, location))
     }
 
     /// Builds a `(status, headers, body)` redirect reply for `path`.
     #[must_use]
     #[expect(clippy::type_complexity, reason = "same reply shape as https_redirect_response")]
     pub fn response_for(&self, path: &str) -> Option<(u16, Vec<(String, String)>, Vec<u8>)> {
-        let rule = self.rules.get(path)?;
-        Some((
-            rule.status.code(),
-            vec![
-                (String::from("Location"), rule.target.clone()),
-                (String::from("Cache-Control"), String::from("no-store")),
-            ],
-            Vec::new(),
-        ))
+        let (clean_path, inbound_query) = path.split_once('?').unwrap_or((path, ""));
+        let (rule, resolved) = self.resolve_rule(clean_path)?;
+        let location = append_query_if_preserved(&resolved, inbound_query, rule.query_policy);
+        Some(build_redirect_reply(rule.status, location))
     }
+
+    fn resolve_rule(&self, clean_path: &str) -> Option<(&RedirectRule, String)> {
+        if let Some(exact) = self.rules.get(clean_path) {
+            return Some((exact, exact.target.clone()));
+        }
+        let mut best: Option<(&RedirectRule, String, usize)> = None;
+        for (pattern, rule) in &self.patterns {
+            if let Some(resolved) = redirect_match::match_redirect_pattern(pattern, clean_path, &rule.target) {
+                let longer = best.as_ref().is_none_or(|(_, _, len)| pattern.len() > *len);
+                if longer {
+                    best = Some((rule, resolved, pattern.len()));
+                }
+            }
+        }
+        let (rule, resolved, _) = best?;
+        let checked = HeaderSanitize::validate_location(&resolved).ok()?;
+        if checked.contains('@') || checked.contains('#') {
+            return None;
+        }
+        Some((rule, String::from(checked)))
+    }
+}
+
+fn build_redirect_reply(status: RedirectStatus, location: String) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    (
+        status.code(),
+        vec![
+            (String::from("Location"), location),
+            (String::from("Cache-Control"), String::from("no-store")),
+        ],
+        Vec::new(),
+    )
+}
+
+fn append_query_if_preserved(base_target: &str, inbound_query: &str, policy: RedirectQueryPolicy) -> String {
+    if policy == RedirectQueryPolicy::Preserve && !inbound_query.is_empty() && query_is_safe(inbound_query) {
+        let sep = if base_target.contains('?') { '&' } else { '?' };
+        return format!("{base_target}{sep}{inbound_query}");
+    }
+    String::from(base_target)
 }
 
 /// Collapses duplicate and trailing slashes so SPA fallbacks cannot loop.

@@ -6,21 +6,35 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod error_pressure_breaker;
+pub mod pressure_shedder;
 pub mod batch;
+pub mod bloom;
 pub mod breaker;
 pub mod concurrency;
 pub mod error;
 pub mod idempotency;
+pub mod pair_choice;
 pub mod policy;
 pub mod quota;
 pub mod quota_token;
 pub mod quota_gcra;
+pub mod bucket_window;
+#[cfg(feature = "std")]
+pub mod single_flight;
 pub mod timer;
 
+pub use adaptive_breaker::ErrorPressureBreaker;
+pub use adaptive_shedder::{PressureShedder, ShedDecision};
 pub use batch::BatchExecutor;
 pub use breaker::{BreakerObserver, TripPhase, CallOutcome, TripGate};
 #[cfg(target_has_atomic = "ptr")]
 pub use breaker::TransitionCounter;
+pub use p2c::{EndpointOutcome, PairChoiceBalancer};
+pub use bloom::BloomFilter;
+pub use rolling_window::BucketWindow;
+#[cfg(feature = "std")]
+pub use single_flight::{FlightOutcome, SingleFlight};
 pub use policy::{FailurePolicy, decide};
 #[cfg(target_has_atomic = "ptr")]
 pub use concurrency::{Bulkhead, BulkheadPermit};

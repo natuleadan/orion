@@ -163,3 +163,36 @@ fn extension_validation_allows_clean_extensions_and_rejects_traversal() {
         Err(RestError::BadRequest("unsafe multipart filename"))
     );
 }
+
+#[test]
+fn validate_magic_mime_detects_real_signatures_and_rejects_spoofed_extensions() {
+    let valid_png = MultipartFields::from_parts(vec![MultipartPart {
+        name: String::from("avatar"),
+        filename: Some(String::from("avatar.png")),
+        content_type: Some(String::from("image/png")),
+        bytes: b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec(),
+    }]);
+    valid_png
+        .validate_magic_mime(&["image/png", "image/jpeg"])
+        .expect("real png passes");
+
+    let spoofed = MultipartFields::from_parts(vec![MultipartPart {
+        name: String::from("avatar"),
+        filename: Some(String::from("avatar.png")),
+        content_type: Some(String::from("image/png")),
+        bytes: b"\x7fELF\x02\x01\x01\x00".to_vec(),
+    }]);
+    assert_eq!(
+        spoofed.validate_magic_mime(&["image/png", "image/jpeg"]),
+        Err(RestError::UnsupportedMediaType)
+    );
+}
+
+#[test]
+fn detect_mime_from_bytes_recognizes_json_and_html() {
+    assert_eq!(detect_mime_from_bytes(b"{\"a\":1}"), "application/json");
+    assert_eq!(detect_mime_from_bytes(b"  [1, 2]"), "application/json");
+    assert_eq!(detect_mime_from_bytes(b"<!DOCTYPE html><html>"), "text/html");
+    assert_eq!(detect_mime_from_bytes(b"<HTML>hi"), "text/html");
+    assert_eq!(detect_mime_from_bytes(b"plain text"), "text/plain");
+}

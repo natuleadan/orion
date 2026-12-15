@@ -9,6 +9,9 @@ use orion_contracts::{
 };
 use orion_transport_rest::range::{range_response, unsatisfiable_range_response};
 
+#[path = "static_listing.rs"]
+mod listing;
+
 /// Configuration for [`StaticFilesInvoker`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaticFilesConfig {
@@ -16,7 +19,9 @@ pub struct StaticFilesConfig {
     url_prefix: String,
     max_file_bytes: usize,
     cache_control: String,
-    index_file: Option<String>,
+    index_names: Vec<String>,
+    browse: bool,
+    download_attachment: bool,
 }
 
 impl StaticFilesConfig {
@@ -28,7 +33,9 @@ impl StaticFilesConfig {
             url_prefix: String::from("/static"),
             max_file_bytes: 8 * 1024 * 1024,
             cache_control: String::from("public, max-age=60"),
-            index_file: Some(String::from("index.html")),
+            index_names: vec![String::from("index.html")],
+            browse: false,
+            download_attachment: false,
         }
     }
 
@@ -67,7 +74,28 @@ impl StaticFilesConfig {
     /// Sets or disables the directory index file name (default `Some("index.html")`).
     #[must_use]
     pub fn with_index_file(mut self, index_file: Option<&str>) -> Self {
-        self.index_file = index_file.map(String::from);
+        self.index_names = index_file.map_or_else(Vec::new, |name| vec![String::from(name)]);
+        self
+    }
+
+    /// Sets the ordered directory index candidates tried before browse fallback.
+    #[must_use]
+    pub fn with_index_names(mut self, names: &[&str]) -> Self {
+        self.index_names = names.iter().map(|name| String::from(*name)).collect();
+        self
+    }
+
+    /// Enables directory listings when no index candidate exists.
+    #[must_use]
+    pub const fn with_browse(mut self) -> Self {
+        self.browse = true;
+        self
+    }
+
+    /// Serves files with a `Content-Disposition: attachment` header.
+    #[must_use]
+    pub const fn with_download_attachment(mut self) -> Self {
+        self.download_attachment = true;
         self
     }
 }
@@ -116,6 +144,10 @@ impl StaticFilesInvoker {
         let meta = std::fs::metadata(&resolved).map_err(|_err| {
             DomainError::new(ErrorKind::NotFound, "STATIC_NOT_FOUND", "static file not found")
         })?;
+        if meta.is_dir() {
+            let base = format!("{}/", path_only.trim_end_matches('/'));
+            return self.browse_listing(&resolved, body_mode, &base);
+        }
         let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
         if file_len > self.config.max_file_bytes {
             return Err(DomainError::new(
@@ -145,14 +177,19 @@ impl StaticFilesInvoker {
         }
 
         if let Some(range_hdr) = header_value(headers, "range") {
-            return Ok(build_range_output(
+            let mut out = build_range_output(
                 &bytes,
                 range_hdr,
                 &etag,
                 content_type,
                 &self.config.cache_control,
                 body_mode,
-            ));
+            );
+            if self.config.download_attachment {
+                out.metadata
+                    .insert(String::from("content-disposition"), listing::attachment_header(&resolved));
+            }
+            return Ok(out);
         }
 
         let total_len = bytes.len().to_string();
@@ -174,7 +211,15 @@ impl StaticFilesInvoker {
             .insert(String::from("cache-control"), self.config.cache_control.clone());
         out.metadata
             .insert(String::from("accept-ranges"), String::from("bytes"));
+        if self.config.download_attachment {
+            out.metadata
+                .insert(String::from("content-disposition"), listing::attachment_header(&resolved));
+        }
         Ok(out)
+    }
+
+    fn browse_listing(&self, dir: &Path, body_mode: BodyMode, base: &str) -> Result<OperationOutput, DomainError> {
+        listing::browse_listing(dir, body_mode, &self.config.cache_control, base)
     }
 
     fn strip_prefix(&self, path: &str) -> Result<String, DomainError> {
@@ -218,14 +263,23 @@ impl StaticFilesInvoker {
         })?;
         let mut candidate = canonical_root.join(rel_path);
         if candidate.is_dir() {
-            let Some(index) = &self.config.index_file else {
+            let mut index_candidate = None;
+            for name in &self.config.index_names {
+                let attempt = candidate.join(name);
+                if attempt.is_file() {
+                    index_candidate = Some(attempt);
+                    break;
+                }
+            }
+            if let Some(attempt) = index_candidate {
+                candidate = attempt;
+            } else if !self.config.browse {
                 return Err(DomainError::new(
                     ErrorKind::NotFound,
                     "STATIC_NOT_FOUND",
                     "directory listing is disabled",
                 ));
-            };
-            candidate = candidate.join(index);
+            }
         }
         let canonical_file = std::fs::canonicalize(&candidate).map_err(|_err| {
             DomainError::new(ErrorKind::NotFound, "STATIC_NOT_FOUND", "static file not found")

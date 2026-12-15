@@ -198,6 +198,75 @@ impl MultipartFields {
         }
         Ok(())
     }
+
+    /// Validates all uploaded files against `allowed_mimes` by inspecting magic bytes.
+    ///
+    /// Prevents extension spoofing (such as renaming an executable to `.png`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::UnsupportedMediaType`] when detected magic bytes do not match `allowed_mimes`.
+    pub fn validate_magic_mime(&self, allowed_mimes: &[&str]) -> Result<(), RestError> {
+        for part in &self.files {
+            let detected = detect_mime_from_bytes(&part.bytes);
+            if !allowed_mimes
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(detected))
+            {
+                return Err(RestError::UnsupportedMediaType);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Sniffs common binary and text MIME types from leading magic bytes.
+#[must_use]
+pub fn detect_mime_from_bytes(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png";
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg";
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif";
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return "application/pdf";
+    }
+    if bytes.starts_with(b"PK\x03\x04") {
+        return "application/zip";
+    }
+    if bytes.starts_with(&[0x1F, 0x8B]) {
+        return "application/gzip";
+    }
+    let sample = &bytes[..bytes.len().min(512)];
+    let trimmed = {
+        let mut start = 0_usize;
+        while start < sample.len() && matches!(sample[start], b' ' | b'\t' | b'\r' | b'\n') {
+            start += 1;
+        }
+        &sample[start..]
+    };
+    if trimmed.starts_with(b"{") || trimmed.starts_with(b"[") {
+        return "application/json";
+    }
+    if (trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case(b"<htm"))
+        || (trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case(b"<!doctype"))
+    {
+        return "text/html";
+    }
+    if !sample.is_empty()
+        && core::str::from_utf8(sample).is_ok()
+        && !sample.iter().any(|&b| b < 0x09 || (b > 0x0D && b < 0x20))
+    {
+        return "text/plain";
+    }
+    "application/octet-stream"
 }
 
 /// Parses a bounded `multipart/form-data` body.

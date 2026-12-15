@@ -19,7 +19,6 @@ use tokio::io::AsyncWriteExt;
 use crate::access_log::{capture_log_fields, elapsed_ms};
 use crate::server_span::ServerSpanCapture;
 use crate::header_sanitize::sanitize_inbound_headers;
-use crate::http_probe::probe_state;
 use crate::http_server::HttpRequest;
 use crate::http_targets::ConnectionTargets;
 use crate::http_util::fnv_digest;
@@ -92,6 +91,7 @@ async fn dispatch_isolated(
     let ConnectionTargets { mux, invoker, factory, admission: _, policies, cancellation, hooks, transport_security: _, peer_credentials } = targets;
     let started = std::time::Instant::now();
     let timeout_ms = policies.timeouts.request_ms.max(1);
+    let mut shed_permit = crate::load_shedder::admit_policies(&policies, crate::access_log::unix_ms_u64(), &request.path)?;
     let hooks_ref = hooks.clone();
     let destroy_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tracked_destroy = Arc::clone(&destroy_emitted);
@@ -113,7 +113,10 @@ async fn dispatch_isolated(
     });
     let abort_handle = joined_fut.abort_handle();
     match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), joined_fut).await {
-        Ok(Ok(output)) => output,
+        Ok(Ok(output)) => {
+            crate::load_shedder::complete_permit(shed_permit.take(), crate::load_shedder::outcome_status(&output), u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            output
+        }
         Ok(Err(join)) if join.is_panic() => {
             crate::access_log::record_http_outcome(500, started);
             crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 500, "HTTP_SERVER", &destroy_emitted);
@@ -381,13 +384,8 @@ async fn dispatch_early(
     if let Some(reply) = crate::http_redirect::apply_table(&request.path, &policies.redirects) {
         return Some(Ok(reply));
     }
-    if let Some((status, text)) =
-        crate::http_server::evaluate_registered_probe(&request.path, cancellation, &policies.health_probes).await
-    {
-        return Some(Ok((status, text.into_bytes(), BTreeMap::new())));
-    }
-    if let Some((status, text)) = ProtocolMux::handle_admin_probe(&request.path, probe_state(cancellation)) {
-        return Some(Ok((status, text.as_bytes().to_vec(), BTreeMap::new())));
+    if let Some(reply) = crate::http_probe::dispatch_probe_paths(&request.path, policies, cancellation).await {
+        return Some(reply);
     }
     if let Some(error) = mux.observe_h2_frame(&request.body, now_ms) {
         return Some(Err(error));

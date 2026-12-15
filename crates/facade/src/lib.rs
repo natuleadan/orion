@@ -92,6 +92,14 @@ pub mod mux_guard;
 #[cfg(feature = "udp")]
 pub mod mux_udp;
 pub mod peer_auth;
+pub mod probe_state;
+pub use probe_state::KubeProbeState;
+pub mod load_shedder;
+pub use load_shedder::{PressureShedderGate, CpuSampler, LoadShedPermit, system_cpu_sampler};
+#[cfg(feature = "resilience")]
+pub mod resilient_client;
+#[cfg(feature = "resilience")]
+pub use resilient_client::{ResilientClient, ResilientEndpointPool};
 #[cfg(feature = "uds")]
 pub mod uds;
 pub(crate) mod http_util;

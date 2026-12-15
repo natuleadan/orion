@@ -1,6 +1,5 @@
 //! TLS, HTTP/2 settings and streaming-hub extensions on [`AppBuilder`].
 
-#[cfg(all(feature = "rest", feature = "tls"))]
 use orion_contracts::{DomainError, ErrorKind};
 
 use crate::builder::AppBuilder;
@@ -86,6 +85,69 @@ impl AppBuilder {
             )
         })?;
         self.tls = Some(acceptor);
+        Ok(self)
+    }
+
+    /// Serves Kubernetes-style probes from shared lifecycle state.
+    ///
+    /// `/startupz`, `/livez` (alias `/healthz`), and `/readyz` answer from
+    /// `probes`; readiness flips to `503` the moment shutdown begins.
+    #[must_use]
+    pub fn with_kube_probes(mut self, probes: std::sync::Arc<crate::probe_state::KubeProbeState>) -> Self {
+        self.kube_probes = Some(probes);
+        self
+    }
+
+    /// Installs an adaptive load-shedding gate consulted before dispatch.
+    #[must_use]
+    pub fn with_adaptive_load_shedder(
+        mut self,
+        gate: std::sync::Arc<crate::load_shedder::PressureShedderGate>,
+    ) -> Self {
+        self.load_shedder = Some(gate);
+        self
+    }
+
+    /// Feeds live operational-config updates from a reactive center into `gate`.
+    #[cfg(all(feature = "resilience", feature = "toml-config"))]
+    #[must_use]
+    pub fn with_config_center(
+        mut self,
+        center: std::sync::Arc<orion_runtime::LiveConfig<crate::config_reload::OperationalConfig>>,
+        gate: std::sync::Arc<crate::config_reload::FlagGateGuard>,
+    ) -> Self {
+        self.config_center = Some((center, gate));
+        self
+    }
+
+    /// Logs through a size-rotating file sink rooted at `dir/app.log`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when the log file cannot be opened.
+    pub fn with_rotating_file_log(
+        mut self,
+        dir: impl AsRef<std::path::Path>,
+        max_bytes: u64,
+        max_backups: usize,
+    ) -> Result<Self, DomainError> {
+        let path = dir.as_ref().join("app.log");
+        let sink = orion_runtime::RotatingFileLogSink::new(path, max_bytes, max_backups).map_err(|err| {
+            let detail = match err {
+                orion_runtime::RuntimeError::IoError => "rotating log sink io error",
+                orion_runtime::RuntimeError::LockPoisoned => "rotating log sink lock poisoned",
+                _ => "rotating log sink could not be opened",
+            };
+            DomainError::new(ErrorKind::Internal, "LOG_SINK_OPEN_FAILED", detail)
+        })?;
+        let level = self
+            .logger
+            .as_ref()
+            .map_or(orion_contracts::LogLevel::Info, crate::app_logger::AppLogger::min_level);
+        self.logger = Some(crate::app_logger::AppLogger::new(
+            std::sync::Arc::new(sink),
+            level,
+        ));
         Ok(self)
     }
 }

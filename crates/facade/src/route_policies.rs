@@ -106,6 +106,10 @@ pub struct RoutePolicies {
     pub(crate) redirects: RedirectTable,
     /// Optional additive streaming operation invoker (`O(1)` chunked HTTP/1.1 egress).
     pub(crate) streaming_invoker: Option<StreamingInvokerSlot>,
+    /// Cloud-native probe state served on `/startupz`, `/livez`, `/readyz` when set.
+    pub(crate) kube_probes: Option<std::sync::Arc<crate::probe_state::KubeProbeState>>,
+    /// Adaptive load-shedding gate consulted before dispatch when set.
+    pub(crate) load_shedder: Option<std::sync::Arc<crate::load_shedder::PressureShedderGate>>,
 }
 
 impl RoutePolicies {
@@ -344,6 +348,9 @@ pub struct RouteTable {
     routes: Vec<(String, String)>,
 }
 
+#[path = "route_table_impl.rs"]
+mod route_table_impl;
+
 impl RouteTable {
     /// Creates an empty route table.
     #[must_use]
@@ -351,66 +358,6 @@ impl RouteTable {
         Self::default()
     }
 
-    /// Registers a named policy group (`cors_group`, `csp_group`, ...).
-    #[must_use]
-    pub fn group(mut self, name: &str, policy: RoutePolicy) -> Self {
-        self.groups.insert(String::from(name), policy);
-        self
-    }
-
-    /// Binds a URL prefix to a registered group.
-    #[must_use]
-    pub fn route(mut self, prefix: &str, group: &str) -> Self {
-        if !prefix.is_empty() {
-            self.routes.push((String::from(prefix), String::from(group)));
-        }
-        self
-    }
-
-    /// Returns every registered `(prefix, group)` binding in registration order.
-    #[must_use]
-    pub fn routes(&self) -> &[(String, String)] {
-        &self.routes
-    }
-
-    /// Returns the registered group names in sorted order.
-    #[must_use]
-    pub fn group_names(&self) -> Vec<&str> {
-        self.groups.keys().map(String::as_str).collect()
-    }
-
-    /// Returns the full route inventory as structured entries.
-    #[must_use]
-    pub fn inventory(&self) -> Vec<RouteInventoryEntry> {
-        self.routes
-            .iter()
-            .map(|(prefix, group)| RouteInventoryEntry {
-                prefix: prefix.clone(),
-                group: group.clone(),
-            })
-            .collect()
-    }
-
-    /// Returns the longest matching `(prefix, policy)` for `canonical`, if any.
-    #[must_use]
-    pub fn policy_for<'a>(&'a self, canonical: &str) -> Option<(&'a str, &'a RoutePolicy)> {
-        let mut best: Option<(&'a str, &'a RoutePolicy)> = None;
-        for (prefix, group) in &self.routes {
-            let hit = canonical == prefix
-                || (canonical.starts_with(prefix.as_str())
-                    && canonical[prefix.len()..].starts_with('/'));
-            if !hit {
-                continue;
-            }
-            let replace = best.is_none_or(|(current, _)| prefix.len() > current.len());
-            if replace {
-                if let Some(policy) = self.groups.get(group) {
-                    best = Some((prefix.as_str(), policy));
-                }
-            }
-        }
-        best
-    }
 }
 
 

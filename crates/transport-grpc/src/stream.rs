@@ -8,8 +8,9 @@ use orion_contracts::{
 use orion_contracts::CancellationToken;
 #[cfg(feature = "outbound-grpc")]
 use orion_contracts::MonotonicClockPort;
-use orion_resilience::{CallOutcome, TripGate};
+use orion_resilience::{TripGate, PairChoiceBalancer};
 use crate::clock::SystemMonotonicClock;
+use crate::discovery_watch::MethodTimeouts;
 use crate::status::GrpcStatus;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GrpcDirection {
@@ -331,12 +332,14 @@ impl GrpcHealthService {
 /// Per-method HTTP/2 gRPC client with endpoint resolver, `MaxConnectionIdle`, and isolated circuit breakers.
 #[derive(Debug, Clone)]
 pub struct GrpcClient {
-    failure_threshold: u32,
-    cooldown_ms: u64,
-    max_connection_idle_ms: u64,
-    endpoints: Vec<String>,
-    last_activity_ms: u64,
-    breakers: BTreeMap<String, TripGate>,
+    pub(crate) failure_threshold: u32,
+    pub(crate) cooldown_ms: u64,
+    pub(crate) max_connection_idle_ms: u64,
+    pub(crate) endpoints: Vec<String>,
+    pub(crate) last_activity_ms: u64,
+    pub(crate) breakers: BTreeMap<String, TripGate>,
+    pub(crate) method_timeouts: Option<MethodTimeouts>,
+    pub(crate) balancer: Option<PairChoiceBalancer<String>>,
 }
 impl GrpcClient {
  /// Creates a [`GrpcClient`].
@@ -348,6 +351,8 @@ impl GrpcClient {
             endpoints: Vec::new(),
             last_activity_ms: 0,
             breakers: BTreeMap::new(),
+            method_timeouts: None,
+            balancer: None,
         }
     }
  /// Configures `MaxConnectionIdle` in milliseconds.
@@ -356,65 +361,18 @@ impl GrpcClient {
         self.max_connection_idle_ms = idle_ms;
         self
     }
- /// Updates active endpoints, ignoring empty updates to prevent outage.
-    pub fn update_endpoints(&mut self, next: Vec<String>) {
-        if !next.is_empty() {
-            self.endpoints = next;
-        }
-    }
- /// Returns currently active endpoints.
-    pub fn endpoints(&self) -> &[String] {
-        &self.endpoints
-    }
- /// Returns `true` if the connection exceeded `MaxConnectionIdle` and should recycle.
-    pub const fn is_idle_expired(&self, now_ms: u64) -> bool {
-        self.max_connection_idle_ms > 0
-            && now_ms.saturating_sub(self.last_activity_ms) >= self.max_connection_idle_ms
-    }
- /// Refreshes the last-activity timestamp after outbound carrier traffic.
-    ///
-    /// The timestamp never moves backwards, so a non-monotonic clock cannot
-    /// reopen an already expired idle window.
-    pub fn touch(&mut self, now_ms: u64) {
-        self.last_activity_ms = self.last_activity_ms.max(now_ms);
-    }
- /// Checks whether a call to `method` (e.g. `"/orion.v1.Auth/Verify"`) is allowed at `now_ms`.
- ///
- /// # Errors
- ///
- /// Returns [`GrpcStatus::Unavailable`] if the per-method breaker is open.
-    pub fn allow_method(&mut self, method: &str, now_ms: u64) -> Result<(), GrpcStatus> {
-        self.touch(now_ms);
-        let cb = self
-            .breakers
-            .entry(String::from(method))
-            .or_insert_with(|| TripGate::new(self.failure_threshold, self.cooldown_ms));
-        cb.allow(now_ms, None).map_err(|_e| GrpcStatus::Unavailable)
-    }
- /// Records the outcome for `method` (`4xx` client errors never trip breaker).
-    pub fn record_status(&mut self, method: &str, status: GrpcStatus, now_ms: u64) {
-        let cb = self
-            .breakers
-            .entry(String::from(method))
-            .or_insert_with(|| TripGate::new(self.failure_threshold, self.cooldown_ms));
-        let outcome = if status == GrpcStatus::Ok {
-            CallOutcome::Success
-        } else if status.is_client_error() {
-            CallOutcome::ClientError
-        } else {
-            CallOutcome::ServerFailure
-        };
-        cb.record_outcome(outcome, now_ms, None);
-    }
 }
 #[cfg(feature = "outbound-grpc")]
 static HOST_CLOCK: SystemMonotonicClock = SystemMonotonicClock;
+#[cfg(feature = "outbound-grpc")]
+static DEFAULT_METHOD_TIMEOUTS: MethodTimeouts = MethodTimeouts::new(0);
 /// In-memory `OutboundGrpcPort` adapter with injected clock and interceptor chain.
 #[cfg(feature = "outbound-grpc")]
 #[derive(Clone, Copy)]
 pub struct LocalGrpcTransport {
     clock: &'static (dyn MonotonicClockPort + Send + Sync),
     chain: &'static GrpcInterceptorChain<'static>,
+    method_timeouts: &'static MethodTimeouts,
 }
 #[cfg(feature = "outbound-grpc")]
 impl fmt::Debug for LocalGrpcTransport {
@@ -429,7 +387,14 @@ impl LocalGrpcTransport {
         clock: &'static (dyn MonotonicClockPort + Send + Sync),
         chain: &'static GrpcInterceptorChain<'static>,
     ) -> Self {
-        Self { clock, chain }
+        Self { clock, chain, method_timeouts: &DEFAULT_METHOD_TIMEOUTS }
+    }
+
+    /// Installs the per-method timeout table consulted when a call omits `grpc-timeout`.
+    #[must_use]
+    pub const fn with_method_timeouts(mut self, timeouts: &'static MethodTimeouts) -> Self {
+        self.method_timeouts = timeouts;
+        self
     }
 }
 #[cfg(feature = "outbound-grpc")]
@@ -456,6 +421,10 @@ impl LocalGrpcTransport {
                 .get("grpc-timeout")
                 .map(|value| parse_grpc_timeout_ms(value).map_err(DomainError::from))
                 .transpose()?;
+            let timeout_ms = timeout_ms.or_else(|| {
+                let table_ms = self.method_timeouts.timeout_for(&call.operation);
+                if table_ms > 0 { Some(table_ms) } else { None }
+            });
             if timeout_ms == Some(0) {
                 return Err(DomainError::from(GrpcStatus::InvalidArgument));
             }

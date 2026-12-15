@@ -9,6 +9,7 @@ pub mod single_flight;
 #[cfg(all(feature = "work", feature = "events"))]
 pub mod audit;
 pub mod channels;
+pub mod live_config;
 pub mod cron;
 pub mod deterministic;
 #[cfg(feature = "toml-config")]
@@ -28,6 +29,7 @@ pub mod jobs;
 #[cfg(feature = "work")]
 pub mod job_store;
 pub mod kv;
+pub mod log_rotate;
 pub mod pubsub_inmemory;
 pub mod stores;
 pub mod startup_metrics;
@@ -103,6 +105,8 @@ pub use parallel::{MapReduceOutcome, ParallelExecutor};
 #[cfg(feature = "scheduler")]
 pub use scheduler::{OverlapPolicy, Scheduler, StdThreadTimer, cron_matches_utc};
 pub use cqrs::{Command, CommandBus, CommandHandler, Query, QueryBus, QueryHandler};
+pub use config_center::{LiveConfig, ConfigListener, ConfigSourcePort};
+pub use log_rotate::RotatingFileLogSink;
 pub use distributed_queue::InMemoryDistributedQueue;
 pub use saga::{Saga, SagaError, SagaStep};
 #[cfg(feature = "scheduler")]

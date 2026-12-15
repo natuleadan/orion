@@ -5,6 +5,11 @@ use orion_security::HeaderSanitize;
 
 use crate::mux::ProbeState;
 
+#[path = "probe_dispatch.rs"]
+mod probe_dispatch_impl;
+
+pub(crate) use probe_dispatch_impl::{dispatch_probe_paths, is_probe_path};
+
 /// Reports draining while the application cancellation token is signalled.
 pub(crate) fn probe_state(cancellation: &CancellationToken) -> ProbeState {
     if cancellation.is_cancelled() {

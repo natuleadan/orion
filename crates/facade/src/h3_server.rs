@@ -383,6 +383,11 @@ async fn dispatch_h3_isolated(
     peer: SocketAddr,
     req_id: &str,
 ) -> DispatchResult {
+    let started = std::time::Instant::now();
+    let mut shed_permit = match crate::load_shedder::admit_policies(&state.policies, crate::access_log::unix_ms_u64(), &http_request.path) {
+        Ok(permit) => permit,
+        Err(error) => return Err(error),
+    };
     let req_budget = Duration::from_millis(state.policies.timeouts.request_ms.max(1));
     let destroy_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tracked_destroy = Arc::clone(&destroy_emitted);
@@ -410,7 +415,10 @@ async fn dispatch_h3_isolated(
         .await
     });
     match tokio::time::timeout(req_budget, joined).await {
-        Ok(Ok(result)) => result,
+        Ok(Ok(result)) => {
+            crate::load_shedder::complete_permit(shed_permit.take(), crate::load_shedder::outcome_status(&result), u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            result
+        }
         Ok(Err(_panicked)) => {
             emit_panicked_dispatch_once(state.hooks.as_ref(), req_id, 500, "H3_HANDLER_PANIC", &destroy_emitted);
             Err(DomainError::new(ErrorKind::Internal, "H3_HANDLER_PANIC", "request handler panicked"))

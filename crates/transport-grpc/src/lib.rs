@@ -10,7 +10,9 @@ pub mod proto;
 pub mod status;
 pub mod status_details;
 pub mod stream;
+pub mod client_ext;
 pub mod discovery;
+pub mod discovery_watch;
 pub mod typed;
 #[cfg(feature = "tls")]
 pub mod tls;
@@ -30,6 +32,13 @@ pub use gateway::{
 };
 #[cfg(feature = "wire-gateway")]
 pub use gateway_schema::{translate_json_to_tlv, translate_tlv_to_json};
+pub use discovery_watch::{DynamicEndpointWatcher, MethodTimeouts, select_subset};
+#[cfg(any(
+    feature = "k8s-discovery",
+    feature = "wire-gateway",
+    feature = "compression"
+))]
+pub use discovery_watch::{parse_etcd_range_addresses, parse_k8s_endpoint_slice_addresses};
 pub use proto::render_proto_package;
 pub use status::{GrpcStatus, decode_status_details_bin, encode_status_details_bin};
 pub use status_details::{StatusDetails, decode_status_details, encode_status_details};
@@ -43,7 +52,7 @@ pub use stream::{
     DEFAULT_INTERCEPTOR_CHAIN, GrpcClient, GrpcInterceptor, GrpcInterceptorChain, GrpcStream,
     GrpcStreamMode, TraceparentInterceptor, parse_grpc_timeout_ms,
 };
-pub use discovery::{DirectEndpointResolver, DnsEndpointResolver, EndpointResolver};
+pub use discovery::{DirectEndpointResolver, DnsEndpointResolver, EndpointResolver, ServiceRegistryPort};
 pub use typed::{
     GrpcClientRegistry, GrpcDynService, GrpcService, GrpcServiceInvoker, RegistryTransport,
     TypedGrpcClient, TypedGrpcRegistry,

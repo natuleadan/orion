@@ -31,6 +31,8 @@ use crate::http_version::TransportSecurity;
 use crate::mux::ProtocolMux;
 use crate::pipeline::Pipeline;
 use crate::route_policies::RoutePolicies;
+#[path = "h2c_finish.rs"]
+mod finish_impl;
 use orion_runtime::HookRegistry;
 
 const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -160,9 +162,16 @@ fn problem_response(
             builder = builder.header(name, val);
         }
     }
-    builder
-        .body(OwnedBody::new(error_body_correlated(error, request_id, ts_ms)))
-        .expect("static response parts are valid")
+    match builder.body(OwnedBody::new(error_body_correlated(error, request_id, ts_ms))) {
+        Ok(response) => response,
+        Err(_err) => match hyper::Response::builder()
+            .status(status)
+            .body(OwnedBody::new(Vec::new()))
+        {
+            Ok(response) => response,
+            Err(_fallback_err) => hyper::Response::new(OwnedBody::new(Vec::new())),
+        },
+    }
 }
 
 /// HTTP/2 service over the same dispatch the socket path uses.
@@ -370,6 +379,10 @@ impl H2Service {
             self.emit_pre_dispatch_access_log(Some(&http_request), status, started, resp_len, error.code());
             return problem_response(status, &error, &req_id, ts_ms, self.transport_security);
         }
+        let mut shed_permit = match self.admit_shed(&http_request, &req_id, ts_ms, started) {
+            Ok(permit) => permit,
+            Err(response) => return *response,
+        };
         let observability = self.begin_observability(&http_request);
         let req_budget = Duration::from_millis(self.policies.timeouts.request_ms.max(1));
         let destroy_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -403,83 +416,29 @@ impl H2Service {
             );
             Err(DomainError::new(orion_contracts::ErrorKind::Timeout, "H2C_REQUEST_TIMEOUT", "request timed out"))
         };
+        crate::load_shedder::complete_permit(shed_permit.take(), crate::load_shedder::outcome_status(&outcome), u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         let (response, status, response_bytes, error_code) =
             self.finish_h2c_response(outcome, accept_encoding.as_deref(), &req_id, ts_ms);
         self.finish_observability(&observability, started, status, response_bytes, error_code.as_deref());
         response
     }
 
-    fn finish_h2c_response(
+    fn admit_shed(
         &self,
-        outcome: crate::http_dispatch::DispatchResult,
-        accept_encoding: Option<&str>,
+        http_request: &HttpRequest,
         req_id: &str,
         ts_ms: u64,
-    ) -> (hyper::Response<OwnedBody>, u16, u64, Option<String>) {
-        match outcome {
-            Ok((status, body, mut response_headers)) => {
-                for (k, v) in correlation_headers(req_id, ts_ms) {
-                    response_headers.entry(k).or_insert(v);
-                }
-                let forbids_body = crate::http_io::status_forbids_body(status);
-                let body = if forbids_body {
-                    Vec::new()
-                } else {
-                    crate::http_server::maybe_compress_response(
-                        Some(&self.policies),
-                        status,
-                        accept_encoding,
-                        &mut response_headers,
-                        body,
-                    )
-                };
-                let bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
-                let status_code = hyper::StatusCode::from_u16(status)
-                    .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
-                let mut builder = apply_h2c_security_headers(
-                    hyper::Response::builder().status(status_code),
-                    &response_headers,
-                    self.transport_security,
-                );
-                for (name, value) in &response_headers {
-                    if forbids_body
-                        && (name.eq_ignore_ascii_case("content-type")
-                            || name.eq_ignore_ascii_case("content-length")
-                            || name.eq_ignore_ascii_case("transfer-encoding"))
-                    {
-                        continue;
-                    }
-                    if name.eq_ignore_ascii_case("content-length")
-                        && (!body.is_empty() || value.trim().parse::<usize>().is_err())
-                    {
-                        continue;
-                    }
-                    if name.eq_ignore_ascii_case("set-cookie") {
-                        for cookie in value.split('\n').filter(|part| !part.is_empty()) {
-                            if let Ok(hval) = HeaderValue::from_str(cookie) {
-                                builder = builder.header(HeaderName::from_static("set-cookie"), hval);
-                            }
-                        }
-                        continue;
-                    }
-                    if let (Ok(name), Ok(value)) =
-                        (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value))
-                    {
-                        builder = builder.header(name, value);
-                    }
-                }
-                (
-                    builder.body(OwnedBody::new(body)).expect("static response parts are valid"),
-                    status,
-                    bytes,
-                    None,
-                )
-            }
+        started: std::time::Instant,
+    ) -> Result<Option<crate::load_shedder::LoadShedPermit>, Box<hyper::Response<OwnedBody>>> {
+        match crate::load_shedder::admit_policies(&self.policies, ts_ms, &http_request.path) {
+            Ok(permit) => Ok(permit),
             Err(error) => {
                 let status = error.kind().http_status();
-                let resp_body = error_body_correlated(&error, req_id, ts_ms);
-                let bytes = u64::try_from(resp_body.len()).unwrap_or(u64::MAX);
-                (problem_response(status, &error, req_id, ts_ms, self.transport_security), status, bytes, Some(error.code().to_owned()))
+                crate::access_log::record_http_outcome(status, started);
+                crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(req_id), status, &error);
+                let resp_len = error_body_correlated(&error, req_id, ts_ms).len();
+                self.emit_pre_dispatch_access_log(Some(http_request), status, started, resp_len, error.code());
+                Err(Box::new(problem_response(status, &error, req_id, ts_ms, self.transport_security)))
             }
         }
     }

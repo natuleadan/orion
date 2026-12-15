@@ -1,5 +1,6 @@
 //! Operational inspection, code generation, and diagnostics CLI for Orion.
 
+mod deploy;
 mod redact;
 mod render;
 mod render_dot;
@@ -14,6 +15,7 @@ use orion_gen::{
     regenerate_to_dir,
 };
 
+pub use deploy::{DeployTarget, execute_deploy, parse_deploy};
 pub use redact::redact_secret_literals;
 pub use render::{
     DoctorFinding, ModuleNode, RouteEntry, escape_json_str, render_doctor, render_graph,
@@ -118,6 +120,8 @@ pub enum CliCommand {
     },
     /// Prints operational counters such as `orion_http_errors_total`.
     Metrics,
+    /// Opt-in container or Kubernetes manifest generation.
+    Deploy(DeployTarget),
     /// Prints CLI and workspace version.
     Version,
 }
@@ -137,21 +141,9 @@ pub struct InspectionSnapshot {
 pub fn default_workspace_snapshot() -> InspectionSnapshot {
     InspectionSnapshot {
         routes: vec![
-            RouteEntry {
-                method: String::from("GET"),
-                path: String::from("/_live"),
-                auth_posture: Some(String::from("AllowAnonymous")),
-            },
-            RouteEntry {
-                method: String::from("GET"),
-                path: String::from("/_ready"),
-                auth_posture: Some(String::from("AllowAnonymous")),
-            },
-            RouteEntry {
-                method: String::from("POST"),
-                path: String::from("/v1/operations"),
-                auth_posture: Some(String::from("Auth")),
-            },
+            RouteEntry { method: String::from("GET"), path: String::from("/_live"), auth_posture: Some(String::from("AllowAnonymous")) },
+            RouteEntry { method: String::from("GET"), path: String::from("/_ready"), auth_posture: Some(String::from("AllowAnonymous")) },
+            RouteEntry { method: String::from("POST"), path: String::from("/v1/operations"), auth_posture: Some(String::from("Auth")) },
         ],
         modules: vec![
             ModuleNode {
@@ -306,6 +298,7 @@ pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFa
                 CliCommand::Gen { domain: domain.to_owned(), out_dir }
             }
         }
+        "docker" | "kube" | "cronjob" => CliCommand::Deploy(parse_deploy(cmd, &positional)?),
         other => return Err(CommandFailure::UnknownCommand(other.to_owned())),
     };
 
@@ -399,7 +392,8 @@ fn execute_gen<W: Write>(
                     writeln!(writer, "generated ready-resource '{}' with {} files", kind.dir_name(), written.len())?;
                 }
             }
-        }        _ => {}
+        }
+        _ => {}
     }
     Ok(true)
 }
@@ -419,6 +413,7 @@ pub fn execute<W: Write>(
         return Ok(());
     }
     match cmd {
+        CliCommand::Deploy(target) => execute_deploy(target, format, writer)?,
         CliCommand::Metrics => {
             render_metrics(orion_contracts::http_errors_total(), format, writer)?;
         }

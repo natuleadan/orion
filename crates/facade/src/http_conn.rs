@@ -21,7 +21,7 @@ use crate::http_targets::ConnectionTargets;
 use crate::pipeline::HttpKeepAliveBuffer;
 
 /// Upper bound on sequential HTTP/1.1 requests served on one persistent socket.
-pub(crate) const MAX_KEEPALIVE_REQUESTS: usize = 100;
+pub(crate) const MAX_KEEPALIVE_REQUESTS: usize = 1_000;
 
 fn header_requests_close(headers: &BTreeMap<String, String>) -> bool {
     headers.iter().any(|(name, value)| {

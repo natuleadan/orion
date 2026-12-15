@@ -1,0 +1,240 @@
+//! Adaptive load-shedding gate consulted before dispatch (opt-in).
+
+use std::sync::{Arc, Mutex};
+
+use orion_contracts::{DomainError, ErrorKind};
+use orion_resilience::{PressureShedder, ShedDecision};
+
+use crate::route_policies::RoutePolicies;
+
+/// CPU sampler returning usage in thousandths (`0..=1000`).
+pub type CpuSampler = Arc<dyn Fn() -> u32 + Send + Sync>;
+
+/// Thread-safe adaptive shedder with an injectable CPU sampler.
+pub struct PressureShedderGate {
+    inner: Mutex<PressureShedder>,
+    cpu_milli: CpuSampler,
+}
+
+impl core::fmt::Debug for PressureShedderGate {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PressureShedderGate").finish_non_exhaustive()
+    }
+}
+
+impl PressureShedderGate {
+    /// Creates a gate shedding at `cpu_threshold_milli` (clamped by the shedder).
+    #[must_use]
+    pub fn new(cpu_threshold_milli: u32, cpu_milli: CpuSampler) -> Self {
+        Self {
+            inner: Mutex::new(PressureShedder::new(cpu_threshold_milli)),
+            cpu_milli,
+        }
+    }
+
+    /// Admits one request at `now_ms`, or fails with `503` (`LOAD_SHEDDED`).
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] when the shedder rejects the request or its lock is poisoned.
+    pub fn admit(self: &Arc<Self>, now_ms: u64) -> Result<LoadShedPermit, DomainError> {
+        let cpu_milli = (self.cpu_milli)();
+        let mut guard = self.inner.lock().map_err(|_poison| locked_error())?;
+        match guard.allow(now_ms, cpu_milli) {
+            ShedDecision::Allow => Ok(LoadShedPermit {
+                gate: Arc::clone(self),
+                completed: false,
+            }),
+            _ => Err(DomainError::new(
+                ErrorKind::Unavailable,
+                "LOAD_SHEDDED",
+                "node overloaded: request shed before dispatch",
+            )),
+        }
+    }
+
+    fn record_pass(&self, now_ms: u64, rt_ms: u64) -> Result<(), DomainError> {
+        let mut guard = self.inner.lock().map_err(|_poison| locked_error())?;
+        guard.record_pass(now_ms, rt_ms);
+        Ok(())
+    }
+
+    fn record_fail(&self) -> Result<(), DomainError> {
+        let mut guard = self.inner.lock().map_err(|_poison| locked_error())?;
+        guard.record_fail();
+        Ok(())
+    }
+}
+
+fn locked_error() -> DomainError {
+    DomainError::new(
+        ErrorKind::Internal,
+        "LOAD_SHEDDER_LOCKED",
+        "load shedder lock poisoned",
+    )
+}
+
+/// In-flight admission token; dropping it without [`Self::complete`] records a failure.
+#[derive(Debug)]
+pub struct LoadShedPermit {
+    gate: Arc<PressureShedderGate>,
+    completed: bool,
+}
+
+impl LoadShedPermit {
+    /// Records a successful completion with latency `rt_ms` at `now_ms`.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] when the shedder lock is poisoned.
+    pub fn complete(mut self, now_ms: u64, rt_ms: u64) -> Result<(), DomainError> {
+        self.completed = true;
+        self.gate.record_pass(now_ms, rt_ms)
+    }
+}
+
+impl Drop for LoadShedPermit {
+    fn drop(&mut self) {
+        if !self.completed {
+            let _ = self.gate.record_fail();
+        }
+    }
+}
+
+/// Admits through the gate registered in `policies`, when one is configured.
+///
+/// Probe paths are exempt: shedding a liveness probe would kill a live pod.
+pub(crate) fn admit_policies(
+    policies: &RoutePolicies,
+    now_ms: u64,
+    path: &str,
+) -> Result<Option<LoadShedPermit>, DomainError> {
+    if crate::http_probe::is_probe_path(path) {
+        return Ok(None);
+    }
+    match policies.load_shedder.clone() {
+        Some(gate) => gate.admit(now_ms).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Completes a permit as a pass only for non-5xx outcomes; others drop as failures.
+pub(crate) fn complete_permit(permit: Option<LoadShedPermit>, status: u16, rt_ms: u64) {
+    if let Some(permit) = permit
+        && status < 500
+    {
+        let _ = permit.complete(now_ms(), rt_ms);
+    }
+}
+
+/// Extracts the HTTP status from a dispatch result for permit accounting.
+#[cfg(feature = "resilience")]
+pub(crate) fn outcome_status(result: &crate::http_dispatch::DispatchResult) -> u16 {
+    match result {
+        Ok((status, _, _)) => *status,
+        Err(error) => error.kind().http_status(),
+    }
+}
+
+/// Parses the aggregate `cpu` line of `/proc/stat` into `(idle+iowait, total)` jiffies.
+#[cfg(target_os = "linux")]
+fn parse_proc_stat_cpu(line: &str) -> Option<(u64, u64)> {
+    let mut fields = line.split_whitespace();
+    if fields.next()? != "cpu" {
+        return None;
+    }
+    let mut values = [0_u64; 8];
+    for slot in &mut values {
+        *slot = fields.next()?.parse().ok()?;
+    }
+    let idle = values[3].saturating_add(values[4]);
+    let total: u64 = values.iter().sum();
+    Some((idle, total))
+}
+
+#[cfg(target_os = "linux")]
+fn cpu_milli_between(prev: (u64, u64), cur: (u64, u64)) -> u32 {
+    let total_delta = cur.1.saturating_sub(prev.1);
+    if total_delta == 0 {
+        return 0;
+    }
+    let idle_delta = cur.0.saturating_sub(prev.0);
+    let busy = total_delta.saturating_sub(idle_delta);
+    u32::try_from(busy.saturating_mul(1_000) / total_delta)
+        .unwrap_or(1_000)
+        .min(1_000)
+}
+
+/// Samples whole-system CPU usage in thousandths from `/proc/stat` (Linux);
+/// other platforms report `0`, which never sheds on CPU alone.
+#[must_use]
+pub fn system_cpu_sampler() -> CpuSampler {
+    #[cfg(target_os = "linux")]
+    {
+        let state: Arc<Mutex<Option<(u64, u64)>>> = Arc::new(Mutex::new(None));
+        Arc::new(move || {
+            let Ok(text) = std::fs::read_to_string("/proc/stat") else {
+                return 0;
+            };
+            let Some(first) = text.lines().next() else {
+                return 0;
+            };
+            let Some(current) = parse_proc_stat_cpu(first) else {
+                return 0;
+            };
+            let Ok(mut guard) = state.lock() else {
+                return 0;
+            };
+            let previous = guard.replace(current);
+            previous.map_or(0, |prev| cpu_milli_between(prev, current))
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Arc::new(|| 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::PressureShedderGate;
+
+    #[test]
+    fn permit_drop_records_failure_and_complete_records_pass() {
+        let gate = Arc::new(PressureShedderGate::new(900, Arc::new(|| 950)));
+        let mut held = Vec::new();
+        for _ in 0..30 {
+            match gate.admit(200) {
+                Ok(permit) => held.push(permit),
+                Err(_) => break,
+            }
+        }
+        assert_eq!(held.len(), 30, "no completions yet, so nothing sheds while EWMA is zero");
+        let mut completed = 0;
+        while held.len() > 15 {
+            held.pop().expect("held permit").complete(210, 5).expect("complete");
+            completed += 1;
+        }
+        assert_eq!(completed, 15);
+        let shed = gate.admit(220);
+        let err = shed.expect_err("hot CPU above capacity must shed");
+        assert_eq!(err.code(), "LOAD_SHEDDED");
+        drop(held);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_stat_parsing_and_milli_math() {
+        let parsed = super::parse_proc_stat_cpu("cpu  100 0 100 800 0 0 0 0").expect("parse");
+        assert_eq!(parsed, (800, 1000));
+        assert_eq!(super::cpu_milli_between((800, 1000), (900, 1200)), 500);
+        assert_eq!(super::cpu_milli_between((800, 1000), (800, 1000)), 0);
+        assert!(super::parse_proc_stat_cpu("cpu0 1 2 3").is_none());
+    }
+}

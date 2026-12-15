@@ -70,7 +70,7 @@ pub struct AppBuilder {
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
     pub(crate) reload: Option<crate::app_reload::ReloadConfig>,
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
-    pub(crate) live_config: Option<Arc<crate::config_reload::FlagGateGuard>>,
+    pub(crate) live_config: Option<Arc<crate::config_reload::FlagGateGuard>>, pub(crate) kube_probes: Option<Arc<crate::probe_state::KubeProbeState>>, pub(crate) load_shedder: Option<Arc<crate::load_shedder::PressureShedderGate>>, #[cfg(all(feature = "resilience", feature = "toml-config"))] pub(crate) config_center: Option<(Arc<orion_runtime::LiveConfig<crate::config_reload::OperationalConfig>>, Arc<crate::config_reload::FlagGateGuard>)>,
 }
 impl Default for AppBuilder {
     fn default() -> Self {
@@ -108,7 +108,7 @@ impl Default for AppBuilder {
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             reload: None,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
-            live_config: None,
+            live_config: None, kube_probes: None, load_shedder: None, #[cfg(all(feature = "resilience", feature = "toml-config"))] config_center: None,
         }
     }
 }
@@ -371,7 +371,7 @@ impl AppBuilder {
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             reload: self.reload,
             trusted_proxies,
-            live_trusted_proxies,
+            live_trusted_proxies, kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), #[cfg(all(feature = "resilience", feature = "toml-config"))] config_center: self.config_center.clone(),
         })
     }
 

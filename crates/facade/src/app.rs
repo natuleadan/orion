@@ -74,6 +74,13 @@ pub struct App {
     /// Trusted proxy CIDRs allowed to set `X-Forwarded-For` (from operational config).
     pub(crate) trusted_proxies: Vec<String>,
     pub(crate) live_trusted_proxies: Option<Arc<std::sync::RwLock<Vec<String>>>>,
+    pub(crate) kube_probes: Option<Arc<crate::probe_state::KubeProbeState>>,
+    pub(crate) load_shedder: Option<Arc<crate::load_shedder::PressureShedderGate>>,
+    #[cfg(all(feature = "resilience", feature = "toml-config"))]
+    pub(crate) config_center: Option<(
+        Arc<orion_runtime::LiveConfig<crate::config_reload::OperationalConfig>>,
+        Arc<crate::config_reload::FlagGateGuard>,
+    )>,
 }
 
 impl App {
@@ -105,6 +112,37 @@ impl App {
                 let _report = hooks.emit_isolated(hook, hooks.shutdown_timeout_ms(), &clock);
             }
         }
+        if let Some(probes) = &self.kube_probes {
+            probes.mark_started();
+        }
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        let mut config_listener_id: Option<u64> = None;
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        if let Some((center, gate)) = self.config_center.clone() {
+            let listener_gate = Arc::clone(&gate);
+            config_listener_id = center
+                .add_listener(Arc::new(move |cfg: &crate::config_reload::OperationalConfig| {
+                    if listener_gate.reload((*cfg).clone()).is_err() {
+                        listener_gate.record_rejection();
+                    }
+                }))
+                .ok();
+            if let Ok(snapshot) = center.snapshot() {
+                if gate.reload((*snapshot).clone()).is_err() {
+                    gate.record_rejection();
+                }
+            } else {
+                gate.record_rejection();
+            }
+        }
+        let drain_task = self.kube_probes.as_ref().map(|probes| {
+            let probes = Arc::clone(probes);
+            let token = self.cancellation.clone();
+            tokio::spawn(async move {
+                crate::http_server::wait_cancelled(&token).await;
+                probes.begin_drain();
+            })
+        });
         #[cfg(all(feature = "resilience", feature = "toml-config"))]
         let reload_task = crate::app_reload::spawn(self.reload.as_ref(), &self.cancellation)
             .unwrap_or_default();
@@ -122,6 +160,16 @@ impl App {
                 }
             }
         };
+        if let Some(probes) = &self.kube_probes {
+            probes.begin_drain();
+        }
+        if let Some(task) = drain_task {
+            task.abort();
+        }
+        #[cfg(all(feature = "resilience", feature = "toml-config"))]
+        if let (Some(id), Some((center, _gate))) = (config_listener_id, &self.config_center) {
+            let _ = center.remove_listener(id);
+        }
         #[cfg(all(feature = "resilience", feature = "toml-config"))]
         crate::app_reload::abort(reload_task);
         #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
@@ -182,7 +230,7 @@ impl App {
                         formats_policy: self.formats_policy.clone(),
                         #[cfg(feature = "rest-formats")]
                         sse_hub: self.sse_hub.clone(),
-                        streaming_invoker: self.streaming_invoker.clone(),
+                        kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), streaming_invoker: self.streaming_invoker.clone(),
                         // UDS peers use credentials; XFF is never trusted here.
                         ..crate::route_policies::RoutePolicies::default()
                     },
@@ -224,7 +272,7 @@ impl App {
             formats_policy: self.formats_policy.clone(),
             #[cfg(feature = "rest-formats")]
             sse_hub: self.sse_hub.clone(),
-            streaming_invoker: self.streaming_invoker.clone(),
+            kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), streaming_invoker: self.streaming_invoker.clone(),
             ..crate::route_policies::RoutePolicies::default()
         };
         let invoker = Arc::clone(self.invoker.as_ref().ok_or_else(|| missing("operation invoker"))?);
@@ -265,7 +313,7 @@ impl App {
             formats_policy: self.formats_policy.clone(),
             #[cfg(feature = "rest-formats")]
             sse_hub: self.sse_hub.clone(),
-            streaming_invoker: self.streaming_invoker.clone(),
+            kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), streaming_invoker: self.streaming_invoker.clone(),
             ..crate::route_policies::RoutePolicies::default()
         };
         let invoker = Arc::clone(self.invoker.as_ref().ok_or_else(|| missing("operation invoker"))?);

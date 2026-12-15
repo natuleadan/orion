@@ -12,6 +12,7 @@ wire-gateway = ["dep:orion-wire", "dep:orion-codec"]
 compression = ["dep:orion-codec"]
 reflection = []
 outbound-grpc = []
+k8s-discovery = ["dep:orion-codec"]
 tls = []
 
 [dependencies]
@@ -24,7 +25,7 @@ orion-wire = { path = "../wire", optional = true }
 [dev-dependencies]
 orion-security = { path = "../security", features = ["std"] }
 orion-contracts = { path = "../contracts", features = ["std", "test-util"] }
-orion-transport-grpc = { path = ".", features = ["wire-gateway", "compression", "reflection", "outbound-grpc", "tls"] }
+orion-transport-grpc = { path = ".", features = ["wire-gateway", "compression", "reflection", "outbound-grpc", "k8s-discovery", "tls"] }
 
 [lints]
 workspace = true

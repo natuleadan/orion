@@ -481,3 +481,4 @@ fn property_1000_cases_nested_schema_roundtrip() {
         assert_eq!(observed_tags, count);
     }
 }
+

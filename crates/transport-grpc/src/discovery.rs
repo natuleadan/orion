@@ -40,6 +40,26 @@ pub trait EndpointResolver: Send + Sync {
     fn resolve(&self, target: &str) -> Result<Vec<String>, GrpcStatus>;
 }
 
+/// Service-registry port: resolves a logical service name to endpoints.
+///
+/// Scheme resolvers and registry watchers implement this port so callers
+/// address services by name instead of dial targets. Registry adapters
+/// remain consumer code: they own leases and watch loops and feed fresh
+/// snapshots through the same TLS/SSRF policy as explicit endpoints.
+///
+/// # Errors
+/// Returns [`GrpcStatus::InvalidArgument`] for malformed service names
+/// and [`GrpcStatus::Unavailable`] when resolution yields nothing.
+pub trait ServiceRegistryPort: Send + Sync {
+    /// Resolves `service` into the endpoint strings to dial.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrpcStatus::InvalidArgument`] for malformed service
+    /// names and [`GrpcStatus::Unavailable`] when nothing resolves.
+    fn resolve_service(&self, service: &str) -> Result<Vec<String>, GrpcStatus>;
+}
+
 fn authority_guard(authority: &str) -> Result<(), GrpcStatus> {
     if authority.is_empty()
         || authority.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
@@ -64,6 +84,12 @@ impl EndpointResolver for DirectEndpointResolver {
         };
         authority_guard(authority)?;
         Ok(vec![authority.to_string()])
+    }
+}
+
+impl ServiceRegistryPort for DirectEndpointResolver {
+    fn resolve_service(&self, service: &str) -> Result<Vec<String>, GrpcStatus> {
+        EndpointResolver::resolve(self, service)
     }
 }
 
@@ -138,6 +164,12 @@ impl EndpointResolver for DnsEndpointResolver {
     }
 }
 
+impl ServiceRegistryPort for DnsEndpointResolver {
+    fn resolve_service(&self, service: &str) -> Result<Vec<String>, GrpcStatus> {
+        EndpointResolver::resolve(self, service)
+    }
+}
+
 impl crate::stream::GrpcClient {
     /// Resolves `target` through `resolver` and updates the endpoint set.
     ///
@@ -155,6 +187,47 @@ impl crate::stream::GrpcClient {
         target: &str,
     ) -> Result<(), GrpcStatus> {
         let endpoints = resolver.resolve(target)?;
+        self.update_endpoints(endpoints);
+        Ok(())
+    }
+
+    /// Resolves `service` through a [`ServiceRegistryPort`] and updates endpoints.
+    ///
+    /// # Errors
+    ///
+    /// Returns the port's [`GrpcStatus`] failure; endpoints are unchanged on error.
+    pub fn resolve_service(
+        &mut self,
+        registry: &dyn ServiceRegistryPort,
+        service: &str,
+    ) -> Result<(), GrpcStatus> {
+        let endpoints = registry.resolve_service(service)?;
+        self.update_endpoints(endpoints);
+        Ok(())
+    }
+
+    /// Resolves `service` through a [`ServiceRegistryPort`], installing endpoints
+    /// only if every endpoint passes the SSRF policy as an IP-literal socket address.
+    ///
+    /// # Errors
+    ///
+    /// Returns the port's [`GrpcStatus`] failure, `InvalidArgument` for
+    /// unparseable endpoints, or `PermissionDenied` when the policy blocks one;
+    /// endpoints remain unchanged on error.
+    pub fn resolve_service_checked(
+        &mut self,
+        registry: &dyn ServiceRegistryPort,
+        service: &str,
+        policy: &orion_security::SsrfPolicy,
+    ) -> Result<(), GrpcStatus> {
+        let endpoints = registry.resolve_service(service)?;
+        for endpoint in &endpoints {
+            let addr: std::net::SocketAddr =
+                endpoint.parse().map_err(|_parse| GrpcStatus::InvalidArgument)?;
+            policy
+                .validate_ip(addr.ip())
+                .map_err(|_blocked| GrpcStatus::PermissionDenied)?;
+        }
         self.update_endpoints(endpoints);
         Ok(())
     }
