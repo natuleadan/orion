@@ -607,6 +607,7 @@ dependencies = [
  "orion-codec",
  "orion-contracts",
  "orion-resilience",
+ "orion-runtime",
  "orion-security",
  "orion-transport-grpc",
  "orion-wire",

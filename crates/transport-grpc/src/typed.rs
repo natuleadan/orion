@@ -51,12 +51,20 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use orion_contracts::{
-    BoxFuture, CallContext, DomainError, OperationCall, OperationInvoker, OperationOutput,
-    OutboundGrpcPort,
+    CallContext, DomainError, MonotonicClockPort, OperationCall, OutboundGrpcPort,
 };
 
+use crate::clock::SystemMonotonicClock;
+use crate::discovery_watch::MethodTimeouts;
+use crate::grpc_resilience::{GrpcResilience, status_from_domain_error};
+use crate::metadata::GrpcMetadata;
 use crate::status::GrpcStatus;
-use crate::stream::{DEFAULT_INTERCEPTOR_CHAIN, GrpcInterceptorChain};
+use crate::stream::{DEFAULT_INTERCEPTOR_CHAIN, GrpcInterceptorChain, parse_grpc_timeout_ms};
+
+#[path = "typed_dispatch.rs"]
+mod dispatch_impl;
+
+pub use dispatch_impl::{GrpcServiceInvoker, RegistryTransport};
 
 /// A typed gRPC service: name, declared methods, and handler.
 pub trait GrpcService: Send + Sync {
@@ -129,6 +137,8 @@ impl<T: GrpcService> GrpcDynService for T {
 pub struct TypedGrpcRegistry {
     services: Vec<Arc<dyn GrpcDynService>>,
     chain: &'static GrpcInterceptorChain<'static>,
+    method_timeouts: Option<MethodTimeouts>,
+    resilience: Option<Arc<GrpcResilience>>,
 }
 
 impl std::fmt::Debug for TypedGrpcRegistry {
@@ -149,7 +159,26 @@ impl TypedGrpcRegistry {
     /// Creates an empty registry with the default interceptor chain.
     #[must_use]
     pub fn new() -> Self {
-        Self { services: Vec::new(), chain: &DEFAULT_INTERCEPTOR_CHAIN }
+        Self {
+            services: Vec::new(),
+            chain: &DEFAULT_INTERCEPTOR_CHAIN,
+            method_timeouts: None,
+            resilience: None,
+        }
+    }
+
+    /// Installs the per-method timeout table enforced by the invoker path.
+    #[must_use]
+    pub fn with_method_timeouts(mut self, timeouts: MethodTimeouts) -> Self {
+        self.method_timeouts = Some(timeouts);
+        self
+    }
+
+    /// Attaches shared resilience state (breaker, shedder, metrics) to dispatch.
+    #[must_use]
+    pub fn with_resilience(mut self, resilience: Arc<GrpcResilience>) -> Self {
+        self.resilience = Some(resilience);
+        self
     }
 
     /// Replaces the interceptor chain applied before dispatch.
@@ -197,7 +226,69 @@ impl TypedGrpcRegistry {
         payload: &[u8],
         metadata: &mut BTreeMap<String, String>,
     ) -> Result<Vec<u8>, GrpcStatus> {
-        self.chain.apply(&format!("/{service}/{method}"), metadata)?;
+        let operation = format!("/{service}/{method}");
+        let started_ms = SystemMonotonicClock.now_ms();
+        // Admission rejections return before recording, so shed/dropped calls
+        // never reinforce the breaker or shedder that rejected them.
+        if let Some(resilience) = &self.resilience {
+            resilience.admit(&operation, started_ms)?;
+        }
+        let budget = self.resolve_call_budget(&operation, metadata);
+        let mut outcome = match &budget {
+            Ok(_) => self.dispatch_handler(service, method, payload, metadata, &operation),
+            Err(status) => Err(*status),
+        };
+        let elapsed_ms = SystemMonotonicClock.now_ms().saturating_sub(started_ms);
+        let mut status = match &outcome {
+            Ok(_) => GrpcStatus::Ok,
+            Err(status) => *status,
+        };
+        // Convert over-budget completions before recording: a handler that
+        // always exhausts its deadline records DeadlineExceeded, never Ok.
+        // Synchronous handlers cannot be preempted; handlers may cooperate
+        // by reading the `grpc-timeout` entry from their metadata.
+        if outcome.is_ok()
+            && let Ok(Some(budget_ms)) = budget
+            && elapsed_ms > budget_ms
+        {
+            status = GrpcStatus::DeadlineExceeded;
+            outcome = Err(GrpcStatus::DeadlineExceeded);
+        }
+        if let Some(resilience) = &self.resilience {
+            resilience.record(&operation, status, started_ms, elapsed_ms);
+        }
+        self.chain.apply_result(&operation, status, elapsed_ms);
+        outcome
+    }
+
+    fn resolve_call_budget(
+        &self,
+        operation: &str,
+        metadata: &BTreeMap<String, String>,
+    ) -> Result<Option<u64>, GrpcStatus> {
+        if let Some(raw) = metadata.get("grpc-timeout") {
+            let ms = parse_grpc_timeout_ms(raw)?;
+            if ms == 0 {
+                return Err(GrpcStatus::InvalidArgument);
+            }
+            return Ok(Some(ms));
+        }
+        Ok(self
+            .method_timeouts
+            .as_ref()
+            .map(|table| table.timeout_for(operation))
+            .filter(|budget| *budget > 0))
+    }
+
+    fn dispatch_handler(
+        &self,
+        service: &str,
+        method: &str,
+        payload: &[u8],
+        metadata: &mut BTreeMap<String, String>,
+        operation: &str,
+    ) -> Result<Vec<u8>, GrpcStatus> {
+        self.chain.apply(operation, metadata)?;
         let Some(found) = self.services.iter().find(|s| s.service_name() == service) else {
             return Err(GrpcStatus::Unimplemented);
         };
@@ -205,87 +296,35 @@ impl TypedGrpcRegistry {
     }
 }
 
-fn dispatch_operation(
-    registry: &TypedGrpcRegistry,
-    ctx: &CallContext,
-    call: &OperationCall,
-) -> Result<OperationOutput, DomainError> {
-    if ctx.cancellation().is_cancelled() {
-        return Err(DomainError::from(GrpcStatus::Cancelled));
-    }
-    let trimmed = call.operation.strip_prefix('/').unwrap_or(&call.operation);
-    let Some((service, method)) = trimmed.split_once('/') else {
-        return Err(DomainError::from(GrpcStatus::InvalidArgument));
-    };
-    if service.is_empty() || method.is_empty() {
-        return Err(DomainError::from(GrpcStatus::InvalidArgument));
-    }
-    let mut metadata = call.metadata.clone();
-    match registry.handle(service, method, &call.payload, &mut metadata) {
-        Ok(payload) => Ok(OperationOutput { status: 200, payload, metadata }),
-        Err(status) => Err(DomainError::from(status)),
-    }
-}
-
-/// [`OperationInvoker`] adapter serving a registry through facade composition.
-#[derive(Debug, Clone)]
-pub struct GrpcServiceInvoker {
-    registry: Arc<TypedGrpcRegistry>,
-}
-
-impl GrpcServiceInvoker {
-    /// Creates an invoker backed by `registry`.
-    #[must_use]
-    pub fn new(registry: Arc<TypedGrpcRegistry>) -> Self {
-        Self { registry }
-    }
-}
-
-impl OperationInvoker for GrpcServiceInvoker {
-    fn invoke<'a>(
-        &'a self,
-        ctx: &'a CallContext,
-        call: OperationCall,
-    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
-        Box::pin(async move { dispatch_operation(&self.registry, ctx, &call) })
-    }
-}
-
-/// [`OutboundGrpcPort`] adapter dispatching into a registry in-process.
-#[derive(Debug, Clone)]
-pub struct RegistryTransport {
-    registry: Arc<TypedGrpcRegistry>,
-}
-
-impl RegistryTransport {
-    /// Creates a transport backed by `registry`.
-    #[must_use]
-    pub fn new(registry: Arc<TypedGrpcRegistry>) -> Self {
-        Self { registry }
-    }
-}
-
-impl OutboundGrpcPort for RegistryTransport {
-    fn invoke_unary<'a>(
-        &'a self,
-        ctx: &'a CallContext,
-        call: OperationCall,
-    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
-        Box::pin(async move { dispatch_operation(&self.registry, ctx, &call) })
-    }
-}
-
 /// Typed client for one service over any [`OutboundGrpcPort`].
 pub struct TypedGrpcClient<S> {
     port: Arc<dyn OutboundGrpcPort>,
     service: PhantomData<S>,
+    resilience: Option<Arc<GrpcResilience>>,
 }
 
 impl<S: GrpcService> TypedGrpcClient<S> {
     /// Creates a client calling `S::SERVICE_NAME` through `port`.
     #[must_use]
     pub fn new(port: Arc<dyn OutboundGrpcPort>) -> Self {
-        Self { port, service: PhantomData }
+        Self {
+            port,
+            service: PhantomData,
+            resilience: None,
+        }
+    }
+
+    /// Attaches shared resilience state (breaker, shedder, metrics) to calls.
+    #[must_use]
+    pub fn with_resilience(mut self, resilience: Arc<GrpcResilience>) -> Self {
+        self.resilience = Some(resilience);
+        self
+    }
+
+    /// Enables per-method error-pressure breaking with the given PRNG seed.
+    #[must_use]
+    pub fn with_error_pressure_breaker(self, seed: u64) -> Self {
+        self.with_resilience(Arc::new(GrpcResilience::new(seed)))
     }
 
     /// Calls one declared-style method on the service.
@@ -301,13 +340,52 @@ impl<S: GrpcService> TypedGrpcClient<S> {
         payload: Vec<u8>,
         metadata: BTreeMap<String, String>,
     ) -> Result<Vec<u8>, DomainError> {
+        let operation = format!("/{}/{}", S::SERVICE_NAME, method);
+        let started_ms = SystemMonotonicClock.now_ms();
+        if let Some(resilience) = &self.resilience {
+            resilience.admit(&operation, started_ms).map_err(DomainError::from)?;
+        }
         let call = OperationCall {
-            operation: format!("/{}/{}", S::SERVICE_NAME, method),
+            operation: operation.clone(),
             payload,
             metadata,
         };
-        let output = self.port.invoke_unary(ctx, call).await?;
-        Ok(output.payload)
+        let output = self.port.invoke_unary(ctx, call).await;
+        if let Some(resilience) = &self.resilience {
+            let status = match &output {
+                Ok(_) => GrpcStatus::Ok,
+                Err(error) => status_from_domain_error(error),
+            };
+            resilience.record(
+                &operation,
+                status,
+                started_ms,
+                SystemMonotonicClock.now_ms().saturating_sub(started_ms),
+            );
+        }
+        output.map(|wrapped| wrapped.payload)
+    }
+
+    /// Calls one method with typed metadata (binary entries are rejected at this port).
+    ///
+    /// Binary (`-bin`) entries cannot cross the operation port, which carries
+    /// text metadata only; use the frame-level metadata API for raw streams.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrpcStatus::InvalidArgument`] (as [`DomainError`]) when binary
+    /// metadata is present, plus the transport errors of [`Self::call`].
+    pub async fn call_with_metadata(
+        &self,
+        ctx: &CallContext,
+        method: &str,
+        payload: Vec<u8>,
+        metadata: &GrpcMetadata,
+    ) -> Result<Vec<u8>, DomainError> {
+        if !metadata.binary_is_empty() {
+            return Err(DomainError::from(GrpcStatus::InvalidArgument));
+        }
+        self.call(ctx, method, payload, metadata.text_map()).await
     }
 
     /// Calls one method with typed request/response codecs.
@@ -339,7 +417,11 @@ impl<S: GrpcService> TypedGrpcClient<S> {
 
 impl<S> Clone for TypedGrpcClient<S> {
     fn clone(&self) -> Self {
-        Self { port: Arc::clone(&self.port), service: PhantomData }
+        Self {
+            port: Arc::clone(&self.port),
+            service: PhantomData,
+            resilience: self.resilience.clone(),
+        }
     }
 }
 
@@ -364,7 +446,7 @@ impl std::fmt::Debug for GrpcClientRegistry {
 }
 
 impl GrpcClientRegistry {
-    /// Creates an empty registry.
+    /// Creates a client registry with no registered ports.
     #[must_use]
     pub fn new() -> Self {
         Self::default()

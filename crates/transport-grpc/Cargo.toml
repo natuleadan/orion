@@ -19,6 +19,7 @@ tls = []
 orion-codec = { path = "../codec", optional = true, features = ["compression"] }
 orion-contracts = { path = "../contracts", features = ["std"] }
 orion-resilience = { path = "../resilience", features = ["std"] }
+orion-runtime = { path = "../runtime" }
 orion-security = { path = "../security", features = ["std"] }
 orion-wire = { path = "../wire", optional = true }
 

@@ -11,6 +11,9 @@ pub mod status;
 pub mod status_details;
 pub mod stream;
 pub mod client_ext;
+pub mod grpc_health;
+pub mod grpc_resilience;
+pub mod metadata;
 pub mod discovery;
 pub mod discovery_watch;
 pub mod typed;
@@ -43,15 +46,17 @@ pub use proto::render_proto_package;
 pub use status::{GrpcStatus, decode_status_details_bin, encode_status_details_bin};
 pub use status_details::{StatusDetails, decode_status_details, encode_status_details};
 #[cfg(feature = "reflection")]
-pub use stream::{
-    GrpcHealthService, GrpcHealthStatus, GrpcReflectionRegistry, ServiceDescriptor, ServicingStatus,
-};
+pub use stream::{GrpcReflectionRegistry, ServiceDescriptor};
+pub use grpc_health::{GrpcHealthService, GrpcHealthStatus, ServicingStatus};
 #[cfg(feature = "outbound-grpc")]
 pub use stream::LocalGrpcTransport;
 pub use stream::{
     DEFAULT_INTERCEPTOR_CHAIN, GrpcClient, GrpcInterceptor, GrpcInterceptorChain, GrpcStream,
     GrpcStreamMode, TraceparentInterceptor, parse_grpc_timeout_ms,
 };
+pub use grpc_resilience::GrpcResilience;
+pub use metadata::GrpcMetadata;
+pub use grpc_health::HealthWatcher;
 pub use discovery::{DirectEndpointResolver, DnsEndpointResolver, EndpointResolver, ServiceRegistryPort};
 pub use typed::{
     GrpcClientRegistry, GrpcDynService, GrpcService, GrpcServiceInvoker, RegistryTransport,

@@ -198,6 +198,12 @@ pub trait GrpcInterceptor: Send + Sync {
  /// Returns [`GrpcStatus`] to short-circuit the RPC.
     fn on_metadata(&self, method: &str, metadata: &mut BTreeMap<String, String>)
     -> Result<(), GrpcStatus>;
+
+    /// Observes a completed call outcome (status and wall duration).
+    ///
+    /// Default: no-op. Interceptors use it for metrics, tracing spans, and
+    /// duration logging without wrapping the dispatch itself.
+    fn on_result(&self, _method: &str, _status: GrpcStatus, _elapsed_ms: u64) {}
 }
 /// Default W3C `traceparent` propagating interceptor.
 #[derive(Debug, Default, Clone, Copy)]
@@ -240,6 +246,13 @@ impl<'a> GrpcInterceptorChain<'a> {
             item.on_metadata(method, metadata)?;
         }
         Ok(())
+    }
+
+    /// Notifies every interceptor of a completed call outcome.
+    pub fn apply_result(&self, method: &str, status: GrpcStatus, elapsed_ms: u64) {
+        for item in self.items {
+            item.on_result(method, status, elapsed_ms);
+        }
     }
 }
 impl fmt::Debug for GrpcInterceptorChain<'_> {
@@ -294,41 +307,8 @@ impl GrpcReflectionRegistry {
         &self.descriptors
     }
 }
-/// Canonical health outcome for a service known to the reflection registry.
-#[cfg(feature = "reflection")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(clippy::exhaustive_enums, reason = "canonical health response states")]
-pub enum ServicingStatus {
-    /// Service is not registered.
-    UnknownService,
-    /// Service is registered and serving.
-    Serving,
-    /// Service is registered but temporarily unavailable.
-    NotServing,
-}
-/// Backwards-compatible alias for the canonical health outcome.
-#[cfg(feature = "reflection")]
-pub type GrpcHealthStatus = ServicingStatus;
-/// Minimal health service backed by the reflection registry.
-#[cfg(feature = "reflection")]
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GrpcHealthService;
-#[cfg(feature = "reflection")]
-impl GrpcHealthService {
-    /// Returns the health of `service` using only the registered service set.
-    pub fn check(registry: &GrpcReflectionRegistry, service: &str) -> ServicingStatus {
-        if registry
-            .list_descriptors()
-            .iter()
-            .any(|descriptor| descriptor.name == service)
-            || registry.list_services().iter().any(|name| name == service)
-        {
-            ServicingStatus::Serving
-        } else {
-            ServicingStatus::UnknownService
-        }
-    }
-}
+pub use crate::grpc_health::{GrpcHealthService, GrpcHealthStatus, HealthWatcher, ServicingStatus};
+
 /// Per-method HTTP/2 gRPC client with endpoint resolver, `MaxConnectionIdle`, and isolated circuit breakers.
 #[derive(Debug, Clone)]
 pub struct GrpcClient {
@@ -436,14 +416,22 @@ impl LocalGrpcTransport {
                     return Err(DomainError::from(GrpcStatus::DeadlineExceeded));
                 }
             }
-            self.chain
-                .apply(&call.operation, &mut call.metadata)
-                .map_err(DomainError::from)?;
-            Ok(OperationOutput {
-                status: 200,
-                payload: call.payload,
-                metadata: call.metadata,
-            })
+            let outcome = self.chain.apply(&call.operation, &mut call.metadata);
+            let elapsed_ms = self.clock.now_ms().saturating_sub(start_ms);
+            match outcome {
+                Ok(()) => {
+                    self.chain.apply_result(&call.operation, GrpcStatus::Ok, elapsed_ms);
+                    Ok(OperationOutput {
+                        status: 200,
+                        payload: call.payload,
+                        metadata: call.metadata,
+                    })
+                }
+                Err(status) => {
+                    self.chain.apply_result(&call.operation, status, elapsed_ms);
+                    Err(DomainError::from(status))
+                }
+            }
         })
     }
 }
