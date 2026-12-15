@@ -4,12 +4,17 @@
 pub mod bloom;
 #[cfg(feature = "cache")]
 pub mod cache;
+#[cfg(feature = "cache")]
+pub mod cache_cluster;
 pub mod cgroup;
 pub mod single_flight;
 #[cfg(all(feature = "work", feature = "events"))]
 pub mod audit;
 pub mod channels;
 pub mod live_config;
+pub mod watch_port;
+pub mod stream_ops;
+pub mod console_log_sink;
 pub mod cron;
 pub mod deterministic;
 #[cfg(feature = "toml-config")]
@@ -49,6 +54,8 @@ pub mod scheduler_publish;
 #[cfg(feature = "scheduler")]
 pub mod scheduler_interval;
 
+#[cfg(feature = "cache")]
+pub use cache_cluster::ClusterCacheStore;
 #[cfg(feature = "cache")]
 pub use cache::{
     BloomFilter, CacheRead, HttpCacheKey, HttpCacheMetadata, InMemoryCacheStore, TieredCache,
@@ -106,7 +113,13 @@ pub use parallel::{MapReduceOutcome, ParallelExecutor};
 pub use scheduler::{OverlapPolicy, Scheduler, StdThreadTimer, cron_matches_utc};
 pub use cqrs::{Command, CommandBus, CommandHandler, Query, QueryBus, QueryHandler};
 pub use config_center::{LiveConfig, ConfigListener, ConfigSourcePort};
+pub use watch_port::{
+    InMemoryWatchSource, WatchEvent, WatchReceiver, WatchSourcePort, drain_watch,
+    pump_watch_to_config_center,
+};
 pub use log_rotate::RotatingFileLogSink;
+pub use console_log_sink::ConsoleLogSink;
+pub use stream_ops::{Chunked, Distinct, StreamOpsExt};
 pub use distributed_queue::InMemoryDistributedQueue;
 pub use saga::{Saga, SagaError, SagaStep};
 #[cfg(feature = "scheduler")]

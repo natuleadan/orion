@@ -32,7 +32,15 @@ pub mod table;
 pub(crate) mod timeout;
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub mod uow;
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
+pub mod rw_router;
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub mod cached_driver;
 
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
+pub use rw_router::ReadWriteRouter;
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub use cached_driver::CachedDriver;
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub use driver::{
     DataValue, DialectMarker, DriverKind, DriverPort, DriverRow, GenericInMemoryDriver,
