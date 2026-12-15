@@ -53,6 +53,82 @@ pub fn render_dockerfile(service: &str, port: u16) -> Result<String, GenError> {
     ))
 }
 
+/// Optional container resource requirements rendered from validated quantities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceRequirements {
+    /// CPU request quantity (`250m` or `2`).
+    pub cpu_request: String,
+    /// CPU limit quantity.
+    pub cpu_limit: String,
+    /// Memory request quantity (`512Mi`, `1Gi`, or plain bytes).
+    pub memory_request: String,
+    /// Memory limit quantity.
+    pub memory_limit: String,
+}
+
+/// Optional CPU-driven `HorizontalPodAutoscaler` parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HpaSpec {
+    /// Minimum replica count (at least 1).
+    pub min_replicas: u32,
+    /// Maximum replica count (at least `min_replicas`).
+    pub max_replicas: u32,
+    /// Target average CPU utilization percent (`1..=100`).
+    pub target_cpu_percent: u8,
+}
+
+/// Optional extras for [`render_k8s_manifests_with_options`]; all off by default.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct K8sManifestOptions {
+    /// Namespace label applied to every rendered object.
+    pub namespace: Option<String>,
+    /// Container resource requirements.
+    pub resources: Option<ResourceRequirements>,
+    /// `HorizontalPodAutoscaler` appended after the Service.
+    pub hpa: Option<HpaSpec>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuantityKind {
+    Cpu,
+    Memory,
+}
+
+fn validate_quantity(value: &str, kind: QuantityKind) -> Result<(), GenError> {
+    let digits_end = value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len());
+    let (digits, suffix) = value.split_at(digits_end);
+    let suffix_ok = match kind {
+        QuantityKind::Memory => matches!(suffix, "" | "Ki" | "Mi" | "Gi" | "Ti"),
+        QuantityKind::Cpu => matches!(suffix, "" | "m"),
+    };
+    if digits.is_empty() || !suffix_ok || value.len() > 16 {
+        return Err(GenError::InvalidManifestValue(value.to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_options(options: &K8sManifestOptions) -> Result<(), GenError> {
+    if let Some(namespace) = &options.namespace {
+        validate_service_label(namespace)
+            .map_err(|_err| GenError::InvalidManifestValue(namespace.clone()))?;
+    }
+    if let Some(resources) = &options.resources {
+        validate_quantity(&resources.cpu_request, QuantityKind::Cpu)?;
+        validate_quantity(&resources.cpu_limit, QuantityKind::Cpu)?;
+        validate_quantity(&resources.memory_request, QuantityKind::Memory)?;
+        validate_quantity(&resources.memory_limit, QuantityKind::Memory)?;
+    }
+    if let Some(hpa) = &options.hpa
+        && (hpa.min_replicas == 0 || hpa.max_replicas < hpa.min_replicas || hpa.max_replicas > 1_000 || hpa.target_cpu_percent == 0 || hpa.target_cpu_percent > 100)
+    {
+        return Err(GenError::InvalidManifestValue(format!(
+            "hpa {}..={} @{}%",
+            hpa.min_replicas, hpa.max_replicas, hpa.target_cpu_percent
+        )));
+    }
+    Ok(())
+}
+
 /// Renders a deterministic Kubernetes `Deployment` (with `/startupz`, `/livez`, `/readyz` probes)
 /// plus a `ClusterIP` `Service` for `service`. The probes presuppose the service exposes them
 /// (for example via `AppBuilder::with_kube_probes`); drain happens in process on `SIGTERM`.
@@ -66,16 +142,70 @@ pub fn render_k8s_manifests(
     port: u16,
     replicas: u16,
 ) -> Result<String, GenError> {
+    render_k8s_manifests_with_options(service, image, port, replicas, &K8sManifestOptions::default())
+}
+
+/// Renders the Kubernetes manifests plus any enabled [`K8sManifestOptions`].
+///
+/// # Errors
+///
+/// Returns [`GenError`] if `service`, `image`, or an option value fails validation.
+pub fn render_k8s_manifests_with_options(
+    service: &str,
+    image: &str,
+    port: u16,
+    replicas: u16,
+    options: &K8sManifestOptions,
+) -> Result<String, GenError> {
     validate_service_label(service)?;
     validate_image_ref(image)?;
+    validate_options(options)?;
     let p = port.max(1);
     let r = replicas.max(1);
+    let namespace_line = options.namespace.as_ref().map_or_else(String::new, |namespace| {
+        format!("\n\x20 namespace: {namespace}")
+    });
+    let resources_block = options.resources.as_ref().map_or_else(String::new, |resources| {
+        use std::fmt::Write as _;
+        let mut block = String::new();
+        let _ignored = writeln!(block, "\n          resources:");
+        let _ignored = writeln!(block, "            requests:");
+        let _ignored = writeln!(block, "              cpu: \"{}\"", resources.cpu_request);
+        let _ignored = writeln!(block, "              memory: \"{}\"", resources.memory_request);
+        let _ignored = writeln!(block, "            limits:");
+        let _ignored = writeln!(block, "              cpu: \"{}\"", resources.cpu_limit);
+        let _ignored = write!(block, "              memory: \"{}\"", resources.memory_limit);
+        block
+    });
+    let hpa_namespace_line = options.namespace.as_ref().map_or_else(String::new, |namespace| {
+        format!("\n  namespace: {namespace}")
+    });
+    let hpa_block = options.hpa.as_ref().map_or_else(String::new, |hpa| {
+        use std::fmt::Write as _;
+        let mut block = String::from("\n---\napiVersion: autoscaling/v2\nkind: HorizontalPodAutoscaler\nmetadata:\n");
+        let _ignored = writeln!(block, "  name: {service}{hpa_namespace_line}");
+        let _ignored = writeln!(block, "spec:");
+        let _ignored = writeln!(block, "  scaleTargetRef:");
+        let _ignored = writeln!(block, "    apiVersion: apps/v1");
+        let _ignored = writeln!(block, "    kind: Deployment");
+        let _ignored = writeln!(block, "    name: {service}");
+        let _ignored = writeln!(block, "  minReplicas: {}", hpa.min_replicas);
+        let _ignored = writeln!(block, "  maxReplicas: {}", hpa.max_replicas);
+        let _ignored = writeln!(block, "  metrics:");
+        let _ignored = writeln!(block, "    - type: Resource");
+        let _ignored = writeln!(block, "      resource:");
+        let _ignored = writeln!(block, "        name: cpu");
+        let _ignored = writeln!(block, "        target:");
+        let _ignored = writeln!(block, "          type: Utilization");
+        let _ignored = writeln!(block, "          averageUtilization: {}", hpa.target_cpu_percent);
+        block
+    });
     Ok(format!(
         "# Requires the service to expose /startupz, /livez and /readyz (for example via with_kube_probes).\n\
          apiVersion: apps/v1\n\
          kind: Deployment\n\
          metadata:\n\
-         \x20 name: {service}\n\
+         \x20 name: {service}{namespace_line}\n\
          spec:\n\
          \x20 replicas: {r}\n\
          \x20 selector:\n\
@@ -91,7 +221,7 @@ pub fn render_k8s_manifests(
          \x20       - name: {service}\n\
          \x20         image: \"{image}\"\n\
          \x20         ports:\n\
-         \x20           - containerPort: {p}\n\
+         \x20           - containerPort: {p}{resources_block}\n\
          \x20         startupProbe:\n\
          \x20           httpGet:\n\
          \x20             path: /startupz\n\
@@ -113,13 +243,13 @@ pub fn render_k8s_manifests(
          apiVersion: v1\n\
          kind: Service\n\
          metadata:\n\
-         \x20 name: {service}\n\
+         \x20 name: {service}{namespace_line}\n\
          spec:\n\
          \x20 selector:\n\
          \x20   app: {service}\n\
          \x20 ports:\n\
          \x20   - port: {p}\n\
-         \x20     targetPort: {p}\n"
+         \x20     targetPort: {p}\n{hpa_block}"
     ))
 }
 
@@ -164,7 +294,10 @@ pub fn render_k8s_cronjob(
 
 #[cfg(test)]
 mod tests {
-    use super::{render_dockerfile, render_k8s_cronjob, render_k8s_manifests};
+    use super::{
+        HpaSpec, K8sManifestOptions, ResourceRequirements, render_dockerfile,
+        render_k8s_cronjob, render_k8s_manifests, render_k8s_manifests_with_options,
+    };
 
     #[test]
     fn renders_valid_docker_and_k8s_manifests_and_rejects_injection() {
@@ -183,5 +316,57 @@ mod tests {
         assert!(render_k8s_manifests("orders-api", "bad\"image", 8080, 1).is_err());
         assert!(render_k8s_manifests("orders-api", "bad\\image", 8080, 1).is_err());
         assert!(render_k8s_cronjob("nightly-cleanup", "0 * * * *\n", "img:1").is_err());
+    }
+
+    #[test]
+    fn k8s_options_render_namespace_resources_and_hpa_and_reject_injection() {
+        let options = K8sManifestOptions {
+            namespace: Some(String::from("payments")),
+            resources: Some(ResourceRequirements {
+                cpu_request: String::from("250m"),
+                cpu_limit: String::from("500m"),
+                memory_request: String::from("512Mi"),
+                memory_limit: String::from("1Gi"),
+            }),
+            hpa: Some(HpaSpec { min_replicas: 2, max_replicas: 9, target_cpu_percent: 70 }),
+        };
+        let rendered = render_k8s_manifests_with_options("orders-api", "img:1", 8080, 2, &options)
+            .expect("options render");
+        assert_eq!(rendered.matches("namespace: payments").count(), 3, "every object namespaced: {rendered}");
+        assert!(rendered.contains("cpu: \"250m\""), "cpu request: {rendered}");
+        assert!(rendered.contains("memory: \"1Gi\""), "memory limit: {rendered}");
+        assert!(rendered.contains("kind: HorizontalPodAutoscaler"), "hpa kind: {rendered}");
+        assert!(rendered.contains("maxReplicas: 9"), "hpa max: {rendered}");
+        assert!(rendered.contains("averageUtilization: 70"), "hpa target: {rendered}");
+        assert!(
+            rendered.contains("\n          resources:\n            requests:\n              cpu: \"250m\""),
+            "resources block indent is exact: {rendered}"
+        );
+        assert!(
+            rendered.contains("apiVersion: autoscaling/v2\nkind: HorizontalPodAutoscaler\nmetadata:\n  name: orders-api\n  namespace: payments\nspec:\n  scaleTargetRef:"),
+            "hpa document structure is exact: {rendered}"
+        );
+
+        let plain = render_k8s_manifests("orders-api", "img:1", 8080, 2).expect("plain render");
+        assert!(!plain.contains("namespace:"), "default render has no namespace: {plain}");
+        assert!(!plain.contains("HorizontalPodAutoscaler"), "default render has no hpa: {plain}");
+
+        let bad_ns = K8sManifestOptions { namespace: Some(String::from("Bad NS")), ..K8sManifestOptions::default() };
+        assert!(render_k8s_manifests_with_options("orders-api", "img:1", 8080, 1, &bad_ns).is_err(), "namespace injection rejected");
+        let bad_qty = K8sManifestOptions {
+            resources: Some(ResourceRequirements {
+                cpu_request: String::from("250m\n evil"),
+                cpu_limit: String::from("1"),
+                memory_request: String::from("1Gi"),
+                memory_limit: String::from("2Gi"),
+            }),
+            ..K8sManifestOptions::default()
+        };
+        assert!(render_k8s_manifests_with_options("orders-api", "img:1", 8080, 1, &bad_qty).is_err(), "quantity injection rejected");
+        let bad_hpa = K8sManifestOptions {
+            hpa: Some(HpaSpec { min_replicas: 5, max_replicas: 2, target_cpu_percent: 50 }),
+            ..K8sManifestOptions::default()
+        };
+        assert!(render_k8s_manifests_with_options("orders-api", "img:1", 8080, 1, &bad_hpa).is_err(), "inverted hpa range rejected");
     }
 }

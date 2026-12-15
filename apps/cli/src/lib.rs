@@ -1,21 +1,24 @@
 //! Operational inspection, code generation, and diagnostics CLI for Orion.
 
 mod deploy;
+mod error;
+mod snapshot;
 mod redact;
 mod render;
 mod render_dot;
 
-use std::fmt;
 use std::io::Write;
 use std::path::PathBuf;
 
 use orion_gen::{
-    AppSpec, CUSTOM_FILE_NAME, DomainSpec, ScaffoldKind, GenError, ScaffoldBundleKind,
+    AppSpec, CUSTOM_FILE_NAME, DomainSpec, ScaffoldKind, ScaffoldBundleKind,
     generate_artifact_to_dir, generate_app_to_dir, generate_ready_to_dir, generate_to_dir,
     regenerate_to_dir,
 };
 
 pub use deploy::{DeployTarget, execute_deploy, parse_deploy};
+pub use error::CommandFailure;
+pub use snapshot::{InspectionSnapshot, default_workspace_snapshot};
 pub use redact::redact_secret_literals;
 pub use render::{
     DoctorFinding, ModuleNode, RouteEntry, escape_json_str, render_doctor, render_graph,
@@ -122,101 +125,24 @@ pub enum CliCommand {
     Metrics,
     /// Opt-in container or Kubernetes manifest generation.
     Deploy(DeployTarget),
+    /// Renders entity structs from a bounded DDL schema file.
+    Model {
+        /// Path to the `.sql` schema file.
+        ddl_path: PathBuf,
+    },
     /// Prints CLI and workspace version.
     Version,
 }
 
-/// Inspection metadata supplied to the CLI runner.
-#[derive(Debug, Clone, Default)]
-pub struct InspectionSnapshot {
-    /// Registered routes.
-    pub routes: Vec<RouteEntry>,
-    /// Module graph nodes.
-    pub modules: Vec<ModuleNode>,
-}
-
-/// Returns the default operational [`InspectionSnapshot`] representing Orion's built-in
-/// control probes and hexagonal crate topology.
-#[must_use]
-pub fn default_workspace_snapshot() -> InspectionSnapshot {
-    InspectionSnapshot {
-        routes: vec![
-            RouteEntry { method: String::from("GET"), path: String::from("/_live"), auth_posture: Some(String::from("AllowAnonymous")) },
-            RouteEntry { method: String::from("GET"), path: String::from("/_ready"), auth_posture: Some(String::from("AllowAnonymous")) },
-            RouteEntry { method: String::from("POST"), path: String::from("/v1/operations"), auth_posture: Some(String::from("Auth")) },
-        ],
-        modules: vec![
-            ModuleNode {
-                name: String::from("facade"),
-                deps: vec![
-                    String::from("contracts"),
-                    String::from("runtime"),
-                    String::from("security"),
-                ],
-            },
-            ModuleNode {
-                name: String::from("runtime"),
-                deps: vec![String::from("contracts"), String::from("resilience")],
-            },
-            ModuleNode {
-                name: String::from("contracts"),
-                deps: vec![],
-            },
-        ],
-    }
-}
-
-/// Errors produced by CLI parsing or execution.
-#[non_exhaustive]
-#[derive(Debug)]
-pub enum CommandFailure {
-    /// Missing or unknown command.
-    UnknownCommand(String),
-    /// Invalid CLI flag or argument.
-    InvalidFlag(String),
-    /// `doctor` reported security/posture findings.
-    DoctorFindings(usize),
-    /// Domain generator failure.
-    Gen(GenError),
-    /// Writer I/O failure.
-    Io(std::io::Error),
-}
-
-impl fmt::Display for CommandFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownCommand(cmd) => write!(f, "unknown command: {cmd}"),
-            Self::InvalidFlag(msg) => write!(f, "invalid argument: {msg}"),
-            Self::DoctorFindings(n) => write!(f, "doctor reported {n} finding(s)"),
-            Self::Gen(err) => write!(f, "{err}"),
-            Self::Io(err) => write!(f, "output error: {err}"),
-        }
-    }
-}
-
-impl std::error::Error for CommandFailure {}
-
-impl From<GenError> for CommandFailure {
-    fn from(err: GenError) -> Self {
-        Self::Gen(err)
-    }
-}
-
-impl From<std::io::Error> for CommandFailure {
-    fn from(err: std::io::Error) -> Self {
-        Self::Io(err)
-    }
-}
-
-/// Parses CLI arguments (excluding `argv[0]`) into a command and output format.
+/// Splits raw arguments into positional tokens plus `--output`/`--file` values.
 ///
 /// # Errors
-/// Returns [`CommandFailure`] if the command is missing/unknown or `--output` is invalid.
-pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFailure> {
+/// Returns [`CommandFailure`] when a flag value is missing or `--output` is invalid.
+fn extract_flags<'a>(args: &[&'a str]) -> Result<(Vec<&'a str>, OutputFormat, Option<String>), CommandFailure> {
     let mut format = OutputFormat::Text;
+    let mut output_file: Option<String> = None;
     let mut positional = Vec::new();
     let mut i = 0;
-
     while i < args.len() {
         let arg = args[i];
         if arg == "--output" {
@@ -228,11 +154,29 @@ pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFa
         } else if let Some(val) = arg.strip_prefix("--output=") {
             format = OutputFormat::parse(val)?;
             i += 1;
+        } else if arg == "--file" {
+            let Some(val) = args.get(i + 1) else {
+                return Err(CommandFailure::InvalidFlag("--file requires a value".to_owned()));
+            };
+            output_file = Some((*val).to_owned());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--file=") {
+            output_file = Some(val.to_owned());
+            i += 1;
         } else {
             positional.push(arg);
             i += 1;
         }
     }
+    Ok((positional, format, output_file))
+}
+
+/// Parses CLI arguments (excluding `argv[0]`) into a command and output format.
+///
+/// # Errors
+/// Returns [`CommandFailure`] if the command is missing/unknown or `--output` is invalid.
+pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFailure> {
+    let (positional, format, output_file) = extract_flags(args)?;
 
     let Some(&cmd) = positional.first() else {
         return Err(CommandFailure::UnknownCommand("<empty>".to_owned()));
@@ -298,10 +242,26 @@ pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFa
                 CliCommand::Gen { domain: domain.to_owned(), out_dir }
             }
         }
-        "docker" | "kube" | "cronjob" => CliCommand::Deploy(parse_deploy(cmd, &positional)?),
+        "model" => {
+            let Some(&ddl) = positional.get(1) else {
+                return Err(CommandFailure::InvalidFlag("model requires <schema.sql>".to_owned()));
+            };
+            CliCommand::Model { ddl_path: PathBuf::from(ddl) }
+        }
+        "docker" | "kube" | "cronjob" => {
+            let target = parse_deploy(cmd, &positional)?;
+            let target = match &output_file {
+                Some(path) => target.with_output_file(path.clone()),
+                None => target,
+            };
+            CliCommand::Deploy(target)
+        }
         other => return Err(CommandFailure::UnknownCommand(other.to_owned())),
     };
 
+    if output_file.is_some() && !matches!(parsed, CliCommand::Deploy(_)) {
+        return Err(CommandFailure::InvalidFlag("--file is only supported for docker/kube/cronjob".to_owned()));
+    }
     Ok((parsed, format))
 }
 
@@ -413,6 +373,14 @@ pub fn execute<W: Write>(
         return Ok(());
     }
     match cmd {
+        CliCommand::Model { ddl_path } => {
+            let sql = std::fs::read_to_string(ddl_path).map_err(CommandFailure::Io)?;
+            let tables = orion_gen::parse_ddl(&sql).map_err(CommandFailure::Gen)?;
+            for table in &tables {
+                let entity = orion_gen::render_ddl_entity(table).map_err(CommandFailure::Gen)?;
+                write!(writer, "{entity}")?;
+            }
+        }
         CliCommand::Deploy(target) => execute_deploy(target, format, writer)?,
         CliCommand::Metrics => {
             render_metrics(orion_contracts::http_errors_total(), format, writer)?;
@@ -489,4 +457,32 @@ pub fn audit_routes(routes: &[RouteEntry]) -> Vec<DoctorFinding> {
         }
     }
     findings
+}
+
+#[cfg(test)]
+mod model_command_tests {
+    use super::{CliCommand, OutputFormat, default_workspace_snapshot, execute, parse_args};
+
+    #[test]
+    fn model_command_renders_entities_from_ddl_file() {
+        let dir = std::env::temp_dir().join(format!("orion-cli-model-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let ddl_path = dir.join("schema.sql");
+        std::fs::write(
+            &ddl_path,
+            "CREATE TABLE orders (id BIGINT PRIMARY KEY, total DECIMAL(10, 2) NOT NULL, note TEXT);",
+        )
+        .expect("write ddl");
+        let ddl_str = ddl_path.to_str().expect("utf8 path");
+        let (cmd, _fmt) = parse_args(&["model", ddl_str]).expect("parse model");
+        assert!(matches!(cmd, CliCommand::Model { .. }));
+        let mut out = Vec::new();
+        execute(&cmd, OutputFormat::Text, &default_workspace_snapshot(), &mut out).expect("exec model");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("pub struct Orders {"), "entity rendered: {text}");
+        assert!(text.contains("pub id: i64,"), "pk field: {text}");
+        assert!(text.contains("pub note: Option<String>,"), "nullable field: {text}");
+        let _ignored = std::fs::remove_dir_all(&dir);
+        assert!(parse_args(&["model"]).is_err(), "model requires a schema path");
+    }
 }

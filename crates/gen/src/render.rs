@@ -2,7 +2,7 @@
 
 use crate::{
     CUSTOM_FILE_NAME, DomainSpec, GenError, GENERATED_FILE_MARKER, GeneratedFile,
-    MAX_GENERATED_LINES, validate_domain_name, validate_route_prefix,
+    MAX_GENERATED_LINES, TemplateSet, validate_domain_name, validate_route_prefix,
 };
 
 /// Renders the canonical module tree with an explicit per-file line ceiling.
@@ -111,6 +111,50 @@ pub fn render_domain_with_limit(
 /// ```
 pub fn render_domain(spec: &DomainSpec) -> Result<Vec<GeneratedFile>, GenError> {
     render_domain_with_limit(spec, MAX_GENERATED_LINES)
+}
+
+/// Renders the canonical module tree applying local [`TemplateSet`] overrides.
+///
+/// An override registered for a generated file name replaces that file body
+/// (with `__PASCAL__`/`__SNAKE__`/`__PREFIX__` substituted) while keeping the
+/// generated-file marker and the per-file line ceiling.
+///
+/// # Errors
+/// Returns [`GenError`] if the spec is invalid or an overridden file exceeds
+/// [`MAX_GENERATED_LINES`].
+pub fn render_domain_with_templates(
+    spec: &DomainSpec,
+    templates: &TemplateSet,
+) -> Result<Vec<GeneratedFile>, GenError> {
+    let mut files = render_domain_with_limit(spec, MAX_GENERATED_LINES)?;
+    if templates.is_empty() {
+        return Ok(files);
+    }
+    let pascal = to_pascal_case(&spec.name);
+    let prefix = spec
+        .route_prefix
+        .as_deref()
+        .map_or_else(|| format!("/{}", spec.name), ToOwned::to_owned);
+    for file in &mut files {
+        let Some(content) = templates.get(file.file_name) else {
+            continue;
+        };
+        let substituted = TemplateSet::substitute(content, &pascal, &spec.name, &prefix);
+        file.content = if file.file_name == CUSTOM_FILE_NAME {
+            substituted
+        } else {
+            format!("{GENERATED_FILE_MARKER}\n{substituted}")
+        };
+        let lines = file.content.lines().count();
+        if lines > MAX_GENERATED_LINES {
+            return Err(GenError::LineLimitExceeded {
+                file: file.file_name,
+                lines,
+                max: MAX_GENERATED_LINES,
+            });
+        }
+    }
+    Ok(files)
 }
 
 pub(super) fn to_pascal_case(snake: &str) -> String {
