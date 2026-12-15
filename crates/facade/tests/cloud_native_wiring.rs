@@ -106,7 +106,7 @@ async fn kube_probes_serve_lifecycle_and_drain_on_cancel() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn adaptive_load_shedder_rejects_burst_with_503() {
+async fn pressure_load_shedder_rejects_burst_with_503() {
     let gate = Arc::new(PressureShedderGate::new(900, Arc::new(|| 950)));
     let cancel = CancellationToken::new();
     let addr = free_addr();
@@ -115,7 +115,7 @@ async fn adaptive_load_shedder_rejects_burst_with_503() {
         .with_bind(BindAddress::Tcp(addr))
         .with_invoker(Arc::new(router()))
         .with_cancellation(cancel.clone())
-        .with_adaptive_load_shedder(gate)
+        .with_pressure_shedder(gate)
         .build()
         .expect("build app");
     let task = tokio::spawn(async move { app.run().await });
@@ -148,7 +148,7 @@ async fn adaptive_load_shedder_rejects_burst_with_503() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn config_center_updates_flag_gate_live() {
+async fn live_config_updates_flag_gate_live() {
     let gate = Arc::new(FlagGateGuard::new(OperationalConfig::default()));
     let initial = OperationalConfig::default().with_disabled_features(vec![String::from("beta")]);
     let center = Arc::new(orion_runtime::LiveConfig::new(initial));
@@ -161,7 +161,7 @@ async fn config_center_updates_flag_gate_live() {
         .with_bind(BindAddress::Tcp(addr))
         .with_invoker(Arc::new(router()))
         .with_cancellation(cancel.clone())
-        .with_config_center(Arc::clone(&center), Arc::clone(&gate))
+        .with_config_handle(Arc::clone(&center), Arc::clone(&gate))
         .build()
         .expect("build app");
     let task = tokio::spawn(async move { app.run().await });
@@ -206,4 +206,63 @@ fn rotating_file_log_builder_creates_sink_and_rejects_bad_dir() {
     assert!(rejected.is_err(), "a file as log directory must be rejected");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gzip_request_body_is_decompressed_in_ingress() {
+    use orion_facade::RestRouterInvoker;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpStream;
+
+    let router = RestRouterInvoker::new().post("/echo", |req| {
+        Box::pin(async move {
+            Ok(OperationOutput {
+                status: 200,
+                payload: req.body.to_vec(),
+                metadata: std::collections::BTreeMap::new(),
+            })
+        })
+    });
+    let cancel = CancellationToken::new();
+    let addr = free_addr();
+    let app = AppBuilder::new()
+        .with_mode(StartMode::Serve)
+        .with_bind(BindAddress::Tcp(addr))
+        .with_invoker(Arc::new(router))
+        .with_cancellation(cancel.clone())
+        .build()
+        .expect("build app");
+    let task = tokio::spawn(async move { app.run().await });
+    assert_eq!(wait_status(addr, "/echo", 405).await.0, 405, "server is up (POST-only route)");
+
+    let compressed = orion_codec::gzip_compress(b"hello-orion");
+    let mut last_err = None;
+    let mut response = String::new();
+    for _ in 0..50 {
+        match TcpStream::connect(addr).await {
+            Ok(mut stream) => {
+                let mut req = format!(
+                    "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    compressed.len()
+                )
+                .into_bytes();
+                req.extend_from_slice(&compressed);
+                stream.write_all(&req).await.expect("write gzip request");
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.expect("read response");
+                response = String::from_utf8_lossy(&buf).into_owned();
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+    assert!(!response.is_empty(), "response must arrive: {last_err:?}");
+    assert!(response.starts_with("HTTP/1.1 200"), "gzip echo must succeed: {response}");
+    assert!(response.contains("hello-orion"), "handler must see decompressed body: {response}");
+    cancel.cancel();
+    let _ = task.await;
 }

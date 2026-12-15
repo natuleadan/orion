@@ -60,6 +60,7 @@ pub struct App {
     pub(crate) cancellation: CancellationToken,
     pub(crate) shutdown_drain_ms: u64,
     pub(crate) timeouts: crate::server_config::ServerTimeouts,
+    pub(crate) timeout_exempt_paths: Vec<String>,
     pub(crate) h2_settings: crate::h2_settings::H2Settings,
     #[cfg(feature = "http3")]
     pub(crate) h3_tls: Option<(Vec<u8>, Vec<u8>)>,
@@ -225,6 +226,7 @@ impl App {
                         route_status_metrics: self.route_status_metrics, route_duration_metrics: self.route_duration_metrics, response_compression: self.response_compression, compression_level: self.compression_level,
                         health_probes: self.health_probes.clone(),
                         timeouts: self.timeouts,
+                        timeout_exempt_paths: self.timeout_exempt_paths.clone(),
                         h2_settings: self.h2_settings,
                         #[cfg(feature = "rest-formats")]
                         formats_policy: self.formats_policy.clone(),
@@ -267,6 +269,7 @@ impl App {
             trusted_proxies: Vec::new(),
             live_trusted_proxies: self.live_trusted_proxies.clone(),
             timeouts: self.timeouts,
+            timeout_exempt_paths: self.timeout_exempt_paths.clone(),
             h2_settings: self.h2_settings,
             #[cfg(feature = "rest-formats")]
             formats_policy: self.formats_policy.clone(),
@@ -308,6 +311,7 @@ impl App {
             trusted_proxies: Vec::new(),
             live_trusted_proxies: self.live_trusted_proxies.clone(),
             timeouts: self.timeouts,
+            timeout_exempt_paths: self.timeout_exempt_paths.clone(),
             h2_settings: self.h2_settings,
             #[cfg(feature = "rest-formats")]
             formats_policy: self.formats_policy.clone(),

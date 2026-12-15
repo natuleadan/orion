@@ -368,3 +368,32 @@ fn metrics_registry_enforces_global_series_cap_while_allowing_existing_lookups()
         .expect_err("fourth series rejected at global cap");
     assert_eq!(overflow.code(), "METRICS_REGISTRY_CAPACITY", "stable capacity error code");
 }
+
+#[test]
+fn app_logger_json_output_format_emits_single_line_object() {
+    use orion_facade::LogOutputFormat;
+
+    let sink = Arc::new(RecordingSink::default());
+    let logger_sink: Arc<dyn LogSink> = Arc::<RecordingSink>::clone(&sink);
+    let json_logger = AppLogger::new(logger_sink, LogLevel::Info)
+        .with_output_format(LogOutputFormat::Json)
+        .with_target("orders.worker");
+    assert_eq!(json_logger.output_format(), LogOutputFormat::Json);
+    json_logger.info("created", &[("order_id", LogValue::Number(7))]);
+    let lines = sink.lines.lock().expect("sink lock");
+    assert_eq!(lines.len(), 1, "one record emitted: {lines:?}");
+    let line = &lines[0];
+    assert!(line.starts_with('{') && line.ends_with('}'), "json object: {line}");
+    assert!(line.contains("\"level\":\"info\""), "level field: {line}");
+    assert!(line.contains("\"target\":\"orders.worker\""), "target field: {line}");
+    assert!(line.contains("\"message\":\"created\""), "message field: {line}");
+    assert!(line.contains("\"order_id\":7"), "typed field: {line}");
+
+    let plain_sink = Arc::new(RecordingSink::default());
+    let plain_logger_sink: Arc<dyn LogSink> = Arc::<RecordingSink>::clone(&plain_sink);
+    let plain_logger = AppLogger::new(plain_logger_sink, LogLevel::Info);
+    assert_eq!(plain_logger.output_format(), LogOutputFormat::KeyValue);
+    plain_logger.info("created", &[("order_id", LogValue::Number(7))]);
+    let plain_lines = plain_sink.lines.lock().expect("sink lock");
+    assert!(plain_lines[0].contains("order_id=7"), "key-value stays default: {:?}", plain_lines[0]);
+}

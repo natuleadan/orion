@@ -32,6 +32,7 @@ auth = ["dep:orion-auth", "orion-auth/std"]
 pq = ["dep:orion-pq", "dep:orion-wire", "orion-wire/alloc", "orion-wire/pq", "orion-auth?/pq"]
 serverless = ["resilience"]
 test-util = ["orion-contracts/test-util"]
+profiling = []
 
 [dependencies]
 orion-contracts = { path = "../contracts", features = ["std"] }

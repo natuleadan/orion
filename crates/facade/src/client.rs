@@ -48,6 +48,7 @@ pub struct OutboundHttpClient {
     allow_unix_sockets: bool,
     parent_traceparent: Option<String>,
     parent_tracestate: Option<String>,
+    parent_baggage: Option<String>,
     audit: Arc<AuditBridge>,
     breaker: Arc<std::sync::Mutex<client_trace::OutboundBreaker>>,
 }
@@ -61,6 +62,7 @@ impl OutboundHttpClient {
             allow_unix_sockets: false,
             parent_traceparent: None,
             parent_tracestate: None,
+            parent_baggage: None,
             audit: Arc::new(AuditBridge::new()),
             breaker: Arc::new(std::sync::Mutex::new(client_trace::OutboundBreaker::default())),
         }

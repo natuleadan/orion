@@ -174,6 +174,16 @@ impl OutboundHttpClient {
         self
     }
 
+    /// Sets the fallback W3C `baggage` forwarded when a call carries none.
+    ///
+    /// The value is forwarded only when it parses as valid W3C baggage;
+    /// a call's own metadata `baggage` always wins over the fallback.
+    #[must_use]
+    pub fn with_parent_baggage(mut self, baggage: Option<String>) -> Self {
+        self.parent_baggage = baggage;
+        self
+    }
+
     /// Replaces the breaker used by the outbound port.
     #[must_use]
     pub fn with_breaker(mut self, breaker: OutboundBreaker) -> Self {
@@ -273,6 +283,7 @@ impl OutboundHttpClient {
             "transfer-encoding",
             "traceparent",
             "tracestate",
+            "baggage",
             "x-request-id",
         ];
         let explicit_id = call.metadata.get("x-request-id");
@@ -303,6 +314,13 @@ impl OutboundHttpClient {
                     headers.insert(String::from("tracestate"), tracestate.clone());
                 }
             }
+        }
+        let baggage = call.metadata.get("baggage").or(self.parent_baggage.as_ref());
+        if let Some(baggage) = baggage
+            && TraceContext::parse_baggage(baggage).is_some()
+            && valid_header_value(baggage)
+        {
+            headers.insert(String::from("baggage"), baggage.clone());
         }
         for (name, value) in &call.metadata {
             if RESERVED.iter().any(|reserved| name.eq_ignore_ascii_case(reserved)) {

@@ -156,6 +156,7 @@ fn mac_for_alg(secret: &[u8], alg: &str, input: &[u8]) -> Vec<u8> {
 pub struct TokenIssuer {
     key_id: String,
     secret: Vec<u8>,
+    previous_secret: Option<(Vec<u8>, u64)>,
     expected_issuer: Option<String>,
     expected_audience: Option<String>,
 }
@@ -165,6 +166,7 @@ impl core::fmt::Debug for TokenIssuer {
         f.debug_struct("TokenIssuer")
             .field("key_id", &self.key_id)
             .field("secret", &"[REDACTED]")
+            .field("previous_secret", &self.previous_secret.as_ref().map(|(_, exp)| exp))
             .field("expected_issuer", &self.expected_issuer)
             .field("expected_audience", &self.expected_audience)
             .finish()
@@ -177,9 +179,32 @@ impl TokenIssuer {
         Self {
             key_id: key_id.into(),
             secret: secret.into(),
+            previous_secret: None,
             expected_issuer: None,
             expected_audience: None,
         }
+    }
+
+    /// Configures a previous secret valid until `grace_until_secs` (rotation window).
+    ///
+    /// Tokens signed with the previous secret verify while
+    /// `now_secs < grace_until_secs` (same boundary rule as `exp`); the
+    /// active secret always verifies. The previous secret shares this
+    /// issuer `kid`: per-kid rotation needs a keyring instead.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_auth::TokenIssuer;
+    ///
+    /// let issuer = TokenIssuer::new("k1", b"new".to_vec())
+    ///     .with_previous_secret(b"old".to_vec(), 2_000);
+    /// assert!(issuer.verify("bad", "access", 1_000).is_err());
+    /// ```
+    #[must_use]
+    pub fn with_previous_secret(mut self, secret: impl Into<Vec<u8>>, grace_until_secs: u64) -> Self {
+        self.previous_secret = Some((secret.into(), grace_until_secs));
+        self
     }
 
     /// Requires `iss` to equal `issuer` during verification.
@@ -358,8 +383,21 @@ impl TokenIssuer {
         }
         let sig_bytes = b64url_decode(sig_b64)?;
         let signing_input = alloc::format!("{hdr_b64}.{pay_b64}");
-        let expected_sig = mac_for_alg(&self.secret, expected_alg, signing_input.as_bytes());
-        if sig_bytes.len() != expected_sig.len() || !ct_eq(&sig_bytes, &expected_sig) {
+        let matches_secret = |secret: &[u8]| {
+            let expected_sig = mac_for_alg(secret, expected_alg, signing_input.as_bytes());
+            sig_bytes.len() == expected_sig.len() && ct_eq(&sig_bytes, &expected_sig)
+        };
+        let grace_valid = self
+            .previous_secret
+            .as_ref()
+            .is_some_and(|(_, grace_until)| now_secs < *grace_until);
+        let matches_active = matches_secret(&self.secret);
+        let matches_previous = self
+            .previous_secret
+            .as_ref()
+            .is_some_and(|(previous, _)| matches_secret(previous));
+        let verified = matches_active || (grace_valid && matches_previous);
+        if !verified {
             return Err(AccessFailure::SignatureMismatch);
         }
         let pay_bytes = b64url_decode(pay_b64)?;
@@ -407,83 +445,8 @@ pub fn require_mfa_verified(
     }
     require_recent_auth(claims, now_secs, max_age_secs)
 }
-/// Encodes `input` as unpadded Base64url.
-pub fn b64url_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
-    let mut i = 0_usize;
-    while i + 3 <= input.len() {
-        let n = (u32::from(input[i]) << 16)
-            | (u32::from(input[i + 1]) << 8)
-            | u32::from(input[i + 2]);
-        out.push(char::from(TABLE[usize::try_from((n >> 18) & 0x3f).unwrap_or(0)]));
-        out.push(char::from(TABLE[usize::try_from((n >> 12) & 0x3f).unwrap_or(0)]));
-        out.push(char::from(TABLE[usize::try_from((n >> 6) & 0x3f).unwrap_or(0)]));
-        out.push(char::from(TABLE[usize::try_from(n & 0x3f).unwrap_or(0)]));
-        i += 3;
-    }
-    let rem = input.len() - i;
-    if rem == 1 {
-        let n = u32::from(input[i]) << 16;
-        out.push(char::from(TABLE[usize::try_from((n >> 18) & 0x3f).unwrap_or(0)]));
-        out.push(char::from(TABLE[usize::try_from((n >> 12) & 0x3f).unwrap_or(0)]));
-    } else if rem == 2 {
-        let n = (u32::from(input[i]) << 16) | (u32::from(input[i + 1]) << 8);
-        out.push(char::from(TABLE[usize::try_from((n >> 18) & 0x3f).unwrap_or(0)]));
-        out.push(char::from(TABLE[usize::try_from((n >> 12) & 0x3f).unwrap_or(0)]));
-        out.push(char::from(TABLE[usize::try_from((n >> 6) & 0x3f).unwrap_or(0)]));
-    }
-    out
-}
-/// Decodes unpadded Base64url, rejecting non-canonical trailing bits.
-///
-/// # Errors
-///
-/// Returns [`AccessFailure::InvalidToken`] on invalid characters, lengths, or non-zero padding bits.
-pub fn b64url_decode(input: &str) -> Result<Vec<u8>, AccessFailure> {
-    if input.len() % 4 == 1 {
-        return Err(AccessFailure::InvalidToken);
-    }
-    let mut out = Vec::with_capacity((input.len() * 3) / 4);
-    let bytes = input.as_bytes();
-    let mut idx = 0_usize;
-    while idx < bytes.len() {
-        let chunk_len = (bytes.len() - idx).min(4);
-        let s0 = decode_b64_char(bytes[idx])?;
-        let s1 = decode_b64_char(bytes[idx + 1])?;
-        if chunk_len == 2 && (s1 & 0x0f) != 0 {
-            return Err(AccessFailure::InvalidToken);
-        }
-        out.push((s0 << 2) | (s1 >> 4));
-        if chunk_len >= 3 {
-            let s2 = decode_b64_char(bytes[idx + 2])?;
-            if chunk_len == 3 && (s2 & 0x03) != 0 {
-                return Err(AccessFailure::InvalidToken);
-            }
-            out.push((s1 << 4) | (s2 >> 2));
-            if chunk_len == 4 {
-                let s3 = decode_b64_char(bytes[idx + 3])?;
-                out.push((s2 << 6) | s3);
-            }
-        }
-        idx += 4;
-    }
-    Ok(out)
-}
-const fn decode_b64_char(b: u8) -> Result<u8, AccessFailure> {
-    match b {
-        b'A'..=b'Z' => Ok(b - b'A'),
-        b'a'..=b'z' => Ok(b - b'a' + 26),
-        b'0'..=b'9' => Ok(b - b'0' + 52),
-        b'-' => Ok(62),
-        b'_' => Ok(63),
-        _ => Err(AccessFailure::InvalidToken),
-    }
-}
-/// Fuzz-target entry helper for `fuzz_jwt_verify`.
-///
-/// Returns the observable replay outcome so frozen seeds can assert behavior.
-#[must_use]
-pub fn fuzz_parse_jwt(data: &[u8]) -> Option<JwtReplay> {
-    replay_jwt(data)
-}
+
+#[path = "jwt_b64.rs"]
+mod b64_impl;
+
+pub use b64_impl::{b64url_decode, b64url_encode, fuzz_parse_jwt};

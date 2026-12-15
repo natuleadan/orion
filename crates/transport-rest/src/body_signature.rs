@@ -407,3 +407,10 @@ fn hex_value(byte: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+#[cfg(feature = "tls")]
+#[path = "body_signature_rsa.rs"]
+mod rsa_impl;
+
+#[cfg(feature = "tls")]
+pub use rsa_impl::RsaBodySigner;

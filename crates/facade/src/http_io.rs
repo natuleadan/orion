@@ -176,7 +176,7 @@ where
         .map_err(|_err| bad_request("invalid head"))?
         .to_owned();
     buffer.drain_raw(head_end);
-    let (method, path, headers) = parse_head_lines(&head)?;
+    let (method, path, mut headers) = parse_head_lines(&head)?;
     let max_body = max_body_for(&path);
     let has_te = headers.contains_key("transfer-encoding");
     let has_cl = headers.contains_key("content-length");
@@ -213,6 +213,7 @@ where
         }
         read_fixed_body(stream, buffer, body_len, body_budget).await?
     };
+    let body = crate::http_gunzip::decode_gzip_if_needed(&mut headers, body, max_body)?;
     Ok(ReadRequestOutcome::Request(HttpRequest {
         method,
         path,
@@ -469,3 +470,4 @@ where
         ReadRequestOutcome::Eof => Err(bad_request("empty request")),
     }
 }
+

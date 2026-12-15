@@ -4,7 +4,8 @@
 //! origin/session/batch guards, resolves `initialize`, `tools/list` and
 //! `tools/call`, and emits canonical JSON-RPC error codes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use orion_codec::json::{
@@ -20,6 +21,8 @@ use self::mcp_session::{
 };
 use crate::mux::{HttpAdapterResponse, HttpProtocolAdapter, MatchPriority};
 
+#[path = "mcp_stream.rs"]
+mod stream_impl;
 #[path = "mcp_registry.rs"]
 mod mcp_registry;
 #[path = "mcp_schema.rs"]
@@ -85,6 +88,8 @@ pub struct McpAdapter {
     schemas: BTreeMap<String, &'static SchemaDescriptor>,
     sessions: McpSessionStore,
     require_session: bool,
+    notifications: Arc<Mutex<BTreeMap<String, VecDeque<String>>>>,
+    notification_capacity: usize,
 }
 
 impl McpAdapter {
@@ -105,6 +110,7 @@ impl McpAdapter {
             schemas: BTreeMap::new(),
             sessions: McpSessionStore::new(),
             require_session: false,
+            notifications: Arc::new(Mutex::new(BTreeMap::new())), notification_capacity: 128,
         }
     }
 
@@ -434,9 +440,7 @@ impl HttpProtocolAdapter for McpAdapter {
     }
 
     fn matches_http(&self, method: &str, path: &str, _upgrade: Option<&str>) -> MatchPriority {
-        if (method.eq_ignore_ascii_case("POST") || method.eq_ignore_ascii_case("DELETE"))
-            && path.contains("/mcp")
-        {
+        if (method.eq_ignore_ascii_case("POST") || method.eq_ignore_ascii_case("DELETE") || method.eq_ignore_ascii_case("GET")) && path.contains("/mcp") {
             MatchPriority::Dedicated
         } else {
             MatchPriority::NoMatch
@@ -444,7 +448,7 @@ impl HttpProtocolAdapter for McpAdapter {
     }
 
     fn routes_metadata(&self) -> &'static [(&'static str, &'static str)] {
-        &[("POST", "/mcp"), ("DELETE", "/mcp")]
+        &[("POST", "/mcp"), ("DELETE", "/mcp"), ("GET", "/mcp")]
     }
 
     fn handle_http(
@@ -455,6 +459,7 @@ impl HttpProtocolAdapter for McpAdapter {
         headers: &BTreeMap<String, String>,
         _invoker: Option<&dyn orion_contracts::OperationInvoker>,
     ) -> Option<Result<HttpAdapterResponse, DomainError>> {
+        if method.eq_ignore_ascii_case("GET") { return Some(self.handle_stream_get(headers)); }
         if method.eq_ignore_ascii_case("DELETE") {
             let sid = headers.get("mcp-session-id").map(String::as_str);
             if let Err(err) = self.guard.validate_request(

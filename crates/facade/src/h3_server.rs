@@ -384,11 +384,11 @@ async fn dispatch_h3_isolated(
     req_id: &str,
 ) -> DispatchResult {
     let started = std::time::Instant::now();
-    let mut shed_permit = match crate::load_shedder::admit_policies(&state.policies, crate::access_log::unix_ms_u64(), &http_request.path) {
+    let mut shed_permit = match crate::load_shedder::admit_policies(&state.policies, crate::access_log::unix_ms_u64(), &http_request.path, &http_request.headers, peer) {
         Ok(permit) => permit,
         Err(error) => return Err(error),
     };
-    let req_budget = Duration::from_millis(state.policies.timeouts.request_ms.max(1));
+    let budget_ms = crate::http_dispatch::transport_request_budget_ms(&state.policies, http_request);
     let destroy_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tracked_destroy = Arc::clone(&destroy_emitted);
     let mux = Arc::clone(&state.mux);
@@ -414,7 +414,11 @@ async fn dispatch_h3_isolated(
         )
         .await
     });
-    match tokio::time::timeout(req_budget, joined).await {
+    let joined_outcome = match budget_ms {
+        Some(ms) => tokio::time::timeout(Duration::from_millis(ms), joined).await,
+        None => Ok(joined.await),
+    };
+    match joined_outcome {
         Ok(Ok(result)) => {
             crate::load_shedder::complete_permit(shed_permit.take(), crate::load_shedder::outcome_status(&result), u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
             result

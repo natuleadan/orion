@@ -1,6 +1,7 @@
 //! Optional route policies assembled by the composition root.
 
 use std::collections::BTreeMap;
+use orion_security::TrustedCidrs;
 
 use orion_contracts::SchemaDescriptor;
 use orion_security::CorsPolicy;
@@ -110,6 +111,26 @@ pub struct RoutePolicies {
     pub(crate) kube_probes: Option<std::sync::Arc<crate::probe_state::KubeProbeState>>,
     /// Adaptive load-shedding gate consulted before dispatch when set.
     pub(crate) load_shedder: Option<std::sync::Arc<crate::load_shedder::PressureShedderGate>>,
+    /// Path prefixes exempt from the transport request timeout (long-lived
+    /// streaming or upgrade routes declared by the consumer).
+    pub(crate) timeout_exempt_paths: Vec<String>,
+}
+
+/// Returns `true` when `peer` falls inside the configured trusted proxy CIDRs.
+pub(crate) fn is_trusted_proxy(peer: std::net::IpAddr, proxies: &[String]) -> bool {
+    if proxies.is_empty() { return false; }
+    let refs: Vec<&str> = proxies.iter().map(String::as_str).collect();
+    TrustedCidrs::try_from(refs.as_slice()).is_ok_and(|cidrs| cidrs.allows(peer))
+}
+
+
+pub(crate) fn effective_proxies(policies: &RoutePolicies) -> Vec<String> {
+    if let Some(live) = &policies.live_trusted_proxies
+        && let Ok(guard) = live.read()
+    {
+        return guard.clone();
+    }
+    policies.trusted_proxies.clone()
 }
 
 impl RoutePolicies {
@@ -154,7 +175,15 @@ pub struct RoutePolicy {
     /// Per-route request body cap in bytes (overrides the pipeline default).
     pub max_bytes: Option<u64>,
     /// Per-route upstream timeout in milliseconds (overrides the pipeline default).
+    ///
+    /// `Some(0)` exempts the route from the pipeline budget (for long-lived
+    /// WebSocket or streaming routes). The transport layer additionally
+    /// exempts upgrade/SSE-shaped requests and prefixes declared via
+    /// `AppBuilder::with_timeout_exempt_path`.
     pub timeout_ms: Option<u64>,
+    /// Per-route JWT issuer (with secret rotation) applied before the global auth hook.
+    #[cfg(feature = "auth")]
+    pub jwt_issuer: Option<std::sync::Arc<orion_auth::TokenIssuer>>,
     /// Per-route breaker failure policy (overrides the pipeline default).
     #[cfg(feature = "resilience")]
     pub failure_policy: Option<orion_resilience::FailurePolicy>,
@@ -220,6 +249,18 @@ impl RoutePolicy {
     #[must_use]
     pub fn with_auth_modes(mut self, modes: &[&str]) -> Self {
         self.auth_modes = modes.iter().map(|mode| String::from(*mode)).collect();
+        self
+    }
+
+    /// Sets the per-route JWT issuer verification (rotation grace included).
+    ///
+    /// Note: MFA step-up (`mfa_step_up_max_age_secs`) still requires the
+    /// global pipeline auth hook; a route JWT issuer alone does not satisfy
+    /// the step-up check.
+    #[cfg(feature = "auth")]
+    #[must_use]
+    pub fn with_jwt_issuer(mut self, issuer: std::sync::Arc<orion_auth::TokenIssuer>) -> Self {
+        self.jwt_issuer = Some(issuer);
         self
     }
 

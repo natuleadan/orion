@@ -1,6 +1,10 @@
 //! Resolved post-authentication identity and effective context builder.
 
-use orion_contracts::{CallContext, ProjectionRole, TenantScope, Uuid};
+use std::collections::BTreeMap;
+
+use orion_contracts::{CallContext, DomainError, ErrorKind, ProjectionRole, TenantScope, Uuid};
+
+use crate::pipeline_request::PipelineRequest;
 
 /// Authenticated principal identity resolved by [`crate::AuthHook`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -86,4 +90,41 @@ fn resolve_projection_role(roles: &[String]) -> ProjectionRole {
     } else {
         ProjectionRole::Authenticated
     }
+}
+
+/// Authenticates one request against a per-route JWT issuer (rotation aware).
+#[cfg(feature = "auth")]
+pub(super) fn authenticate_with_issuer(
+    issuer: &orion_auth::TokenIssuer,
+    req: &PipelineRequest<'_>,
+    now_ms: u64,
+) -> Result<Option<AuthIdentity>, DomainError> {
+    let denied = || DomainError::new(ErrorKind::Unauthorized, "PIPELINE_DENIED", "request denied by policy");
+    let header = req.headers().get("authorization").ok_or_else(denied)?;
+    let token = header
+        .split_once(' ')
+        .and_then(|(scheme, rest)| scheme.eq_ignore_ascii_case("Bearer").then_some(rest.trim()))
+        .filter(|token| !token.is_empty())
+        .ok_or_else(denied)?;
+    let claims = issuer.verify(token, "access", now_ms / 1_000).map_err(|_err| denied())?;
+    let mut identity = AuthIdentity::new(claims.sub);
+    if let Some(tenant) = claims.tenant_id {
+        identity = identity.with_tenant(tenant);
+    }
+    identity = identity.with_roles(claims.roles);
+    Ok(Some(identity))
+}
+
+/// Extracts the `csrf_token` cookie value, if present.
+pub(super) fn csrf_cookie(headers: &BTreeMap<String, String>) -> Option<&str> {
+    headers.get("cookie").and_then(|jar| {
+        jar.split(';').find_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            if name.trim() == "csrf_token" {
+                Some(value.trim())
+            } else {
+                None
+            }
+        })
+    })
 }

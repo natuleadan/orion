@@ -12,7 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use orion_contracts::{DomainError, ErrorKind, OperationOutput};
 use orion_security::{CsrfCookieMode, generate_csrf_token, issue_csrf_cookie_with_mode};
 
-use super::stages::{csrf_cookie, denied};
+use super::identity::csrf_cookie;
+use super::stages::denied;
 use super::{Pipeline, PipelineRequest};
 use crate::route_policies::{CsrfEnforcement, RoutePolicy};
 

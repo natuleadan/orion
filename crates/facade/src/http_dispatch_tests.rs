@@ -39,3 +39,53 @@ fn xff_three_proxy_chain_walks_right_to_left_skipping_trusted_only() {
     let malformed = req_with_xff("not-an-ip, 10.0.0.3");
     assert_eq!(effective_client_ip(peer, &malformed, &three_trusted), "10.0.0.4");
 }
+
+#[test]
+fn recorded_status_maps_write_failure_to_499() {
+    use super::finish_impl::WriteOutcome;
+    assert_eq!(super::finish_impl::recorded_status(200, WriteOutcome::Failed), 499);
+    assert_eq!(super::finish_impl::recorded_status(503, WriteOutcome::Failed), 499);
+    assert_eq!(super::finish_impl::recorded_status(200, WriteOutcome::Completed), 200);
+    assert_eq!(super::finish_impl::recorded_status(404, WriteOutcome::Completed), 404);
+}
+
+#[test]
+fn transport_budget_exempts_upgrade_sse_and_declared_prefixes() {
+    use std::collections::BTreeMap;
+
+    use crate::http_server::HttpRequest;
+    use crate::route_policies::RoutePolicies;
+
+    fn request(path: &str, headers: &[(&str, &str)]) -> HttpRequest {
+        HttpRequest {
+            method: String::from("GET"),
+            path: String::from(path),
+            headers: headers.iter().map(|(k, v)| (String::from(*k), String::from(*v))).collect::<BTreeMap<_, _>>(),
+            body: Vec::new(),
+            is_http2: false,
+        }
+    }
+
+    let policies = RoutePolicies::default();
+    assert!(
+        super::transport_request_budget_ms(&policies, &request("/api", &[])).is_some(),
+        "ordinary requests keep the global budget"
+    );
+    assert!(
+        super::transport_request_budget_ms(&policies, &request("/ws", &[("upgrade", "websocket")])).is_none(),
+        "websocket upgrades are exempt at transport"
+    );
+    assert!(
+        super::transport_request_budget_ms(&policies, &request("/events", &[("accept", "text/event-stream")])).is_none(),
+        "SSE streams are exempt at transport"
+    );
+    let exempt = RoutePolicies { timeout_exempt_paths: vec![String::from("/long")], ..RoutePolicies::default() };
+    assert!(
+        super::transport_request_budget_ms(&exempt, &request("/long-poll", &[])).is_none(),
+        "declared prefixes are exempt at transport"
+    );
+    assert!(
+        super::transport_request_budget_ms(&exempt, &request("/short", &[])).is_some(),
+        "non-declared paths keep the budget"
+    );
+}

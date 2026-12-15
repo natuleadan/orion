@@ -41,7 +41,11 @@ pub(super) fn dispatch_budget(
     #[cfg(not(feature = "rest"))]
     let timeout_kind = TimeoutOutcomeKind::Upstream504;
     DispatchBudget {
-        timeout_ms: route.and_then(|(_, policy)| policy.timeout_ms).or(default_timeout_ms),
+        timeout_ms: match route.and_then(|(_, policy)| policy.timeout_ms) {
+            Some(0) => None,
+            Some(ms) => Some(ms),
+            None => default_timeout_ms,
+        },
         failure_policy: route.and_then(|(_, policy)| policy.failure_policy).unwrap_or(default_failure_policy),
         timeout_kind,
     }

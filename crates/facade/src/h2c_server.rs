@@ -324,6 +324,37 @@ impl H2Service {
         }
     }
 
+    #[expect(clippy::too_many_arguments, reason = "pre-dispatch context mirrors the caller state")]
+    async fn collect_request_body(
+        &self,
+        body: Incoming,
+        headers: &mut std::collections::BTreeMap<String, String>,
+        req_id: &str,
+        req_id_probe: &HttpRequest,
+        max_bytes: usize,
+        started: std::time::Instant,
+        ts_ms: u64,
+    ) -> Result<Vec<u8>, Box<hyper::Response<OwnedBody>>> {
+        let body = match collect_body_capped(body, max_bytes, self.policies.timeouts.read_body_ms).await {
+            Ok(body) => body,
+            Err(error) => {
+                let status = error.kind().http_status();
+                crate::access_log::record_http_outcome(status, started);
+                crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(req_id), status, &error);
+                let resp_len = error_body_correlated(&error, req_id, ts_ms).len();
+                self.emit_pre_dispatch_access_log(Some(req_id_probe), status, started, resp_len, error.code());
+                return Err(Box::new(problem_response(status, &error, req_id, ts_ms, self.transport_security)));
+            }
+        };
+        match crate::http_gunzip::decode_gzip_if_needed(headers, body, max_bytes) {
+            Ok(body) => Ok(body),
+            Err(error) => {
+                let status = error.kind().http_status();
+                Err(Box::new(problem_response(status, &error, req_id, ts_ms, self.transport_security)))
+            }
+        }
+    }
+
     async fn handle(&self, request: hyper::Request<Incoming>) -> hyper::Response<OwnedBody> {
         let started = std::time::Instant::now();
         let ts_ms = crate::access_log::unix_ms_u64();
@@ -342,7 +373,7 @@ impl H2Service {
             None => None,
         };
         let (parts, body) = request.into_parts();
-        let headers = hyper_headers_to_map(&parts.headers);
+        let mut headers = hyper_headers_to_map(&parts.headers);
         let accept_encoding = headers.get("accept-encoding").cloned();
         let path = parts
             .uri
@@ -352,16 +383,9 @@ impl H2Service {
         let req_id_probe = HttpRequest { method: parts.method.as_str().to_owned(), path: path.clone(), headers: headers.clone(), body: Vec::new(), is_http2: true };
         let req_id = crate::request_hooks::request_id_from(&req_id_probe);
         let max_bytes = (self.factory)().effective_max_body_bytes(&path);
-        let body = match collect_body_capped(body, max_bytes, self.policies.timeouts.read_body_ms).await {
+        let body = match self.collect_request_body(body, &mut headers, &req_id, &req_id_probe, max_bytes, started, ts_ms).await {
             Ok(body) => body,
-            Err(error) => {
-                let status = error.kind().http_status();
-                crate::access_log::record_http_outcome(status, started);
-                crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(&req_id), status, &error);
-                let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
-                self.emit_pre_dispatch_access_log(Some(&req_id_probe), status, started, resp_len, error.code());
-                return problem_response(status, &error, &req_id, ts_ms, self.transport_security);
-            }
+            Err(response) => return *response,
         };
         let mut http_request = HttpRequest {
             method: parts.method.as_str().to_owned(),
@@ -384,37 +408,37 @@ impl H2Service {
             Err(response) => return *response,
         };
         let observability = self.begin_observability(&http_request);
-        let req_budget = Duration::from_millis(self.policies.timeouts.request_ms.max(1));
+        let budget_ms = crate::http_dispatch::transport_request_budget_ms(&self.policies, &http_request);
         let destroy_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let outcome = if let Ok(res) = tokio::time::timeout(
-            req_budget,
-            crate::request_hooks::dispatch_with_hooks_tracked(
-                &self.mux,
-                self.invoker.as_ref(),
-                self.factory.as_ref(),
-                &http_request,
-                self.peer,
-                &self.policies,
-                &self.cancellation,
-                self.hooks.clone(),
-                None,
-                Arc::clone(&destroy_emitted),
-                None,
-            ),
-        )
-        .await
-        {
-            res
-        } else {
-            crate::access_log::record_http_outcome(504, started);
-            crate::request_hooks::emit_panicked_dispatch_once(
-                self.hooks.as_ref(),
-                &req_id,
-                504,
-                "H2C_REQUEST_TIMEOUT",
-                &destroy_emitted,
-            );
-            Err(DomainError::new(orion_contracts::ErrorKind::Timeout, "H2C_REQUEST_TIMEOUT", "request timed out"))
+        let dispatch_fut = crate::request_hooks::dispatch_with_hooks_tracked(
+            &self.mux,
+            self.invoker.as_ref(),
+            self.factory.as_ref(),
+            &http_request,
+            self.peer,
+            &self.policies,
+            &self.cancellation,
+            self.hooks.clone(),
+            None,
+            Arc::clone(&destroy_emitted),
+            None,
+        );
+        let outcome = match budget_ms {
+            Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), dispatch_fut).await {
+                Ok(res) => res,
+                Err(_elapsed) => {
+                    crate::access_log::record_http_outcome(504, started);
+                    crate::request_hooks::emit_panicked_dispatch_once(
+                        self.hooks.as_ref(),
+                        &req_id,
+                        504,
+                        "H2C_REQUEST_TIMEOUT",
+                        &destroy_emitted,
+                    );
+                    Err(DomainError::new(orion_contracts::ErrorKind::Timeout, "H2C_REQUEST_TIMEOUT", "request timed out"))
+                }
+            },
+            None => dispatch_fut.await,
         };
         crate::load_shedder::complete_permit(shed_permit.take(), crate::load_shedder::outcome_status(&outcome), u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         let (response, status, response_bytes, error_code) =
@@ -430,7 +454,7 @@ impl H2Service {
         ts_ms: u64,
         started: std::time::Instant,
     ) -> Result<Option<crate::load_shedder::LoadShedPermit>, Box<hyper::Response<OwnedBody>>> {
-        match crate::load_shedder::admit_policies(&self.policies, ts_ms, &http_request.path) {
+        match crate::load_shedder::admit_policies(&self.policies, ts_ms, &http_request.path, &http_request.headers, self.peer) {
             Ok(permit) => Ok(permit),
             Err(error) => {
                 let status = error.kind().http_status();

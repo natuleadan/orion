@@ -320,6 +320,11 @@ pub(crate) fn ambient_trace_metadata(headers: &BTreeMap<String, String>) -> BTre
             metadata.insert(String::from("tracestate"), tracestate.clone());
         }
     }
+    if let Some(baggage) = headers.get("baggage") {
+        if TraceContext::parse_baggage(baggage).is_some() {
+            metadata.insert(String::from("baggage"), baggage.clone());
+        }
+    }
     metadata
 }
 

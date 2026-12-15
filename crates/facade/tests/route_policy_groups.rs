@@ -124,3 +124,124 @@ async fn cors_preflight_resolves_through_policy_groups() {
         Some("https://api.example.com")
     );
 }
+
+
+#[derive(Debug)]
+struct SubjectEcho {
+    seen: std::sync::Arc<std::sync::Mutex<Option<String>>>
+}
+
+impl OperationInvoker for SubjectEcho {
+    fn invoke<'a>(
+        &'a self,
+        ctx: &'a CallContext,
+        _call: OperationCall,
+    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+        Box::pin(async move {
+            *self.seen.lock().expect("seen lock") = ctx.authenticated_subject().map(String::from);
+            Ok(OperationOutput { status: 200, payload: b"ok".to_vec(), metadata: BTreeMap::new() })
+        })
+    }
+}
+
+fn jwt_claims(now: u64) -> orion_auth::TokenClaims {
+    orion_auth::TokenClaims {
+        sub: String::from("route-user"),
+        purpose: String::from("access"),
+        iat: now,
+        exp: now + 600,
+        auth_time: now,
+        iss: None,
+        aud: None,
+        nbf: None,
+        tenant_id: Some(String::from("tenant-1")),
+        roles: vec![String::from("reader")],
+    }
+}
+
+#[tokio::test]
+async fn per_route_jwt_issuer_with_rotation_authenticates_route() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let old_issuer = orion_auth::TokenIssuer::new("route-k", b"route-old".to_vec());
+    let token = old_issuer.issue(&jwt_claims(now)).expect("issue with previous secret");
+    let issuer = std::sync::Arc::new(
+        orion_auth::TokenIssuer::new("route-k", b"route-new".to_vec())
+            .with_previous_secret(b"route-old".to_vec(), now + 300),
+    );
+    let table = RouteTable::new().route_with_policy(
+        "/secure",
+        RoutePolicy::new().with_jwt_issuer(issuer),
+    );
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let echo = SubjectEcho {
+        seen: std::sync::Arc::clone(&seen),
+    };
+    let mut pipeline = Pipeline::new().with_route_table(table);
+    let ctx = context();
+    let headers = BTreeMap::from([(String::from("authorization"), format!("Bearer {token}"))]);
+    let call = OperationCall { operation: String::from("op"), payload: Vec::new(), metadata: BTreeMap::new() };
+    let out = pipeline
+        .invoke(PipelineRequest::new(&ctx, &call, &echo, &headers, "GET", "/secure/data"))
+        .await
+        .expect("rotated token authenticates the route");
+    assert_eq!(out.status, 200);
+    assert_eq!(seen.lock().expect("seen lock").as_deref(), Some("route-user"));
+
+    let expired_grace = std::sync::Arc::new(
+        orion_auth::TokenIssuer::new("route-k", b"route-new".to_vec())
+            .with_previous_secret(b"route-old".to_vec(), now.saturating_sub(10)),
+    );
+    let table = RouteTable::new().route_with_policy(
+        "/secure",
+        RoutePolicy::new().with_jwt_issuer(expired_grace),
+    );
+    let mut pipeline = Pipeline::new().with_route_table(table);
+    let rejected = pipeline
+        .invoke(PipelineRequest::new(&ctx, &call, &echo, &headers, "GET", "/secure/data"))
+        .await
+        .expect_err("token stops verifying after the grace window");
+    assert_eq!(rejected.kind(), orion_contracts::ErrorKind::Unauthorized);
+}
+
+#[derive(Debug)]
+struct SleepyInvoker;
+
+impl OperationInvoker for SleepyInvoker {
+    fn invoke<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _call: OperationCall,
+    ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+        Box::pin(async {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            Ok(OperationOutput { status: 200, payload: b"ok".to_vec(), metadata: BTreeMap::new() })
+        })
+    }
+}
+
+#[tokio::test]
+async fn route_timeout_zero_exempts_against_pipeline_default() {
+    let table = RouteTable::new()
+        .route_with_policy("/exempt", RoutePolicy::new().with_timeout_ms(0))
+        .route_with_policy("/bounded", RoutePolicy::new().with_timeout_ms(1));
+    let mut pipeline = Pipeline::new()
+        .with_route_table(table)
+        .with_timeout_ms(1);
+    let ctx = context();
+    let headers = BTreeMap::new();
+    let call = OperationCall { operation: String::from("op"), payload: Vec::new(), metadata: BTreeMap::new() };
+    let exempt = pipeline
+        .invoke(PipelineRequest::new(&ctx, &call, &SleepyInvoker, &headers, "GET", "/exempt"))
+        .await
+        .expect("zero timeout exempts the route");
+    assert_eq!(exempt.status, 200);
+    let bounded = pipeline
+        .invoke(PipelineRequest::new(&ctx, &call, &SleepyInvoker, &headers, "GET", "/bounded"))
+        .await
+        .expect_err("one millisecond budget must time out");
+    assert!(bounded.code().contains("TIMEOUT"), "timeout code: {}", bounded.code());
+}

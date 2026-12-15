@@ -231,3 +231,24 @@ fn call() -> OperationCall {
         assert_eq!(output.status, 200);
         assert_eq!(server.join().expect("server finished"), 3, "two failures then success");
     }
+
+#[test]
+fn baggage_propagates_only_when_valid_and_call_wins_over_fallback() {
+    let client = OutboundHttpClient::new(
+        orion_security::SsrfPolicy::default(),
+        ClientTlsConfig::default(),
+    )
+    .with_parent_baggage(Some(String::from("fallback=1")));
+    let headers = client.outbound_headers(&call()).expect("headers use fallback baggage");
+    assert_eq!(headers.get("baggage").map(String::as_str), Some("fallback=1"));
+
+    let mut own = call();
+    own.metadata.insert(String::from("baggage"), String::from("sessionId=abc;Secure"));
+    let headers = client.outbound_headers(&own).expect("headers use call baggage");
+    assert_eq!(headers.get("baggage").map(String::as_str), Some("sessionId=abc;Secure"));
+
+    let mut invalid = call();
+    invalid.metadata.insert(String::from("baggage"), String::from("bad key=v"));
+    let headers = client.outbound_headers(&invalid).expect("invalid baggage dropped, not an error");
+    assert!(!headers.contains_key("baggage"), "malformed baggage must not be forwarded: {headers:?}");
+}

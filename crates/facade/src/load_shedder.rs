@@ -10,9 +10,20 @@ use crate::route_policies::RoutePolicies;
 /// CPU sampler returning usage in thousandths (`0..=1000`).
 pub type CpuSampler = Arc<dyn Fn() -> u32 + Send + Sync>;
 
+/// Request priority for shedder admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ShedPriority {
+    /// Regular traffic subject to the normal CPU threshold.
+    Normal,
+    /// Marked traffic admitted against a higher CPU threshold.
+    High,
+}
+
 /// Thread-safe adaptive shedder with an injectable CPU sampler.
 pub struct PressureShedderGate {
     inner: Mutex<PressureShedder>,
+    base_threshold_milli: u32,
     cpu_milli: CpuSampler,
 }
 
@@ -28,6 +39,7 @@ impl PressureShedderGate {
     pub fn new(cpu_threshold_milli: u32, cpu_milli: CpuSampler) -> Self {
         Self {
             inner: Mutex::new(PressureShedder::new(cpu_threshold_milli)),
+            base_threshold_milli: cpu_threshold_milli.clamp(100, 1_000),
             cpu_milli,
         }
     }
@@ -37,9 +49,25 @@ impl PressureShedderGate {
     /// # Errors
     /// Returns [`DomainError`] when the shedder rejects the request or its lock is poisoned.
     pub fn admit(self: &Arc<Self>, now_ms: u64) -> Result<LoadShedPermit, DomainError> {
+        self.admit_priority(now_ms, ShedPriority::Normal)
+    }
+
+    /// Admits one request at `now_ms` under the given priority lane.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] when the lane sheds the request or its lock is poisoned.
+    pub fn admit_priority(
+        self: &Arc<Self>,
+        now_ms: u64,
+        priority: ShedPriority,
+    ) -> Result<LoadShedPermit, DomainError> {
         let cpu_milli = (self.cpu_milli)();
+        let threshold = match priority {
+            ShedPriority::High => self.base_threshold_milli.saturating_add(100).min(1_000),
+            _ => self.base_threshold_milli,
+        };
         let mut guard = self.inner.lock().map_err(|_poison| locked_error())?;
-        match guard.allow(now_ms, cpu_milli) {
+        match guard.allow_with_threshold(now_ms, cpu_milli, threshold) {
             ShedDecision::Allow => Ok(LoadShedPermit {
                 gate: Arc::clone(self),
                 completed: false,
@@ -106,12 +134,30 @@ pub(crate) fn admit_policies(
     policies: &RoutePolicies,
     now_ms: u64,
     path: &str,
+    headers: &std::collections::BTreeMap<String, String>,
+    peer: std::net::SocketAddr,
 ) -> Result<Option<LoadShedPermit>, DomainError> {
     if crate::http_probe::is_probe_path(path) {
         return Ok(None);
     }
+    // The priority header is self-declared by clients, so it is honored only
+    // when the direct peer is a configured trusted proxy; direct clients are
+    // always admitted on the normal lane.
+    let trusted_peer = crate::route_policies::is_trusted_proxy(
+        peer.ip(),
+        &crate::route_policies::effective_proxies(policies),
+    );
+    let priority = if trusted_peer
+        && headers
+            .get("x-orion-priority")
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("high"))
+    {
+        ShedPriority::High
+    } else {
+        ShedPriority::Normal
+    };
     match policies.load_shedder.clone() {
-        Some(gate) => gate.admit(now_ms).map(Some),
+        Some(gate) => gate.admit_priority(now_ms, priority).map(Some),
         None => Ok(None),
     }
 }

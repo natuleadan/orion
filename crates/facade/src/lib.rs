@@ -17,6 +17,8 @@ pub mod app_signal; pub mod audit_bridge; pub mod bidi_session;
 pub mod builder;
 #[cfg(feature = "resilience")]
 mod builder_transports;
+#[cfg(feature = "resilience")]
+mod builder_timeouts;
 pub mod client;
 pub(crate) mod client_fetch;
 pub(crate) mod client_fetch_io;
@@ -69,6 +71,13 @@ pub(crate) mod http_targets;
 #[cfg(all(feature = "resilience", feature = "rest"))]
 pub(crate) mod http_redirect;
 pub mod http_probe;
+pub(crate) mod http_gunzip;
+pub mod http_proxy;
+#[cfg(feature = "profiling")]
+pub mod profiling;
+pub mod stats_reporter;
+pub use stats_reporter::{StatsReporter, StatsSnapshot};
+pub use http_proxy::HttpProxyAdapter;
 #[cfg(feature = "resilience")]
 pub(crate) mod http_io;
 #[cfg(feature = "resilience")]
@@ -192,7 +201,7 @@ pub mod observability;
 #[cfg(feature = "resilience")]
 pub mod app_logger;
 #[cfg(feature = "resilience")]
-pub use app_logger::AppLogger;
+pub use app_logger::{AppLogger, LogOutputFormat};
 #[cfg(feature = "resilience")]
 pub mod file_log_sink;
 #[cfg(feature = "resilience")] pub mod health_probes;

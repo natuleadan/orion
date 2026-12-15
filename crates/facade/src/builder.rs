@@ -59,7 +59,7 @@ pub struct AppBuilder {
     pub(crate) transport_family: Option<crate::transport_profile::TransportFamily>,
     hooks: Option<Arc<orion_runtime::HookRegistry>>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, pub(crate) response_compression: bool, pub(crate) compression_level: orion_codec::CompressionLevel,
     uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
-    timeouts: crate::server_config::ServerTimeouts, pub(crate) h2_settings: crate::h2_settings::H2Settings,
+    timeouts: crate::server_config::ServerTimeouts, pub(crate) timeout_exempt_paths: Vec<String>, pub(crate) h2_settings: crate::h2_settings::H2Settings,
     #[cfg(feature = "http3")]
     pub(crate) h3_tls: Option<(Vec<u8>, Vec<u8>)>,
     #[cfg(all(feature = "rest", feature = "tls"))]
@@ -96,7 +96,7 @@ impl Default for AppBuilder {
             invoker: None, streaming_invoker: None, factory: Arc::new(Pipeline::new),
             shared_guards: crate::shared::SharedGuards::new(),
             cancellation: CancellationToken::new(), shutdown_drain_ms: crate::server_config::ServerTimeouts::default().shutdown_drain_ms,
-            timeouts: crate::server_config::ServerTimeouts::default(), h2_settings: crate::h2_settings::H2Settings::default(),
+            timeouts: crate::server_config::ServerTimeouts::default(), timeout_exempt_paths: Vec::new(), h2_settings: crate::h2_settings::H2Settings::default(),
             #[cfg(feature = "http3")]
             h3_tls: None,
             #[cfg(all(feature = "rest", feature = "tls"))]
@@ -360,6 +360,7 @@ impl AppBuilder {
             cancellation: self.cancellation,
             shutdown_drain_ms: self.shutdown_drain_ms,
             timeouts: self.timeouts,
+            timeout_exempt_paths: self.timeout_exempt_paths.clone(),
             h2_settings: self.h2_settings,
             #[cfg(feature = "http3")]
             h3_tls: self.h3_tls,

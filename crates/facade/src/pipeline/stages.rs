@@ -3,7 +3,7 @@
 //! Holds the stage helpers behind `Pipeline::invoke` so the pipeline root
 //! stays within the repository module size; behavior is unchanged.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
 
@@ -221,7 +221,7 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
             verify_csrf_request(
                 req.method(),
                 transport,
-                csrf_cookie(headers),
+                super::identity::csrf_cookie(headers),
                 headers.get("x-csrf-token").map(String::as_str),
                 body_kind,
                 content_type,
@@ -282,6 +282,12 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
                 .check(&req.call().operation, actor, now_ms)
                 .map_err(DomainError::from)?;
         }
+        #[cfg(feature = "auth")]
+        let auth_outcome = match route.and_then(|(_, policy)| policy.jwt_issuer.as_ref()) {
+            Some(issuer) => super::identity::authenticate_with_issuer(issuer, req, now_ms),
+            None => self.authenticate(req),
+        };
+        #[cfg(not(feature = "auth"))]
         let auth_outcome = self.authenticate(req);
         if let Some(shared) = self.bruteforce.as_mut() {
             let mut protector = shared.lock();
@@ -464,20 +470,6 @@ pub(super) fn cancelled() -> DomainError {
 pub(super) fn denied(kind: ErrorKind) -> DomainError {
     DomainError::new(kind, "PIPELINE_DENIED", "request denied by policy")
 }
-/// Extracts the `csrf_token` cookie value, if present.
-pub(super) fn csrf_cookie(headers: &BTreeMap<String, String>) -> Option<&str> {
-    headers.get("cookie").and_then(|jar| {
-        jar.split(';').find_map(|pair| {
-            let (name, value) = pair.split_once('=')?;
-            if name.trim() == "csrf_token" {
-                Some(value.trim())
-            } else {
-                None
-            }
-        })
-    })
-}
-
 /// Builds the post-auth bucket key, or `None` for anonymous routes.
 pub(super) fn post_auth_key(subject: Option<&str>) -> Option<String> {
     subject.map(|sub| RateLimitDimension::Identity.scoped_key(sub))

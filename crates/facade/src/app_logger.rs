@@ -23,6 +23,17 @@ const RESERVED_KEYS: &[&str] = &[
     "span_id",
 ];
 
+/// Wire format of one emitted log record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum LogOutputFormat {
+    /// Space-separated `key=value` pairs (the default shape).
+    #[default]
+    KeyValue,
+    /// Single-line JSON object with the same field order and redaction.
+    Json,
+}
+
 /// Correlation-aware application logger built on [`LogSink`] and PII redaction.
 #[derive(Clone)]
 pub struct AppLogger {
@@ -31,6 +42,7 @@ pub struct AppLogger {
     target: String,
     request_id: Option<String>,
     trace: Option<TraceContext>,
+    output_format: LogOutputFormat,
 }
 
 const fn level_to_u8(level: LogLevel) -> u8 {
@@ -61,6 +73,7 @@ impl fmt::Debug for AppLogger {
             .field("target", &self.target)
             .field("has_request_id", &self.request_id.is_some())
             .field("has_trace", &self.trace.is_some())
+            .field("output_format", &self.output_format)
             .finish_non_exhaustive()
     }
 }
@@ -75,6 +88,7 @@ impl AppLogger {
             target: String::from("app"),
             request_id: None,
             trace: None,
+            output_format: LogOutputFormat::KeyValue,
         }
     }
 
@@ -100,6 +114,20 @@ impl AppLogger {
         let mut next = self.clone();
         next.trace = Some(trace);
         next
+    }
+
+    /// Returns a cloned logger emitting records in `format`.
+    #[must_use]
+    pub fn with_output_format(&self, format: LogOutputFormat) -> Self {
+        let mut next = self.clone();
+        next.output_format = format;
+        next
+    }
+
+    /// Returns the wire format this logger emits.
+    #[must_use]
+    pub const fn output_format(&self) -> LogOutputFormat {
+        self.output_format
     }
 
     /// Updates the minimum severity across all cloned logger handles.
@@ -144,7 +172,10 @@ impl AppLogger {
                 entries.push((*name, value.clone()));
             }
         }
-        let formatted = orion_security::log::format_typed_log(&entries);
+        let formatted = match self.output_format {
+            LogOutputFormat::Json => orion_security::log::format_typed_log_json(&entries),
+            _ => orion_security::log::format_typed_log(&entries),
+        };
         self.sink.emit(&formatted);
     }
 

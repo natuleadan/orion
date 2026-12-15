@@ -108,7 +108,8 @@ use std::collections::BTreeMap;
 
 #[test]
 fn trusted_proxy_cidrs_gate_forwarded_headers() {
-    use crate::http_dispatch::{effective_client_ip, is_trusted_proxy};
+    use crate::http_dispatch::effective_client_ip;
+use crate::route_policies::is_trusted_proxy;
     use std::net::{IpAddr, Ipv4Addr};
 
     let lan = ["10.0.0.0/8".to_owned()];
