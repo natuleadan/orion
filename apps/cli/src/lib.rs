@@ -17,6 +17,7 @@ use orion_gen::{
 };
 
 pub use deploy::{DeployTarget, execute_deploy, parse_deploy};
+use deploy::{ExtractedFlags, extract_flags};
 pub use error::CommandFailure;
 pub use snapshot::{InspectionSnapshot, default_workspace_snapshot};
 pub use redact::redact_secret_literals;
@@ -134,49 +135,12 @@ pub enum CliCommand {
     Version,
 }
 
-/// Splits raw arguments into positional tokens plus `--output`/`--file` values.
-///
-/// # Errors
-/// Returns [`CommandFailure`] when a flag value is missing or `--output` is invalid.
-fn extract_flags<'a>(args: &[&'a str]) -> Result<(Vec<&'a str>, OutputFormat, Option<String>), CommandFailure> {
-    let mut format = OutputFormat::Text;
-    let mut output_file: Option<String> = None;
-    let mut positional = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i];
-        if arg == "--output" {
-            let Some(val) = args.get(i + 1) else {
-                return Err(CommandFailure::InvalidFlag("--output requires a value".to_owned()));
-            };
-            format = OutputFormat::parse(val)?;
-            i += 2;
-        } else if let Some(val) = arg.strip_prefix("--output=") {
-            format = OutputFormat::parse(val)?;
-            i += 1;
-        } else if arg == "--file" {
-            let Some(val) = args.get(i + 1) else {
-                return Err(CommandFailure::InvalidFlag("--file requires a value".to_owned()));
-            };
-            output_file = Some((*val).to_owned());
-            i += 2;
-        } else if let Some(val) = arg.strip_prefix("--file=") {
-            output_file = Some(val.to_owned());
-            i += 1;
-        } else {
-            positional.push(arg);
-            i += 1;
-        }
-    }
-    Ok((positional, format, output_file))
-}
-
 /// Parses CLI arguments (excluding `argv[0]`) into a command and output format.
 ///
 /// # Errors
 /// Returns [`CommandFailure`] if the command is missing/unknown or `--output` is invalid.
 pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFailure> {
-    let (positional, format, output_file) = extract_flags(args)?;
+    let ExtractedFlags { positional, format, output_file, manifest_path } = extract_flags(args)?;
 
     let Some(&cmd) = positional.first() else {
         return Err(CommandFailure::UnknownCommand("<empty>".to_owned()));
@@ -250,6 +214,15 @@ pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFa
         }
         "docker" | "kube" | "cronjob" => {
             let target = parse_deploy(cmd, &positional)?;
+            let target = match &manifest_path {
+                Some(path) if cmd == "docker" => target.with_manifest_path(path.clone()),
+                Some(_) => {
+                    return Err(CommandFailure::InvalidFlag(
+                        "--manifest-path is only supported for docker".to_owned(),
+                    ));
+                }
+                None => target,
+            };
             let target = match &output_file {
                 Some(path) => target.with_output_file(path.clone()),
                 None => target,
@@ -259,6 +232,9 @@ pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFa
         other => return Err(CommandFailure::UnknownCommand(other.to_owned())),
     };
 
+    if manifest_path.is_some() && !matches!(parsed, CliCommand::Deploy(DeployTarget::Docker { .. })) {
+        return Err(CommandFailure::InvalidFlag("--manifest-path is only supported for docker".to_owned()));
+    }
     if output_file.is_some() && !matches!(parsed, CliCommand::Deploy(_)) {
         return Err(CommandFailure::InvalidFlag("--file is only supported for docker/kube/cronjob".to_owned()));
     }

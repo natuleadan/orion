@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use orion_gen::{render_dockerfile, render_k8s_cronjob, render_k8s_manifests};
+use orion_gen::{render_dockerfile, render_dockerfile_with_manifest_path, render_k8s_cronjob, render_k8s_manifests};
 
 use crate::{CommandFailure, OutputFormat, escape_json_str};
 
@@ -16,6 +16,8 @@ pub enum DeployTarget {
         service: String,
         /// Exposed port.
         port: u16,
+        /// Optional nested-workspace manifest path for the build.
+        manifest_path: Option<String>,
         /// Optional file the rendered manifest is written to instead of stdout.
         output_file: Option<String>,
     },
@@ -58,6 +60,19 @@ impl DeployTarget {
         self
     }
 
+    /// Sets the nested-workspace manifest path (docker targets only).
+    ///
+    /// Non-docker targets ignore the call; `parse_args` rejects the
+    /// flag outside `docker` before execution.
+    #[must_use]
+    pub fn with_manifest_path(mut self, path: impl Into<String>) -> Self {
+        match &mut self {
+            Self::Docker { manifest_path, .. } => *manifest_path = Some(path.into()),
+            _ => debug_assert!(false, "manifest path only applies to docker targets"),
+        }
+        self
+    }
+
     /// Returns the output file path when one was configured.
     #[must_use]
     pub fn output_file(&self) -> Option<&str> {
@@ -85,6 +100,7 @@ pub fn parse_deploy(cmd: &str, positional: &[&str]) -> Result<DeployTarget, Comm
             Ok(DeployTarget::Docker {
                 service: service.to_owned(),
                 port,
+                manifest_path: None,
                 output_file: None,
             })
         }
@@ -142,8 +158,12 @@ pub fn execute_deploy<W: Write>(
     writer: &mut W,
 ) -> Result<(), CommandFailure> {
     let (rendered, output_file) = match target {
-        DeployTarget::Docker { service, port, output_file } => {
-            (render_dockerfile(service, *port)?, output_file.clone())
+        DeployTarget::Docker { service, port, manifest_path, output_file } => {
+            let rendered = match manifest_path {
+                Some(path) => render_dockerfile_with_manifest_path(service, *port, path)?,
+                None => render_dockerfile(service, *port)?,
+            };
+            (rendered, output_file.clone())
         }
         DeployTarget::Kube { service, image, port, replicas, output_file } => (
             render_k8s_manifests(service, image, *port, *replicas)?,
@@ -179,6 +199,61 @@ fn parse_u16_opt(raw: Option<&str>, default: u16, label: &str) -> Result<u16, Co
     }
 }
 
+/// Raw arguments split into positional tokens plus flag values.
+pub(crate) struct ExtractedFlags<'a> {
+    pub(crate) positional: Vec<&'a str>,
+    pub(crate) format: OutputFormat,
+    pub(crate) output_file: Option<String>,
+    pub(crate) manifest_path: Option<String>,
+}
+
+/// Splits raw arguments into positional tokens plus `--output`/`--file`/`--manifest-path` values.
+///
+/// # Errors
+/// Returns [`CommandFailure`] when a flag value is missing or `--output` is invalid.
+pub(crate) fn extract_flags<'a>(args: &[&'a str]) -> Result<ExtractedFlags<'a>, CommandFailure> {
+    let mut format = OutputFormat::Text;
+    let mut output_file: Option<String> = None;
+    let mut manifest_path: Option<String> = None;
+    let mut positional = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--output" {
+            let Some(val) = args.get(i + 1) else {
+                return Err(CommandFailure::InvalidFlag("--output requires a value".to_owned()));
+            };
+            format = OutputFormat::parse(val)?;
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--output=") {
+            format = OutputFormat::parse(val)?;
+            i += 1;
+        } else if arg == "--file" {
+            let Some(val) = args.get(i + 1) else {
+                return Err(CommandFailure::InvalidFlag("--file requires a value".to_owned()));
+            };
+            output_file = Some((*val).to_owned());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--file=") {
+            output_file = Some(val.to_owned());
+            i += 1;
+        } else if arg == "--manifest-path" {
+            let Some(val) = args.get(i + 1) else {
+                return Err(CommandFailure::InvalidFlag("--manifest-path requires a value".to_owned()));
+            };
+            manifest_path = Some((*val).to_owned());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--manifest-path=") {
+            manifest_path = Some(val.to_owned());
+            i += 1;
+        } else {
+            positional.push(arg);
+            i += 1;
+        }
+    }
+    Ok(ExtractedFlags { positional, format, output_file, manifest_path })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{CliCommand, OutputFormat, default_workspace_snapshot, execute, parse_args};
@@ -191,6 +266,27 @@ mod tests {
         execute(&cmd_d, fmt_d, &default_workspace_snapshot(), &mut out_d).expect("exec docker");
         let text_d = String::from_utf8(out_d).expect("utf8");
         assert!(text_d.contains("EXPOSE 8080"));
+        let (cmd_m, fmt_m) = parse_args(&["docker", "orders-api", "8080", "--manifest-path", "examples/Cargo.toml"])
+            .expect("docker manifest-path");
+        let mut out_m = Vec::new();
+        execute(&cmd_m, fmt_m, &default_workspace_snapshot(), &mut out_m).expect("exec docker manifest-path");
+        let text_m = String::from_utf8(out_m).expect("utf8");
+        assert!(text_m.contains("--manifest-path examples/Cargo.toml"), "nested build: {text_m}");
+        let (cmd_eq, fmt_eq) =
+            parse_args(&["docker", "orders-api", "8080", "--manifest-path=examples/Cargo.toml"]).expect("eq form");
+        let mut out_eq = Vec::new();
+        execute(&cmd_eq, fmt_eq, &default_workspace_snapshot(), &mut out_eq).expect("exec eq form");
+        assert!(String::from_utf8(out_eq).expect("utf8").contains("--manifest-path examples/Cargo.toml"));
+        assert!(parse_args(&["routes", "--manifest-path", "examples/Cargo.toml"]).is_err(), "routes rejects flag");
+        assert!(
+            parse_args(&["kube", "orders-api", "img:1", "--manifest-path", "examples/Cargo.toml"]).is_err(),
+            "kube rejects flag"
+        );
+        assert!(
+            parse_args(&["cronjob", "nightly", "0 2 * * *", "img:1", "--manifest-path", "examples/Cargo.toml"])
+                .is_err(),
+            "cronjob rejects flag"
+        );
 
         let (cmd_k, fmt_k) =
             parse_args(&["kube", "orders-api", "ghcr.io/org/orders:1.0", "8080", "3"]).expect("kube");

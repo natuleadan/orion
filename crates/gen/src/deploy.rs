@@ -39,7 +39,7 @@ pub fn render_dockerfile(service: &str, port: u16) -> Result<String, GenError> {
     validate_service_label(service)?;
     let p = port.max(1);
     Ok(format!(
-        "FROM rust:1.85-slim AS builder\n\
+        "FROM rust:1.88-slim AS builder\n\
          WORKDIR /app\n\
          COPY . .\n\
          RUN cargo build --release --bin {service}\n\
@@ -51,6 +51,74 @@ pub fn render_dockerfile(service: &str, port: u16) -> Result<String, GenError> {
          USER nonroot:nonroot\n\
          ENTRYPOINT [\"/usr/local/bin/{service}\"]\n"
     ))
+}
+
+/// Renders a Dockerfile for a binary that lives in a nested workspace
+/// reached through `manifest_path` relative to the build context root
+/// (for example `examples/Cargo.toml`). The default
+/// [`render_dockerfile`] form is unchanged. The manifest must be the
+/// root manifest of its workspace using the default `target/` layout;
+/// member manifests under a differently rooted workspace or custom
+/// target directories are not derived.
+///
+/// # Errors
+///
+/// Returns [`GenError::InvalidManifestValue`] for absolute paths,
+/// parent or empty segments, whitespace or control characters, or a
+/// target that is not a `Cargo.toml` manifest, and
+/// [`GenError::InvalidDomainName`] if `service` is not a valid lowercase label.
+pub fn render_dockerfile_with_manifest_path(
+    service: &str,
+    port: u16,
+    manifest_path: &str,
+) -> Result<String, GenError> {
+    validate_service_label(service)?;
+    let parent = validate_manifest_path(manifest_path)?;
+    let p = port.max(1);
+    let target_dir = if parent.is_empty() { "target".to_owned() } else { format!("{parent}/target") };
+    Ok(format!(
+        "FROM rust:1.88-slim AS builder\n\
+         WORKDIR /app\n\
+         COPY . .\n\
+         RUN cargo build --release --manifest-path {manifest_path} --bin {service}\n\
+         \n\
+         FROM gcr.io/distroless/cc-debian12\n\
+         WORKDIR /app\n\
+         COPY --from=builder /app/{target_dir}/release/{service} /usr/local/bin/{service}\n\
+         EXPOSE {p}\n\
+         USER nonroot:nonroot\n\
+         ENTRYPOINT [\"/usr/local/bin/{service}\"]\n"
+    ))
+}
+
+fn validate_manifest_path(path: &str) -> Result<String, GenError> {
+    let invalid = || GenError::InvalidManifestValue(path.to_owned());
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.chars().any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(invalid());
+    }
+    let parent = if path == "Cargo.toml" {
+        return Ok(String::new());
+    } else if let Some(parent) = path.strip_suffix("/Cargo.toml") {
+        parent
+    } else {
+        return Err(invalid());
+    };
+    if parent.split('/').any(|segment| {
+        segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.starts_with('-')
+            || !segment
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-'))
+    }) {
+        return Err(invalid());
+    }
+    Ok(parent.to_owned())
 }
 
 /// Optional container resource requirements rendered from validated quantities.
@@ -296,6 +364,7 @@ pub fn render_k8s_cronjob(
 mod tests {
     use super::{
         HpaSpec, K8sManifestOptions, ResourceRequirements, render_dockerfile,
+        render_dockerfile_with_manifest_path,
         render_k8s_cronjob, render_k8s_manifests, render_k8s_manifests_with_options,
     };
 
@@ -303,6 +372,17 @@ mod tests {
     fn renders_valid_docker_and_k8s_manifests_and_rejects_injection() {
         let df = render_dockerfile("orders-api", 8080).expect("dockerfile");
         assert!(df.contains("EXPOSE 8080") && df.contains("/usr/local/bin/orders-api"));
+        assert!(df.contains("FROM rust:1.88-slim"), "builder pin compiles edition 2024 let-chains: {df}");
+        let df_nested = render_dockerfile_with_manifest_path("orders-api", 8080, "examples/Cargo.toml")
+            .expect("nested dockerfile");
+        assert!(
+            df_nested.contains("--manifest-path examples/Cargo.toml")
+                && df_nested.contains("/app/examples/target/release/orders-api"),
+            "nested workspace build path: {df_nested}"
+        );
+        assert!(render_dockerfile_with_manifest_path("orders-api", 8080, "../Cargo.toml").is_err());
+        assert!(render_dockerfile_with_manifest_path("orders-api", 8080, "/abs/Cargo.toml").is_err());
+        assert!(render_dockerfile_with_manifest_path("orders-api", 8080, "examples/not-a-manifest.toml").is_err());
 
         let k8s = render_k8s_manifests("orders-api", "ghcr.io/example/orders:v1", 8080, 3)
             .expect("k8s");
@@ -316,6 +396,29 @@ mod tests {
         assert!(render_k8s_manifests("orders-api", "bad\"image", 8080, 1).is_err());
         assert!(render_k8s_manifests("orders-api", "bad\\image", 8080, 1).is_err());
         assert!(render_k8s_cronjob("nightly-cleanup", "0 * * * *\n", "img:1").is_err());
+        assert!(df_nested.contains("FROM rust:1.88-slim"), "variant pin matches default: {df_nested}");
+        for bad_path in [
+            "x;id>/tmp/pwned;true/Cargo.toml",
+            "$(touch${IFS}/tmp/pwn)/Cargo.toml",
+            "a`id`/Cargo.toml",
+            "*/Cargo.toml",
+            "~/Cargo.toml",
+            "-foo/Cargo.toml",
+            "%2e%2e/Cargo.toml",
+            "examples//Cargo.toml",
+            "./Cargo.toml",
+            "examples/Cargo.toml/",
+            "examples/Cargo.toml ",
+            "examples\\Cargo.toml",
+            "",
+        ] {
+            assert!(
+                render_dockerfile_with_manifest_path("orders-api", 8080, bad_path).is_err(),
+                "manifest path rejected: {bad_path:?}"
+            );
+        }
+        let df_root = render_dockerfile_with_manifest_path("orders-api", 8080, "Cargo.toml").expect("root manifest");
+        assert!(df_root.contains("/app/target/release/orders-api"), "root target path: {df_root}");
     }
 
     #[test]
