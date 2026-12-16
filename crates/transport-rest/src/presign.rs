@@ -75,7 +75,7 @@ pub fn verify_asset_signature(
         return Err(RestError::BadRequest("invalid signature length"));
     }
     let mut tag = [0_u8; 32];
-    for (index, chunk) in signature.as_bytes().chunks_exact(2).enumerate() {
+    for (index, chunk) in signature.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let Ok(hi) = hex_value(chunk[0]) else {
             return Err(RestError::BadRequest("invalid signature encoding"));
         };

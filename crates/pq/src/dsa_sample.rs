@@ -73,11 +73,9 @@ pub(crate) fn rej_bounded_poly(seed: &[u8; 66], eta: i32) -> DsaPoly {
             coefficients[written] = value;
             written += 1;
         }
-        if written < 256 {
-            if let Some(value) = high {
-                coefficients[written] = value;
-                written += 1;
-            }
+        if written < 256 && let Some(value) = high {
+            coefficients[written] = value;
+            written += 1;
         }
     }
     DsaPoly::from_coefficients(coefficients)

@@ -66,10 +66,8 @@ impl RouteTable {
                 continue;
             }
             let replace = best.is_none_or(|(current, _)| prefix.len() > current.len());
-            if replace {
-                if let Some(policy) = self.groups.get(group) {
-                    best = Some((prefix.as_str(), policy));
-                }
+            if replace && let Some(policy) = self.groups.get(group) {
+                best = Some((prefix.as_str(), policy));
             }
         }
         best

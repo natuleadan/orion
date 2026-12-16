@@ -310,20 +310,14 @@ pub async fn with_user_span_async<R>(
 /// Builds the validated ambient trace metadata for one inbound request.
 pub(crate) fn ambient_trace_metadata(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut metadata = BTreeMap::new();
-    if let Some(traceparent) = headers.get("traceparent") {
-        if TraceContext::parse_traceparent(traceparent).is_some() {
-            metadata.insert(String::from("traceparent"), traceparent.clone());
-        }
+    if let Some(traceparent) = headers.get("traceparent") && TraceContext::parse_traceparent(traceparent).is_some() {
+        metadata.insert(String::from("traceparent"), traceparent.clone());
     }
-    if let Some(tracestate) = headers.get("tracestate") {
-        if TraceContext::parse_tracestate(tracestate).is_some() {
-            metadata.insert(String::from("tracestate"), tracestate.clone());
-        }
+    if let Some(tracestate) = headers.get("tracestate") && TraceContext::parse_tracestate(tracestate).is_some() {
+        metadata.insert(String::from("tracestate"), tracestate.clone());
     }
-    if let Some(baggage) = headers.get("baggage") {
-        if TraceContext::parse_baggage(baggage).is_some() {
-            metadata.insert(String::from("baggage"), baggage.clone());
-        }
+    if let Some(baggage) = headers.get("baggage") && TraceContext::parse_baggage(baggage).is_some() {
+        metadata.insert(String::from("baggage"), baggage.clone());
     }
     metadata
 }

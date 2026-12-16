@@ -160,11 +160,9 @@ fn der_unsigned_integer(value: &[u8], out: &mut Vec<u8>) -> Option<()> {
 }
 
 fn der_length(len: usize, out: &mut Vec<u8>) {
-    if let Ok(short) = u8::try_from(len) {
-        if short < 0x80 {
-            out.push(short);
-            return;
-        }
+    if let Ok(short) = u8::try_from(len) && short < 0x80 {
+        out.push(short);
+        return;
     }
     let bytes = len.to_be_bytes();
     let significant: Vec<u8> = bytes.iter().copied().skip_while(|byte| *byte == 0).collect();

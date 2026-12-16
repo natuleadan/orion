@@ -160,7 +160,7 @@ impl AuthHook for AsymmetricHook {
         };
         let payload: &[u8] = headers.get("x-asym-msg").map_or(b"", String::as_bytes);
         let mut sig = vec![0u8; sig_hex.len() / 2];
-        for (i, pair) in sig_hex.as_bytes().chunks_exact(2).enumerate() {
+        for (i, pair) in sig_hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let hi = u8::from_str_radix(core::str::from_utf8(&pair[0..1]).unwrap_or("0"), 16).unwrap_or(0);
             let lo = u8::from_str_radix(core::str::from_utf8(&pair[1..2]).unwrap_or("0"), 16).unwrap_or(0);
             if i < sig.len() {

@@ -20,7 +20,7 @@ Orion is a sovereign, protocol-agnostic universal framework and modular runtime 
 
 Orion implements a hexagonal multi-crate microkernel (`contracts`, `crypto`, `codec`, `wire`, `pq`, `auth`, `security`, `resilience`, `runtime`, `data`, `embedded`, `transport-{rest,wss,grpc,h3}`, `facade`, `gen`, `xtask`, `apps/cli`) governed by eight native validation gates, offline corpus replay, and a 3-day dependency cooldown.
 
-> **Current scope:** Phases 1–6 are complete: core contracts, `#![no_std]` crypto/wire/embedded, Sans-IO auth/security/resilience/codec, runtime lifecycle, REST/WSS/gRPC/`http3` (QUIC) transports, `wire-gateway`, `ProtocolMux`, `orion-gen`, `apps/cli`, `orion-data`, and 25 active `fuzz/` targets.
+> **Current scope:** core contracts, `#![no_std]` crypto/wire/embedded, Sans-IO auth/security/resilience/codec, runtime lifecycle, REST/WSS/gRPC/`http3` (QUIC) transports, `wire-gateway`, `ProtocolMux`, `orion-gen`, `apps/cli`, `orion-data`, and 25 active `fuzz/` targets.
 
 ## 2. Why Orion?
 
@@ -41,7 +41,7 @@ Traditional service frameworks lock teams into heavy web-only runtimes, verbose 
 
 ## 4. Quick Start
 
-Ensure Rust `1.85+` (Rust 2024 edition / stable, matching `rust-version = "1.85"`) is installed:
+Ensure Rust `1.88+` (Rust 2024 edition / stable, matching `rust-version = "1.88"`) is installed:
 
 ```bash
 # Clone the repository
@@ -94,12 +94,7 @@ Requests from any target device or client enter through a transport `controller`
 
 ## 7. Status and Roadmap
 
-- **Status**: Phases 1–6 complete (`TOTAL PASS=8 FAIL=0`).
-- **Phase 1–2**: Core contracts, `crypto`, `codec`, `security`, `resilience`, `auth`, `runtime`, `transport-rest`, `transport-wss`, `transport-grpc`, `ProtocolMux`, and `TestHarness`.
-- **Phase 3**: Portable `#![no_std]` `orion-wire`, `orion-embedded`, and `wire-gateway`.
-- **Phase 4**: `orion-gen` 6-file generator, `apps/cli`, and active `fuzz/` targets with offline corpus replay.
-- **Phase 5–6**: Sovereign `orion-data` port layer and opt-in `transport-h3` QUIC adapter (`fuzz_h3_frames`).
-
+- **Status**: all native validation gates green (`TOTAL PASS=8 FAIL=0`).
 ## 8. Repository Layout & Validation Gates
 
 ```text
@@ -111,7 +106,7 @@ Requests from any target device or client enter through a transport `controller`
 ├── crates/                  # Hexagonal microkernel crates (`contracts`..`facade`, `pq`, `gen`, `xtask`, `lint-fixture`)
 ├── fuzz/                    # Excluded fuzzing workspace (25 active targets + corpus replay)
 ├── .env.example             # Environment contract template (copy to git-ignored .env)
-├── Cargo.toml               # Workspace manifest (rust-version = "1.85", [workspace.lints])
+├── Cargo.toml               # Workspace manifest (rust-version = "1.88", [workspace.lints])
 ├── clippy.toml              # Strict Clippy policy (max-fn-params-bools = 0)
 ├── ARCHITECTURE.md          # Hexagonal multi-crate architecture specifications
 ├── AGENTS.md                # Autonomous AI agent operating guidelines
@@ -129,7 +124,7 @@ Requests from any target device or client enter through a transport `controller`
 | `unit tests` | `cargo test --workspace --lib` + `--doc` | Library unit tests and runnable doc examples |
 | `integration and architecture tests` | `cargo test --workspace --test '*'` | Integration flows and layer tripwires |
 | `cooldown` | `cargo --config 'resolver.min-publish-age="3 days"'` | 3-day package release cooldown |
-| `hygiene` | `crates/xtask/src/hygiene.rs` | 500-line limit, anti-leak, and syntax checks |
+| `hygiene` | `crates/xtask/src/hygiene.rs` | source hygiene, layout, and syntax checks |
 | `notices` | `crates/xtask/src/notices.rs` | License inventory parity check |
 | `release` | `crates/xtask/src/release.rs` | SemVer and CHANGELOG consistency |
 

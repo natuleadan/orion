@@ -103,10 +103,8 @@ pub fn derive_openapi_document(
                     "mtls" | "mutual_tls" => Some(SecurityScheme::MutualTls),
                     _ => None,
                 };
-                if let Some(scheme) = scheme {
-                    if !schemes.contains(&scheme) {
-                        schemes.push(scheme);
-                    }
+                if let Some(scheme) = scheme && !schemes.contains(&scheme) {
+                    schemes.push(scheme);
                 }
             }
             schemes

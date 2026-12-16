@@ -254,12 +254,12 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(text: &str) -> Result<Vec<u8>, GrpcStatus> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err(GrpcStatus::InvalidArgument);
     }
     let mut out = Vec::with_capacity(text.len() / 2);
     let chars: Vec<char> = text.chars().collect();
-    for pair in chars.chunks_exact(2) {
+    for pair in chars.as_chunks::<2>().0 {
         let hi = pair[0]
             .to_digit(16)
             .ok_or(GrpcStatus::InvalidArgument)?;

@@ -246,14 +246,14 @@ impl OutboundHttpClient {
                 Self::error(ErrorKind::InvalidInput, "FACADE_MALFORMED_STATUS", "invalid status code")
             })?;
         if (300..400).contains(&status) {
-            if let Some(location) = Self::header_value(&head, "location") {
-                if HeaderSanitize::validate_location(location).is_err() {
-                    return Err(Self::error(
-                        ErrorKind::Forbidden,
-                        "FACADE_LOCATION_UNSAFE",
-                        "outbound Location header rejected by sanitizer",
-                    ));
-                }
+            if let Some(location) = Self::header_value(&head, "location")
+                && HeaderSanitize::validate_location(location).is_err()
+            {
+                return Err(Self::error(
+                    ErrorKind::Forbidden,
+                    "FACADE_LOCATION_UNSAFE",
+                    "outbound Location header rejected by sanitizer",
+                ));
             }
             return Err(Self::error(
                 ErrorKind::Forbidden,

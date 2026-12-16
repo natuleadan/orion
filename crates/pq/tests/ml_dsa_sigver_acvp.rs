@@ -11,7 +11,7 @@ fn hex(text: &str) -> Vec<u8> {
     assert_eq!(text.len() % 2, 0, "even hex length");
     let mut out = Vec::with_capacity(text.len() / 2);
     let bytes = text.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         out.push((digit(pair[0]) << 4) | digit(pair[1]));
     }
     out

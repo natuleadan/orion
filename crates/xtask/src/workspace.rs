@@ -154,12 +154,8 @@ fn split_top_level_objects(array_json: &str) -> Vec<String> {
             depth += 1;
         } else if byte == b'}' {
             depth = depth.saturating_sub(1);
-            if depth == 0 {
-                if let Some(s) = start.take() {
-                    if let Ok(object) = std::str::from_utf8(&bytes[s..=i]) {
-                        objects.push(object.to_string());
-                    }
-                }
+            if depth == 0 && let Some(s) = start.take() && let Ok(object) = std::str::from_utf8(&bytes[s..=i]) {
+                objects.push(object.to_string());
             }
         } else if byte == b']' && depth == 0 {
             break;

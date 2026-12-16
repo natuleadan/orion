@@ -48,14 +48,14 @@ pub fn validate_edge(
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("origin"))
         .map(|(_, value)| value.as_str());
-    if let (Some(origin), Some(allowed)) = (origin, allowed_origins) {
-        if !allowed.iter().any(|value| value.eq_ignore_ascii_case(origin)) {
-            return Err(DomainError::new(
-                orion_contracts::ErrorKind::Forbidden,
-                "EDGE_ORIGIN_FORBIDDEN",
-                "origin is not allowed for this transport",
-            ));
-        }
+    if let (Some(origin), Some(allowed)) = (origin, allowed_origins)
+        && !allowed.iter().any(|value| value.eq_ignore_ascii_case(origin))
+    {
+        return Err(DomainError::new(
+            orion_contracts::ErrorKind::Forbidden,
+            "EDGE_ORIGIN_FORBIDDEN",
+            "origin is not allowed for this transport",
+        ));
     }
     Ok(())
 }

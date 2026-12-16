@@ -36,11 +36,11 @@ fn chacha_rounds(state: &mut [u32; 16]) {
 fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     let mut initial = [0_u32; 16];
     initial[..4].copy_from_slice(&CHACHA_CONSTANTS);
-    for (dst, chunk) in initial[4..12].iter_mut().zip(key.chunks_exact(4)) {
+    for (dst, chunk) in initial[4..12].iter_mut().zip(key.as_chunks::<4>().0) {
         *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
     initial[12] = counter;
-    for (dst, chunk) in initial[13..16].iter_mut().zip(nonce.chunks_exact(4)) {
+    for (dst, chunk) in initial[13..16].iter_mut().zip(nonce.as_chunks::<4>().0) {
         *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
 
@@ -48,7 +48,7 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     chacha_rounds(&mut working);
 
     let mut out = [0_u8; 64];
-    for (i, chunk) in out.chunks_exact_mut(4).enumerate() {
+    for (i, chunk) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let word = working[i].wrapping_add(initial[i]);
         chunk.copy_from_slice(&word.to_le_bytes());
     }
@@ -61,20 +61,20 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
 pub fn hchacha20(key: &[u8; 32], nonce: &[u8; 16]) -> [u8; 32] {
     let mut state = [0_u32; 16];
     state[..4].copy_from_slice(&CHACHA_CONSTANTS);
-    for (dst, chunk) in state[4..12].iter_mut().zip(key.chunks_exact(4)) {
+    for (dst, chunk) in state[4..12].iter_mut().zip(key.as_chunks::<4>().0) {
         *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
-    for (dst, chunk) in state[12..16].iter_mut().zip(nonce.chunks_exact(4)) {
+    for (dst, chunk) in state[12..16].iter_mut().zip(nonce.as_chunks::<4>().0) {
         *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
 
     chacha_rounds(&mut state);
 
     let mut subkey = [0_u8; 32];
-    for (chunk, word) in subkey[..16].chunks_exact_mut(4).zip(state[0..4].iter()) {
+    for (chunk, word) in subkey[..16].as_chunks_mut::<4>().0.iter_mut().zip(state[0..4].iter()) {
         chunk.copy_from_slice(&word.to_le_bytes());
     }
-    for (chunk, word) in subkey[16..32].chunks_exact_mut(4).zip(state[12..16].iter()) {
+    for (chunk, word) in subkey[16..32].as_chunks_mut::<4>().0.iter_mut().zip(state[12..16].iter()) {
         chunk.copy_from_slice(&word.to_le_bytes());
     }
     state.fill(0);

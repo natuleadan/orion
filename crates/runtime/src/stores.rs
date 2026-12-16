@@ -104,10 +104,8 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             let mut leases = self.leases.lock().map_err(|_lock| {
                 DomainError::new(ErrorKind::Internal, "IDEMPOTENCY_LOCK", "store poisoned")
             })?;
-            if let Some(expires) = leases.get(key) {
-                if now < *expires {
-                    return Ok(false);
-                }
+            if let Some(expires) = leases.get(key) && now < *expires {
+                return Ok(false);
             }
             leases.insert(key.to_string(), now.saturating_add(ttl_ms.max(1)));
             Ok(true)

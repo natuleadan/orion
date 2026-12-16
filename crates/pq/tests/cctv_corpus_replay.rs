@@ -13,7 +13,7 @@ fn field(name: &str) -> Vec<u8> {
         .unwrap_or_else(|| panic!("missing {name}"));
     let bytes = line.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = u8::try_from(char::from(pair[0]).to_digit(16).expect("hex digit"))
             .expect("hex nibble");
         let lo = u8::try_from(char::from(pair[1]).to_digit(16).expect("hex digit"))

@@ -64,8 +64,7 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
             .as_ref()
             .and_then(|table| table.policy_for(&canonical))
             .map(|(pattern, policy)| (String::from(pattern), policy.clone()));
-        if let Some((_, policy)) = route.as_ref() {
-            if let Some(gate) = policy.flag_gate.as_deref() {
+        if let Some((_, policy)) = route.as_ref() && let Some(gate) = policy.flag_gate.as_deref() {
                 let enabled = match &self.feature_checker {
                     Some(checker) => {
                         checker(gate) && (self.features.is_empty() || self.features.contains(gate))
@@ -75,7 +74,6 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
                 if !enabled {
                     return Err(denied(ErrorKind::NotFound));
                 }
-            }
         }
         if req.method() == "OPTIONS" {
             let rv = route
@@ -334,10 +332,8 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
             Some(fallback) => Some(self.resolved_rate_key(req, fallback)),
             None => self.custom_rate_key(req),
         };
-        if let Some(shared) = self.post_rate.as_mut() {
-            if let Some(key) = resolved_post {
-                shared.lock().check_post_auth(&key, now_ms)?;
-            }
+        if let Some(shared) = self.post_rate.as_mut() && let Some(key) = resolved_post {
+            shared.lock().check_post_auth(&key, now_ms)?;
         }
         self.check_token_bucket(req, subject, now_ms)?;
         self.check_sliding_window(req, subject, now_ms)?;

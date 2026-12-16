@@ -156,13 +156,12 @@ impl Saga {
                 Err(original) => {
                     let mut compensation_failure: Option<SagaError> = None;
                     for done in completed.iter().rev() {
-                        if let Some(compensate) = &done.compensate {
-                            if let Err(source) = compensate().await {
-                                if compensation_failure.is_none() {
-                                    compensation_failure =
-                                        Some(SagaError::CompensationFailed { step: done.name, source });
-                                }
-                            }
+                        if let Some(compensate) = &done.compensate
+                            && let Err(source) = compensate().await
+                            && compensation_failure.is_none()
+                        {
+                            compensation_failure =
+                                Some(SagaError::CompensationFailed { step: done.name, source });
                         }
                     }
                     return Err(compensation_failure.unwrap_or(original));

@@ -181,7 +181,7 @@ fn workspace_locks_immutable_lint_policy() {
         "unsafe_code must never be weakened to warn or allow"
     );
     let required_entries = [
-        "rust-version = \"1.85\"",
+        "rust-version = \"1.88\"",
         "unsafe_code = \"forbid\"",
         "unsafe_op_in_unsafe_fn = \"warn\"",
         "missing_debug_implementations = \"warn\"",

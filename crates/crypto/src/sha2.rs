@@ -111,7 +111,7 @@ impl Sha256Hasher {
         compress_block(&mut self.state, &block);
 
         let mut out = [0_u8; 32];
-        for (chunk, word) in out.chunks_exact_mut(4).zip(self.state.iter()) {
+        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state.iter()) {
             chunk.copy_from_slice(&word.to_be_bytes());
         }
         out
@@ -151,7 +151,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 #[expect(clippy::many_single_char_names, reason = "standard SHA-256 compression variables")]
 fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0_u32; 64];
-    for (dst, chunk) in w[..16].iter_mut().zip(block.chunks_exact(4)) {
+    for (dst, chunk) in w[..16].iter_mut().zip(block.as_chunks::<4>().0) {
         *dst = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
     for i in 16..64 {

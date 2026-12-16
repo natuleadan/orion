@@ -20,7 +20,7 @@ flowchart LR
 
 ## Module Structure (`orion-gen` 6-File Domain Pattern)
 
-Every generated business domain is organized into six single-purpose files (each capped at 500 lines):
+Every generated business domain is organized into six single-purpose files:
 
 1. **`entity.rs`**: Pure domain data structures and invariants. Must never import `dto`, `repository`, `service`, or `controller`.
 2. **`dto.rs`**: Request/response payloads and boundary validation. Must never import `repository`, `service`, or `controller`.
@@ -62,7 +62,7 @@ When scaling into a multi-crate or multi-service workspace, adopt the Cargo work
 
 ## Workspace Lint & MSRV Invariants
 
-- **Pinned MSRV**: `[workspace.package]` enforces `rust-version = "1.85"` across all workspace crates.
+- **Pinned MSRV**: `[workspace.package]` enforces `rust-version = "1.88"` across all workspace crates.
 - **Immutable Safety & Clippy Policy**: `[workspace.lints]` forbids `unsafe_code` (`unsafe_code = "forbid"`) and enforces strict Rust/Clippy rules (`missing_docs`, `missing_debug_implementations`, `unreachable_pub`, `unwrap_used`, `as_conversions`, `print_stdout`, `print_stderr`, `allow_attributes`, and `clippy.toml` with `max-fn-params-bools = 0`).
 - **CI Execution & Tripwires**: `lint` runs `cargo clippy --workspace --all-targets --all-features -- -D warnings`, and `crates/xtask/tests/architecture.rs` verifies that `Cargo.toml` and `clippy.toml` lint settings are never removed or weakened.
 

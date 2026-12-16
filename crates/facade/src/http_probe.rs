@@ -62,15 +62,13 @@ async fn join_with_timeout<'a, T>(
         {
             let mut context = Context::from_waker(Waker::noop());
             for (slot, fut) in pending.iter_mut().enumerate() {
-                if out[slot].is_none() {
-                    if let Poll::Ready(value) = fut.as_mut().poll(&mut context) {
-                        out[slot] = Some(value);
-                        done += 1;
-                        progressed = true;
+                if out[slot].is_none() && let Poll::Ready(value) = fut.as_mut().poll(&mut context) {
+                    out[slot] = Some(value);
+                    done += 1;
+                    progressed = true;
                     }
                 }
             }
-        }
         if done < pending.len() {
             if progressed {
                 tokio::task::yield_now().await;

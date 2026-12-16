@@ -287,7 +287,7 @@ fn validate_cron_field(field: &str, min: u32, max: u32) -> Result<Vec<u32>, Runt
             }
             let mut value = min;
             while value <= max {
-                if value % stride == 0 {
+                if value.is_multiple_of(stride) {
                     values.push(value);
                 }
                 value += 1;

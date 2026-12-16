@@ -63,7 +63,7 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, CryptoError> {
         return Ok(Vec::new());
     }
     let trimmed = if bytes.contains(&b'=') {
-        if bytes.len() % 4 != 0 {
+        if !bytes.len().is_multiple_of(4) {
             return Err(CryptoError::InvalidBase64);
         }
         let mut pad_count = 0_usize;

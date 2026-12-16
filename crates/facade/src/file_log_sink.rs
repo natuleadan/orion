@@ -67,26 +67,20 @@ impl FileLogSink {
 
 impl LogSink for FileLogSink {
     fn emit(&self, line: &str) {
-        if let Ok(mut state) = self.state.lock() {
-            if let Some(writer) = Self::writer_for(&mut state, &self.dir) {
-                let _ = writeln!(writer, "{line}");
-            }
+        if let Ok(mut state) = self.state.lock() && let Some(writer) = Self::writer_for(&mut state, &self.dir) {
+            let _ = writeln!(writer, "{line}");
         }
     }
 
     fn flush(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            if let Some(writer) = state.writer.as_mut() {
-                let _ = writer.flush();
-            }
+        if let Ok(mut state) = self.state.lock() && let Some(writer) = state.writer.as_mut() {
+            let _ = writer.flush();
         }
     }
 
     fn close(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            if let Some(mut writer) = state.writer.take() {
-                let _ = writer.flush();
-            }
+        if let Ok(mut state) = self.state.lock() && let Some(mut writer) = state.writer.take() {
+            let _ = writer.flush();
         }
     }
 }

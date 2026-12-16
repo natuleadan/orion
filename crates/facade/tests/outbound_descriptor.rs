@@ -116,12 +116,10 @@ fn call() -> OperationCall {
                     Ok(0) | Err(_) => break,
                     Ok(count) => received.extend_from_slice(&chunk[..count]),
                 }
-                if let Some(header_end) =
-                    received.windows(4).position(|window| window == b"\r\n\r\n")
+                if let Some(header_end) = received.windows(4).position(|window| window == b"\r\n\r\n")
+                    && received.len() >= header_end + 4 + 10
                 {
-                    if received.len() >= header_end + 4 + 10 {
-                        break;
-                    }
+                    break;
                 }
             }
             stream
@@ -194,12 +192,10 @@ fn call() -> OperationCall {
                         Ok(0) | Err(_) => break,
                         Ok(count) => received.extend_from_slice(&chunk[..count]),
                     }
-                    if let Some(header_end) =
-                        received.windows(4).position(|window| window == b"\r\n\r\n")
+                    if let Some(header_end) = received.windows(4).position(|window| window == b"\r\n\r\n")
+                        && received.len() >= header_end + 4 + 2
                     {
-                        if received.len() >= header_end + 4 + 2 {
-                            break;
-                        }
+                        break;
                     }
                 }
                 let _ = stream.write_all(response);

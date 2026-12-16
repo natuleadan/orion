@@ -165,7 +165,7 @@ fn field_matches(field: &str, value: u32) -> bool {
         if let Some(step_str) = part.strip_prefix("*/")
             && let Ok(step) = step_str.parse::<u32>()
             && step > 0
-            && value % step == 0
+            && value.is_multiple_of(step)
         {
             return true;
         }

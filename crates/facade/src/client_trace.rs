@@ -309,10 +309,11 @@ impl OutboundHttpClient {
             };
             headers.insert(String::from("traceparent"), child);
             let tracestate = call.metadata.get("tracestate").or(self.parent_tracestate.as_ref());
-            if let Some(tracestate) = tracestate {
-                if TraceContext::parse_tracestate(tracestate).is_some() && valid_header_value(tracestate) {
-                    headers.insert(String::from("tracestate"), tracestate.clone());
-                }
+            if let Some(tracestate) = tracestate
+                && TraceContext::parse_tracestate(tracestate).is_some()
+                && valid_header_value(tracestate)
+            {
+                headers.insert(String::from("tracestate"), tracestate.clone());
             }
         }
         let baggage = call.metadata.get("baggage").or(self.parent_baggage.as_ref());

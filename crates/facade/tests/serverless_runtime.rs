@@ -89,11 +89,11 @@ fn fake_runtime(
                     head_end = Some(pos);
                     let head = String::from_utf8_lossy(&raw[..pos]).into_owned();
                     for line in head.lines() {
-                        if let Some((name, value)) = line.split_once(':') {
-                            if name.trim().eq_ignore_ascii_case("content-length") {
-                                content_length =
-                                    value.trim().parse().expect("content length parses");
-                            }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length =
+                                value.trim().parse().expect("content length parses");
                         }
                     }
                 }

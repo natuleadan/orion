@@ -100,12 +100,10 @@ pub fn redact_pii(input: &str) -> String {
             } else {
                 None
             };
-            if let Some(end) = domain {
-                if end > local_end + 1 {
-                    redacted.push_str(PII_REDACTION);
-                    index = end;
-                    continue;
-                }
+            if let Some(end) = domain && end > local_end + 1 {
+                redacted.push_str(PII_REDACTION);
+                index = end;
+                continue;
             }
         }
         let Some(character) = input[index..].chars().next() else {

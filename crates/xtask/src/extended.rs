@@ -250,12 +250,10 @@ fn line_percent(text: &str) -> Option<u32> {
 
 fn decode_hex(line: &str) -> Option<Vec<u8>> {
     let bytes = line.as_bytes();
-    if bytes.is_empty() || bytes.len() % 2 != 0 {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
         return None;
     }
-    bytes
-        .chunks_exact(2)
-        .map(|pair| {
+    bytes.as_chunks::<2>().0.iter().map(|pair| {
             let hi = char::from(pair[0]).to_digit(16)?;
             let lo = char::from(pair[1]).to_digit(16)?;
             u8::try_from((hi << 4) | lo).ok()

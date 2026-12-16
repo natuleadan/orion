@@ -430,10 +430,8 @@ fn split_bytes<'a>(body: &'a [u8], delimiter: &[u8]) -> Vec<&'a [u8]> {
 }
 
 fn strip_crlf(mut value: &[u8]) -> &[u8] {
-    if value.starts_with(b"--") {
-        if let Some(pos) = find_subslice(value, b"\r\n") {
-            value = &value[pos + 2..];
-        }
+    if value.starts_with(b"--") && let Some(pos) = find_subslice(value, b"\r\n") {
+        value = &value[pos + 2..];
     }
     while value.starts_with(b"\r\n") {
         value = &value[2..];

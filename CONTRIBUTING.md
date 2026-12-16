@@ -4,7 +4,7 @@ Thank you for contributing to this repository.
 
 ## Local Setup
 
-1. Ensure **Rust `1.85+`** (`rust-version = "1.85"`, 2024 edition) is installed, copy `.env.example` to `.env` if needed locally, and enable repository git hooks:
+1. Ensure **Rust `1.88+`** (`rust-version = "1.88"`, 2024 edition) is installed, copy `.env.example` to `.env` if needed locally, and enable repository git hooks:
    ```sh
    git config core.hooksPath .githooks
    ```
@@ -51,13 +51,13 @@ For authorized maintainers:
 
 Every documentation file in this repository fulfills a strict, non-overlapping responsibility:
 
-| File | Audience | Purpose & Content Specification | Max Lines |
-| :--- | :--- | :--- | :--- |
-| `README.md` | Developers / Evaluators | Commercial frontpage: header badges, value proposition ("What" and "Why"), highlights, quickstart, use cases, Mermaid diagram, roadmap, layout, gate table, doc links, community, and license. | 500 |
-| `ARCHITECTURE.md` | Architects / Engineers | Technical system design: 6-component domain layout (`entity`, `dto`, `repository`, `service`, `controller`, `mod`), unidirectional dependency rules, immutable lint/MSRV policy tripwires, and decoupled protocol boundaries. | 500 |
-| `CONTRIBUTING.md` | Contributors | Contributor workflow: branch lifecycle (`dev` to `main`), Conventional Commit grammar, documentation hierarchy rules, and validation checklist. | 500 |
-| `SECURITY.md` | Security Auditors | Vulnerability disclosure channels, response SLAs (48h triage), and supply-chain security controls (3-day cooldown, automated SBOM inventory, dependency audits). | 500 |
-| `AGENTS.md` | Autonomous AI Agents | Machine-facing instructions: zero-formatter prohibition, strict author/committer identity unification, command reference, and hygiene assertions. | 500 |
-| `CHANGELOG.md` | Tooling / Humans | SemVer release history generated and maintained automatically by native xtask release tooling from conventional commits. Manual edits forbidden. | Incremental |
-| `LICENSE` / `NOTICE` | Legal | Verbatim Apache-2.0 license terms and legal Natuleadan copyright declarations. | Standard |
-| `ThirdPartyNotices.txt` | Legal / Compliance | Complete license notice inventory of all compiled/linked third-party dependencies, generated automatically by native tooling (`cargo xtask notices`). | Automated |
+| File | Audience | Purpose & Content Specification |
+| :--- | :--- | :--- |
+| `README.md` | Developers / Evaluators | Commercial frontpage: header badges, value proposition ("What" and "Why"), highlights, quickstart, use cases, Mermaid diagram, roadmap, layout, gate table, doc links, community, and license. |
+| `ARCHITECTURE.md` | Architects / Engineers | Technical system design: 6-component domain layout (`entity`, `dto`, `repository`, `service`, `controller`, `mod`), unidirectional dependency rules, immutable lint/MSRV policy tripwires, and decoupled protocol boundaries. |
+| `CONTRIBUTING.md` | Contributors | Contributor workflow: branch lifecycle (`dev` to `main`), Conventional Commit grammar, documentation hierarchy rules, and validation checklist. |
+| `SECURITY.md` | Security Auditors | Vulnerability disclosure channels, response SLAs (48h triage), and supply-chain security controls (3-day cooldown, automated SBOM inventory, dependency audits). |
+| `AGENTS.md` | Autonomous AI Agents | Machine-facing instructions: zero-formatter prohibition, strict author/committer identity unification, command reference, and hygiene assertions. |
+| `CHANGELOG.md` | Tooling / Humans | SemVer release history generated and maintained automatically by native xtask release tooling from conventional commits. Manual edits forbidden. |
+| `LICENSE` / `NOTICE` | Legal | Verbatim Apache-2.0 license terms and legal Natuleadan copyright declarations. |
+| `ThirdPartyNotices.txt` | Legal / Compliance | Complete license notice inventory of all compiled/linked third-party dependencies, generated automatically by native tooling (`cargo xtask notices`). |

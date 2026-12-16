@@ -297,10 +297,8 @@ impl HttpProtocolAdapter for OpenApiAdapter {
         } else {
             return None;
         };
-        if let Some(guard) = &self.guard {
-            if let Err(error) = guard(headers) {
-                return Some(Err(error));
-            }
+        if let Some(guard) = &self.guard && let Err(error) = guard(headers) {
+            return Some(Err(error));
         }
         let mut response_headers = BTreeMap::new();
         response_headers.insert(String::from("content-type"), String::from(content_type));

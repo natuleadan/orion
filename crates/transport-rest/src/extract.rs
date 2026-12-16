@@ -222,10 +222,8 @@ pub fn reject_smuggling(headers: &[(String, String)]) -> Result<(), RestError> {
         return Err(RestError::BadRequest("clashing Content-Length and Transfer-Encoding"));
     }
     let mut distinct = lengths.iter();
-    if let Some(first) = distinct.next() {
-        if distinct.any(|other| *other != *first) {
-            return Err(RestError::BadRequest("divergent Content-Length values"));
-        }
+    if let Some(first) = distinct.next() && distinct.any(|other| *other != *first) {
+        return Err(RestError::BadRequest("divergent Content-Length values"));
     }
     Ok(())
 }

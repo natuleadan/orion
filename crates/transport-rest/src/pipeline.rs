@@ -181,10 +181,8 @@ impl HttpPipeline {
         let Ok(canonical) = canonicalize_path(request.path()) else {
             return Self::error_response_for(request, &RestError::BadRequest("non-canonical path"));
         };
-        if let Some(ref mut breaker) = self.breaker {
-            if breaker.allow(request.now_ms, None).is_err() {
-                return Self::error_response_for(request, &RestError::ServiceUnavailable);
-            }
+        if let Some(ref mut breaker) = self.breaker && breaker.allow(request.now_ms, None).is_err() {
+            return Self::error_response_for(request, &RestError::ServiceUnavailable);
         }
         let response = self.handle_inner(request, &canonical);
         if let Some(ref mut breaker) = self.breaker {

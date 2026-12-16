@@ -78,11 +78,9 @@ pub(crate) fn rej_bounded(seed: &[u8; 66], eta: i32) -> DsaPoly {
         let mut byte = [0_u8; 1];
         sponge.squeeze(&mut byte);
         for half in [byte[0] & 0x0f, byte[0] >> 4] {
-            if written < 256 {
-                if let Some(value) = coeff_from_half(half, eta) {
-                    coefficients[written] = value;
-                    written += 1;
-                }
+            if written < 256 && let Some(value) = coeff_from_half(half, eta) {
+                coefficients[written] = value;
+                written += 1;
             }
         }
     }

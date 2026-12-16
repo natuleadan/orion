@@ -70,10 +70,8 @@ impl<'a> HandshakePolicy<'a> {
     }
 
     pub(crate) fn verify_cookie(&self, peer: &[u8]) -> Result<(), WireError> {
-        if let Some((secret, window, cookie)) = self.cookie {
-            if !crate::cookie::verify_cookie(secret, peer, window, cookie) {
-                return Err(WireError::HmacMismatch);
-            }
+        if let Some((secret, window, cookie)) = self.cookie && !crate::cookie::verify_cookie(secret, peer, window, cookie) {
+            return Err(WireError::HmacMismatch);
         }
         Ok(())
     }

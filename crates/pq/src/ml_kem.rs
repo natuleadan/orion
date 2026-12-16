@@ -57,7 +57,7 @@ fn check_encapsulation_key<P: MlKemParams>(ek: &[u8]) -> Result<(), PqError> {
         return Err(PqError::InvalidLength);
     }
     let bound = Q.unsigned_abs();
-    let reduced = ek[..P::PUBLIC_PREFIX].chunks_exact(3).all(|chunk| {
+    let reduced = ek[..P::PUBLIC_PREFIX].as_chunks::<3>().0.iter().all(|chunk| {
         let first = u16::from(chunk[0]) | ((u16::from(chunk[1]) & 0x0f) << 8);
         let second = (u16::from(chunk[1]) >> 4) | (u16::from(chunk[2]) << 4);
         first < bound && second < bound
