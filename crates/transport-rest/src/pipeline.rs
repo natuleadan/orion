@@ -68,6 +68,8 @@ mod policy_impl;
 /// Egress compression eligibility helpers.
 #[path = "pipeline_compression.rs"]
 pub mod compression;
+#[path = "pipeline_fallback.rs"]
+mod fallback_impl;
 #[cfg(test)]
 #[path = "pipeline_tests.rs"]
 mod tests;
@@ -83,6 +85,9 @@ pub struct HttpPipeline {
     skip_paths: Vec<String>,
     breaker: Option<TripGate>,
     bulkhead: Option<Bulkhead>,
+    not_found_handler: Option<fallback_impl::FallbackSlot<fallback_impl::NotFoundHandlerFn>>,
+    method_not_allowed_handler:
+        Option<fallback_impl::FallbackSlot<fallback_impl::MethodNotAllowedHandlerFn>>,
 }
 impl HttpPipeline {
  /// Creates an empty pipeline with the given guard policy.
@@ -97,6 +102,8 @@ impl HttpPipeline {
             skip_paths: Vec::new(),
             breaker: None,
             bulkhead: None,
+            not_found_handler: None,
+            method_not_allowed_handler: None,
         }
     }
  /// Registers a route with a static response body.
@@ -221,7 +228,7 @@ impl HttpPipeline {
             .router
             .match_route(request.method().as_str(), canonical)
         else {
-            return Self::error_response_for(request, &RestError::NotFound);
+            return self.fallback_response(request, canonical);
         };
         let cap = matched.policy.max_bytes.or(Some(self.policy.max_body_bytes));
         if let Some(cap) = cap

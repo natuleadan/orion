@@ -1,6 +1,8 @@
 //! Observable egress gates for compression, `Vary`, and content length.
 
-use super::{CachePolicy, HttpPipeline, PipelinePolicy, RedirectPolicy};
+use std::sync::Arc;
+
+use super::{CachePolicy, HttpPipeline, HttpResponse, PipelinePolicy, RedirectPolicy};
 use crate::http_types::HttpRequest;
 use crate::method::HttpMethod;
 use crate::response::ResponseBody;
@@ -94,4 +96,64 @@ fn content_length_tracks_the_transmitted_body() {
         ResponseBody::Absent,
     );
     assert_eq!(empty.header("content-length"), Some("0"));
+}
+
+#[test]
+fn custom_not_found_handler_replaces_default_only_when_registered() {
+    let mut plain = pipeline();
+    let plain_response = plain.handle(&request("/missing", "", None));
+    assert_eq!(plain_response.status(), 404, "default rendering unchanged without handler");
+
+    let mut custom = pipeline().with_not_found_handler(Arc::new(|req: &HttpRequest| {
+        HttpResponse::from_parts(
+            404,
+            vec![(String::from("x-custom"), String::from("yes"))],
+            format!("missing:{}", req.path()).into_bytes(),
+        )
+    }));
+    let response = custom.handle(&request("/missing", "", None));
+    assert_eq!(response.status(), 404);
+    assert_eq!(response.body(), b"missing:/missing");
+    assert_eq!(response.header("x-custom"), Some("yes"));
+    let ok = custom.handle(&request("/data", "", None));
+    assert_eq!(ok.status(), 200, "matched routes unaffected by fallback");
+}
+
+#[test]
+fn custom_method_not_allowed_handler_receives_and_preserves_allow() {
+    let mut custom = pipeline().with_method_not_allowed_handler(Arc::new(|_req: &HttpRequest, allow: &str| {
+        HttpResponse::from_parts(405, Vec::new(), format!("allowed:{allow}").into_bytes())
+    }));
+    let post = HttpRequest::new(
+        HttpMethod::Post,
+        "/data",
+        "",
+        &[
+            (String::from("host"), String::from("api.example.test")),
+            (String::from("content-type"), String::from("application/json")),
+        ],
+        b"{}",
+        0,
+    );
+    let response = custom.handle(&post);
+    assert_eq!(response.status(), 405);
+    assert!(String::from_utf8_lossy(response.body()).contains("GET"), "allow passed to handler");
+    assert!(
+        response.header("allow").is_some_and(|value| value.contains("GET")),
+        "Allow header preserved: {:?}",
+        response.headers()
+    );
+    let plain_post = HttpRequest::new(
+        HttpMethod::Post,
+        "/data",
+        "",
+        &[
+            (String::from("host"), String::from("api.example.test")),
+            (String::from("content-type"), String::from("application/json")),
+        ],
+        b"{}",
+        0,
+    );
+    let mut plain = pipeline();
+    assert_eq!(plain.handle(&plain_post).status(), 404, "default rendering unchanged without handler");
 }

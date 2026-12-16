@@ -15,11 +15,11 @@
 //! `path` and `query` are the raw request components (no
 //! percent-decoding or normalization); values containing CR/LF are
 //! rejected so the newline-joined chain stays unambiguous.
-//! Residual replay risk is accepted by design: a verbatim capture
-//! replays within the freshness window (future timestamps inside
-//! the window are likewise accepted, being signature-bound). The
-//! window bounds the exposure; deployments needing stronger
-//! anti-replay compose this below an idempotency/nonce layer.
+//! By default a verbatim capture replays within the freshness
+//! window (future timestamps inside the window are likewise
+//! accepted, being signature-bound). Enable
+//! [`BodySignatureVerifier::with_replay_guard`] for nonce-bound
+//! anti-replay, or compose this below an idempotency layer.
 
 use std::sync::Arc;
 
@@ -36,6 +36,7 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 1_048_576;
 const HEADER_SIGNATURE: &str = "x-signature";
 const HEADER_KEY_ID: &str = "x-signature-key-id";
 const HEADER_TIMESTAMP: &str = "x-signature-timestamp";
+const HEADER_NONCE: &str = "x-signature-nonce";
 
 fn valid_key_id(key_id: &str) -> bool {
     !key_id.is_empty()
@@ -167,6 +168,7 @@ pub struct BodySignatureVerifier {
     max_skew_secs: u64,
     max_body_bytes: usize,
     clock: Arc<dyn Clock + Send + Sync>,
+    replay_guard: Option<Arc<replay_impl::ReplayGuard>>,
 }
 
 impl std::fmt::Debug for BodySignatureVerifier {
@@ -216,6 +218,7 @@ impl BodySignatureVerifier {
             max_skew_secs,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             clock: Arc::new(SystemClock),
+            replay_guard: None,
         })
     }
 
@@ -248,7 +251,8 @@ impl BodySignatureVerifier {
     }
 
     /// Verifies the signature headers on `request` in strict order:
-    /// presence, size cap, freshness, key pin, then signature. The
+    /// presence, size cap, freshness, key pin, signature, and (only
+    /// when the replay guard is enabled) nonce recording. The
     /// presented `x-signature-key-id` must equal the middleware key;
     /// signer errors collapse to the single mismatch message.
     ///
@@ -328,18 +332,46 @@ impl BodySignatureVerifier {
         if key_id != self.key_id || has_control_separator(request.path()) || has_control_separator(request.query()) {
             return Err(RestError::BadRequest("body signature mismatch"));
         }
+        let guarded_nonce = if self.replay_guard.is_some() {
+            match request.header(HEADER_NONCE) {
+                Some(nonce) if replay_impl::valid_nonce(nonce) => Some(nonce),
+                _ => return Err(RestError::BadRequest("body signature mismatch")),
+            }
+        } else {
+            None
+        };
         let signature = hex_decode(signature_hex)
             .ok_or(RestError::BadRequest("body signature mismatch"))?;
-        let canonical = self.canonical(
-            request.method(),
-            request.path(),
-            request.query(),
-            request.body(),
-            timestamp_secs,
-        );
+        let canonical = match guarded_nonce {
+            Some(nonce) => self.canonical_with_nonce(
+                request.method(),
+                request.path(),
+                request.query(),
+                request.body(),
+                timestamp_secs,
+                nonce,
+            ),
+            None => self.canonical(
+                request.method(),
+                request.path(),
+                request.query(),
+                request.body(),
+                timestamp_secs,
+            ),
+        };
         self.signer
             .verify(key_id, &canonical, &signature)
-            .map_err(|_err| RestError::BadRequest("body signature mismatch"))
+            .map_err(|_err| RestError::BadRequest("body signature mismatch"))?;
+        if let (Some(guard), Some(nonce)) = (&self.replay_guard, guarded_nonce) {
+            let expires_at = i64::try_from(timestamp_secs)
+                .unwrap_or(i64::MAX)
+                .saturating_add(i64::try_from(self.max_skew_secs).unwrap_or(i64::MAX));
+            let now = i64::try_from(now_secs).unwrap_or(0);
+            if !guard.check_and_record(key_id, nonce, expires_at, now) {
+                return Err(RestError::BadRequest("body signature mismatch"));
+            }
+        }
+        Ok(())
     }
 
     /// Signs a response with this middleware's key at `timestamp_secs`.
@@ -385,7 +417,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
@@ -407,6 +439,11 @@ fn hex_value(byte: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+#[path = "body_signature_replay.rs"]
+mod replay_impl;
+
+pub use replay_impl::GuardedSignatureHeaders;
 
 #[cfg(feature = "tls")]
 #[path = "body_signature_rsa.rs"]

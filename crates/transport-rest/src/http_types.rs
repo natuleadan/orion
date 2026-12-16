@@ -38,7 +38,7 @@ impl HttpRequest {
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
     }
- /// Returns the request method.
+ /// HTTP verb carried by this request.
     pub const fn method(&self) -> HttpMethod {
         self.method
     }
@@ -74,6 +74,16 @@ impl HttpResponse {
             body: Vec::new(),
         }
     }
+    /// Builds a response from explicit status, headers, and body.
+    #[must_use]
+    pub fn from_parts(status: u16, headers: Vec<(String, String)>, body: Vec<u8>) -> Self {
+        Self { status, headers, body }
+    }
+    /// Returns all headers as stored.
+    #[must_use]
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
     pub(crate) fn push_header(&mut self, name: &str, value: &str) {
         self.headers.push((String::from(name), String::from(value)));
     }
@@ -81,7 +91,7 @@ impl HttpResponse {
     pub const fn status(&self) -> u16 {
         self.status
     }
- /// Returns the response body.
+ /// Exposes the serialized response bytes.
     pub fn body(&self) -> &[u8] {
         &self.body
     }

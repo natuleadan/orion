@@ -339,6 +339,9 @@ pub fn parse_constrained_param<'a>(
 
 /// Parses query string strictly rejecting HTTP Parameter Pollution (duplicate keys -> `400`).
 ///
+/// Keys are not folded here: `ids[]` stays distinct from `ids`
+/// (folding is [`parse_form_urlencoded`]'s contract).
+///
 /// # Errors
 ///
 /// Returns [`RestError::BadRequest`] on duplicate query keys.
@@ -365,22 +368,43 @@ pub enum DuplicateParamPolicy {
     Collect,
 }
 
+/// Maximum total values accepted by [`parse_form_urlencoded`] per body.
+pub const MAX_FORM_VALUES: usize = 2048;
+
 /// Parses `application/x-www-form-urlencoded` with explicit HPP policy.
+///
+/// Keys ending in `[]` fold onto their base key, so repeated array
+/// notation collects under one entry (and counts as duplicates under
+/// the strict policy). The total number of values is capped at
+/// [`MAX_FORM_VALUES`]. This folding is form-only; strict query
+/// parsing keeps every key distinct.
 ///
 /// # Errors
 ///
-/// Returns [`RestError::BadRequest`] on duplicate keys under [`DuplicateParamPolicy::Reject`]
-/// or on malformed percent escapes.
+/// Returns [`RestError::BadRequest`] on duplicate keys under [`DuplicateParamPolicy::Reject`],
+/// on malformed percent escapes, on an empty key (including an empty
+/// array base), or when the value cap is exceeded. Checks run in
+/// order: empty key, value decode, value cap, then duplicates; the
+/// cap counts values, not bytes.
 pub fn parse_form_urlencoded(
     input: &str,
     policy: DuplicateParamPolicy,
 ) -> Result<BTreeMap<String, Vec<String>>, RestError> {
     let mut values: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut total = 0_usize;
     for pair in input.split('&').filter(|part| !part.is_empty()) {
         let (key, raw) = pair.split_once('=').unwrap_or((pair, ""));
         let key = decode_component(key)?;
+        let key = key.strip_suffix("[]").unwrap_or(key.as_str());
+        if key.is_empty() {
+            return Err(RestError::BadRequest("invalid form parameter"));
+        }
         let value = decode_component(raw)?;
-        let entry = values.entry(key).or_default();
+        total += 1;
+        if total > MAX_FORM_VALUES {
+            return Err(RestError::BadRequest("too many form parameters"));
+        }
+        let entry = values.entry(key.to_owned()).or_default();
         if !entry.is_empty() && policy == DuplicateParamPolicy::Reject {
             return Err(RestError::BadRequest("duplicate form parameter rejected"));
         }

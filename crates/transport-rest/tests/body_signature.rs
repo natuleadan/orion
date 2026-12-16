@@ -1,6 +1,7 @@
 //! Body signature middleware: canonical chain, freshness, key pinning.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use orion_contracts::Timestamp;
 use orion_transport_rest::{
@@ -265,4 +266,179 @@ fn signer_debug_redacts_the_secret() {
     let rendered = format!("{signer:?}");
     assert!(rendered.contains("[REDACTED]"), "secret redacted: {rendered}");
     assert!(!rendered.contains("super-secret"), "secret never printed: {rendered}");
+}
+
+fn guarded_middleware(capacity: usize) -> BodySignatureVerifier {
+    middleware().with_replay_guard(capacity)
+}
+
+fn guarded_request(middleware: &BodySignatureVerifier, nonce: &str, body: &[u8]) -> HttpRequest {
+    let signed = middleware
+        .sign_with_nonce(HttpMethod::Post, "/orders", "page=1", body, 1_700_000_000, nonce)
+        .expect("guarded sign");
+    HttpRequest::new(HttpMethod::Post, "/orders", "page=1", &signed.to_headers(), body, 0)
+}
+
+#[test]
+fn guarded_signature_verifies_once_then_replay_rejects() {
+    let middleware = guarded_middleware(4);
+    let body = br#"{"item":1}"#;
+    let request = guarded_request(&middleware, "nonce-1", body);
+    middleware.verify_request(&request).expect("first guarded verification");
+    assert_eq!(
+        middleware.verify_request(&request),
+        Err(RestError::BadRequest("body signature mismatch")),
+        "verbatim replay rejected"
+    );
+    let fresh = guarded_request(&middleware, "nonce-2", body);
+    middleware.verify_request(&fresh).expect("fresh nonce verifies");
+}
+
+#[test]
+fn guarded_missing_or_invalid_nonce_rejects() {
+    let middleware = guarded_middleware(4);
+    let body = b"{}";
+    let request = guarded_request(&middleware, "nonce-1", body);
+    let without_nonce: Vec<_> = request
+        .headers()
+        .iter()
+        .filter(|(name, _value)| name != "x-signature-nonce")
+        .cloned()
+        .collect();
+    let missing = HttpRequest::new(HttpMethod::Post, "/orders", "page=1", &without_nonce, body, 0);
+    assert_eq!(
+        middleware.verify_request(&missing),
+        Err(RestError::BadRequest("body signature mismatch")),
+        "guarded route without nonce rejects"
+    );
+    let mut bad_headers = request.headers().to_vec();
+    for (name, value) in &mut bad_headers {
+        if name == "x-signature-nonce" {
+            *value = String::from("bad nonce");
+        }
+    }
+    let invalid = HttpRequest::new(HttpMethod::Post, "/orders", "page=1", &bad_headers, body, 0);
+    assert_eq!(
+        middleware.verify_request(&invalid),
+        Err(RestError::BadRequest("body signature mismatch")),
+        "guarded route with invalid nonce rejects"
+    );
+}
+
+#[test]
+fn guarded_capacity_full_rejects_without_eviction() {
+    let middleware = guarded_middleware(1);
+    let body = b"{}";
+    let first = guarded_request(&middleware, "nonce-1", body);
+    middleware.verify_request(&first).expect("first nonce fills the guard");
+    let second = guarded_request(&middleware, "nonce-2", body);
+    assert_eq!(
+        middleware.verify_request(&second),
+        Err(RestError::BadRequest("body signature mismatch")),
+        "full guard fails closed"
+    );
+    assert_eq!(
+        middleware.verify_request(&first),
+        Err(RestError::BadRequest("body signature mismatch")),
+        "live nonce not evicted by overflow attempt"
+    );
+}
+
+struct AdvanceableClock(AtomicU64);
+
+impl orion_contracts::Clock for AdvanceableClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::from_unix_millis(i64::try_from(self.0.load(Ordering::SeqCst)).unwrap_or(i64::MAX))
+    }
+}
+
+#[test]
+fn guarded_nonce_replay_rejected_at_final_valid_second_then_reusable_after_expiry() {
+    let clock = Arc::new(AdvanceableClock(AtomicU64::new(1_700_000_000_000)));
+    let hmac_signer: Arc<dyn BodySigner> =
+        Arc::new(HmacBodySigner::try_new("key-1", b"shared-secret".to_vec()).expect("valid signer"));
+    let middleware = BodySignatureVerifier::try_new(hmac_signer, "key-1", 300)
+        .expect("valid middleware")
+        .with_clock(Arc::<AdvanceableClock>::clone(&clock))
+        .with_replay_guard(4);
+    let body = b"{}";
+    let signed = middleware
+        .sign_with_nonce(HttpMethod::Post, "/orders", "page=1", body, 1_700_000_000, "nonce-1")
+        .expect("guarded sign");
+    let request = HttpRequest::new(HttpMethod::Post, "/orders", "page=1", &signed.to_headers(), body, 0);
+    middleware.verify_request(&request).expect("first verification");
+    clock.0.store(1_700_000_300_000, Ordering::SeqCst);
+    assert_eq!(
+        middleware.verify_request(&request),
+        Err(RestError::BadRequest("body signature mismatch")),
+        "replay rejected in the final valid second"
+    );
+    clock.0.store(1_700_000_301_000, Ordering::SeqCst);
+    let signed_fresh = middleware
+        .sign_with_nonce(HttpMethod::Post, "/orders", "page=1", body, 1_700_000_301, "nonce-1")
+        .expect("fresh guarded sign");
+    let fresh = HttpRequest::new(HttpMethod::Post, "/orders", "page=1", &signed_fresh.to_headers(), body, 0);
+    middleware.verify_request(&fresh).expect("same nonce reusable after expiry with fresh timestamp");
+}
+
+#[test]
+fn guarded_canonical_known_answer_pins_wire_format() {
+    let middleware = guarded_middleware(4);
+    let canonical = middleware.canonical_with_nonce(
+        HttpMethod::Post,
+        "/orders",
+        "page=1",
+        br#"{"item":1}"#,
+        1_700_000_000,
+        "nonce-1",
+    );
+    assert_eq!(
+        canonical.as_slice(),
+        b"1700000000\nPOST\n/orders\npage=1\n8a90f2b609081eaf2e6fd34f85016f6a865cb41be9c56e2883c3c3e70385cebd\nnonce-1",
+        "guarded canonical bytes are a frozen wire format"
+    );
+}
+
+#[test]
+fn guarded_concurrent_replay_exactly_one_wins() {
+    let middleware = Arc::new(guarded_middleware(16));
+    let request = guarded_request(&middleware, "nonce-race", b"{}");
+    let headers_template = request.headers().to_vec();
+    let wins = Arc::new(AtomicU64::new(0));
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            let shared = Arc::clone(&middleware);
+            let headers = headers_template.clone();
+            let wins = Arc::clone(&wins);
+            scope.spawn(move || {
+                let concurrent = HttpRequest::new(HttpMethod::Post, "/orders", "page=1", &headers, b"{}", 0);
+                if shared.verify_request(&concurrent).is_ok() {
+                    wins.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    assert_eq!(wins.load(Ordering::SeqCst), 1, "exactly one concurrent verification wins");
+}
+
+#[test]
+fn guarded_nonce_header_name_case_and_newline_nonce() {
+    let middleware = guarded_middleware(4);
+    assert!(
+        middleware
+            .sign_with_nonce(HttpMethod::Post, "/orders", "", b"{}", 1_700_000_000, "bad\nnonce")
+            .is_err(),
+        "newline nonce rejected at sign time"
+    );
+    let signed = middleware
+        .sign_with_nonce(HttpMethod::Post, "/orders", "page=1", b"{}", 1_700_000_000, "nonce-case")
+        .expect("guarded sign");
+    let mut headers = signed.to_headers();
+    for (name, _value) in &mut headers {
+        if name == "x-signature-nonce" {
+            *name = String::from("X-SIGNATURE-NONCE");
+        }
+    }
+    let request = HttpRequest::new(HttpMethod::Post, "/orders", "page=1", &headers, b"{}", 0);
+    middleware.verify_request(&request).expect("mixed-case nonce header name verifies");
 }
