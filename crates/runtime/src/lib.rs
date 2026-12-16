@@ -18,6 +18,7 @@ pub mod live_config;
 pub mod watch_port;
 pub mod stream_ops;
 pub mod console_log_sink;
+pub mod multi_log_sink;
 pub mod cron;
 pub mod deterministic;
 #[cfg(feature = "toml-config")]
@@ -122,6 +123,7 @@ pub use watch_port::{
     pump_watch_to_config_center,
 };
 pub use log_rotate::RotatingFileLogSink;
+pub use multi_log_sink::MultiLogSink;
 pub use console_log_sink::ConsoleLogSink;
 pub use stream_ops::{Chunked, Distinct, StreamOpsExt};
 pub use distributed_queue::InMemoryDistributedQueue;

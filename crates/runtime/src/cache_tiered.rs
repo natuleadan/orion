@@ -1,4 +1,4 @@
-//! Two-tier cache with guarded reads and read-through loading (split from `cache`).
+//! Two-tier cache with guarded reads and read-through loading.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -206,12 +206,12 @@ impl<L1: CacheStore, L2: CacheStore> TieredCache<L1, L2> {
  ///
  /// Returns the leader's loader error (shared with followers), an L1 store
  /// failure, or `NotFound` when the key is negatively cached.
-    pub async fn get_or_load<'a>(
+    pub async fn get_or_load<'a, E: EntropySource>(
         &mut self,
         key: &str,
         ttl_ms: u64,
         now_ms: u64,
-        entropy: &mut dyn EntropySource,
+        entropy: &mut E,
         loader: impl FnOnce() -> BoxFuture<'a, Result<Vec<u8>, DomainError>>,
     ) -> Result<Vec<u8>, DomainError> {
         match self.get_guarded(key, now_ms).await? {
