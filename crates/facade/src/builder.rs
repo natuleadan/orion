@@ -10,8 +10,6 @@ use std::sync::Arc;
 use orion_contracts::{
     BoxFuture, CancellationToken, DomainError, ErrorKind, OperationInvoker, OperationOutput,
 };
-#[cfg(feature = "resilience")]
-use orion_contracts::{AccessLogMode, LogSink};
 use crate::route_policies::HttpsPolicy;
 use crate::server_config::{BindAddress, StartMode};
 #[cfg(all(feature = "resilience", feature = "toml-config"))]
@@ -46,6 +44,14 @@ pub struct AppBuilder {
     metrics: Option<Arc<crate::admission::ProviderVitals>>,
     #[cfg(feature = "resilience")]
     pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>, #[cfg(feature = "resilience")] pub(crate) access_log_subject_mode: crate::access_log::AccessLogSubjectMode, #[cfg(feature = "resilience")] pub(crate) access_log_redirect_level: crate::access_log::RedirectLogLevel,
+    #[cfg(feature = "rest")]
+    pub(crate) not_found_handler: Option<crate::route_policies::HandlerSlot<crate::route_policies::NotFoundHandlerFn>>,
+    #[cfg(feature = "rest")]
+    pub(crate) method_not_allowed_handler: Option<crate::route_policies::HandlerSlot<crate::route_policies::MethodNotAllowedHandlerFn>>,
+    #[cfg(feature = "resilience")]
+    pub(crate) access_log_slow_threshold_ms: Option<u64>,
+    #[cfg(feature = "resilience")]
+    pub(crate) access_log_sse_slow_threshold_ms: Option<u64>,
     #[cfg(feature = "rest-formats")] pub(crate) formats_policy: crate::formats_policy::FormatsPolicy, #[cfg(feature = "resilience")] pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
     #[cfg(feature = "resilience")]
     pub(crate) logger: Option<crate::app_logger::AppLogger>,
@@ -86,6 +92,14 @@ impl Default for AppBuilder {
             admin_bind: None,
             #[cfg(feature = "resilience")]
             access_log: None, #[cfg(feature = "resilience")] access_log_subject_mode: crate::access_log::AccessLogSubjectMode::Omit, #[cfg(feature = "resilience")] access_log_redirect_level: crate::access_log::RedirectLogLevel::Info,
+            #[cfg(feature = "rest")]
+            not_found_handler: None,
+            #[cfg(feature = "rest")]
+            method_not_allowed_handler: None,
+            #[cfg(feature = "resilience")]
+            access_log_slow_threshold_ms: None,
+            #[cfg(feature = "resilience")]
+            access_log_sse_slow_threshold_ms: None,
             #[cfg(feature = "rest-formats")] formats_policy: crate::formats_policy::FormatsPolicy::default(), #[cfg(feature = "resilience")] span_exporter: None,
             #[cfg(feature = "resilience")]
             logger: None,
@@ -202,33 +216,6 @@ impl AppBuilder {
     #[must_use]
     pub fn with_metrics(mut self, metrics: Arc<crate::admission::ProviderVitals>) -> Self {
         self.metrics = Some(metrics);
-        self
-    }
-
-    /// Emits an access-log line for every dispatched response.
-    #[cfg(feature = "resilience")]
-    #[must_use]
-    pub fn with_access_log(
-        mut self,
-        sink: Arc<dyn LogSink>,
-        mode: AccessLogMode,
-    ) -> Self {
-        self.access_log = Some(crate::access_log::AccessLogRuntime::new(sink, mode, 1_000).with_subject_mode(self.access_log_subject_mode).with_redirect_level(self.access_log_redirect_level));
-        self
-    }
-
-    /// Emits access-log lines for a deterministic `sample_permille`
-    /// share of eligible responses (values above 1000 behave as 1000).
-    #[cfg(feature = "resilience")]
-    #[must_use]
-    pub fn with_access_log_sampled(
-        mut self,
-        sink: Arc<dyn LogSink>,
-        mode: AccessLogMode,
-        sample_permille: u32,
-    ) -> Self {
-        self.access_log =
-            Some(crate::access_log::AccessLogRuntime::new(sink, mode, sample_permille).with_subject_mode(self.access_log_subject_mode).with_redirect_level(self.access_log_redirect_level));
         self
     }
 
@@ -355,7 +342,7 @@ impl AppBuilder {
             access_log: self.access_log.clone(),
             span_exporter: self.span_exporter.clone(),
             logger: self.logger.clone(),
-            health_probes: crate::route_policies::RegisteredHealthProbes(Arc::from(self.health_probes)),
+            health_probes: crate::health_probes::RegisteredHealthProbes(Arc::from(self.health_probes)),
             metrics_registry: self.metrics_registry.clone(), route_status_metrics: self.route_status_metrics, route_duration_metrics: self.route_duration_metrics, response_compression: self.response_compression, compression_level: self.compression_level, slo_window: self.slo_window,
             cancellation: self.cancellation,
             shutdown_drain_ms: self.shutdown_drain_ms,
@@ -372,7 +359,7 @@ impl AppBuilder {
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             reload: self.reload,
             trusted_proxies,
-            live_trusted_proxies, kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), #[cfg(all(feature = "resilience", feature = "toml-config"))] config_center: self.config_center.clone(),
+            live_trusted_proxies, kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), #[cfg(feature = "rest")] not_found_handler: self.not_found_handler.clone(), #[cfg(feature = "rest")] method_not_allowed_handler: self.method_not_allowed_handler.clone(), #[cfg(all(feature = "resilience", feature = "toml-config"))] config_center: self.config_center.clone(),
         })
     }
 

@@ -9,6 +9,8 @@ use orion_security::CorsPolicy;
 use orion_transport_rest::error::TimeoutStatus;
 #[cfg(feature = "rest")]
 use orion_transport_rest::redirect::RedirectTable;
+#[cfg(feature = "resilience")]
+pub(crate) use crate::health_probes::RegisteredHealthProbes;
 
 /// HTTPS enforcement policy for the public HTTP listener.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -19,30 +21,6 @@ pub enum HttpsPolicy {
     Optional,
     /// Plain HTTP is redirected to HTTPS with `308`.
     Required,
-}
-
-/// Shared registered health indicators evaluated by public and admin probes.
-#[cfg(feature = "resilience")]
-#[derive(Clone)]
-pub(crate) struct RegisteredHealthProbes(
-    pub(crate) std::sync::Arc<[(String, std::sync::Arc<dyn orion_contracts::HealthProbe + Send + Sync>)]>,
-);
-
-#[cfg(feature = "resilience")]
-impl Default for RegisteredHealthProbes {
-    fn default() -> Self {
-        Self(std::sync::Arc::from([]))
-    }
-}
-
-#[cfg(feature = "resilience")]
-impl core::fmt::Debug for RegisteredHealthProbes {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter
-            .debug_struct("RegisteredHealthProbes")
-            .field("count", &self.0.len())
-            .finish_non_exhaustive()
-    }
 }
 
 /// Shared streaming invoker handle carried across listener connection targets.
@@ -56,6 +34,31 @@ impl std::fmt::Debug for StreamingInvokerSlot {
         f.debug_tuple("StreamingInvokerSlot").field(&"..").finish()
     }
 }
+
+/// Shared fallback handler handle carried across listener policies.
+pub(crate) struct HandlerSlot<T: ?Sized>(pub(crate) std::sync::Arc<T>);
+
+impl<T: ?Sized> Clone for HandlerSlot<T> {
+    fn clone(&self) -> Self {
+        Self(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl<T: ?Sized> core::fmt::Debug for HandlerSlot<T> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.debug_tuple("HandlerSlot").field(&"..").finish()
+    }
+}
+
+/// Handler consulted when no route matches a request.
+#[cfg(feature = "rest")]
+pub type NotFoundHandlerFn =
+    dyn Fn(&crate::HttpRequest) -> (u16, Vec<u8>, BTreeMap<String, String>) + Send + Sync;
+
+/// Handler consulted when a path matches but its method does not.
+#[cfg(feature = "rest")]
+pub type MethodNotAllowedHandlerFn =
+    dyn Fn(&crate::HttpRequest, &str) -> (u16, Vec<u8>, BTreeMap<String, String>) + Send + Sync;
 
 /// Auth and WebSocket upgrade policies applied before ordinary dispatch.
 #[derive(Debug, Default, Clone)]
@@ -114,6 +117,14 @@ pub struct RoutePolicies {
     /// Path prefixes exempt from the transport request timeout (long-lived
     /// streaming or upgrade routes declared by the consumer).
     pub(crate) timeout_exempt_paths: Vec<String>,
+    /// Optional custom handler for requests matching no route.
+    #[cfg(feature = "rest")]
+    pub(crate) not_found_handler:
+        Option<HandlerSlot<NotFoundHandlerFn>>,
+    /// Optional custom handler for requests matching a path with a disallowed method.
+    #[cfg(feature = "rest")]
+    pub(crate) method_not_allowed_handler:
+        Option<HandlerSlot<MethodNotAllowedHandlerFn>>,
 }
 
 /// Returns `true` when `peer` falls inside the configured trusted proxy CIDRs.

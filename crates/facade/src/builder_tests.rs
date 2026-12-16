@@ -99,3 +99,104 @@ fn shared_pre_rate_limit_survives_transport_family() {
             );
         });
 }
+
+#[test]
+fn slow_threshold_escalates_info_to_warn_with_slow_field() {
+    use std::sync::Mutex;
+
+    struct Collect(Arc<Mutex<Vec<String>>>);
+    impl LogSink for Collect {
+        fn emit(&self, line: &str) {
+            self.0.lock().expect("lock").push(line.to_owned());
+        }
+    }
+
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let runtime = crate::access_log::AccessLogRuntime::new(Arc::new(Collect(Arc::clone(&lines))), AccessLogMode::All, 1_000)
+        .with_slow_thresholds(Some(500), Some(3_000));
+    let mut cap = crate::access_log::LogCapture {
+        method: String::from("GET"),
+        path: String::from("/orders"),
+        request_id: String::from("r1"),
+        trace_id: String::new(),
+        span_id: String::new(),
+        request_body_bytes: 0,
+        subject: None,
+        is_sse: false,
+    };
+    runtime.maybe_emit(&cap, 200, 600, 0, None);
+    runtime.maybe_emit(&cap, 200, 100, 0, None);
+    cap.is_sse = true;
+    runtime.maybe_emit(&cap, 200, 600, 0, None);
+    runtime.maybe_emit(&cap, 200, 3_000, 0, None);
+    let recorded = lines.lock().expect("lock");
+    assert_eq!(recorded.len(), 4, "{recorded:?}");
+    assert!(recorded[0].contains("level=warn") && recorded[0].contains("slow=true"), "over threshold: {}", recorded[0]);
+    assert!(recorded[1].contains("level=info") && !recorded[1].contains("slow=true"), "under threshold: {}", recorded[1]);
+    assert!(recorded[2].contains("level=info") && !recorded[2].contains("slow=true"), "sse under own threshold: {}", recorded[2]);
+    assert!(recorded[3].contains("level=warn") && recorded[3].contains("slow=true"), "sse at threshold: {}", recorded[3]);
+}
+
+#[test]
+fn builder_slow_threshold_applies_regardless_of_order() {
+    use std::sync::Mutex;
+
+    struct Collect(Arc<Mutex<Vec<String>>>);
+    impl LogSink for Collect {
+        fn emit(&self, line: &str) {
+            self.0.lock().expect("lock").push(line.to_owned());
+        }
+    }
+
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let builder = AppBuilder::new()
+        .with_access_log_slow_threshold_ms(5)
+        .with_access_log(Arc::new(Collect(Arc::clone(&lines))), AccessLogMode::All);
+    let runtime = builder.access_log.expect("access_log configured");
+    let cap = crate::access_log::LogCapture {
+        method: String::from("GET"),
+        path: String::from("/orders"),
+        request_id: String::from("r1"),
+        trace_id: String::new(),
+        span_id: String::new(),
+        request_body_bytes: 0,
+        subject: None,
+        is_sse: false,
+    };
+    runtime.maybe_emit(&cap, 200, 10, 0, None);
+    let recorded = lines.lock().expect("lock");
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert!(recorded[0].contains("slow=true") && recorded[0].contains("level=warn"), "builder slow: {}", recorded[0]);
+}
+
+#[test]
+fn redirect_responses_use_configured_redirect_log_level() {
+    use std::sync::Mutex;
+
+    struct Collect(Arc<Mutex<Vec<String>>>);
+    impl LogSink for Collect {
+        fn emit(&self, line: &str) {
+            self.0.lock().expect("log lock").push(line.to_owned());
+        }
+    }
+
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink: Arc<dyn LogSink> = Arc::new(Collect(Arc::clone(&lines)));
+    let cap = crate::access_log::LogCapture {
+        method: String::from("GET"),
+        path: String::from("/old"),
+        request_id: String::from("r1"),
+        trace_id: String::new(),
+        span_id: String::new(),
+        request_body_bytes: 0,
+        subject: None,
+        is_sse: false,
+    };
+    crate::access_log::AccessLogRuntime::new(Arc::clone(&sink), AccessLogMode::All, 1_000)
+        .maybe_emit(&cap, 302, 1, 0, None);
+    crate::access_log::AccessLogRuntime::new(sink, AccessLogMode::All, 1_000)
+        .with_redirect_level(crate::access_log::RedirectLogLevel::Warn)
+        .maybe_emit(&cap, 302, 1, 0, None);
+    let recorded = lines.lock().expect("log lock");
+    assert!(recorded[0].contains("level=info ") && recorded[1].contains("level=warn "));
+}

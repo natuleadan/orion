@@ -412,6 +412,7 @@ fn access_log_omits_subject_by_default_and_includes_when_enabled() {
         span_id: String::new(),
         request_body_bytes: 0,
         subject: Some(String::from("user-42")),
+        is_sse: false,
     };
     rt_omit.maybe_emit(&cap, 200, 1, 2, None);
     let omit_lines = omitted.lock().expect("lock");
@@ -482,3 +483,5 @@ fn dispatch_populates_subject_and_builder_order_is_independent() {
     assert_eq!(logged.len(), 1);
     assert!(logged[0].contains("subject=svc-99"), "real dispatch emitted subject: {}", logged[0]);
 }
+
+

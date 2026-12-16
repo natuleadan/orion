@@ -49,7 +49,7 @@ pub struct App {
     pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>,
     pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
     pub(crate) logger: Option<crate::app_logger::AppLogger>,
-    pub(crate) health_probes: crate::route_policies::RegisteredHealthProbes,
+    pub(crate) health_probes: crate::health_probes::RegisteredHealthProbes,
     pub(crate) metrics_registry: Option<Arc<orion_contracts::metrics_registry::InstrumentCatalog>>,
     pub(crate) route_status_metrics: bool, pub(crate) route_duration_metrics: bool, pub(crate) response_compression: bool, pub(crate) compression_level: orion_codec::CompressionLevel,
     pub(crate) slo_window: Option<(u64, u32)>,
@@ -77,6 +77,10 @@ pub struct App {
     pub(crate) live_trusted_proxies: Option<Arc<std::sync::RwLock<Vec<String>>>>,
     pub(crate) kube_probes: Option<Arc<crate::probe_state::KubeProbeState>>,
     pub(crate) load_shedder: Option<Arc<crate::load_shedder::PressureShedderGate>>,
+    #[cfg(feature = "rest")]
+    pub(crate) not_found_handler: Option<crate::route_policies::HandlerSlot<crate::route_policies::NotFoundHandlerFn>>,
+    #[cfg(feature = "rest")]
+    pub(crate) method_not_allowed_handler: Option<crate::route_policies::HandlerSlot<crate::route_policies::MethodNotAllowedHandlerFn>>,
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
     pub(crate) config_center: Option<(
         Arc<orion_runtime::LiveConfig<crate::config_reload::OperationalConfig>>,
@@ -232,7 +236,7 @@ impl App {
                         formats_policy: self.formats_policy.clone(),
                         #[cfg(feature = "rest-formats")]
                         sse_hub: self.sse_hub.clone(),
-                        kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), streaming_invoker: self.streaming_invoker.clone(),
+                        kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), streaming_invoker: self.streaming_invoker.clone(), #[cfg(feature = "rest")] not_found_handler: self.not_found_handler.clone(), #[cfg(feature = "rest")] method_not_allowed_handler: self.method_not_allowed_handler.clone(),
                         // UDS peers use credentials; XFF is never trusted here.
                         ..crate::route_policies::RoutePolicies::default()
                     },
@@ -275,7 +279,7 @@ impl App {
             formats_policy: self.formats_policy.clone(),
             #[cfg(feature = "rest-formats")]
             sse_hub: self.sse_hub.clone(),
-            kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), streaming_invoker: self.streaming_invoker.clone(),
+            kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), streaming_invoker: self.streaming_invoker.clone(), #[cfg(feature = "rest")] not_found_handler: self.not_found_handler.clone(), #[cfg(feature = "rest")] method_not_allowed_handler: self.method_not_allowed_handler.clone(),
             ..crate::route_policies::RoutePolicies::default()
         };
         let invoker = Arc::clone(self.invoker.as_ref().ok_or_else(|| missing("operation invoker"))?);
@@ -317,7 +321,7 @@ impl App {
             formats_policy: self.formats_policy.clone(),
             #[cfg(feature = "rest-formats")]
             sse_hub: self.sse_hub.clone(),
-            kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), streaming_invoker: self.streaming_invoker.clone(),
+            kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), streaming_invoker: self.streaming_invoker.clone(), #[cfg(feature = "rest")] not_found_handler: self.not_found_handler.clone(), #[cfg(feature = "rest")] method_not_allowed_handler: self.method_not_allowed_handler.clone(),
             ..crate::route_policies::RoutePolicies::default()
         };
         let invoker = Arc::clone(self.invoker.as_ref().ok_or_else(|| missing("operation invoker"))?);

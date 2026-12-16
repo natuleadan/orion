@@ -331,21 +331,99 @@ async fn dispatch_early(
     }
     #[cfg(feature = "rest")]
     match crate::http_adapters::method_aware_dispatch(mux, request, invoker) {
-        Ok(Some(reply)) => return Some(Ok(reply)),
+        Ok(Some(reply)) => {
+            #[cfg(feature = "rest")]
+            if reply.0 == 405
+                && let Some(slot) = &policies.method_not_allowed_handler
+                && let Some(allow) = mux_method_not_allowed(mux, &request.method, &request.path)
+            {
+                let (status, body, mut headers) = (slot.0)(request, &allow);
+                if !headers.keys().any(|name| name.eq_ignore_ascii_case("allow")) {
+                    headers.insert(String::from("allow"), allow);
+                }
+                return Some(Ok((status, body, headers)));
+            }
+            return Some(Ok(reply));
+        }
         Ok(None) => {}
         Err(error) => return Some(Err(error)),
     }
-    if let Some(response) = mux.dispatch_http_with(
-        &request.method,
-        &request.path,
-        &request.body,
-        &request.headers,
-        invoker,
-    ) {
-        return Some(response.map(|out| (out.status, out.body, out.headers)));
+    match mux.dispatch_http_with(&request.method, &request.path, &request.body, &request.headers, invoker) {
+        Some(Ok(out)) => return Some(Ok((out.status, out.body, out.headers))),
+        Some(Err(error)) => return Some(Err(error)),
+        None => {}
+    }
+    #[cfg(feature = "rest")]
+    if !mux.routes_metadata().is_empty() {
+        if let Some(slot) = &policies.method_not_allowed_handler
+            && let Some(allow) = mux_method_not_allowed(mux, &request.method, &request.path)
+        {
+            let (status, body, mut headers) = (slot.0)(request, &allow);
+            if !headers.keys().any(|name| name.eq_ignore_ascii_case("allow")) {
+                headers.insert(String::from("allow"), allow);
+            }
+            return Some(Ok((status, body, headers)));
+        }
+        if let Some(slot) = &policies.not_found_handler {
+            let (status, body, headers) = (slot.0)(request);
+            return Some(Ok((status, body, headers)));
+        }
     }
     None
 }
+/// Returns the sorted `Allow` value when `path` matches a mux route
+/// pattern under a different method (HEAD counts as GET), else `None`.
+#[cfg(feature = "rest")]
+fn mux_method_not_allowed(mux: &ProtocolMux, method: &str, path: &str) -> Option<String> {
+    let wanted = if method.eq_ignore_ascii_case("HEAD") { "GET" } else { method };
+    let mut allow: Vec<String> = Vec::new();
+    let mut path_matched = false;
+    for (route_method, pattern) in mux.routes_metadata() {
+        if facade_pattern_matches(pattern, path) {
+            path_matched = true;
+            if route_method.eq_ignore_ascii_case(wanted) {
+                return None;
+            }
+            let upper = route_method.to_ascii_uppercase();
+            if !allow.contains(&upper) {
+                allow.push(upper);
+            }
+        }
+    }
+    if path_matched {
+        if allow.iter().any(|method| method == "GET") && !allow.iter().any(|method| method == "HEAD") {
+            allow.push(String::from("HEAD"));
+        }
+        allow.sort();
+        Some(allow.join(", "))
+    } else {
+        None
+    }
+}
+
+/// Matches a facade mux pattern against a concrete path, accepting
+/// `{param}`, `:param`, and `*rest` placeholder spellings.
+#[cfg(feature = "rest")]
+fn facade_pattern_matches(pattern: &str, path: &str) -> bool {
+    let bare = path.split('?').next().unwrap_or(path);
+    let mut pattern_segments = pattern.split('/');
+    let mut path_segments = bare.split('/');
+    loop {
+        match (pattern_segments.next(), path_segments.next()) {
+            (None, None) => return true,
+            (Some(segment), _) if segment.starts_with('*') => return true,
+            (Some(segment), Some(value)) => {
+                let placeholder = (segment.starts_with('{') && segment.ends_with('}'))
+                    || segment.starts_with(':');
+                if !placeholder && segment != value {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
 fn pipeline_view<'a>(
     ctx: &'a CallContext,
     call: &'a OperationCall,

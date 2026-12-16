@@ -19,6 +19,8 @@ pub mod builder;
 mod builder_transports;
 #[cfg(feature = "resilience")]
 mod builder_timeouts;
+#[cfg(all(feature = "resilience", feature = "rest"))]
+mod builder_fallback;
 pub mod client;
 pub(crate) mod client_fetch;
 pub(crate) mod client_fetch_io;

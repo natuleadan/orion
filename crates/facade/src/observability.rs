@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use orion_contracts::{BoxFuture, DomainError, EmailMessage, EmailPort, ErrorKind};
+use orion_contracts::{AccessLogMode, BoxFuture, DomainError, EmailMessage, EmailPort, ErrorKind, LogSink};
 
 pub use orion_contracts::{BoundedSummary, SUMMARY_BUCKET_BOUNDS_MS};
 pub use orion_contracts::metrics_registry::{
@@ -181,6 +181,65 @@ impl crate::builder::AppBuilder {
         if let Some(rt) = self.access_log.take() {
             self.access_log = Some(rt.with_redirect_level(level));
         }
+        self
+    }
+
+    /// Configures the slow-call threshold (milliseconds) for access-log lines.
+    #[must_use]
+    pub fn with_access_log_slow_threshold_ms(mut self, threshold_ms: u64) -> Self {
+        self.access_log_slow_threshold_ms = Some(threshold_ms);
+        if let Some(rt) = self.access_log.take() {
+            self.access_log = Some(
+                rt.with_slow_thresholds(self.access_log_slow_threshold_ms, self.access_log_sse_slow_threshold_ms),
+            );
+        }
+        self
+    }
+
+    /// Configures the slow-call threshold (milliseconds) for SSE access-log lines.
+    ///
+    /// Falls back to the normal threshold when unset; mode and
+    /// sampling still apply before any slow marking.
+    #[must_use]
+    pub fn with_access_log_sse_slow_threshold_ms(mut self, threshold_ms: u64) -> Self {
+        self.access_log_sse_slow_threshold_ms = Some(threshold_ms);
+        if let Some(rt) = self.access_log.take() {
+            self.access_log = Some(
+                rt.with_slow_thresholds(self.access_log_slow_threshold_ms, self.access_log_sse_slow_threshold_ms),
+            );
+        }
+        self
+    }
+
+    /// Emits an access-log line for every dispatched response.
+    #[cfg(feature = "resilience")]
+    #[must_use]
+    pub fn with_access_log(mut self, sink: Arc<dyn LogSink>, mode: AccessLogMode) -> Self {
+        self.access_log = Some(
+            crate::access_log::AccessLogRuntime::new(sink, mode, 1_000)
+                .with_subject_mode(self.access_log_subject_mode)
+                .with_redirect_level(self.access_log_redirect_level)
+                .with_slow_thresholds(self.access_log_slow_threshold_ms, self.access_log_sse_slow_threshold_ms),
+        );
+        self
+    }
+
+    /// Emits access-log lines for a deterministic `sample_permille`
+    /// share of eligible responses (values above 1000 behave as 1000).
+    #[cfg(feature = "resilience")]
+    #[must_use]
+    pub fn with_access_log_sampled(
+        mut self,
+        sink: Arc<dyn LogSink>,
+        mode: AccessLogMode,
+        sample_permille: u32,
+    ) -> Self {
+        self.access_log = Some(
+            crate::access_log::AccessLogRuntime::new(sink, mode, sample_permille)
+                .with_subject_mode(self.access_log_subject_mode)
+                .with_redirect_level(self.access_log_redirect_level)
+                .with_slow_thresholds(self.access_log_slow_threshold_ms, self.access_log_sse_slow_threshold_ms),
+        );
         self
     }
 }

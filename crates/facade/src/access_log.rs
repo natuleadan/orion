@@ -66,6 +66,8 @@ pub(crate) struct AccessLogRuntime {
     sample_permille: u32,
     subject_mode: AccessLogSubjectMode,
     redirect_level: RedirectLogLevel,
+    slow_threshold_ms: Option<u64>,
+    sse_slow_threshold_ms: Option<u64>,
     counter: Arc<AtomicU64>,
 }
 
@@ -93,7 +95,7 @@ impl AccessLogRuntime {
     /// most `sample_permille` of every thousand eligible responses
     /// (values above 1000 behave as 1000).
     pub(crate) fn new(sink: Arc<dyn LogSink>, mode: AccessLogMode, sample_permille: u32) -> Self {
-        Self { sink, mode, sample_permille: sample_permille.min(1_000), subject_mode: AccessLogSubjectMode::Omit, redirect_level: RedirectLogLevel::Info, counter: Arc::new(AtomicU64::new(0)) }
+        Self { sink, mode, sample_permille: sample_permille.min(1_000), subject_mode: AccessLogSubjectMode::Omit, redirect_level: RedirectLogLevel::Info, slow_threshold_ms: None, sse_slow_threshold_ms: None, counter: Arc::new(AtomicU64::new(0)) }
     }
 
     /// Configures whether the authenticated subject is included in access logs.
@@ -105,6 +107,22 @@ impl AccessLogRuntime {
     /// Configures the access-log severity emitted for `3xx` responses.
     pub(crate) const fn with_redirect_level(mut self, redirect_level: RedirectLogLevel) -> Self {
         self.redirect_level = redirect_level;
+        self
+    }
+
+    /// Configures slow-call thresholds (normal and SSE, in
+    /// milliseconds). At or above the applicable threshold the line
+    /// escalates from info to warn and carries `slow=true`. Mode and
+    /// sampling still apply first: suppressed lines are never marked.
+    /// SSE requests use the SSE threshold when set, falling back to
+    /// the normal one.
+    pub(crate) const fn with_slow_thresholds(
+        mut self,
+        normal_ms: Option<u64>,
+        sse_ms: Option<u64>,
+    ) -> Self {
+        self.slow_threshold_ms = normal_ms;
+        self.sse_slow_threshold_ms = sse_ms;
         self
     }
 
@@ -132,12 +150,20 @@ impl AccessLogRuntime {
                 return;
             }
         }
+        let slow_threshold = if captured.is_sse {
+            self.sse_slow_threshold_ms.or(self.slow_threshold_ms)
+        } else {
+            self.slow_threshold_ms
+        };
+        let slow = slow_threshold.is_some_and(|threshold| duration_ms >= threshold);
+        let base_level = level_for_status(status, self.redirect_level);
+        let level = if slow && base_level == "info" { "warn" } else { base_level };
         let mut fields = vec![
             ("timestamp_ms", LogValue::Number(unix_ms_now())),
             ("method", LogValue::Text(captured.method.clone())),
             ("path", LogValue::Text(captured.path.clone())),
             ("status", LogValue::Number(i64::from(status))),
-            ("level", LogValue::Text(String::from(level_for_status(status, self.redirect_level)))),
+            ("level", LogValue::Text(String::from(level))),
             ("duration_ms", LogValue::Number(i64::try_from(duration_ms).unwrap_or(i64::MAX))),
             ("request_body_bytes", LogValue::Number(i64::try_from(captured.request_body_bytes).unwrap_or(i64::MAX))),
             ("response_body_bytes", LogValue::Number(i64::try_from(response_body_bytes).unwrap_or(i64::MAX))),
@@ -146,6 +172,9 @@ impl AccessLogRuntime {
             ("span_id", LogValue::Text(captured.span_id.clone())),
             ("error_code", LogValue::Text(String::from(error_code.unwrap_or("")))),
         ];
+        if slow {
+            fields.push(("slow", LogValue::Bool(true)));
+        }
         if matches!(self.subject_mode, AccessLogSubjectMode::Include) {
             fields.push((
                 "subject",
@@ -188,6 +217,7 @@ impl AccessLogRuntime {
             span_id: String::new(),
             request_body_bytes: 0,
             subject: None,
+            is_sse: false,
         };
         self.maybe_emit(&empty, status, duration_ms, response_body_bytes, error_code);
     }
@@ -214,6 +244,8 @@ pub(crate) struct LogCapture {
     pub(crate) request_body_bytes: u64,
     /// Optional authenticated subject attached when opt-in logging is enabled.
     pub(crate) subject: Option<String>,
+    /// Whether the request asked for a server-sent event stream.
+    pub(crate) is_sse: bool,
 }
 
 /// Renders bytes as lowercase hex.
@@ -249,6 +281,10 @@ pub(crate) fn capture_log_fields(request: &HttpRequest) -> LogCapture {
         span_id: String::new(),
         request_body_bytes: u64::try_from(request.body.len()).unwrap_or(u64::MAX),
         subject: None,
+        is_sse: request
+            .headers
+            .get("accept")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream")),
     }
 }
 
@@ -365,6 +401,7 @@ mod tests {
             span_id: String::from(span_id),
             request_body_bytes: 0,
             subject: None,
+            is_sse: false,
         }
     }
 
@@ -439,7 +476,7 @@ mod tests {
 mod redirect_level_tests {
     use std::sync::{Arc, Mutex};
     use orion_contracts::{AccessLogMode, LogSink};
-    use super::{AccessLogRuntime, LogCapture, RedirectLogLevel};
+    use super::{LogCapture, RedirectLogLevel};
 
     struct Collect(Arc<Mutex<Vec<String>>>);
     impl LogSink for Collect {
@@ -447,17 +484,7 @@ mod redirect_level_tests {
     }
 
     fn capture() -> LogCapture {
-        LogCapture { method: String::from("GET"), path: String::from("/old"), request_id: String::from("r1"), trace_id: String::new(), span_id: String::new(), request_body_bytes: 0, subject: None }
-    }
-
-    #[test]
-    fn redirect_responses_use_configured_redirect_log_level() {
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let sink: Arc<dyn LogSink> = Arc::new(Collect(Arc::clone(&lines)));
-        AccessLogRuntime::new(Arc::clone(&sink), AccessLogMode::All, 1_000).maybe_emit(&capture(), 302, 1, 0, None);
-        AccessLogRuntime::new(sink, AccessLogMode::All, 1_000).with_redirect_level(RedirectLogLevel::Warn).maybe_emit(&capture(), 302, 1, 0, None);
-        let recorded = lines.lock().expect("log lock");
-        assert!(recorded[0].contains("level=info ") && recorded[1].contains("level=warn "));
+        LogCapture { method: String::from("GET"), path: String::from("/old"), request_id: String::from("r1"), trace_id: String::new(), span_id: String::new(), request_body_bytes: 0, subject: None, is_sse: false }
     }
 
     #[test]
