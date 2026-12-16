@@ -2,27 +2,50 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+#[cfg(all(feature = "grpc", feature = "resilience"))]
+use std::sync::Arc;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use orion_contracts::{DomainError, ErrorKind};
+#[cfg(all(feature = "grpc", feature = "resilience"))]
+use orion_transport_grpc::EndpointResolver;
 
 use crate::mux::{HttpAdapterResponse, HttpProtocolAdapter, MatchPriority};
 
-/// Forwards matching requests to one fixed upstream authority (plain HTTP).
+/// Forwards matching requests to an upstream authority (plain HTTP).
 ///
-/// The upstream is validated as a bare authority (`host:port`) at build
-/// time; response size is bounded by the configured cap and the whole
-/// exchange by a total deadline of `timeout_ms`. Forwarding uses blocking
-/// std IO (DNS included), so prefer it for opt-in gateway paths rather
-/// than hot async dispatch.
-#[derive(Debug, Clone)]
+/// Fixed mode forwards to one validated bare authority (`host:port`).
+/// Resolved mode (features `grpc` and `resilience`) asks an
+/// `EndpointResolver` for the
+/// current authority list per request and fails over across attempts in
+/// resolver order. Response size is bounded by the
+/// configured cap and each exchange by a total deadline of `timeout_ms`.
+/// Forwarding uses blocking std IO (DNS included), so prefer it for
+/// opt-in gateway paths rather than hot async dispatch.
+#[derive(Clone)]
 pub struct HttpProxyAdapter {
     upstream: String,
     prefix: String,
     timeout_ms: u64,
     max_response_bytes: usize,
+    #[cfg(all(feature = "grpc", feature = "resilience"))]
+    resolver: Option<Arc<dyn EndpointResolver>>,
+    #[cfg(all(feature = "grpc", feature = "resilience"))]
+    service_key: String,
+}
+
+impl std::fmt::Debug for HttpProxyAdapter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HttpProxyAdapter")
+            .field("upstream", &self.upstream)
+            .field("prefix", &self.prefix)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 fn invalid_upstream() -> DomainError {
@@ -31,6 +54,25 @@ fn invalid_upstream() -> DomainError {
         "HTTP_PROXY_UPSTREAM_INVALID",
         "upstream must be a bare authority (host:port)",
     )
+}
+
+fn validate_authority(trimmed: &str) -> bool {
+    let port_ok = trimmed
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
+    !(trimmed.is_empty()
+        || trimmed.contains("://")
+        || !port_ok
+        || trimmed.bytes().any(|b| b <= 0x20 || matches!(b, b'@' | b'/' | b'?' | b'#')))
+}
+
+fn normalize_prefix(prefix_raw: &str) -> String {
+    let trimmed_prefix = prefix_raw.trim_matches('/');
+    if trimmed_prefix.is_empty() {
+        String::from("/")
+    } else {
+        format!("/{trimmed_prefix}")
+    }
 }
 
 fn upstream_unavailable() -> DomainError {
@@ -56,30 +98,50 @@ impl HttpProxyAdapter {
     ) -> Result<Self, DomainError> {
         let upstream = upstream.into();
         let trimmed = upstream.trim();
-        let port_ok = trimmed
-            .rsplit_once(':')
-            .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
-        if trimmed.is_empty()
-            || trimmed.contains("://")
-            || !port_ok
-            || trimmed
-                .bytes()
-                .any(|b| b <= 0x20 || matches!(b, b'@' | b'/' | b'?' | b'#'))
-        {
+        if !validate_authority(trimmed) {
             return Err(invalid_upstream());
         }
-        let prefix_raw = prefix.into();
-        let trimmed_prefix = prefix_raw.trim_matches('/');
-        let prefix = if trimmed_prefix.is_empty() {
-            String::from("/")
-        } else {
-            format!("/{trimmed_prefix}")
-        };
         Ok(Self {
             upstream: String::from(trimmed),
-            prefix,
+            prefix: normalize_prefix(&prefix.into()),
             timeout_ms: timeout_ms.max(1),
             max_response_bytes: max_response_bytes.max(1),
+            #[cfg(all(feature = "grpc", feature = "resilience"))]
+            resolver: None,
+            #[cfg(all(feature = "grpc", feature = "resilience"))]
+            service_key: String::new(),
+        })
+    }
+
+    /// Creates a proxy resolving its upstreams per request via `resolver`.
+    ///
+    /// Each exchange resolves `service_key` to a fresh authority list,
+    /// validates every authority as a bare `host:port`, then fails over
+    /// across attempts in resolver order until one upstream answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] (`HTTP_PROXY_UPSTREAM_INVALID`) when the
+    /// service key is empty or carries whitespace/control characters.
+    #[cfg(all(feature = "grpc", feature = "resilience"))]
+    pub fn with_resolver(
+        resolver: Arc<dyn EndpointResolver>,
+        service_key: impl Into<String>,
+        prefix: impl Into<String>,
+        timeout_ms: u64,
+        max_response_bytes: usize,
+    ) -> Result<Self, DomainError> {
+        let service_key = service_key.into();
+        if service_key.trim().is_empty() || service_key.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(invalid_upstream());
+        }
+        Ok(Self {
+            upstream: String::new(),
+            prefix: normalize_prefix(&prefix.into()),
+            timeout_ms: timeout_ms.max(1),
+            max_response_bytes: max_response_bytes.max(1),
+            resolver: Some(resolver),
+            service_key,
         })
     }
 
@@ -124,9 +186,64 @@ impl HttpProxyAdapter {
                 return Err(invalid_request());
             }
         }
+        #[cfg(all(feature = "grpc", feature = "resilience"))]
+        if self.resolver.is_some() {
+            return self.forward_resolved(method, target_path, body, headers);
+        }
+        self.forward_to(&self.upstream, method, target_path, body, headers)
+    }
+
+    #[cfg(all(feature = "grpc", feature = "resilience"))]
+    fn forward_resolved(
+        &self,
+        method: &str,
+        target_path: &str,
+        body: &[u8],
+        headers: &BTreeMap<String, String>,
+    ) -> Result<HttpAdapterResponse, DomainError> {
+        let Some(resolver) = &self.resolver else {
+            return Err(upstream_unavailable());
+        };
+        let endpoints = resolver.resolve(&self.service_key).map_err(|_status| upstream_unavailable())?;
+        if endpoints.is_empty() {
+            return Err(upstream_unavailable());
+        }
+        for endpoint in &endpoints {
+            if !validate_authority(endpoint.trim()) {
+                return Err(invalid_upstream());
+            }
+        }
+        // Sequential failover in resolver order: a refused connection can
+        // complete in ~0 ms, so latency-based picking would re-pick the
+        // dead authority. Resolver order is the operator's preference order.
+        // Only idempotent methods retry after a partial exchange; a POST or
+        // PATCH gets exactly one attempt so it can never execute twice.
+        let idempotent = matches!(method, "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE");
+        let mut last_err = upstream_unavailable();
+        for authority in &endpoints {
+            match self.forward_to(authority.trim(), method, target_path, body, headers) {
+                Ok(response) => return Ok(response),
+                Err(err) => {
+                    last_err = err;
+                    if !idempotent {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn forward_to(
+        &self,
+        upstream: &str,
+        method: &str,
+        target_path: &str,
+        body: &[u8],
+        headers: &BTreeMap<String, String>,
+    ) -> Result<HttpAdapterResponse, DomainError> {
         let started = std::time::Instant::now();
-        let addr = self
-            .upstream
+        let addr = upstream
             .to_socket_addrs()
             .ok()
             .and_then(|mut addrs| addrs.next())
@@ -135,7 +252,7 @@ impl HttpProxyAdapter {
         let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|_err| upstream_unavailable())?;
         stream.set_read_timeout(Some(timeout)).map_err(|_err| upstream_unavailable())?;
         stream.set_write_timeout(Some(timeout)).map_err(|_err| upstream_unavailable())?;
-        let mut request = format!("{method} {target_path} HTTP/1.1\r\nHost: {}\r\n", self.upstream);
+        let mut request = format!("{method} {target_path} HTTP/1.1\r\nHost: {upstream}\r\n");
         for (name, value) in headers {
             let lower = name.to_ascii_lowercase();
             if lower == "host" || lower == "connection" || lower == "content-length" {
@@ -276,54 +393,5 @@ impl HttpProtocolAdapter for HttpProxyAdapter {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-
-    use super::HttpProxyAdapter;
-    use crate::mux::HttpProtocolAdapter;
-
-    #[test]
-    fn proxy_forwards_under_prefix_and_reports_upstream_response() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind upstream");
-        let authority = format!("127.0.0.1:{}", listener.local_addr().expect("addr").port());
-        let captured: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-        let captured_writer = Arc::clone(&captured);
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            let mut buf = [0_u8; 8192];
-            let read = stream.read(&mut buf).expect("read request");
-            *captured_writer.lock().expect("capture lock") =
-                String::from_utf8_lossy(&buf[..read]).into_owned();
-            stream
-                .write_all(b"HTTP/1.1 201 Created\r\ncontent-length: 11\r\nx-upstream: yes\r\nconnection: close\r\n\r\nupstream-ok")
-                .expect("write response");
-        });
-        let proxy = HttpProxyAdapter::new(&authority, "/api", 2_000, 1 << 20).expect("proxy");
-        let headers = BTreeMap::from([(String::from("x-test"), String::from("1"))]);
-        let response = proxy
-            .handle_http("GET", "/api/orders?x=1", &[], &headers, None)
-            .expect("matches prefix")
-            .expect("forward succeeds");
-        server.join().expect("server thread");
-        assert_eq!(response.status, 201);
-        assert_eq!(response.body, b"upstream-ok");
-        assert_eq!(response.headers.get("x-upstream").map(String::as_str), Some("yes"));
-        let request = captured.lock().expect("capture lock").clone();
-        assert!(request.starts_with("GET /orders?x=1 HTTP/1.1"), "prefix stripped: {request}");
-        assert!(request.to_ascii_lowercase().contains("x-test: 1"), "headers forwarded: {request}");
-
-        assert!(proxy.handle_http("GET", "/other", &[], &headers, None).is_none());
-        let _ = Duration::from_millis(1);
-    }
-
-    #[test]
-    fn proxy_rejects_malformed_upstream() {
-        assert!(HttpProxyAdapter::new("http://127.0.0.1:9000", "/api", 100, 1024).is_err());
-        assert!(HttpProxyAdapter::new("127.0.0.1", "/api", 100, 1024).is_err());
-        assert!(HttpProxyAdapter::new("127.0.0.1:9000", "/api", 100, 1024).is_ok());
-    }
-}
+#[path = "http_proxy_tests.rs"]
+mod tests;
