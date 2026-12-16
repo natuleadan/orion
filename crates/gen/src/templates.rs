@@ -71,11 +71,16 @@ impl TemplateSet {
         let mut count = 0_usize;
         for entry in entries {
             let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Never follow symlinks out of the operator-supplied directory:
+            // names are validated, but targets are not the operator's repo.
+            if entry.file_type()?.is_symlink() {
+                return Err(GenError::InvalidManifestValue(format!("template '{name}' is a symlink")));
+            }
             let path = entry.path();
             if !path.is_file() {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
             let is_rust = std::path::Path::new(&name)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));

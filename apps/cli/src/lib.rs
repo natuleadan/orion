@@ -11,9 +11,9 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use orion_gen::{
-    AppSpec, CUSTOM_FILE_NAME, DomainSpec, ScaffoldKind, ScaffoldBundleKind,
+    AppSpec, CUSTOM_FILE_NAME, DomainSpec, ScaffoldKind, ScaffoldBundleKind, TemplateSet,
     generate_artifact_to_dir, generate_app_to_dir, generate_ready_to_dir, generate_to_dir,
-    regenerate_to_dir,
+    generate_to_dir_with_templates, regenerate_to_dir, regenerate_to_dir_with_templates,
 };
 
 pub use deploy::{DeployTarget, execute_deploy, parse_deploy};
@@ -91,6 +91,8 @@ pub enum CliCommand {
         domain: String,
         /// Target parent directory.
         out_dir: PathBuf,
+        /// Optional local template-override directory (`--templates`).
+        templates: Option<PathBuf>,
     },
     /// Regenerates generated files, preserving the `custom.rs` extension point.
     Regen {
@@ -98,6 +100,8 @@ pub enum CliCommand {
         domain: String,
         /// Target parent directory.
         out_dir: PathBuf,
+        /// Optional local template-override directory (`--templates`).
+        templates: Option<PathBuf>,
     },
     /// Generates a complete single-service application scaffold.
     GenApp {
@@ -140,7 +144,7 @@ pub enum CliCommand {
 /// # Errors
 /// Returns [`CommandFailure`] if the command is missing/unknown or `--output` is invalid.
 pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFailure> {
-    let ExtractedFlags { positional, format, output_file, manifest_path } = extract_flags(args)?;
+    let ExtractedFlags { positional, format, output_file, manifest_path, templates } = extract_flags(args)?;
 
     let Some(&cmd) = positional.first() else {
         return Err(CommandFailure::UnknownCommand("<empty>".to_owned()));
@@ -189,12 +193,13 @@ pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFa
                         out_dir: PathBuf::from(positional.get(3).copied().unwrap_or("src/modules")),
                     }
                 } else {
-                    CliCommand::Gen { domain: head.to_owned(), out_dir: PathBuf::from(positional.get(2).copied().unwrap_or("src/modules")) }
+                    CliCommand::Gen { domain: head.to_owned(), out_dir: PathBuf::from(positional.get(2).copied().unwrap_or("src/modules")), templates: templates.clone().map(PathBuf::from) }
                 }
             } else if cmd == "regen" {
                 CliCommand::Regen {
                     domain: head.to_owned(),
                     out_dir: PathBuf::from(positional.get(2).copied().unwrap_or("src/modules")),
+                    templates: templates.clone().map(PathBuf::from),
                 }
             } else {
                 let domain = if head == "resource" {
@@ -203,7 +208,7 @@ pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFa
                     head
                 };
                 let out_dir = PathBuf::from(positional.get(3).copied().unwrap_or(positional.get(2).copied().unwrap_or("src/modules")));
-                CliCommand::Gen { domain: domain.to_owned(), out_dir }
+                CliCommand::Gen { domain: domain.to_owned(), out_dir, templates: templates.clone().map(PathBuf::from) }
             }
         }
         "model" => {
@@ -238,6 +243,9 @@ pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFa
     if output_file.is_some() && !matches!(parsed, CliCommand::Deploy(_)) {
         return Err(CommandFailure::InvalidFlag("--file is only supported for docker/kube/cronjob".to_owned()));
     }
+    if templates.is_some() && !matches!(parsed, CliCommand::Gen { .. } | CliCommand::Regen { .. }) {
+        return Err(CommandFailure::InvalidFlag("--templates is only supported for gen/regen".to_owned()));
+    }
     Ok((parsed, format))
 }
 
@@ -255,8 +263,14 @@ fn execute_gen<W: Write>(
         return Ok(false);
     }
     match cmd {
-        CliCommand::Regen { domain, out_dir } => {
-            let written = regenerate_to_dir(&DomainSpec::new(domain), out_dir)?;
+        CliCommand::Regen { domain, out_dir, templates } => {
+            let written = match templates {
+                Some(dir) => {
+                    let set = TemplateSet::load_from_dir(dir)?;
+                    regenerate_to_dir_with_templates(&DomainSpec::new(domain), out_dir, &set)?
+                }
+                None => regenerate_to_dir(&DomainSpec::new(domain), out_dir)?,
+            };
             let custom_preserved =
                 !written.iter().any(|path| path.ends_with(CUSTOM_FILE_NAME));
             let custom_note = if custom_preserved { "preserved" } else { "created" };
@@ -278,8 +292,14 @@ fn execute_gen<W: Write>(
                 }
             }
         }
-        CliCommand::Gen { domain, out_dir } => {
-            let written = generate_to_dir(&DomainSpec::new(domain), out_dir)?;
+        CliCommand::Gen { domain, out_dir, templates } => {
+            let written = match templates {
+                Some(dir) => {
+                    let set = TemplateSet::load_from_dir(dir)?;
+                    generate_to_dir_with_templates(&DomainSpec::new(domain), out_dir, &set)?
+                }
+                None => generate_to_dir(&DomainSpec::new(domain), out_dir)?,
+            };
             match format {
                 OutputFormat::Json => {
                     let esc_domain = escape_json_str(domain);
@@ -461,4 +481,5 @@ mod model_command_tests {
         let _ignored = std::fs::remove_dir_all(&dir);
         assert!(parse_args(&["model"]).is_err(), "model requires a schema path");
     }
+
 }

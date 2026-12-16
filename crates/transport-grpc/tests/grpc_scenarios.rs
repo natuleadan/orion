@@ -35,6 +35,11 @@ static ORDER_SCHEMA: SchemaDescriptor = SchemaDescriptor {
     fields: FIELDS,
     unknown_fields: UnknownFieldsPolicy::Reject,
 };
+static PRODUCT_SCHEMA: SchemaDescriptor = SchemaDescriptor {
+    name: "ProductDto",
+    fields: FIELDS,
+    unknown_fields: UnknownFieldsPolicy::Reject,
+};
 static STR_NODE: SchemaNode = SchemaNode::Primitive(PrimitiveKind::Str);
 static SEQ_NODE: SchemaNode = SchemaNode::Sequence(&STR_NODE);
 static F64_NODE: SchemaNode = SchemaNode::Primitive(PrimitiveKind::F64);
@@ -155,6 +160,11 @@ fn all_17_statuses_trailers_only_compression_and_proto() {
     let proto = render_proto_package("orion.v1", "Orders", &[&ORDER_SCHEMA]);
     assert!(proto.contains("message OrderDto"));
     assert!(proto.contains("service Orders"));
+    assert!(proto.contains("rpc OrderDto (OrderDto) returns (OrderDto);"), "typed rpc per schema: {proto}");
+    let multi = render_proto_package("orion.v1", "Catalog", &[&ORDER_SCHEMA, &PRODUCT_SCHEMA]);
+    assert!(multi.contains("rpc OrderDto (OrderDto) returns (OrderDto);"), "first rpc: {multi}");
+    assert!(multi.contains("rpc ProductDto (ProductDto) returns (ProductDto);"), "second rpc: {multi}");
+    assert!(multi.contains("message ProductDto"), "second message emitted: {multi}");
 }
 #[test]
 fn streaming_half_close_reflection_and_client_idle() {

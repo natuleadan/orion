@@ -26,11 +26,11 @@ pub fn render_proto_package(
         out.push_str("}\n\n");
     }
     let _ = writeln!(out, "service {service_name} {{");
-    if let Some(first) = schemas.first() {
+    for schema in schemas {
         let _ = writeln!(
             out,
-            "  rpc Execute ({}) returns ({});",
-            first.name, first.name
+            "  rpc {} ({}) returns ({});",
+            schema.name, schema.name, schema.name
         );
     }
     out.push_str("}\n");

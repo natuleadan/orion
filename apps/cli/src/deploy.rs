@@ -205,6 +205,7 @@ pub(crate) struct ExtractedFlags<'a> {
     pub(crate) format: OutputFormat,
     pub(crate) output_file: Option<String>,
     pub(crate) manifest_path: Option<String>,
+    pub(crate) templates: Option<String>,
 }
 
 /// Splits raw arguments into positional tokens plus `--output`/`--file`/`--manifest-path` values.
@@ -215,6 +216,7 @@ pub(crate) fn extract_flags<'a>(args: &[&'a str]) -> Result<ExtractedFlags<'a>, 
     let mut format = OutputFormat::Text;
     let mut output_file: Option<String> = None;
     let mut manifest_path: Option<String> = None;
+    let mut templates: Option<String> = None;
     let mut positional = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -246,12 +248,21 @@ pub(crate) fn extract_flags<'a>(args: &[&'a str]) -> Result<ExtractedFlags<'a>, 
         } else if let Some(val) = arg.strip_prefix("--manifest-path=") {
             manifest_path = Some(val.to_owned());
             i += 1;
+        } else if arg == "--templates" {
+            let Some(val) = args.get(i + 1) else {
+                return Err(CommandFailure::InvalidFlag("--templates requires a value".to_owned()));
+            };
+            templates = Some((*val).to_owned());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--templates=") {
+            templates = Some(val.to_owned());
+            i += 1;
         } else {
             positional.push(arg);
             i += 1;
         }
     }
-    Ok(ExtractedFlags { positional, format, output_file, manifest_path })
+    Ok(ExtractedFlags { positional, format, output_file, manifest_path, templates })
 }
 
 #[cfg(test)]
@@ -326,4 +337,42 @@ mod file_output_tests {
             "--file outside deploy subcommands is rejected"
         );
     }
+
+    #[test]
+    fn gen_templates_flag_generates_with_override_and_rejects_other_commands() {
+        let root = std::env::temp_dir().join(format!("orion-cli-templates-{}", std::process::id()));
+        let templates_dir = root.join("templates");
+        let out_dir = root.join("out");
+        std::fs::create_dir_all(&templates_dir).expect("create templates dir");
+        std::fs::write(templates_dir.join("entity.rs"), "// marker __PASCAL__\n").expect("write override");
+        let templates_str = templates_dir.to_str().expect("utf8 path").to_owned();
+        let out_str = out_dir.to_str().expect("utf8 path").to_owned();
+
+        let (cmd, _fmt) = parse_args(&["gen", "orders", &out_str, "--templates", &templates_str])
+            .expect("parse gen with templates");
+        let mut out = Vec::new();
+        execute(&cmd, OutputFormat::Text, &default_workspace_snapshot(), &mut out).expect("exec gen");
+        let entity = std::fs::read_to_string(out_dir.join("orders").join("entity.rs")).expect("entity file");
+        assert!(entity.contains("marker Orders"), "override applied with substitution: {entity}");
+
+        assert!(
+            parse_args(&["routes", "--templates", &templates_str]).is_err(),
+            "routes rejects the templates flag"
+        );
+        assert!(
+            parse_args(&["gen", "app", "myapp", "--templates", &templates_str]).is_err(),
+            "gen app rejects the templates flag"
+        );
+
+        let (regen_cmd, _fmt) = parse_args(&["regen", "orders", &out_str, "--templates", &templates_str])
+            .expect("parse regen with templates");
+        let mut regen_out = Vec::new();
+        execute(&regen_cmd, OutputFormat::Text, &default_workspace_snapshot(), &mut regen_out)
+            .expect("exec regen");
+        let regenerated = std::fs::read_to_string(out_dir.join("orders").join("entity.rs"))
+            .expect("regenerated entity file");
+        assert!(regenerated.contains("marker Orders"), "regen applies overrides: {regenerated}");
+        let _ignored = std::fs::remove_dir_all(&root);
+    }
+
 }
