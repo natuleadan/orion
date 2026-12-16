@@ -6,7 +6,10 @@ pub mod bloom;
 pub mod cache;
 #[cfg(feature = "cache")]
 pub mod cache_cluster;
+#[cfg(feature = "cache")]
+pub mod load_flights;
 pub mod cgroup;
+pub mod semaphore;
 pub mod single_flight;
 #[cfg(all(feature = "work", feature = "events"))]
 pub mod audit;
@@ -62,6 +65,7 @@ pub use cache::{
     apply_ttl_jitter, is_http_response_cacheable,
 };
 pub use cgroup::read_cgroup_limit;
+pub use semaphore::{BoundedSemaphore, SemaphorePermit};
 pub use single_flight::SingleFlight;
 #[cfg(all(feature = "work", feature = "events"))]
 pub use audit::SecurityAuditLog;
@@ -126,3 +130,5 @@ pub use saga::{Saga, SagaError, SagaStep};
 pub use scheduler_publish::CronPublisher;
 #[cfg(feature = "scheduler")]
 pub use scheduler_interval::IntervalJob;
+#[cfg(feature = "cache")]
+pub use load_flights::LoadFlights;

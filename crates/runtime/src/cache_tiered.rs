@@ -1,12 +1,14 @@
 //! Two-tier cache with guarded reads and read-through loading (split from `cache`).
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use orion_contracts::{BoxFuture, CacheStore, DomainError, EntropySource, PubSubPort};
 use orion_resilience::{CallOutcome, TripGate};
 
 use super::InMemoryCacheStore;
 use crate::bloom::BloomFilter;
+use crate::load_flights::{LoadBegin, LoadFlights, await_flight};
 
 /// Outcome of a [`TieredCache`] lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +31,7 @@ pub struct TieredCache<L1: CacheStore, L2: CacheStore = InMemoryCacheStore> {
     l2_breaker: TripGate,
     pending_del_prefixes: VecDeque<String>,
     bloom: Option<BloomFilter>,
+    load_flights: Arc<LoadFlights>,
 }
 
 impl<L1: CacheStore, L2: CacheStore> std::fmt::Debug for TieredCache<L1, L2> {
@@ -62,6 +65,7 @@ impl<L1: CacheStore> TieredCache<L1, InMemoryCacheStore> {
             l2_breaker: TripGate::new(3, 15_000),
             pending_del_prefixes: VecDeque::new(),
             bloom: None,
+            load_flights: Arc::new(LoadFlights::new()),
         }
     }
 }
@@ -77,6 +81,7 @@ impl<L1: CacheStore, L2: CacheStore> TieredCache<L1, L2> {
             l2_breaker: TripGate::new(3, 15_000),
             pending_del_prefixes: VecDeque::new(),
             bloom: None,
+            load_flights: Arc::new(LoadFlights::new()),
         }
     }
 
@@ -84,6 +89,20 @@ impl<L1: CacheStore, L2: CacheStore> TieredCache<L1, L2> {
     #[must_use]
     pub fn with_bloom(mut self, bloom: BloomFilter) -> Self {
         self.bloom = Some(bloom);
+        self
+    }
+
+    /// Returns the shared load-flight registry backing `get_or_load`.
+    #[must_use]
+    pub fn load_flights(&self) -> Arc<LoadFlights> {
+        Arc::clone(&self.load_flights)
+    }
+
+    /// Shares `flights` with this cache so handles over the same store
+    /// coalesce concurrent loads onto one leader execution.
+    #[must_use]
+    pub fn with_load_flights(mut self, flights: Arc<LoadFlights>) -> Self {
+        self.load_flights = flights;
         self
     }
 
@@ -176,13 +195,17 @@ impl<L1: CacheStore, L2: CacheStore> TieredCache<L1, L2> {
 
  /// Read-through load: returns the cached payload or loads, stores, and returns it.
  ///
- /// Concurrent-load coalescing lives at the HTTP response-cache layer; this
- /// helper is the store-level read-through for direct consumers.
+ /// Concurrent misses for the same key coalesce through [`LoadFlights`]
+ /// when the caches share one registry (see [`Self::load_flights`]): the
+ /// leader runs its loader, stores the payload, and publishes the outcome
+ /// (success or loader error) to followers, whose loaders never run. A
+ /// leader that dies without publishing closes the flight and followers
+ /// observe a closed-flight error instead of hanging.
  ///
  /// # Errors
  ///
- /// Returns the loader error, an L1 store failure, or `NotFound` when the
- /// key is negatively cached.
+ /// Returns the leader's loader error (shared with followers), an L1 store
+ /// failure, or `NotFound` when the key is negatively cached.
     pub async fn get_or_load<'a>(
         &mut self,
         key: &str,
@@ -198,11 +221,20 @@ impl<L1: CacheStore, L2: CacheStore> TieredCache<L1, L2> {
                 "CACHE_NEGATIVE",
                 "key is negatively cached",
             )),
-            CacheRead::Miss => {
-                let value = loader().await?;
-                self.set_with_jitter(key, &value, ttl_ms, entropy).await?;
-                Ok(value)
-            }
+            CacheRead::Miss => match self.load_flights.begin(key) {
+                LoadBegin::Follower(cell) => await_flight(&cell).await,
+                LoadBegin::Leader(guard) => {
+                    let result = match loader().await {
+                        Ok(value) => match self.set_with_jitter(key, &value, ttl_ms, entropy).await {
+                            Ok(()) => Ok(value),
+                            Err(err) => Err(err),
+                        },
+                        Err(err) => Err(err),
+                    };
+                    guard.publish(result.clone());
+                    result
+                }
+            },
         }
     }
 
@@ -316,3 +348,4 @@ pub fn apply_ttl_jitter(base_ttl_ms: u64, entropy: &mut dyn EntropySource) -> u6
     let offset = sample % (max_delta * 2 + 1);
     base_ttl_ms.saturating_sub(max_delta).saturating_add(offset)
 }
+

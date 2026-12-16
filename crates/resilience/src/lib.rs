@@ -48,9 +48,9 @@ pub use concurrency::{LoadShedder, RetryPolicy, TimeoutClass, TimeoutPolicy, wit
 pub use error::ResilienceError;
 pub use idempotency::{IdempotencyGuard, IdempotencyKey, IdempotencyPermit, IdempotentReplay};
 pub use quota::{
-    BandwidthQuota, BruteForceProtector, GIB_PER_SEC, RateLimitDimension, RateLimiter,
-    ReconnectStateMachine, Reloadable, ScopedBandwidthQuota, StreamBackpressure, StreamMemoryBudget,
-    UNLIMITED_BANDWIDTH,
+    AlignedPeriodLimiter, BandwidthQuota, BruteForceProtector, GIB_PER_SEC, RateLimitDimension,
+    RateLimiter, ReconnectStateMachine, Reloadable, ScopedBandwidthQuota, StreamBackpressure,
+    StreamMemoryBudget, UNLIMITED_BANDWIDTH,
 };
 pub use quota_token::{BurstTokens, TokenBucketLimiter, TokensPerSecond};
 pub use quota::SlidingWindowLimiter;
