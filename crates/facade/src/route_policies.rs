@@ -97,6 +97,12 @@ pub struct RoutePolicies {
     pub(crate) live_trusted_proxies: Option<std::sync::Arc<std::sync::RwLock<Vec<String>>>>,
     /// Configured phase timeouts enforced by socket read/write and request execution.
     pub(crate) timeouts: crate::server_config::ServerTimeouts,
+    /// Wire read limits for the HTTP/1 head (opt-in; defaults match current bounds).
+    pub(crate) http_limits: crate::server_config::HttpLimits,
+    /// Per-request isolation profile (default `Isolated`).
+    pub(crate) dispatch_profile: crate::server_config::DispatchProfile,
+    /// Response header name casing policy.
+    pub(crate) header_case: crate::server_config::HeaderCasePolicy,
     /// Explicit HTTP/2 frame, flow-control and keep-alive settings (`h2c` and TLS `h2`).
     pub(crate) h2_settings: crate::h2_settings::H2Settings,
     /// Shared live Server-Sent Events hub (`GET` streaming + replay + channel caps).
@@ -133,7 +139,6 @@ pub(crate) fn is_trusted_proxy(peer: std::net::IpAddr, proxies: &[String]) -> bo
     let refs: Vec<&str> = proxies.iter().map(String::as_str).collect();
     TrustedCidrs::try_from(refs.as_slice()).is_ok_and(|cidrs| cidrs.allows(peer))
 }
-
 
 pub(crate) fn effective_proxies(policies: &RoutePolicies) -> Vec<String> {
     if let Some(live) = &policies.live_trusted_proxies
@@ -411,7 +416,6 @@ impl RouteTable {
     }
 
 }
-
 
 #[cfg(feature = "resilience")]
 impl crate::pipeline::Pipeline {

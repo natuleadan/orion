@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use super::{correlation_headers, dispatch_isolated, error_body_correlated};
 use crate::access_log::{capture_log_fields, elapsed_ms};
-use tokio::io::AsyncWriteExt as _;
+use crate::http_io::{ConnectionDisposition, ResponseVersion, ResponseWriteOptions};
 use crate::http_server::HttpRequest;
 use crate::http_targets::ConnectionTargets;
 use crate::server_span::ServerSpanCapture;
+use tokio::io::AsyncWriteExt as _;
 
 /// Whether finishing the connection wrote the response successfully.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,10 +20,48 @@ pub(super) enum WriteOutcome {
     Failed,
 }
 
+/// How route status/duration metrics are recorded for a finished exchange.
+#[derive(Debug, Clone, Copy)]
+struct RouteMetrics {
+    template: Option<&'static str>,
+    method: &'static str,
+    record_status: bool,
+    record_duration: bool,
+    path_has_template: bool,
+}
+
 pub(super) fn recorded_status(status: u16, outcome: WriteOutcome) -> u16 {
     match outcome {
         WriteOutcome::Failed => 499,
         WriteOutcome::Completed => status,
+    }
+}
+
+/// Per-exchange logging and span emitters captured before dispatch.
+struct ExchangeLogging {
+    access_log: Option<crate::access_log::AccessLogRuntime>,
+    log_capture: Option<crate::access_log::LogCapture>,
+    span_capture: Option<ServerSpanCapture>,
+}
+
+impl ExchangeLogging {
+    /// Records a completed exchange in the access log and span exporter.
+    fn record(&self, recorded: u16, started: std::time::Instant, response_bytes: u64, error_code: Option<&str>) {
+        if let Some(runtime) = &self.access_log {
+            runtime.emit_captured(self.log_capture.as_ref(), recorded, elapsed_ms(started), response_bytes, error_code);
+        }
+        if let Some(capture) = &self.span_capture {
+            capture.finish(recorded);
+        }
+    }
+}
+
+fn record_route_outcome(metrics: RouteMetrics, status: u16, recorded: u16, started: std::time::Instant) {
+    if let Some(template) = metrics.template {
+        if metrics.record_status { crate::http_metrics::record_route_status(template, metrics.method, recorded); }
+        if metrics.record_duration { crate::http_metrics::record_route_duration(template, metrics.method, elapsed_ms(started)); }
+    } else if status == 404 && !metrics.path_has_template {
+        orion_contracts::record_unmatched();
     }
 }
 
@@ -31,8 +70,10 @@ pub(crate) async fn finish_connection<S>(
     targets: ConnectionTargets,
     request: HttpRequest,
     peer: SocketAddr,
-    requested: crate::http_io::ConnectionDisposition,
-) -> crate::http_io::ConnectionDisposition where
+    requested: ConnectionDisposition,
+    response_version: ResponseVersion,
+) -> ConnectionDisposition
+where
     S: tokio::io::AsyncWrite + Unpin,
 {
     let transport_security = targets.transport_security;
@@ -48,9 +89,22 @@ pub(crate) async fn finish_connection<S>(
         captured.span_id = crate::access_log::hex_bytes(&span.context().span_id);
         if captured.trace_id.is_empty() { captured.trace_id = crate::access_log::hex_bytes(&span.context().trace_id); }
     }
-    let record_status = targets.policies.route_status_metrics; let record_duration = targets.policies.route_duration_metrics; let route_template = if record_status || record_duration { crate::server_span::route_template(&targets.mux, &request.method, &request.path) } else { None }; let compression_policies = targets.policies.response_compression.then(|| targets.policies.clone()); let accept_encoding = request.headers.get("accept-encoding").cloned();
-    let path_has_template = route_template.is_some() || targets.mux.has_route_template(&request.method, &request.path); let request_method = crate::server_span::static_method(&request.method);
+    let record_status = targets.policies.route_status_metrics;
+    let record_duration = targets.policies.route_duration_metrics;
+    let route_template = if record_status || record_duration { crate::server_span::route_template(&targets.mux, &request.method, &request.path) } else { None };
+    let compression_policies = targets.policies.response_compression.then(|| targets.policies.clone());
+    let accept_encoding = request.headers.get("accept-encoding").cloned();
+    let path_has_template = route_template.is_some() || targets.mux.has_route_template(&request.method, &request.path);
+    let request_method = crate::server_span::static_method(&request.method);
     let subject_slot = access_log.as_ref().is_some_and(crate::access_log::AccessLogRuntime::includes_subject).then(|| Arc::new(std::sync::Mutex::new(None)));
+    let graceful = targets.cancellation.clone();
+    let write_options = ResponseWriteOptions {
+        security: transport_security,
+        timeouts,
+        disposition: requested,
+        version: response_version,
+        header_case: targets.policies.header_case,
+    };
     let response = dispatch_isolated(targets, request, peer, &request_id, subject_slot.clone()).await;
     if let (Some(captured), Some(slot)) = (&mut log_capture, &subject_slot) && let Ok(mut guard) = slot.lock() {
         captured.subject = guard.take();
@@ -59,10 +113,12 @@ pub(crate) async fn finish_connection<S>(
         Ok((status, _, _)) => *status,
         Err(error) => error.kind().http_status(),
     };
+    let logging = ExchangeLogging { access_log, log_capture, span_capture };
+    let metrics = RouteMetrics { template: route_template, method: request_method, record_status, record_duration, path_has_template };
     let mut write_failed = false;
-    let mut actual = requested;
-    let outcome_response_bytes: u64; let mut outcome_error_code: Option<String> = None;
-    match response {
+    let mut actual = if graceful.is_cancelled() { ConnectionDisposition::Close } else { requested };
+    let mut outcome_error_code: Option<String> = None;
+    let outcome_response_bytes: u64 = match response {
         Ok((status, body, mut extra)) => {
             if extra.contains_key("upgrade") && body.starts_with(b"HTTP/1.1 ") {
                 let write_outcome = match stream.write_all(&body).await {
@@ -70,62 +126,45 @@ pub(crate) async fn finish_connection<S>(
                     Err(_error) => WriteOutcome::Failed,
                 };
                 let recorded = recorded_status(status, write_outcome);
-                if let Some(runtime) = &access_log {
-                    runtime.emit_captured(log_capture.as_ref(), recorded, elapsed_ms(started), u64::try_from(body.len()).unwrap_or(u64::MAX), None);
-                }
-                if let Some(capture) = &span_capture {
-                    capture.finish(recorded);
-                }
-                if let Some(template) = route_template {
-                    if record_status { crate::http_metrics::record_route_status(template, request_method, recorded); }
-                    if record_duration { crate::http_metrics::record_route_duration(template, request_method, elapsed_ms(started)); }
-                } else if status == 404 && !path_has_template {
-                    orion_contracts::record_unmatched();
-                }
-                return crate::http_io::ConnectionDisposition::Close;
+                logging.record(recorded, started, u64::try_from(body.len()).unwrap_or(u64::MAX), None);
+                record_route_outcome(metrics, status, recorded, started);
+                return ConnectionDisposition::Close;
             }
             if extra.iter().any(|(k, v)| {
                 k.eq_ignore_ascii_case("connection")
                     && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))
             }) {
-                actual = crate::http_io::ConnectionDisposition::Close;
+                actual = ConnectionDisposition::Close;
             }
             for (name, value) in correlation_headers(&request_id, ts_ms) {
                 extra.entry(name).or_insert(value);
             }
             let body = crate::http_server::maybe_compress_response(compression_policies.as_ref(), status, accept_encoding.as_deref(), &mut extra, body);
-            outcome_response_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
-            if crate::http_io::write_response_with_disposition(stream, status, &body, &extra, transport_security, timeouts, actual).await.is_err() {
-                actual = crate::http_io::ConnectionDisposition::Close;
+            let options = ResponseWriteOptions { disposition: actual, ..write_options };
+            if crate::http_io::write_response_with_version(stream, status, &body, &extra, options).await.is_err() {
+                actual = ConnectionDisposition::Close;
                 write_failed = true;
             }
+            u64::try_from(body.len()).unwrap_or(u64::MAX)
         }
         Err(err) => {
             outcome_error_code = Some(err.code().to_owned());
-            let body = error_body_correlated(&err, &request_id, ts_ms); outcome_response_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
+            let body = error_body_correlated(&err, &request_id, ts_ms);
             let mut headers = correlation_headers(&request_id, ts_ms);
             headers.insert(String::from("content-type"), String::from("application/problem+json"));
             if err.kind().http_status() >= 500 {
-                actual = crate::http_io::ConnectionDisposition::Close;
+                actual = ConnectionDisposition::Close;
             }
-            if crate::http_io::write_response_with_disposition(stream, err.kind().http_status(), &body, &headers, transport_security, timeouts, actual).await.is_err() {
-                actual = crate::http_io::ConnectionDisposition::Close;
+            let options = ResponseWriteOptions { disposition: actual, ..write_options };
+            if crate::http_io::write_response_with_version(stream, err.kind().http_status(), &body, &headers, options).await.is_err() {
+                actual = ConnectionDisposition::Close;
                 write_failed = true;
             }
+            u64::try_from(body.len()).unwrap_or(u64::MAX)
         }
-    }
+    };
     let recorded = recorded_status(status, if write_failed { WriteOutcome::Failed } else { WriteOutcome::Completed });
-    if let Some(runtime) = &access_log {
-        runtime.emit_captured(log_capture.as_ref(), recorded, elapsed_ms(started), outcome_response_bytes, outcome_error_code.as_deref());
-    }
-    if let Some(capture) = &span_capture {
-        capture.finish(recorded);
-    }
-    if let Some(template) = route_template {
-        if record_status { crate::http_metrics::record_route_status(template, request_method, recorded); }
-        if record_duration { crate::http_metrics::record_route_duration(template, request_method, elapsed_ms(started)); }
-    } else if status == 404 && !path_has_template {
-        orion_contracts::record_unmatched();
-    }
+    logging.record(recorded, started, outcome_response_bytes, outcome_error_code.as_deref());
+    record_route_outcome(metrics, status, recorded, started);
     actual
 }

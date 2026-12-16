@@ -37,6 +37,8 @@ pub struct KeepAliveView<'a> {
 #[derive(Debug, Default)]
 pub struct HttpKeepAliveBuffer {
     raw: Vec<u8>,
+    read_offset: usize,
+    last_http10: bool,
     method: String,
     path: String,
     body: Vec<u8>,
@@ -50,6 +52,8 @@ impl HttpKeepAliveBuffer {
     pub const fn new() -> Self {
         Self {
             raw: Vec::new(),
+            read_offset: 0,
+            last_http10: false,
             method: String::new(),
             path: String::new(),
             body: Vec::new(),
@@ -66,6 +70,7 @@ impl HttpKeepAliveBuffer {
         if chunk.len() > MAX_BUFFERED_BYTES.saturating_sub(self.raw.len()) {
             return false;
         }
+        self.maybe_compact(chunk.len());
         self.raw.extend_from_slice(chunk);
         true
     }
@@ -94,6 +99,22 @@ impl HttpKeepAliveBuffer {
         }
     }
 
+    /// Marks the version of the most recently parsed request.
+    #[cfg(feature = "resilience")]
+    pub(crate) fn set_last_http10(&mut self, version: crate::http_io::ResponseVersion) {
+        self.last_http10 = matches!(version, crate::http_io::ResponseVersion::Http10);
+    }
+
+    /// Returns the version to answer the most recently parsed request with.
+    #[cfg(feature = "resilience")]
+    pub(crate) fn last_http10(&self) -> crate::http_io::ResponseVersion {
+        if self.last_http10 {
+            crate::http_io::ResponseVersion::Http10
+        } else {
+            crate::http_io::ResponseVersion::Http11
+        }
+    }
+
     /// Returns the retained capacity of the raw read buffer.
     #[must_use]
     pub fn capacity(&self) -> usize {
@@ -108,23 +129,87 @@ impl HttpKeepAliveBuffer {
         }
     }
 
+    /// Returns the retained allocation capacity of the raw socket buffer.
+    #[cfg(feature = "resilience")]
+    pub(crate) fn raw_capacity(&self) -> usize {
+        self.raw.capacity().saturating_sub(self.raw.len())
+    }
+
     /// Exposes buffered socket bytes retained across keep-alive requests.
     #[cfg(feature = "resilience")]
     pub(crate) fn raw_buf(&self) -> &[u8] {
-        &self.raw
+        &self.raw[self.read_offset..]
     }
 
-    /// Exposes the mutable raw socket read buffer retained across requests.
+    /// Bytes already consumed from the front of the raw buffer (not yet compacted).
     #[cfg(feature = "resilience")]
-    pub(crate) fn raw_buf_mut(&mut self) -> &mut Vec<u8> {
-        &mut self.raw
+    pub(crate) fn read_offset(&self) -> usize {
+        self.read_offset
+    }
+
+    /// Total raw bytes held, including any consumed prefix not yet compacted.
+    #[cfg(feature = "resilience")]
+    pub(crate) fn raw_len(&self) -> usize {
+        self.raw.len()
+    }
+
+    /// Exposes the unconsumed mutable raw socket bytes retained across requests.
+    #[cfg(feature = "resilience")]
+    pub(crate) fn raw_buf_mut(&mut self) -> &mut [u8] {
+        &mut self.raw[self.read_offset..]
+    }
+
+    /// Ensures at least `extra` writable bytes past the current raw length.
+    #[cfg(feature = "resilience")]
+    pub(crate) fn raw_reserve_extra(&mut self, extra: usize) {
+        self.raw.reserve(extra);
+    }
+
+    /// Grows the raw view with zeroed spare bytes up to `new_len` (unconsumed slice).
+    #[cfg(feature = "resilience")]
+    pub(crate) fn raw_resize(&mut self, new_len: usize) {
+        let target = self.read_offset + new_len;
+        self.raw.resize(target, 0);
+    }
+
+    /// Shrinks the raw view back to `new_len` unconsumed bytes after a partial read.
+    #[cfg(feature = "resilience")]
+    pub(crate) fn raw_truncate(&mut self, new_len: usize) {
+        let target = (self.read_offset + new_len).min(self.raw.len());
+        self.raw.truncate(target);
     }
 
     /// Consumes `count` bytes from the front of the raw socket buffer.
+    ///
+    /// `read_offset` advances without moving bytes; when the offset reaches half
+    /// the live view the consumed prefix is compacted once, keeping capacity.
     #[cfg(feature = "resilience")]
     pub(crate) fn drain_raw(&mut self, count: usize) {
-        let bounded = count.min(self.raw.len());
-        self.raw.drain(..bounded);
+        let available = self.raw.len().saturating_sub(self.read_offset);
+        let bounded = count.min(available);
+        self.read_offset += bounded;
+        if self.read_offset == self.raw.len() {
+            self.raw.clear();
+            self.read_offset = 0;
+        } else if self.read_offset >= self.raw.len().saturating_sub(self.read_offset) {
+            self.compact_prefix();
+        }
+    }
+
+    /// Moves the live suffix to the front once; the allocation and capacity stay.
+    pub(crate) fn compact_prefix(&mut self) {
+        if self.read_offset > 0 {
+            self.raw.drain(..self.read_offset);
+            self.read_offset = 0;
+        }
+    }
+
+    /// Compacts the consumed prefix only when the offset exceeds the live half.
+    fn maybe_compact(&mut self, incoming: usize) {
+        let live = self.raw.len().saturating_sub(self.read_offset);
+        if self.read_offset > 0 && (self.read_offset >= live + incoming || self.read_offset >= MAX_BUFFERED_BYTES / 2) {
+            self.compact_prefix();
+        }
     }
 
     /// Returns `true` when no per-request value has been captured.
@@ -273,6 +358,27 @@ mod tests {
             Some("aBc%2F9/app.js"),
             "wildcard capture must stay verbatim"
         );
+    }
+
+    #[test]
+    fn consume_advances_offset_and_keeps_capacity_across_requests() {
+        let mut buffer = HttpKeepAliveBuffer::new();
+        assert!(buffer.push(FIRST.as_bytes()));
+        assert!(buffer.parse("/orders/:id"));
+        let cap = buffer.capacity();
+        assert!(buffer.raw_buf().is_empty(), "all bytes consumed after parse");
+        assert_eq!(buffer.read_offset, 0, "offset resets when the buffer drains");
+        assert!(buffer.capacity() >= cap, "capacity retained");
+    }
+
+    #[test]
+    fn partial_consume_compacts_without_losing_live_bytes() {
+        let mut buffer = HttpKeepAliveBuffer::new();
+        assert!(buffer.push(b"abcdef"));
+        buffer.drain_raw(2);
+        assert_eq!(buffer.raw_buf(), b"cdef", "live view skips consumed prefix");
+        assert!(buffer.push(b"ghij"));
+        assert_eq!(buffer.raw_buf(), b"cdefghij", "push after partial consume preserves order");
     }
 
     #[test]

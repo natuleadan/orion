@@ -66,6 +66,7 @@ pub struct AppBuilder {
     hooks: Option<Arc<orion_runtime::HookRegistry>>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, pub(crate) response_compression: bool, pub(crate) compression_level: orion_codec::CompressionLevel,
     uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
     timeouts: crate::server_config::ServerTimeouts, pub(crate) timeout_exempt_paths: Vec<String>, pub(crate) h2_settings: crate::h2_settings::H2Settings,
+    pub(crate) http_limits: crate::server_config::HttpLimits, pub(crate) dispatch_profile: crate::server_config::DispatchProfile, pub(crate) header_case: crate::server_config::HeaderCasePolicy,
     #[cfg(feature = "http3")]
     pub(crate) h3_tls: Option<(Vec<u8>, Vec<u8>)>,
     #[cfg(all(feature = "rest", feature = "tls"))]
@@ -111,6 +112,7 @@ impl Default for AppBuilder {
             shared_guards: crate::shared::SharedGuards::new(),
             cancellation: CancellationToken::new(), shutdown_drain_ms: crate::server_config::ServerTimeouts::default().shutdown_drain_ms,
             timeouts: crate::server_config::ServerTimeouts::default(), timeout_exempt_paths: Vec::new(), h2_settings: crate::h2_settings::H2Settings::default(),
+            http_limits: crate::server_config::HttpLimits::default(), dispatch_profile: crate::server_config::DispatchProfile::default(), header_case: crate::server_config::HeaderCasePolicy::default(),
             #[cfg(feature = "http3")]
             h3_tls: None,
             #[cfg(all(feature = "rest", feature = "tls"))]
@@ -283,6 +285,13 @@ impl AppBuilder {
         self
     }
 
+    /// Installs opt-in HTTP/1 wire limits for the request head (defaults match current bounds).
+    #[must_use] pub const fn with_http_limits(mut self, limits: crate::server_config::HttpLimits) -> Self { self.http_limits = limits; self }
+    /// Selects the per-request dispatch isolation profile (`Isolated` by default).
+    #[must_use] pub const fn with_dispatch_profile(mut self, profile: crate::server_config::DispatchProfile) -> Self { self.dispatch_profile = profile; self }
+    /// Selects the response header-name casing policy (`Lowercase` by default).
+    #[must_use] pub const fn with_header_case(mut self, case: crate::server_config::HeaderCasePolicy) -> Self { self.header_case = case; self }
+
     /// Installs explicit HTTP/read/write/request phase timeouts for serving paths.
     #[must_use]
     pub const fn with_timeouts(mut self, timeouts: crate::server_config::ServerTimeouts) -> Self {
@@ -346,7 +355,7 @@ impl AppBuilder {
             metrics_registry: self.metrics_registry.clone(), route_status_metrics: self.route_status_metrics, route_duration_metrics: self.route_duration_metrics, response_compression: self.response_compression, compression_level: self.compression_level, slo_window: self.slo_window,
             cancellation: self.cancellation,
             shutdown_drain_ms: self.shutdown_drain_ms,
-            timeouts: self.timeouts,
+            timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case,
             timeout_exempt_paths: self.timeout_exempt_paths.clone(),
             h2_settings: self.h2_settings,
             #[cfg(feature = "http3")]

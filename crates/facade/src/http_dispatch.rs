@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orion_contracts::{
     CallContext, CancellationToken, CorrelationId, DomainError, ErrorKind, OperationCall,
@@ -88,6 +88,11 @@ pub(crate) fn transport_request_budget_ms(policies: &RoutePolicies, request: &Ht
     Some(policies.timeouts.request_ms.max(1))
 }
 
+/// Completes the load-shedding permit after the exchange outcome is known.
+fn complete_shed_permit(permit: Option<crate::load_shedder::LoadShedPermit>, result: &DispatchResult, started: std::time::Instant) {
+    crate::load_shedder::complete_permit(permit, crate::load_shedder::outcome_status(result), u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+}
+
 async fn dispatch_isolated(
     targets: ConnectionTargets,
     request: HttpRequest,
@@ -102,40 +107,44 @@ async fn dispatch_isolated(
     let hooks_ref = hooks.clone();
     let destroy_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tracked_destroy = Arc::clone(&destroy_emitted);
+    if matches!(policies.dispatch_profile, crate::server_config::DispatchProfile::Inline) {
+        let dispatch = dispatch_with_hooks_tracked(
+            mux.as_ref(), invoker.as_ref(), factory.as_ref(), &request, peer, &policies, &cancellation,
+            hooks, peer_credentials, tracked_destroy, subject_slot,
+        );
+        let outcome = match timeout_ms {
+            Some(budget_ms) => tokio::time::timeout(Duration::from_millis(budget_ms), dispatch).await,
+            None => Ok(dispatch.await),
+        };
+        let result: DispatchResult = outcome.unwrap_or_else(|_| {
+            crate::access_log::record_http_outcome(504, started);
+            crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 504, "HTTP_REQUEST_TIMEOUT", &destroy_emitted);
+            Err(DomainError::new(ErrorKind::Timeout, "HTTP_REQUEST_TIMEOUT", "request timed out"))
+        });
+        complete_shed_permit(shed_permit.take(), &result, started);
+        return result;
+    }
     let joined_fut = tokio::spawn(async move {
         dispatch_with_hooks_tracked(
-            mux.as_ref(),
-            invoker.as_ref(),
-            factory.as_ref(),
-            &request,
-            peer,
-            &policies,
-            &cancellation,
-            hooks,
-            peer_credentials,
-            tracked_destroy,
-            subject_slot,
+            mux.as_ref(), invoker.as_ref(), factory.as_ref(), &request, peer, &policies,
+            &cancellation, hooks, peer_credentials, tracked_destroy, subject_slot,
         )
         .await
     });
     let abort_handle = joined_fut.abort_handle();
     let joined_outcome = match timeout_ms {
-        Some(budget_ms) => tokio::time::timeout(std::time::Duration::from_millis(budget_ms), joined_fut).await,
+        Some(budget_ms) => tokio::time::timeout(Duration::from_millis(budget_ms), joined_fut).await,
         None => Ok(joined_fut.await),
     };
     match joined_outcome {
         Ok(Ok(output)) => {
-            crate::load_shedder::complete_permit(shed_permit.take(), crate::load_shedder::outcome_status(&output), u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            complete_shed_permit(shed_permit.take(), &output, started);
             output
         }
         Ok(Err(join)) if join.is_panic() => {
             crate::access_log::record_http_outcome(500, started);
             crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 500, "HTTP_SERVER", &destroy_emitted);
-            Err(DomainError::new(
-                ErrorKind::Internal,
-                "HTTP_SERVER",
-                "request handler panicked",
-            ))
+            Err(DomainError::new(ErrorKind::Internal, "HTTP_SERVER", "request handler panicked"))
         }
         Ok(Err(_)) => {
             crate::access_log::record_http_outcome(503, started);

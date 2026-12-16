@@ -11,6 +11,7 @@ use orion_contracts::{
     OperationCall, ProjectionRole, ReadConsistency, ResponseChunkSink, StreamedOperationHead,
     TenantScope, Uuid,
 };
+use std::io::IoSlice;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::access_log::{LogCapture, elapsed_ms, hex_bytes, record_http_outcome, unix_ms_u64};
@@ -26,6 +27,34 @@ use crate::http_targets::ConnectionTargets;
 use crate::http_version::TransportSecurity;
 use crate::server_config::ServerTimeouts;
 use crate::server_span::{ServerSpanCapture, route_template, static_method};
+
+
+/// Writes the hexadecimal chunk size and CRLF into a stack buffer, returning its length.
+fn write_chunk_prefix(out: &mut [u8; 20], len: usize) -> usize {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut digits = [0_u8; 16];
+    let mut n = len;
+    let mut count = 0_usize;
+    if n == 0 {
+        digits[0] = b'0';
+        count = 1;
+    } else {
+        while n > 0 {
+            digits[count] = HEX[n & 0xf];
+            n >>= 4;
+            count += 1;
+        }
+    }
+    let mut pos = 0_usize;
+    while count > 0 {
+        count -= 1;
+        out[pos] = digits[count];
+        pos += 1;
+    }
+    out[pos] = b'\r';
+    out[pos + 1] = b'\n';
+    pos + 2
+}
 
 struct ChunkedSocketSink<'a, S> {
     stream: &'a mut S,
@@ -103,19 +132,29 @@ impl<S: AsyncWrite + Unpin + Send> ResponseChunkSink for ChunkedSocketSink<'_, S
             }
             let budget = Duration::from_millis(self.timeouts.write_chunk_ms.max(1));
             for piece in chunk.chunks(WRITE_CHUNK_SIZE) {
-                let prefix = format!("{:x}\r\n", piece.len());
-                tokio::time::timeout(budget, self.stream.write_all(prefix.as_bytes()))
+                let mut prefix = [0_u8; 20];
+                let prefix_len = write_chunk_prefix(&mut prefix, piece.len());
+                let prefix_bytes = &prefix[..prefix_len];
+                let slices = [IoSlice::new(prefix_bytes), IoSlice::new(piece), IoSlice::new(b"\r\n")];
+                let total = prefix_bytes.len() + piece.len() + 2;
+                let mut owned_slices = slices;
+                let write_all = async {
+                    let mut slices_ref: &mut [IoSlice<'_>] = &mut owned_slices;
+                    let mut written = 0_usize;
+                    while written < total {
+                        let n = self.stream.write_vectored(slices_ref).await
+                            .map_err(|_e| DomainError::new(ErrorKind::Unavailable, "HTTP_WRITE_FAILED", "write chunk failed"))?;
+                        if n == 0 || n > total - written {
+                            return Err(DomainError::new(ErrorKind::Unavailable, "HTTP_WRITE_FAILED", "write chunk failed"));
+                        }
+                        written += n;
+                        IoSlice::advance_slices(&mut slices_ref, n);
+                    }
+                    Ok::<(), DomainError>(())
+                };
+                tokio::time::timeout(budget, write_all)
                     .await
-                    .map_err(|_e| DomainError::new(ErrorKind::Timeout, "HTTP_WRITE_TIMEOUT", "write chunk prefix timeout"))?
-                    .map_err(|_e| DomainError::new(ErrorKind::Unavailable, "HTTP_WRITE_FAILED", "write chunk prefix failed"))?;
-                tokio::time::timeout(budget, self.stream.write_all(piece))
-                    .await
-                    .map_err(|_e| DomainError::new(ErrorKind::Timeout, "HTTP_WRITE_TIMEOUT", "write chunk payload timeout"))?
-                    .map_err(|_e| DomainError::new(ErrorKind::Unavailable, "HTTP_WRITE_FAILED", "write chunk payload failed"))?;
-                tokio::time::timeout(budget, self.stream.write_all(b"\r\n"))
-                    .await
-                    .map_err(|_e| DomainError::new(ErrorKind::Timeout, "HTTP_WRITE_TIMEOUT", "write chunk suffix timeout"))?
-                    .map_err(|_e| DomainError::new(ErrorKind::Unavailable, "HTTP_WRITE_FAILED", "write chunk suffix failed"))?;
+                    .map_err(|_e| DomainError::new(ErrorKind::Timeout, "HTTP_WRITE_TIMEOUT", "write chunk timeout"))??;
                 tokio::time::timeout(budget, self.stream.flush())
                     .await
                     .map_err(|_e| DomainError::new(ErrorKind::Timeout, "HTTP_WRITE_TIMEOUT", "flush chunk timeout"))?
@@ -323,5 +362,23 @@ where
             }
             Some(ConnectionDisposition::Close)
         }
+    }
+}
+
+#[cfg(test)]
+mod hex_tests {
+    use super::write_chunk_prefix;
+
+    #[test]
+    fn chunk_prefix_is_stack_formatted_lower_hex_with_crlf() {
+        let mut out = [0_u8; 20];
+        let n = write_chunk_prefix(&mut out, 0);
+        assert_eq!(&out[..n], b"0\r\n", "zero chunk terminator");
+        let n = write_chunk_prefix(&mut out, 16);
+        assert_eq!(&out[..n], b"10\r\n", "lower-case hex size plus crlf");
+        let n = write_chunk_prefix(&mut out, 0xabcd);
+        assert_eq!(&out[..n], b"abcd\r\n", "multi-digit hex size");
+        let n = write_chunk_prefix(&mut out, 1);
+        assert_eq!(&out[..n], b"1\r\n", "single digit");
     }
 }

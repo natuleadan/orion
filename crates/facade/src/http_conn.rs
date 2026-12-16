@@ -13,8 +13,8 @@ use crate::http_dispatch::{
     correlation_headers, error_body_correlated, finish_connection, sanitize_inbound,
 };
 use crate::http_io::{
-    ConnectionDisposition, ReadRequestOutcome, RequestSlot, read_request_buffered,
-    write_response_with_disposition,
+    ConnectionDisposition, HeaderTimer, ReadOptions, ReadRequestOutcome, RequestSlot,
+    read_request_buffered_with_continue, write_response_with_disposition,
 };
 use crate::http_server::HttpRequest;
 use crate::http_targets::ConnectionTargets;
@@ -351,24 +351,27 @@ async fn run_one_http_request<S>(
     targets: &ConnectionTargets,
     version: crate::HttpTransportVersion,
     keepalive_buffer: &mut HttpKeepAliveBuffer,
+    header_timer: &mut HeaderTimer,
     request_count: usize,
 ) -> ConnectionDisposition
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let started = std::time::Instant::now();
-    let slot = if request_count == 0 {
-        RequestSlot::Initial
-    } else {
-        RequestSlot::Subsequent
-    };
+    let slot = if request_count == 0 { RequestSlot::Initial } else { RequestSlot::Subsequent };
     let factory = std::sync::Arc::clone(&targets.factory);
-    let read_outcome = read_request_buffered(
+    let options = ReadOptions {
+        timeouts: targets.policies.timeouts,
+        slot,
+        limits: targets.policies.http_limits,
+        continue_mode: crate::server_config::ContinueMode::Enabled,
+    };
+    let read_outcome = read_request_buffered_with_continue(
         stream,
         keepalive_buffer,
         |path| factory().effective_max_body_bytes(path),
-        targets.policies.timeouts,
-        slot,
+        options,
+        Some(header_timer),
     )
     .await;
     let mut request = match read_outcome {
@@ -376,26 +379,13 @@ where
         Ok(ReadRequestOutcome::Eof) => return ConnectionDisposition::Close,
         Err(err) => {
             let status = err.kind().http_status();
-            crate::request_hooks::emit_pre_dispatch_rejection(
-                targets.hooks.as_ref(),
-                None,
-                status,
-                &err,
-            );
-            reject_observed_with_security(
-                stream,
-                targets.policies.access_log.as_ref(),
-                None,
-                started,
-                status,
-                &err,
-                targets.transport_security,
-            )
-            .await;
+            crate::request_hooks::emit_pre_dispatch_rejection(targets.hooks.as_ref(), None, status, &err);
+            reject_observed_with_security(stream, targets.policies.access_log.as_ref(), None, started, status, &err, targets.transport_security).await;
             return ConnectionDisposition::Close;
         }
     };
     request.is_http2 = version == crate::HttpTransportVersion::Http2;
+    let response_version = keepalive_buffer.last_http10();
     let req_id = crate::request_hooks::request_id_from(&request);
     let log_capture = targets
         .policies
@@ -409,33 +399,12 @@ where
         return disposition;
     }
 
-    let Ok(request_guard) = admit_and_sanitize(
-        stream,
-        &mut request,
-        &req_id,
-        log_capture.as_ref(),
-        started,
-        peer,
-        targets,
-    )
-    .await
-    else {
+    let Ok(request_guard) = admit_and_sanitize(stream, &mut request, &req_id, log_capture.as_ref(), started, peer, targets).await else {
         return ConnectionDisposition::Close;
     };
 
     #[cfg(feature = "wss")]
-    if matches!(
-        try_handle_live_wss(
-            stream,
-            &request,
-            &req_id,
-            log_capture.as_ref(),
-            started,
-            targets,
-        )
-        .await,
-        LiveProtocol::Handled
-    ) {
+    if matches!(try_handle_live_wss(stream, &request, &req_id, log_capture.as_ref(), started, targets).await, LiveProtocol::Handled) {
         drop(request_guard);
         return ConnectionDisposition::Close;
     }
@@ -453,7 +422,7 @@ where
         drop(request_guard);
         return actual;
     }
-    let actual = finish_connection(stream, targets.clone(), request, peer, requested).await;
+    let actual = finish_connection(stream, targets.clone(), request, peer, requested, response_version).await;
     drop(request_guard);
     actual
 }
@@ -470,6 +439,7 @@ pub(crate) async fn handle_connection_loop<S>(
 {
     let socket_guard = conn_guard;
     let mut keepalive_buffer = HttpKeepAliveBuffer::new();
+    let mut header_timer = HeaderTimer::new();
     for request_count in 0..MAX_KEEPALIVE_REQUESTS {
         if run_one_http_request(
             &mut stream,
@@ -477,6 +447,7 @@ pub(crate) async fn handle_connection_loop<S>(
             &targets,
             version,
             &mut keepalive_buffer,
+            &mut header_timer,
             request_count,
         )
         .await

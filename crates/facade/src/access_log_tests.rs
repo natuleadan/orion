@@ -474,7 +474,7 @@ fn dispatch_populates_subject_and_builder_order_is_independent() {
         let (mut client_side, mut server_side) = tokio::io::duplex(4_096);
         let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 12345));
         let req = crate::http_server::HttpRequest { method: String::from("GET"), path: String::from("/ok"), headers: std::collections::BTreeMap::new(), body: Vec::new(), is_http2: false };
-        let _ = crate::http_dispatch::finish_connection(&mut server_side, targets, req, peer, crate::http_io::ConnectionDisposition::Close).await;
+        let _ = crate::http_dispatch::finish_connection(&mut server_side, targets, req, peer, crate::http_io::ConnectionDisposition::Close, crate::http_io::ResponseVersion::Http11).await;
         drop(server_side);
         let mut sink_buf = Vec::new();
         let _ = tokio::io::AsyncReadExt::read_to_end(&mut client_side, &mut sink_buf).await;
