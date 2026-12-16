@@ -197,7 +197,10 @@ pub use server_span::{SpanRuntime, export_user_span, user_span, with_user_span, 
 #[cfg(feature = "resilience")]
 pub mod trace_scope;
 #[cfg(feature = "resilience")]
-pub use trace_scope::{current_ambient_request_id, current_ambient_trace, with_ambient_trace};
+pub use trace_scope::{
+    current_ambient_log_fields, current_ambient_request_id, current_ambient_trace,
+    with_ambient_log_fields, with_ambient_trace,
+};
 #[cfg(feature = "resilience")]
 pub mod observability;
 #[cfg(feature = "resilience")]

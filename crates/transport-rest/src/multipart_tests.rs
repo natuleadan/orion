@@ -188,6 +188,48 @@ fn validate_magic_mime_detects_real_signatures_and_rejects_spoofed_extensions() 
     );
 }
 
+fn streaming_parts(body_bytes: &[u8]) -> Vec<crate::multipart_stream::SpooledMultipartPart> {
+    let mut parser =
+        crate::multipart_stream::StreamingMultipartParser::new(
+            "multipart/form-data; boundary=b",
+            MultipartLimits::default(),
+            1024,
+        )
+        .expect("parser");
+    parser.feed(body_bytes).expect("feed");
+    parser.finish().expect("finish")
+}
+
+#[test]
+fn streaming_parts_validate_magic_filename_and_extension() {
+    let body_bytes = b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"photo.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\r\n--b--\r\n";
+    let parts = streaming_parts(body_bytes);
+    assert_eq!(parts.len(), 1, "one spooled part");
+    let part = &parts[0];
+    assert_eq!(part.validate_filename().expect("safe name"), "photo.png");
+    assert!(part.validate_extensions(&["png"]).is_ok(), "extension allowed");
+    assert_eq!(part.detected_mime().expect("sniffed"), "image/png");
+    assert!(part.validate_magic_mime(&["image/png"]).is_ok(), "real png passes");
+    assert_eq!(
+        part.validate_magic_mime(&["image/jpeg"]),
+        Err(RestError::UnsupportedMediaType),
+        "spoofed expectation rejected"
+    );
+
+    let evil = b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../evil.txt\"\r\n\r\nhello\r\n--b--\r\n";
+    let parts = streaming_parts(evil);
+    assert_eq!(
+        parts[0].validate_filename(),
+        Err(RestError::BadRequest("unsafe multipart filename")),
+        "traversal filename rejected on the streaming path"
+    );
+    assert_eq!(
+        parts[0].validate_extensions(&["txt"]),
+        Err(RestError::BadRequest("unsafe multipart filename")),
+        "extension check also rejects traversal"
+    );
+}
+
 #[test]
 fn detect_mime_from_bytes_recognizes_json_and_html() {
     assert_eq!(detect_mime_from_bytes(b"{\"a\":1}"), "application/json");

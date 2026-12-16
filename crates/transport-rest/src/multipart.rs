@@ -164,37 +164,8 @@ impl MultipartFields {
                 .as_deref()
                 .filter(|name| !name.is_empty())
                 .ok_or(RestError::BadRequest("unsafe multipart filename"))?;
-            if filename.contains('/')
-                || filename.contains('\\')
-                || filename.contains("..")
-                || filename.bytes().any(|b| b < 0x20 || b == 0x7f)
-                || orion_security::contains_bidi_control(filename)
-            {
-                return Err(RestError::BadRequest("unsafe multipart filename"));
-            }
-            let Some((stem, final_ext)) = filename.rsplit_once('.') else {
-                return Err(RestError::UnsupportedMediaType);
-            };
-            if stem.is_empty() || final_ext.is_empty() {
-                return Err(RestError::BadRequest("unsafe multipart filename"));
-            }
-            let ok = allowed.iter().any(|candidate| {
-                let clean = candidate.strip_prefix('.').unwrap_or(candidate);
-                if clean.is_empty() {
-                    return false;
-                }
-                if clean.contains('.') {
-                    let needed = clean.len() + 1;
-                    filename.len() > needed
-                        && filename.as_bytes()[filename.len() - needed] == b'.'
-                        && filename[filename.len() - clean.len()..].eq_ignore_ascii_case(clean)
-                } else {
-                    final_ext.eq_ignore_ascii_case(clean)
-                }
-            });
-            if !ok {
-                return Err(RestError::UnsupportedMediaType);
-            }
+            check_safe_upload_name(filename)?;
+            check_upload_extension(filename, allowed)?;
         }
         Ok(())
     }
@@ -218,6 +189,56 @@ impl MultipartFields {
         }
         Ok(())
     }
+}
+
+/// Rejects upload filenames that are not bare, safe base names.
+///
+/// # Errors
+/// Returns [`RestError::BadRequest`] for empty names, path separators,
+/// `..`, control bytes, or bidi controls.
+pub(crate) fn check_safe_upload_name(filename: &str) -> Result<(), RestError> {
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+        || filename.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || orion_security::contains_bidi_control(filename)
+    {
+        return Err(RestError::BadRequest("unsafe multipart filename"));
+    }
+    Ok(())
+}
+
+/// Checks the final extension of a (safe) upload filename against `allowed`.
+///
+/// # Errors
+/// Returns [`RestError::BadRequest`] for a missing stem/extension and
+/// [`RestError::UnsupportedMediaType`] when no allowed entry matches.
+pub(crate) fn check_upload_extension(filename: &str, allowed: &[&str]) -> Result<(), RestError> {
+    let Some((stem, final_ext)) = filename.rsplit_once('.') else {
+        return Err(RestError::UnsupportedMediaType);
+    };
+    if stem.is_empty() || final_ext.is_empty() {
+        return Err(RestError::BadRequest("unsafe multipart filename"));
+    }
+    let ok = allowed.iter().any(|candidate| {
+        let clean = candidate.strip_prefix('.').unwrap_or(candidate);
+        if clean.is_empty() {
+            return false;
+        }
+        if clean.contains('.') {
+            let needed = clean.len() + 1;
+            filename.len() > needed
+                && filename.as_bytes()[filename.len() - needed] == b'.'
+                && filename[filename.len() - clean.len()..].eq_ignore_ascii_case(clean)
+        } else {
+            final_ext.eq_ignore_ascii_case(clean)
+        }
+    });
+    if !ok {
+        return Err(RestError::UnsupportedMediaType);
+    }
+    Ok(())
 }
 
 /// Sniffs common binary and text MIME types from leading magic bytes.

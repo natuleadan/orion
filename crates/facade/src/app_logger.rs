@@ -172,6 +172,19 @@ impl AppLogger {
                 entries.push((*name, value.clone()));
             }
         }
+        // Ambient task-local fields (logc-style scopes) ride along unless the
+        // caller already supplied the same name explicitly.
+        let ambient_owned: Vec<(String, LogValue)> = crate::trace_scope::current_ambient_log_fields()
+            .into_iter()
+            .filter(|(name, _)| {
+                !RESERVED_KEYS.contains(&name.as_str())
+                    && !fields.iter().any(|(explicit, _)| *explicit == name)
+            })
+            .map(|(name, value)| (name, LogValue::Text(value)))
+            .collect();
+        for (name, value) in &ambient_owned {
+            entries.push((name.as_str(), value.clone()));
+        }
         let formatted = match self.output_format {
             LogOutputFormat::Json => orion_security::log::format_typed_log_json(&entries),
             _ => orion_security::log::format_typed_log(&entries),

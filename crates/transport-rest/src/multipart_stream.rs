@@ -4,7 +4,10 @@ use std::io::Read;
 use std::path::Path;
 
 use crate::error::RestError;
-use crate::multipart::{MultipartLimits, boundary_from, find_subslice, parse_part_header_block};
+use crate::multipart::{
+    MultipartLimits, boundary_from, check_safe_upload_name, check_upload_extension,
+    detect_mime_from_bytes, find_subslice, parse_part_header_block,
+};
 use crate::server::upload::{SpoolError, BodyStorageMode, SpoolStorage, UploadSpool};
 
 const MAX_PART_HEADER_BYTES: usize = 8 * 1024;
@@ -69,6 +72,66 @@ impl SpooledMultipartPart {
         self.spool
             .read_all()
             .map_err(|_err| RestError::BadRequest("failed to read spooled multipart part"))
+    }
+
+    /// Returns the safe upload filename, rejecting traversal-shaped names.
+    ///
+    /// The streaming parser stores the client-supplied name verbatim, so
+    /// consumers that persist parts to disk must call this (or
+    /// [`Self::validate_extensions`]) before using the name as a path.
+    ///
+    /// # Errors
+    /// Returns [`RestError::BadRequest`] when the filename is missing,
+    /// empty, or contains separators, `..`, controls, or bidi controls.
+    pub fn validate_filename(&self) -> Result<&str, RestError> {
+        let filename = self
+            .filename
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .ok_or(RestError::BadRequest("unsafe multipart filename"))?;
+        check_safe_upload_name(filename)?;
+        Ok(filename)
+    }
+
+    /// Validates the filename extension against `allowed` (file parts only).
+    ///
+    /// # Errors
+    /// Returns [`RestError::BadRequest`] for unsafe filenames and
+    /// [`RestError::UnsupportedMediaType`] for disallowed extensions.
+    pub fn validate_extensions(&self, allowed: &[&str]) -> Result<(), RestError> {
+        let filename = self.validate_filename()?;
+        check_upload_extension(filename, allowed)
+    }
+
+    /// Sniffs the payload MIME type from leading magic bytes.
+    ///
+    /// # Errors
+    /// Returns [`RestError::BadRequest`] if reading the spooled payload fails.
+    pub fn detected_mime(&self) -> Result<&'static str, RestError> {
+        // Sniffing needs only the leading bytes; never load a whole spooled
+        // part back into memory for it (that would defeat spill-to-disk).
+        let prefix = self
+            .spool
+            .read_prefix(512)
+            .map_err(|_err| RestError::BadRequest("failed to read spooled multipart part"))?;
+        Ok(detect_mime_from_bytes(&prefix))
+    }
+
+    /// Validates the payload against `allowed_mimes` by magic bytes (file parts only).
+    ///
+    /// Prevents extension spoofing on the streaming path (for example an
+    /// executable payload renamed to `.png`).
+    ///
+    /// # Errors
+    /// Returns [`RestError::UnsupportedMediaType`] when the detected type
+    /// is not allowed, or [`RestError::BadRequest`] on spool read failure.
+    pub fn validate_magic_mime(&self, allowed_mimes: &[&str]) -> Result<(), RestError> {
+        let detected = self.detected_mime()?;
+        if allowed_mimes.iter().any(|allowed| allowed.eq_ignore_ascii_case(detected)) {
+            Ok(())
+        } else {
+            Err(RestError::UnsupportedMediaType)
+        }
     }
 }
 
