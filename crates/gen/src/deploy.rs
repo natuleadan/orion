@@ -43,6 +43,7 @@ pub fn render_dockerfile(service: &str, port: u16) -> Result<String, GenError> {
          WORKDIR /app\n\
          COPY . .\n\
          RUN cargo build --release --bin {service}\n\
+         RUN strip /app/target/release/{service}\n\
          \n\
          FROM gcr.io/distroless/cc-debian12\n\
          WORKDIR /app\n\
@@ -81,6 +82,7 @@ pub fn render_dockerfile_with_manifest_path(
          WORKDIR /app\n\
          COPY . .\n\
          RUN cargo build --release --manifest-path {manifest_path} --bin {service}\n\
+         RUN strip /app/{target_dir}/release/{service}\n\
          \n\
          FROM gcr.io/distroless/cc-debian12\n\
          WORKDIR /app\n\
@@ -373,6 +375,7 @@ mod tests {
         let df = render_dockerfile("orders-api", 8080).expect("dockerfile");
         assert!(df.contains("EXPOSE 8080") && df.contains("/usr/local/bin/orders-api"));
         assert!(df.contains("FROM rust:1.88-slim"), "builder pin compiles edition 2024 let-chains: {df}");
+        assert!(df.contains("RUN strip /app/target/release/orders-api"), "binary stripped before copy: {df}");
         let df_nested = render_dockerfile_with_manifest_path("orders-api", 8080, "examples/Cargo.toml")
             .expect("nested dockerfile");
         assert!(
@@ -397,6 +400,7 @@ mod tests {
         assert!(render_k8s_manifests("orders-api", "bad\\image", 8080, 1).is_err());
         assert!(render_k8s_cronjob("nightly-cleanup", "0 * * * *\n", "img:1").is_err());
         assert!(df_nested.contains("FROM rust:1.88-slim"), "variant pin matches default: {df_nested}");
+        assert!(df_nested.contains("RUN strip /app/examples/target/release/orders-api"), "nested binary stripped: {df_nested}");
         for bad_path in [
             "x;id>/tmp/pwned;true/Cargo.toml",
             "$(touch${IFS}/tmp/pwn)/Cargo.toml",

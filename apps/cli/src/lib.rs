@@ -1,6 +1,7 @@
 //! Operational inspection, code generation, and diagnostics CLI for Orion.
 
 mod deploy;
+mod kube_flags;
 mod error;
 mod snapshot;
 mod redact;
@@ -144,8 +145,8 @@ pub enum CliCommand {
 /// # Errors
 /// Returns [`CommandFailure`] if the command is missing/unknown or `--output` is invalid.
 pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFailure> {
-    let ExtractedFlags { positional, format, output_file, manifest_path, templates } = extract_flags(args)?;
-
+    let ExtractedFlags { positional, format, output_file, manifest_path, templates, kube } = extract_flags(args)?;
+    let kube_flags_present = kube.present();
     let Some(&cmd) = positional.first() else {
         return Err(CommandFailure::UnknownCommand("<empty>".to_owned()));
     };
@@ -161,56 +162,7 @@ pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFa
         "doctor" => CliCommand::Doctor,
         "metrics" => CliCommand::Metrics,
         "version" => CliCommand::Version,
-        "gen" | "regen" => {
-            let Some(&head) = positional.get(1) else {
-                return Err(CommandFailure::InvalidFlag("gen requires <domain>".to_owned()));
-            };
-            if cmd == "gen" && head == "app" {
-                let Some(&name) = positional.get(2) else {
-                    return Err(CommandFailure::InvalidFlag("gen app requires <name>".to_owned()));
-                };
-                CliCommand::GenApp {
-                    name: name.to_owned(),
-                    out_dir: PathBuf::from(positional.get(3).copied().unwrap_or(".")),
-                }
-            } else if cmd == "gen" && head == "ready-resource" {
-                let kind = positional
-                    .get(2)
-                    .and_then(|value| ScaffoldBundleKind::parse(value))
-                    .ok_or_else(|| CommandFailure::InvalidFlag("gen ready-resource requires <auth|file-upload|email>".to_owned()))?;
-                CliCommand::GenReady {
-                    kind,
-                    out_dir: PathBuf::from(positional.get(3).copied().unwrap_or("src/modules")),
-                }
-            } else if cmd == "gen" && head != "resource" {
-                if let Some(kind) = ScaffoldKind::parse(head) {
-                    let Some(&name) = positional.get(2) else {
-                        return Err(CommandFailure::InvalidFlag("gen artifact requires <name>".to_owned()));
-                    };
-                    CliCommand::GenArtifact {
-                        kind,
-                        name: name.to_owned(),
-                        out_dir: PathBuf::from(positional.get(3).copied().unwrap_or("src/modules")),
-                    }
-                } else {
-                    CliCommand::Gen { domain: head.to_owned(), out_dir: PathBuf::from(positional.get(2).copied().unwrap_or("src/modules")), templates: templates.clone().map(PathBuf::from) }
-                }
-            } else if cmd == "regen" {
-                CliCommand::Regen {
-                    domain: head.to_owned(),
-                    out_dir: PathBuf::from(positional.get(2).copied().unwrap_or("src/modules")),
-                    templates: templates.clone().map(PathBuf::from),
-                }
-            } else {
-                let domain = if head == "resource" {
-                    positional.get(2).copied().ok_or_else(|| CommandFailure::InvalidFlag("gen resource requires <domain>".to_owned()))?
-                } else {
-                    head
-                };
-                let out_dir = PathBuf::from(positional.get(3).copied().unwrap_or(positional.get(2).copied().unwrap_or("src/modules")));
-                CliCommand::Gen { domain: domain.to_owned(), out_dir, templates: templates.clone().map(PathBuf::from) }
-            }
-        }
+        "gen" | "regen" => parse_gen_command(cmd, &positional, templates.as_deref())?,
         "model" => {
             let Some(&ddl) = positional.get(1) else {
                 return Err(CommandFailure::InvalidFlag("model requires <schema.sql>".to_owned()));
@@ -232,6 +184,11 @@ pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFa
                 Some(path) => target.with_output_file(path.clone()),
                 None => target,
             };
+            let target = if cmd == "kube" {
+                target.with_kube_options(kube.options()?)
+            } else {
+                target
+            };
             CliCommand::Deploy(target)
         }
         other => return Err(CommandFailure::UnknownCommand(other.to_owned())),
@@ -246,7 +203,62 @@ pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFa
     if templates.is_some() && !matches!(parsed, CliCommand::Gen { .. } | CliCommand::Regen { .. }) {
         return Err(CommandFailure::InvalidFlag("--templates is only supported for gen/regen".to_owned()));
     }
+    if kube_flags_present && !matches!(parsed, CliCommand::Deploy(DeployTarget::Kube { .. })) {
+        return Err(CommandFailure::InvalidFlag("--namespace/--cpu-*/--memory-*/--hpa-* flags are only supported for kube".to_owned()));
+    }
     Ok((parsed, format))
+}
+
+fn parse_gen_command(cmd: &str, positional: &[&str], templates: Option<&str>) -> Result<CliCommand, CommandFailure> {
+    let Some(&head) = positional.get(1) else {
+        return Err(CommandFailure::InvalidFlag("gen requires <domain>".to_owned()));
+    };
+    Ok(if cmd == "gen" && head == "app" {
+        let Some(&name) = positional.get(2) else {
+            return Err(CommandFailure::InvalidFlag("gen app requires <name>".to_owned()));
+        };
+        CliCommand::GenApp {
+            name: name.to_owned(),
+            out_dir: PathBuf::from(positional.get(3).copied().unwrap_or(".")),
+        }
+    } else if cmd == "gen" && head == "ready-resource" {
+        let kind = positional
+            .get(2)
+            .and_then(|value| ScaffoldBundleKind::parse(value))
+            .ok_or_else(|| CommandFailure::InvalidFlag("gen ready-resource requires <auth|file-upload|email>".to_owned()))?;
+        CliCommand::GenReady {
+            kind,
+            out_dir: PathBuf::from(positional.get(3).copied().unwrap_or("src/modules")),
+        }
+    } else if cmd == "gen" && head != "resource" {
+        if let Some(kind) = ScaffoldKind::parse(head) {
+            let Some(&name) = positional.get(2) else {
+                return Err(CommandFailure::InvalidFlag("gen artifact requires <name>".to_owned()));
+            };
+            CliCommand::GenArtifact {
+                kind,
+                name: name.to_owned(),
+                out_dir: PathBuf::from(positional.get(3).copied().unwrap_or("src/modules")),
+            }
+        } else {
+            CliCommand::Gen { domain: head.to_owned(), out_dir: PathBuf::from(positional.get(2).copied().unwrap_or("src/modules")), templates: templates.map(PathBuf::from) }
+        }
+    } else if cmd == "regen" {
+        CliCommand::Regen {
+            domain: head.to_owned(),
+            out_dir: PathBuf::from(positional.get(2).copied().unwrap_or("src/modules")),
+            templates: templates.map(PathBuf::from),
+        }
+    } else {
+        let domain = if head == "resource" {
+            positional.get(2).copied().ok_or_else(|| CommandFailure::InvalidFlag("gen resource requires <domain>".to_owned()))?
+        } else {
+            head
+        };
+        let out_dir = PathBuf::from(positional.get(3).copied().unwrap_or(positional.get(2).copied().unwrap_or("src/modules")));
+        CliCommand::Gen { domain: domain.to_owned(), out_dir, templates: templates.map(PathBuf::from) }
+    }
+    )
 }
 
 /// Executes a parsed CLI command, writing formatted output to `writer`.

@@ -2,8 +2,12 @@
 
 use std::io::Write;
 
-use orion_gen::{render_dockerfile, render_dockerfile_with_manifest_path, render_k8s_cronjob, render_k8s_manifests};
+use orion_gen::{
+    HpaSpec, K8sManifestOptions, ResourceRequirements, render_dockerfile,
+    render_dockerfile_with_manifest_path, render_k8s_cronjob, render_k8s_manifests_with_options,
+};
 
+use crate::kube_flags::KubeFlags;
 use crate::{CommandFailure, OutputFormat, escape_json_str};
 
 /// Parsed opt-in deployment manifest target.
@@ -31,6 +35,12 @@ pub enum DeployTarget {
         port: u16,
         /// Desired replica count.
         replicas: u16,
+        /// Optional namespace label (`--namespace`).
+        namespace: Option<String>,
+        /// Optional container resource requirements (`--cpu-*`/`--memory-*`).
+        resources: Option<ResourceRequirements>,
+        /// Optional CPU autoscaler parameters (`--hpa-*`).
+        hpa: Option<HpaSpec>,
         /// Optional file the rendered manifest is written to instead of stdout.
         output_file: Option<String>,
     },
@@ -56,6 +66,23 @@ impl DeployTarget {
             Self::Docker { output_file, .. }
             | Self::Kube { output_file, .. }
             | Self::CronJob { output_file, .. } => *output_file = path,
+        }
+        self
+    }
+
+    /// Sets namespace, resources, and HPA options (kube targets only).
+    ///
+    /// `parse_args` rejects the flags outside `kube` before execution; the
+    /// `debug_assert` guards internal misuse on other targets.
+    #[must_use]
+    pub fn with_kube_options(mut self, options: K8sManifestOptions) -> Self {
+        match &mut self {
+            Self::Kube { namespace, resources, hpa, .. } => {
+                *namespace = options.namespace;
+                *resources = options.resources;
+                *hpa = options.hpa;
+            }
+            _ => debug_assert!(false, "kube options only apply to kube targets"),
         }
         self
     }
@@ -120,6 +147,9 @@ pub fn parse_deploy(cmd: &str, positional: &[&str]) -> Result<DeployTarget, Comm
                 image: image.to_owned(),
                 port,
                 replicas,
+                namespace: None,
+                resources: None,
+                hpa: None,
                 output_file: None,
             })
         }
@@ -165,8 +195,18 @@ pub fn execute_deploy<W: Write>(
             };
             (rendered, output_file.clone())
         }
-        DeployTarget::Kube { service, image, port, replicas, output_file } => (
-            render_k8s_manifests(service, image, *port, *replicas)?,
+        DeployTarget::Kube { service, image, port, replicas, namespace, resources, hpa, output_file } => (
+            render_k8s_manifests_with_options(
+                service,
+                image,
+                *port,
+                *replicas,
+                &K8sManifestOptions {
+                    namespace: namespace.clone(),
+                    resources: resources.clone(),
+                    hpa: *hpa,
+                },
+            )?,
             output_file.clone(),
         ),
         DeployTarget::CronJob { name, schedule, image, output_file } => {
@@ -206,6 +246,24 @@ pub(crate) struct ExtractedFlags<'a> {
     pub(crate) output_file: Option<String>,
     pub(crate) manifest_path: Option<String>,
     pub(crate) templates: Option<String>,
+    pub(crate) kube: KubeFlags,
+}
+
+/// Consumes one `--flag value` / `--flag=value` pair when `arg` matches.
+fn flag_value(args: &[&str], i: &mut usize, arg: &str, flag: &str) -> Result<Option<String>, CommandFailure> {
+    if arg == flag {
+        let value = args
+            .get(*i + 1)
+            .filter(|next| !next.starts_with("--"))
+            .ok_or_else(|| CommandFailure::InvalidFlag(format!("{flag} requires a value")))?;
+        *i += 2;
+        return Ok(Some((*value).to_owned()));
+    }
+    if let Some(value) = arg.strip_prefix(&format!("{flag}=")) {
+        *i += 1;
+        return Ok(Some(value.to_owned()));
+    }
+    Ok(None)
 }
 
 /// Splits raw arguments into positional tokens plus `--output`/`--file`/`--manifest-path` values.
@@ -217,10 +275,43 @@ pub(crate) fn extract_flags<'a>(args: &[&'a str]) -> Result<ExtractedFlags<'a>, 
     let mut output_file: Option<String> = None;
     let mut manifest_path: Option<String> = None;
     let mut templates: Option<String> = None;
+    let mut kube = KubeFlags::default();
     let mut positional = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let arg = args[i];
+        if let Some(value) = flag_value(args, &mut i, arg, "--namespace")? {
+            kube.namespace = Some(value);
+            continue;
+        }
+        if let Some(value) = flag_value(args, &mut i, arg, "--cpu-request")? {
+            kube.cpu_request = Some(value);
+            continue;
+        }
+        if let Some(value) = flag_value(args, &mut i, arg, "--cpu-limit")? {
+            kube.cpu_limit = Some(value);
+            continue;
+        }
+        if let Some(value) = flag_value(args, &mut i, arg, "--memory-request")? {
+            kube.memory_request = Some(value);
+            continue;
+        }
+        if let Some(value) = flag_value(args, &mut i, arg, "--memory-limit")? {
+            kube.memory_limit = Some(value);
+            continue;
+        }
+        if let Some(value) = flag_value(args, &mut i, arg, "--hpa-min")? {
+            kube.hpa_min = Some(value);
+            continue;
+        }
+        if let Some(value) = flag_value(args, &mut i, arg, "--hpa-max")? {
+            kube.hpa_max = Some(value);
+            continue;
+        }
+        if let Some(value) = flag_value(args, &mut i, arg, "--hpa-cpu")? {
+            kube.hpa_cpu = Some(value);
+            continue;
+        }
         if arg == "--output" {
             let Some(val) = args.get(i + 1) else {
                 return Err(CommandFailure::InvalidFlag("--output requires a value".to_owned()));
@@ -262,7 +353,14 @@ pub(crate) fn extract_flags<'a>(args: &[&'a str]) -> Result<ExtractedFlags<'a>, 
             i += 1;
         }
     }
-    Ok(ExtractedFlags { positional, format, output_file, manifest_path, templates })
+    Ok(ExtractedFlags {
+        positional,
+        format,
+        output_file,
+        manifest_path,
+        templates,
+        kube,
+    })
 }
 
 #[cfg(test)]
@@ -374,5 +472,6 @@ mod file_output_tests {
         assert!(regenerated.contains("marker Orders"), "regen applies overrides: {regenerated}");
         let _ignored = std::fs::remove_dir_all(&root);
     }
+
 
 }
