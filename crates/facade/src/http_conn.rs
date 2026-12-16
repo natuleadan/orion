@@ -403,6 +403,12 @@ where
         .as_ref()
         .map(|_| capture_log_fields(&request));
 
+    if let Some(disposition) =
+        crate::http_probe::try_handle_fast_probe(stream, &request, targets, request_count, log_capture.as_ref(), started).await
+    {
+        return disposition;
+    }
+
     let Ok(request_guard) = admit_and_sanitize(
         stream,
         &mut request,

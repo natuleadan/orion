@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::io::IoSlice;
 use std::time::Duration;
 
 use orion_contracts::{DomainError, ErrorKind};
@@ -376,15 +377,34 @@ pub(crate) async fn write_response_with_disposition<S: tokio::io::AsyncWrite + U
     };
     let head = format_response_head(status, Some(content_len), extra, security, disposition);
     let write_budget = Duration::from_millis(timeouts.write_chunk_ms.max(1));
-    tokio::time::timeout(write_budget, stream.write_all(head.as_bytes()))
-        .await
-        .map_err(|_elapsed| internal("write timeout"))?
-        .map_err(|_err| internal("write failed"))?;
-    for chunk in effective_body.chunks(WRITE_CHUNK_SIZE) {
-        tokio::time::timeout(write_budget, stream.write_all(chunk))
+    if head.len() + effective_body.len() <= WRITE_CHUNK_SIZE {
+        let mut owned_slices = [IoSlice::new(head.as_bytes()), IoSlice::new(effective_body)];
+        let mut slices: &mut [IoSlice<'_>] = &mut owned_slices;
+        let total = head.len() + effective_body.len();
+        let mut written = 0_usize;
+        let write_all = async {
+            while written < total {
+                let n = stream.write_vectored(slices).await.map_err(|_err| internal("write failed"))?;
+                if n == 0 || n > total - written {
+                    return Err(internal("write failed"));
+                }
+                written += n;
+                IoSlice::advance_slices(&mut slices, n);
+            }
+            Ok::<(), DomainError>(())
+        };
+        tokio::time::timeout(write_budget, write_all).await.map_err(|_elapsed| internal("write timeout"))??;
+    } else {
+        tokio::time::timeout(write_budget, stream.write_all(head.as_bytes()))
             .await
             .map_err(|_elapsed| internal("write timeout"))?
             .map_err(|_err| internal("write failed"))?;
+        for chunk in effective_body.chunks(WRITE_CHUNK_SIZE) {
+            tokio::time::timeout(write_budget, stream.write_all(chunk))
+                .await
+                .map_err(|_elapsed| internal("write timeout"))?
+                .map_err(|_err| internal("write failed"))?;
+        }
     }
     match disposition {
         ConnectionDisposition::KeepAlive => {
@@ -471,3 +491,6 @@ where
     }
 }
 
+#[cfg(test)]
+#[path = "http_io_tests.rs"]
+mod tests;
