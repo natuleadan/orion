@@ -3,6 +3,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use crate::error::CodecError;
+use crate::json_scan::{StringScanner, SwarStringScanner};
 /// JSON value AST.
 #[derive(Debug, Clone, PartialEq)]
 #[expect(clippy::exhaustive_enums, reason = "closed RFC 8259 JSON value set")]
@@ -53,7 +54,21 @@ pub fn parse_json(input: &str) -> Result<JsonValue, CodecError> {
 /// Returns [`CodecError`] on syntax errors, duplicate keys, broken surrogates,
 /// non-finite floats, or limit violations.
 pub fn parse_json_with_limits(input: &str, limits: JsonLimits) -> Result<JsonValue, CodecError> {
-    parse_inner(input, limits).map_err(|(error, _offset)| error)
+    parse_inner(input, limits, &SwarStringScanner).map_err(|(error, _offset)| error)
+}
+
+/// Parses a strict RFC 8259 JSON payload with a caller-provided string scanner.
+///
+/// The default entry points use [`SwarStringScanner`]; pass a custom
+/// [`StringScanner`] to plug in an accelerated implementation (for example a
+/// SIMD-backed one from an external crate) without changing parse semantics.
+///
+/// # Errors
+///
+/// Returns [`CodecError`] on syntax errors, duplicate keys, broken surrogates,
+/// non-finite floats, or limit violations.
+pub fn parse_json_with_scanner(input: &str, limits: JsonLimits, scanner: &dyn StringScanner) -> Result<JsonValue, CodecError> {
+    parse_inner(input, limits, scanner).map_err(|(error, _offset)| error)
 }
 
 /// Parses a strict RFC 8259 JSON payload and reports the failure position.
@@ -73,7 +88,17 @@ pub fn parse_json_detailed(input: &str) -> Result<JsonValue, JsonParseError> {
 /// Returns [`JsonParseError`] carrying the underlying [`CodecError`] plus the
 /// byte offset, line and column where the parser stopped.
 pub fn parse_json_with_limits_detailed(input: &str, limits: JsonLimits) -> Result<JsonValue, JsonParseError> {
-    parse_inner(input, limits).map_err(|(error, offset)| JsonParseError::at(input, error, offset))
+    parse_json_with_limits_detailed_and_scanner(input, limits, &SwarStringScanner)
+}
+
+/// Parses with explicit [`JsonLimits`] and a caller-provided string scanner, reporting the failure position.
+///
+/// # Errors
+///
+/// Returns [`JsonParseError`] carrying the underlying [`CodecError`] plus the
+/// byte offset, line and column where the parser stopped.
+pub fn parse_json_with_limits_detailed_and_scanner(input: &str, limits: JsonLimits, scanner: &dyn StringScanner) -> Result<JsonValue, JsonParseError> {
+    parse_inner(input, limits, scanner).map_err(|(error, offset)| JsonParseError::at(input, error, offset))
 }
 
 /// A [`CodecError`] located at a byte offset in the input (line/column are 1-based byte positions).
@@ -89,11 +114,7 @@ impl JsonParseError {
         let offset = offset.min(input.len());
         let prefix = &input.as_bytes()[..offset];
         let mut line = 1usize;
-        for byte in prefix {
-            if *byte == b'\n' {
-                line += 1;
-            }
-        }
+        for byte in prefix { if *byte == b'\n' { line += 1; } }
         let column = 1 + prefix.iter().rev().take_while(|&&byte| byte != b'\n').count();
         Self { kind, offset, line, column }
     }
@@ -107,27 +128,21 @@ impl JsonParseError {
     #[must_use] pub const fn column(&self) -> usize { self.column }
 }
 impl core::fmt::Display for JsonParseError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{} at line {} column {}", self.kind, self.line, self.column)
-    }
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { write!(f, "{} at line {} column {}", self.kind, self.line, self.column) }
 }
 impl core::error::Error for JsonParseError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { Some(&self.kind) }
 }
-fn parse_inner(input: &str, limits: JsonLimits) -> Result<JsonValue, (CodecError, usize)> {
+fn parse_inner(input: &str, limits: JsonLimits, scanner: &dyn StringScanner) -> Result<JsonValue, (CodecError, usize)> {
     if input.len() > limits.max_bytes {
         return Err((CodecError::SizeLimitExceeded, limits.max_bytes.min(input.len())));
     }
-    let mut parser = JsonParser { bytes: input.as_bytes(), pos: 0, limits };
+    let mut parser = JsonParser { bytes: input.as_bytes(), pos: 0, limits, scanner };
     parser.skip_ws();
-    if parser.pos >= parser.bytes.len() {
-        return Err((CodecError::InvalidJson, parser.pos));
-    }
+    if parser.pos >= parser.bytes.len() { return Err((CodecError::InvalidJson, parser.pos)); }
     let value = parser.parse_value(0).map_err(|error| (error, parser.pos))?;
     parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err((CodecError::InvalidJson, parser.pos));
-    }
+    if parser.pos != parser.bytes.len() { return Err((CodecError::InvalidJson, parser.pos)); }
     Ok(value)
 }
 /// Returns `true` when `lexeme` is a syntactically valid RFC 8259 number.
@@ -154,12 +169,13 @@ pub(crate) fn is_valid_number_lexeme(lexeme: &str) -> bool {
     pos == bytes.len()
 }
 pub use crate::json_write::{to_json_string, to_json_string_pretty, to_json_string_pretty_with_indent};
-struct JsonParser<'a> {
+struct JsonParser<'a, 's> {
     bytes: &'a [u8],
     pos: usize,
     limits: JsonLimits,
+    scanner: &'s dyn StringScanner,
 }
-impl JsonParser<'_> {
+impl JsonParser<'_, '_> {
     fn skip_ws(&mut self) {
         while self.pos + 8 <= self.bytes.len()
             && self.bytes[self.pos..self.pos + 8]
@@ -266,25 +282,30 @@ impl JsonParser<'_> {
         }
     }
     fn flush_segment(&self, out: &mut String, start: usize) -> Result<(), CodecError> {
-        if start < self.pos {
-            let segment = core::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_utf| CodecError::InvalidUtf8)?;
-            out.push_str(segment);
-        }
+        if start < self.pos { out.push_str(core::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_utf| CodecError::InvalidUtf8)?); }
         Ok(())
     }
     fn parse_string(&mut self) -> Result<String, CodecError> {
         self.pos += 1;
         let mut out = String::new();
         let mut segment_start = self.pos;
-        while let Some(b) = self.peek() {
-            match b {
+        loop {
+            let Some(idx) = self.scanner.find_string_special(self.bytes, self.pos) else {
+                return Err(CodecError::InvalidJson);
+            };
+            // A scanner violating its contract (index behind the cursor or
+            // past the input) rejects as invalid instead of panicking.
+            if idx < self.pos || self.bytes.get(idx).is_none() {
+                return Err(CodecError::InvalidJson);
+            }
+            self.pos = idx;
+            self.flush_segment(&mut out, segment_start)?;
+            match self.bytes[idx] {
                 b'"' => {
-                    self.flush_segment(&mut out, segment_start)?;
                     self.pos += 1;
                     return Ok(out);
                 }
                 b'\\' => {
-                    self.flush_segment(&mut out, segment_start)?;
                     self.pos += 1;
                     let esc = self.peek().ok_or(CodecError::InvalidJson)?;
                     self.pos += 1;
@@ -302,13 +323,9 @@ impl JsonParser<'_> {
                     }
                     segment_start = self.pos;
                 }
-                0x00..=0x1f => return Err(CodecError::InvalidJson),
-                _ => {
-                    self.pos += 1;
-                }
+                _ => return Err(CodecError::InvalidJson),
             }
         }
-        Err(CodecError::InvalidJson)
     }
     fn parse_unicode_escape(&mut self) -> Result<char, CodecError> {
         let code = self.read_hex4()?;
@@ -403,12 +420,7 @@ pub struct NdjsonDecoder {
 }
 impl NdjsonDecoder {
  /// Creates a new [`NdjsonDecoder`] with [`JsonLimits`].
-    pub const fn new(limits: JsonLimits) -> Self {
-        Self {
-            buf: Vec::new(),
-            limits,
-        }
-    }
+    pub const fn new(limits: JsonLimits) -> Self { Self { buf: Vec::new(), limits } }
  /// Feeds incoming bytes and parses any complete newline-terminated JSON objects.
  ///
  /// # Errors
@@ -416,21 +428,15 @@ impl NdjsonDecoder {
  /// Returns [`CodecError`] on line limit overflow or malformed JSON lines.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<JsonValue>, CodecError> {
         if self.buf.len().saturating_add(chunk.len()) > self.limits.max_bytes {
-            self.buf.clear();
-            return Err(CodecError::SizeLimitExceeded);
+            self.buf.clear(); return Err(CodecError::SizeLimitExceeded);
         }
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
         while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
-            let trimmed = line_bytes
-                .strip_suffix(b"\n")
-                .unwrap_or(&line_bytes)
-                .strip_suffix(b"\r")
-                .unwrap_or(&line_bytes[..line_bytes.len().saturating_sub(1)]);
-            if trimmed.iter().all(|b| matches!(b, b' ' | b'\t')) {
-                continue;
-            }
+            let trimmed = line_bytes.strip_suffix(b"\n").unwrap_or(&line_bytes)
+                .strip_suffix(b"\r").unwrap_or(&line_bytes[..line_bytes.len().saturating_sub(1)]);
+            if trimmed.iter().all(|b| matches!(b, b' ' | b'\t')) { continue; }
             let s = core::str::from_utf8(trimmed).map_err(|_utf| CodecError::InvalidUtf8)?;
             out.push(parse_json_with_limits(s, self.limits)?);
         }
@@ -456,14 +462,7 @@ impl NdjsonDecoder {
 /// Fuzz-target entry helper for `fuzz_json_parser`.
 pub fn fuzz_parse_json(data: &[u8]) {
     if let Ok(s) = core::str::from_utf8(data) {
-        let _ = parse_json_with_limits(
-            s,
-            JsonLimits {
-                max_depth: 32,
-                max_bytes: 65_536,
-                reject_duplicate_keys: true,
-            },
-        );
+        let _ = parse_json_with_limits(s, JsonLimits { max_depth: 32, max_bytes: 65_536, reject_duplicate_keys: true });
     }
     let mut ndjson = NdjsonDecoder::new(JsonLimits::default());
     let _ = ndjson.push(data);

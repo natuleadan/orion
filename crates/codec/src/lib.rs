@@ -15,6 +15,8 @@ pub mod json;
 #[cfg(feature = "json")]
 pub mod json_pointer;
 #[cfg(feature = "json")]
+pub mod json_scan;
+#[cfg(feature = "json")]
 pub mod json_write;
 #[cfg(feature = "json5")]
 pub mod json5;
@@ -46,12 +48,15 @@ pub use json5::{parse_json5, parse_json5_with_limits};
 pub use json::{
     JsonLimits, JsonParseError, JsonValue, NdjsonDecoder, fuzz_parse_json, parse_json,
     parse_json_detailed, parse_json_with_limits, parse_json_with_limits_detailed,
+    parse_json_with_limits_detailed_and_scanner, parse_json_with_scanner,
     reject_unknown_fields, to_json_string,
 };
 #[cfg(feature = "json")]
 pub use json_pointer::{
     JsonPointerSegment, get_by_json_pointer, get_by_pointer, parse_json_pointer,
 };
+#[cfg(feature = "json")]
+pub use json_scan::{ScalarStringScanner, StringScanner, SwarStringScanner};
 #[cfg(feature = "json")]
 pub use json_write::to_json_string_pretty_with_indent;
 #[cfg(feature = "json")]

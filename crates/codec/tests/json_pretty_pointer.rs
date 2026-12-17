@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 
 use orion_codec::{
-    CodecError, JsonLimits, JsonValue, parse_json, parse_json_detailed, parse_json_with_limits,
+    CodecError, JsonLimits, JsonValue, ScalarStringScanner, StringScanner, SwarStringScanner,
+    parse_json, parse_json_detailed, parse_json_with_limits, parse_json_with_scanner,
     to_json_string, to_json_string_pretty, to_json_string_pretty_with_indent,
 };
 use orion_codec::json_pointer::{JsonPointerSegment, get_by_json_pointer, get_by_pointer, parse_json_pointer};
@@ -220,4 +221,93 @@ fn parser_string_segments_preserve_escapes_and_unicode() {
     assert_eq!(parse_json(&unicode).expect("unicode"), JsonValue::String("áéíóú".repeat(50)), "multibyte segments");
     assert_eq!(parse_json("\"unterminated"), Err(CodecError::InvalidJson), "unterminated still invalid");
     assert_eq!(parse_json("\"\u{1}control\""), Err(CodecError::InvalidJson), "raw control still invalid");
+}
+
+// Pluggable string scanning
+
+#[test]
+fn custom_scanner_plugs_into_the_parser_without_changing_results() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingScanner {
+        calls: std::sync::Arc<AtomicUsize>,
+    }
+    impl StringScanner for CountingScanner {
+        fn find_string_special(&self, bytes: &[u8], start: usize) -> Option<usize> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            ScalarStringScanner.find_string_special(bytes, start)
+        }
+    }
+
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let scanner = CountingScanner { calls: std::sync::Arc::clone(&calls) };
+    for input in [
+        r#"{"a":"plain","b":"with \"escapes\" and \u00e9"}"#,
+        "[1, 2.5, true, null, \"text\"]",
+        r#""\ud83d\ude00""#,
+        "{invalid",
+        "\"unterminated",
+    ] {
+        let via_scanner = parse_json_with_scanner(input, JsonLimits::default(), &scanner);
+        assert_eq!(via_scanner, parse_json(input), "scanner result matches default for {input:?}");
+        let via_swar = parse_json_with_scanner(input, JsonLimits::default(), &SwarStringScanner);
+        assert_eq!(via_swar, parse_json(input), "swar result matches default for {input:?}");
+    }
+    assert!(calls.load(Ordering::SeqCst) > 0, "custom scanner was actually consulted");
+}
+
+#[test]
+fn contract_violating_scanner_rejects_instead_of_panicking() {
+    struct PastEnd;
+    impl StringScanner for PastEnd {
+        fn find_string_special(&self, bytes: &[u8], _start: usize) -> Option<usize> {
+            Some(bytes.len() + 5)
+        }
+    }
+    struct BehindCursor;
+    impl StringScanner for BehindCursor {
+        fn find_string_special(&self, _bytes: &[u8], _start: usize) -> Option<usize> {
+            Some(0)
+        }
+    }
+    let input = r#"{"a":"text"}"#;
+    assert_eq!(
+        parse_json_with_scanner(input, JsonLimits::default(), &PastEnd),
+        Err(CodecError::InvalidJson),
+        "index past the input rejects as invalid"
+    );
+    assert_eq!(
+        parse_json_with_scanner(input, JsonLimits::default(), &BehindCursor),
+        Err(CodecError::InvalidJson),
+        "index behind the cursor rejects as invalid"
+    );
+}
+
+#[test]
+fn detailed_parse_with_custom_scanner_keeps_position() {
+    let err = orion_codec::parse_json_with_limits_detailed_and_scanner(
+        "{\n  \"a\": }",
+        JsonLimits::default(),
+        &ScalarStringScanner,
+    )
+    .expect_err("invalid value with custom scanner");
+    assert_eq!(err.kind(), &CodecError::InvalidJson, "kind preserved with custom scanner");
+    assert_eq!(err.line(), 2, "line preserved with custom scanner: {err}");
+    assert_eq!(err.column(), 8, "column preserved with custom scanner: {err}");
+}
+
+#[test]
+fn scanner_pointing_at_plain_byte_rejects_instead_of_looping() {
+    struct PlainPointing;
+    impl StringScanner for PlainPointing {
+        fn find_string_special(&self, _bytes: &[u8], start: usize) -> Option<usize> {
+            Some(start)
+        }
+    }
+    let input = r#"{"a":"text"}"#;
+    assert_eq!(
+        parse_json_with_scanner(input, JsonLimits::default(), &PlainPointing),
+        Err(CodecError::InvalidJson),
+        "in-bounds index on a plain byte rejects fail-closed"
+    );
 }
