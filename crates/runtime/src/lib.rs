@@ -131,6 +131,6 @@ pub use saga::{Saga, SagaError, SagaStep};
 #[cfg(feature = "scheduler")]
 pub use scheduler_publish::CronPublisher;
 #[cfg(feature = "scheduler")]
-pub use scheduler_interval::IntervalJob;
+pub use scheduler_interval::{IntervalJob, MissedTickPolicy};
 #[cfg(feature = "cache")]
 pub use load_flights::LoadFlights;

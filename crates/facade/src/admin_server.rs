@@ -155,7 +155,7 @@ pub(crate) async fn serve_admin_runtime(
         .map_err(|_err| internal("admin bind failed"))?;
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
+            accepted = crate::tcp_accept::accept_tcp(&listener) => {
                 let (mut stream, peer) = accepted.map_err(|_err| internal("admin accept failed"))?;
                 let conn_guard = match admission.accept() {
                     Ok(guard) => guard,

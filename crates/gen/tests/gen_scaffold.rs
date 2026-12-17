@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use orion_gen::{
     AppSpec, ScaffoldKind, GenError, ScaffoldBundleKind, generate_app_to_dir,
     generate_artifact_to_dir, generate_ready_to_dir, render_app, render_artifact,
-    render_ready_resource,
+    render_scaffold_bundle,
 };
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -22,12 +22,14 @@ fn temp_dir(label: &str) -> PathBuf {
 fn app_scaffold_renders_and_writes_a_servable_tree() {
     let files = render_app(&AppSpec::new("shop")).expect("app renders");
     let names: Vec<&str> = files.iter().map(|f| f.file_name).collect();
-    assert_eq!(names, ["Cargo.toml", "src/main.rs", "src/lib.rs", "src/app.rs", "README.md"]);
+    assert_eq!(names, ["src/main.rs", "src/lib.rs", "src/app.rs", "README.md", "Cargo.toml"]);
     let main_rs = files.iter().find(|f| f.file_name == "src/main.rs").expect("main").content.clone();
     assert!(main_rs.contains("build_app"), "main wires the generated app: {main_rs}");
-    assert!(main_rs.contains("#[tokio::main]"), "main runs on tokio: {main_rs}");
+    assert!(main_rs.contains("RuntimeTuning::default().build_runtime()"), "main builds the tuned runtime: {main_rs}");
     let app_rs = files.iter().find(|f| f.file_name == "src/app.rs").expect("app").content.clone();
     assert!(app_rs.contains("AppBuilder::default()"), "app.rs uses the builder: {app_rs}");
+    let cargo = files.iter().find(|f| f.file_name == "Cargo.toml").expect("cargo").content.clone();
+    assert!(!cargo.contains("tokio"), "template manifest keeps no direct runtime crate: {cargo}");
 
     let base = temp_dir("app");
     let written = generate_app_to_dir(&AppSpec::new("shop"), &base).expect("app writes");
@@ -43,31 +45,31 @@ fn app_scaffold_renders_and_writes_a_servable_tree() {
 #[test]
 fn artifacts_render_one_file_per_kind_and_reject_bad_names() {
     for kind in [
-        ScaffoldKind::Controller,
+        ScaffoldKind::Handler,
         ScaffoldKind::Service,
-        ScaffoldKind::Guard,
-        ScaffoldKind::Filter,
-        ScaffoldKind::Pipe,
-        ScaffoldKind::Middleware,
-        ScaffoldKind::Provider,
-        ScaffoldKind::Decorator,
+        ScaffoldKind::AccessGuard,
+        ScaffoldKind::ErrorRecovery,
+        ScaffoldKind::ValueTransform,
+        ScaffoldKind::Interceptor,
+        ScaffoldKind::ServiceProvider,
+        ScaffoldKind::ParamAttribute,
         ScaffoldKind::Module,
     ] {
         let file = render_artifact(kind, "orders").expect("artifact renders");
         assert_eq!(file.file_name, kind.file_name(), "kind {kind:?} names its file");
         assert!(file.content.lines().count() > 3, "template for {kind:?} is substantive");
     }
-    let guard = render_artifact(ScaffoldKind::Guard, "admin_only").expect("guard renders");
-    assert!(guard.content.contains("AdminOnlyGuard"), "pascal name applied: {}", guard.content);
+    let guard = render_artifact(ScaffoldKind::AccessGuard, "admin_only").expect("guard renders");
+    assert!(guard.content.contains("AdminOnlyAccessGuard"), "pascal name applied: {}", guard.content);
     assert!(matches!(
-        render_artifact(ScaffoldKind::Guard, "NotSnake"),
+        render_artifact(ScaffoldKind::AccessGuard, "NotSnake"),
         Err(GenError::InvalidDomainName(_))
     ), "invalid artifact names are rejected");
-    assert_eq!(ScaffoldKind::parse("guard"), Some(ScaffoldKind::Guard));
+    assert_eq!(ScaffoldKind::parse("access-guard"), Some(ScaffoldKind::AccessGuard));
     assert_eq!(ScaffoldKind::parse("bogus"), None);
 
     let out = temp_dir("artifact");
-    let written = generate_artifact_to_dir(ScaffoldKind::Pipe, "trimmed", &out).expect("artifact writes");
+    let written = generate_artifact_to_dir(ScaffoldKind::ValueTransform, "trimmed", &out).expect("artifact writes");
     assert_eq!(written.len(), 1, "one artifact file written");
     assert!(out.join("pipe.rs").exists(), "artifact lands in the output dir");
     let _ = std::fs::remove_dir_all(&out);
@@ -75,17 +77,17 @@ fn artifacts_render_one_file_per_kind_and_reject_bad_names() {
 
 #[test]
 fn ready_resources_render_their_trees_and_write() {
-    let auth = render_ready_resource(ScaffoldBundleKind::Auth).expect("auth renders");
+    let auth = render_scaffold_bundle(ScaffoldBundleKind::Auth).expect("auth renders");
     let auth_names: Vec<&str> = auth.iter().map(|f| f.file_name).collect();
     assert_eq!(auth_names, ["mod.rs", "service.rs", "guard.rs", "dto.rs"]);
     let service = auth.iter().find(|f| f.file_name == "service.rs").expect("service").content.clone();
-    assert!(service.contains("authenticate_bearer"), "auth service delegates to the router: {service}");
+    assert!(service.contains("verify_bearer_credential"), "auth service delegates to the router: {service}");
 
-    let email = render_ready_resource(ScaffoldBundleKind::Email).expect("email renders");
+    let email = render_scaffold_bundle(ScaffoldBundleKind::Email).expect("email renders");
     let email_service = email.iter().find(|f| f.file_name == "service.rs").expect("service").content.clone();
-    assert!(email_service.contains("EmailPort"), "email service uses the port: {email_service}");
+    assert!(email_service.contains("MailTransportPort"), "email service uses the port: {email_service}");
 
-    let upload = render_ready_resource(ScaffoldBundleKind::FileUpload).expect("upload renders");
+    let upload = render_scaffold_bundle(ScaffoldBundleKind::BlobTransfer).expect("upload renders");
     let upload_service = upload.iter().find(|f| f.file_name == "service.rs").expect("service").content.clone();
     assert!(upload_service.contains("UPLOAD_NAME_INVALID"), "upload names are sanitized: {upload_service}");
     let upload_names: Vec<&str> = upload.iter().map(|f| f.file_name).collect();

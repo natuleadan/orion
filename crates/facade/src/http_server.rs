@@ -169,7 +169,7 @@ pub async fn serve_http_with_drain_ms(
     }
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
+            accepted = crate::tcp_accept::accept_tcp(&listener) => {
                 let (mut stream, peer) = accepted.map_err(|_err| internal("accept failed"))?;
                 let conn_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
                     Some(Ok(guard)) => Some(guard),

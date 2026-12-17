@@ -82,10 +82,17 @@ pub use stats_reporter::{StatsReporter, StatsSnapshot};
 pub use http_proxy::HttpProxyAdapter;
 #[cfg(feature = "resilience")]
 pub(crate) mod http_io;
+pub mod cooperative;
+pub mod runtime_metrics;
+pub mod runtime_tuning;
 #[cfg(feature = "resilience")]
 pub mod http_envelopes;
 #[cfg(feature = "resilience")]
 pub use http_envelopes::{cursor_page_response, page_response};
+pub use runtime_metrics::{RuntimeMetricsSnapshot, runtime_metrics};
+pub use runtime_tuning::{RuntimeTuning, TunedRuntime};
+#[cfg(feature = "resilience")]
+mod tcp_accept;
 #[cfg(feature = "resilience")]
 pub mod http_server;
 #[cfg(all(feature = "resilience", feature = "rest", feature = "tls"))]
