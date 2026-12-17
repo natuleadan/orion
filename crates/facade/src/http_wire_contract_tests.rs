@@ -11,7 +11,7 @@ use crate::http_server::HttpRequest;
 use crate::http_targets::ConnectionTargets;
 use crate::pipeline::{HttpKeepAliveBuffer, Pipeline};
 use crate::route_policies::RoutePolicies;
-use crate::server_config::{ContinueMode, DispatchProfile, HttpLimits, ServerTimeouts};
+use crate::server_config::{ConnectionLifetime, ContinueMode, DispatchProfile, HttpLimits, ServerTimeouts};
 
 fn run<F: std::future::Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
@@ -347,4 +347,110 @@ fn isolated_profile_turns_panicking_invoker_into_500_and_keeps_listener() {
         assert!(text2.starts_with("HTTP/1.1 200"), "listener still serves after the panic: {text2}");
         let _ = task.await;
     });
+}
+
+#[test]
+fn connection_lifetime_closes_after_elapsed_max_age() {
+    use crate::http_conn::apply_connection_lifetime;
+    use crate::http_io::ConnectionDisposition;
+    let lifetime = ConnectionLifetime::new().with_max_age_ms(1_000);
+    assert!(matches!(
+        apply_connection_lifetime(ConnectionDisposition::KeepAlive, Duration::from_millis(1_500), lifetime),
+        ConnectionDisposition::Close
+    ), "expired lifetime closes the connection");
+    assert!(matches!(
+        apply_connection_lifetime(ConnectionDisposition::KeepAlive, Duration::from_millis(500), lifetime),
+        ConnectionDisposition::KeepAlive
+    ), "fresh lifetime keeps the connection open");
+    assert!(matches!(
+        apply_connection_lifetime(ConnectionDisposition::KeepAlive, Duration::from_secs(60), ConnectionLifetime::new()),
+        ConnectionDisposition::KeepAlive
+    ), "disabled lifetime never closes");
+    assert!(matches!(
+        apply_connection_lifetime(ConnectionDisposition::Close, Duration::from_millis(1), lifetime),
+        ConnectionDisposition::Close
+    ), "existing close disposition is preserved");
+}
+
+#[test]
+fn connection_lifetime_cap_sends_close_and_ends_the_socket() {
+    run(async {
+        let probe = TaskIdProbe { seen: Arc::new(std::sync::Mutex::new(None)) };
+        let mut targets = targets_with(DispatchProfile::Isolated, Arc::new(probe));
+        targets.policies.connection_lifetime = ConnectionLifetime::new().with_max_age_ms(0);
+        let (mut client, server) = tokio::io::duplex(65_536);
+        let server_task = tokio::spawn(async move {
+            let peer: std::net::SocketAddr = "127.0.0.1:4325".parse().expect("peer");
+            crate::http_dispatch::handle_connection(server, peer, targets, crate::HttpTransportVersion::Http1).await;
+        });
+        client
+            .write_all(b"GET /capped HTTP/1.1\r\nHost: h\r\n\r\n")
+            .await
+            .expect("write");
+        let mut out = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut out)).await;
+        let text = String::from_utf8_lossy(&out).into_owned();
+        assert!(text.starts_with("HTTP/1.1 200"), "request still completes: {text}");
+        assert!(text.contains("connection: close"), "lifetime cap emits connection close: {text}");
+        assert!(read.is_ok(), "connection closes right after the response");
+        let _ = server_task.await;
+    });
+}
+
+#[test]
+fn rest_router_bad_path_encoding_is_validation_error() {
+    use orion_contracts::{CallContext, CancellationToken, CorrelationId, OperationCall, OperationInvoker, ProjectionRole, ReadConsistency, TenantScope, Uuid};
+    use crate::rest_router::RestRouterInvoker;
+    let invoker = RestRouterInvoker::new().get("/users/:id", |_req| {
+        Box::pin(async {
+            Ok(orion_contracts::OperationOutput { status: 200, payload: Vec::new(), metadata: BTreeMap::new() })
+        })
+    });
+    let ctx = CallContext::new(
+        TenantScope::Global,
+        CorrelationId::new(Uuid::from_bytes([0_u8; 16])),
+        CancellationToken::new(),
+        ReadConsistency::Primary,
+        ProjectionRole::Public,
+    );
+    let call = OperationCall { operation: String::from("GET /users/%zz"), payload: Vec::new(), metadata: BTreeMap::new() };
+    let err = run(invoker.invoke(&ctx, call)).expect_err("malformed path param rejected");
+    assert_eq!(err.kind().http_status(), 422, "facade validation taxonomy maps to 422");
+    assert_eq!(err.code(), "REST_BAD_REQUEST", "stable error code");
+}
+
+#[test]
+fn connection_lifetime_cap_applies_to_fast_probe_path() {
+    run(async {
+        let probe = TaskIdProbe { seen: Arc::new(std::sync::Mutex::new(None)) };
+        let mut targets = targets_with(DispatchProfile::Isolated, Arc::new(probe));
+        targets.policies.kube_probes = Some(Arc::new(crate::probe_state::KubeProbeState::new()));
+        targets.policies.connection_lifetime = ConnectionLifetime::new().with_max_age_ms(0);
+        let (mut client, server) = tokio::io::duplex(65_536);
+        let server_task = tokio::spawn(async move {
+            let peer: std::net::SocketAddr = "127.0.0.1:4326".parse().expect("peer");
+            crate::http_dispatch::handle_connection(server, peer, targets, crate::HttpTransportVersion::Http1).await;
+        });
+        client.write_all(b"GET /livez HTTP/1.1\r\nHost: h\r\n\r\n").await.expect("write");
+        let mut out = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut out)).await;
+        let text = String::from_utf8_lossy(&out).into_owned();
+        assert!(text.starts_with("HTTP/1.1 200"), "probe served: {text}");
+        assert!(text.contains("connection: close"), "probe path honors lifetime cap: {text}");
+        assert!(!text.contains("x-request-id"), "fast probe path skips correlation headers: {text}");
+        assert!(read.is_ok(), "socket closes after the probe response");
+        let _ = server_task.await;
+    });
+}
+
+#[test]
+fn builder_propagates_connection_lifetime_to_app() {
+    let lifetime = ConnectionLifetime::new().with_max_age_ms(5_000);
+    let app = crate::AppBuilder::default()
+        .with_bind(crate::BindAddress::Tcp("127.0.0.1:0".parse().expect("addr")))
+        .with_invoker(Arc::new(crate::RestRouterInvoker::new()))
+        .with_connection_lifetime(lifetime)
+        .build()
+        .expect("app builds");
+    assert_eq!(app.connection_lifetime, lifetime, "builder value stored in the app");
 }

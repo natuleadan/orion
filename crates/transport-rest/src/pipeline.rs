@@ -222,10 +222,11 @@ impl HttpPipeline {
         if self.policy.redirect == RedirectPolicy::Https {
             return Self::redirect_response(host, request);
         }
-        let Some(matched) = self
-            .router
-            .match_route(request.method().as_str(), canonical)
-        else {
+        let matched = match self.router.match_route_checked(request.method().as_str(), canonical) {
+            Ok(matched) => matched,
+            Err(error) => return Self::error_response_for(request, &error),
+        };
+        let Some(matched) = matched else {
             return self.fallback_response(request, canonical);
         };
         let cap = matched.policy.max_bytes.or(Some(self.policy.max_body_bytes));

@@ -24,7 +24,7 @@ use crate::route_policies::RoutePolicies;
 /// rotates certificates without cutting active connections.
 ///
 /// # Errors
-/// Returns [`DomainError`] on bind or accept failure.
+/// Returns [`DomainError`] on bind or listener setup failure.
 #[cfg(all(feature = "rest", feature = "tls"))]
 #[expect(clippy::too_many_arguments, reason = "listener wiring mirrors serve_http plus tls")]
 pub async fn serve_https_with_drain_ms(
@@ -52,7 +52,7 @@ pub async fn serve_https_with_drain_ms(
     loop {
         tokio::select! {
             accepted = crate::tcp_accept::accept_tcp(&listener) => {
-                let (stream, peer) = accepted.map_err(|_err| internal("accept failed"))?;
+                let (stream, peer) = accepted;
                 let conn_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
                     Some(Ok(guard)) => Some(guard),
                     Some(Err(_err)) => {
@@ -84,13 +84,14 @@ pub async fn serve_https_with_drain_ms(
                             #[cfg(not(feature = "h2c"))]
                             drop((tls_stream, conn_guard));
                         } else {
-                            handle_connection_guarded(
+                            // Boxed once per TLS connection to keep the spawned future compact.
+                            Box::pin(handle_connection_guarded(
                                 tls_stream,
                                 peer,
                                 targets,
                                 crate::HttpTransportVersion::Http1,
                                 conn_guard,
-                            )
+                            ))
                             .await;
                         }
                     }
@@ -116,7 +117,7 @@ pub async fn serve_https_with_drain_ms(
 ///
 /// # Errors
 ///
-/// Returns [`DomainError`] on bind or accept failure.
+/// Returns [`DomainError`] on bind or listener setup failure.
 #[expect(clippy::too_many_arguments, reason = "listener wiring mirrors serve_http plus tls")]
 pub async fn serve_https(
     addr: SocketAddr,

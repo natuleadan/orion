@@ -33,6 +33,9 @@ pub(crate) async fn serve_sse_stream<S: tokio::io::AsyncWrite + Unpin>(
     let mut head = String::from(
         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-store\r\nconnection: close\r\n",
     );
+    if !extra.keys().any(|name| name.eq_ignore_ascii_case("date")) {
+        let _ = write!(head, "date: {}\r\n", crate::http_io::cached_http_date());
+    }
     let defaults = orion_security::SecurityHeadersPolicy {
         hsts_max_age_secs: matches!(security, TransportSecurity::Tls).then_some(31_536_000),
         ..orion_security::SecurityHeadersPolicy::default()

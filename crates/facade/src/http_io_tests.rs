@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::io::IoSlice;
 use crate::http_version::TransportSecurity;
 use crate::server_config::ServerTimeouts;
-use crate::http_io::read::{HeaderTimer, read_fixed_body, read_header_end};
+use crate::http_io::HeaderTimer;
+use crate::http_io::read::{read_fixed_body, read_header_end, wait_first_byte_or_eof};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -250,7 +251,7 @@ fn fixed_body_with_zero_length_returns_empty_without_timer() {
     run(async {
         let (_client, mut server) = tokio::io::duplex(64);
         let mut buffer = crate::pipeline::HttpKeepAliveBuffer::new();
-        let body = read_fixed_body(&mut server, &mut buffer, 0, std::time::Duration::from_millis(1))
+        let body = read_fixed_body(&mut server, &mut buffer, 0, std::time::Duration::from_millis(1), None)
             .await
             .expect("zero body");
         assert!(body.is_empty(), "zero-length body is empty");
@@ -265,9 +266,81 @@ fn fixed_body_read_of_already_buffered_bytes_skips_timer() {
         let (_client, mut server) = tokio::io::duplex(64);
         let mut buffer = crate::pipeline::HttpKeepAliveBuffer::new();
         assert!(buffer.push(b"abc"));
-        let body = read_fixed_body(&mut server, &mut buffer, 3, std::time::Duration::from_millis(1))
+        let body = read_fixed_body(&mut server, &mut buffer, 3, std::time::Duration::from_millis(1), None)
             .await
             .expect("buffered body");
         assert_eq!(body, b"abc", "buffered bytes returned without waiting");
+    });
+}
+
+#[test]
+fn http_date_formats_rfc7231_imf_fixdate() {
+    assert_eq!(format_http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT", "epoch weekday and date");
+    assert_eq!(format_http_date(784_111_777), "Sun, 06 Nov 1994 08:49:37 GMT", "classic sample date");
+    assert_eq!(format_http_date(1_700_000_000), "Tue, 14 Nov 2023 22:13:20 GMT", "2023 sample date");
+    assert_eq!(format_http_date(1_709_164_800), "Thu, 29 Feb 2024 00:00:00 GMT", "leap day 2024");
+    assert_eq!(format_http_date(951_782_400), "Tue, 29 Feb 2000 00:00:00 GMT", "leap day 2000 century rule");
+    assert_eq!(format_http_date(4_107_542_400), "Mon, 01 Mar 2100 00:00:00 GMT", "2100 non-leap century");
+}
+
+#[test]
+fn response_head_carries_one_date_header_and_respects_extra() {
+    let extra = BTreeMap::from([(String::from("content-type"), String::from("application/json"))]);
+    let head = format_response_head(
+        200,
+        Some(2),
+        &extra,
+        TransportSecurity::Plain,
+        ConnectionDisposition::KeepAlive,
+    );
+    assert_eq!(head.matches("date: ").count(), 1, "exactly one date header: {head}");
+    assert!(head.contains("\r\ndate: "), "date header present: {head}");
+    let overridden = BTreeMap::from([(String::from("date"), String::from("Tue, 14 Nov 2023 22:13:20 GMT"))]);
+    let custom = format_response_head(
+        200,
+        Some(2),
+        &overridden,
+        TransportSecurity::Plain,
+        ConnectionDisposition::KeepAlive,
+    );
+    assert!(custom.contains("date: Tue, 14 Nov 2023 22:13:20 GMT"), "explicit date preserved: {custom}");
+    assert_eq!(custom.matches("date: ").count(), 1, "no duplicate date header: {custom}");
+}
+
+#[test]
+fn connection_timer_is_reused_for_first_byte_and_fixed_body() {
+    run(async {
+        use tokio::io::AsyncWriteExt as _;
+        let mut timer = HeaderTimer::new();
+        let (mut client, mut server) = tokio::io::duplex(64);
+        client.write_all(b"a").await.expect("write first byte");
+        let mut buffer = crate::pipeline::HttpKeepAliveBuffer::new();
+        let got = wait_first_byte_or_eof(
+            &mut server,
+            &mut buffer,
+            ServerTimeouts::default(),
+            RequestSlot::Initial,
+            Some(&mut timer),
+        )
+        .await
+        .expect("first byte wait");
+        assert!(got, "first byte arrives");
+        let first_ptr = timer.sleep.as_ref().map(|sleep| std::ptr::from_ref(&**sleep));
+        assert!(first_ptr.is_some(), "timer armed for the first-byte wait");
+        client.write_all(b"bc").await.expect("write rest of body");
+        let body = read_fixed_body(
+            &mut server,
+            &mut buffer,
+            3,
+            std::time::Duration::from_secs(1),
+            Some(&mut timer),
+        )
+        .await
+        .expect("fixed body read");
+        assert_eq!(body, b"abc", "body bytes read");
+        let second_ptr = timer.sleep.as_ref().map(|sleep| std::ptr::from_ref(&**sleep));
+        assert_eq!(first_ptr, second_ptr, "same Sleep allocation reused for the body read");
+        assert_eq!(timer.allocations, 1, "only one Sleep is allocated across first-byte and body phases");
+        assert_eq!(timer.armed_calls, 2, "both the first-byte and the body phase arm the timer");
     });
 }

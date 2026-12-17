@@ -67,6 +67,7 @@ pub struct AppBuilder {
     uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
     timeouts: crate::server_config::ServerTimeouts, pub(crate) timeout_exempt_paths: Vec<String>, pub(crate) h2_settings: crate::h2_settings::H2Settings,
     pub(crate) http_limits: crate::server_config::HttpLimits, pub(crate) dispatch_profile: crate::server_config::DispatchProfile, pub(crate) header_case: crate::server_config::HeaderCasePolicy,
+    pub(crate) connection_lifetime: crate::server_config::ConnectionLifetime,
     #[cfg(feature = "http3")]
     pub(crate) h3_tls: Option<(Vec<u8>, Vec<u8>)>,
     #[cfg(all(feature = "rest", feature = "tls"))]
@@ -113,6 +114,7 @@ impl Default for AppBuilder {
             cancellation: CancellationToken::new(), shutdown_drain_ms: crate::server_config::ServerTimeouts::default().shutdown_drain_ms,
             timeouts: crate::server_config::ServerTimeouts::default(), timeout_exempt_paths: Vec::new(), h2_settings: crate::h2_settings::H2Settings::default(),
             http_limits: crate::server_config::HttpLimits::default(), dispatch_profile: crate::server_config::DispatchProfile::default(), header_case: crate::server_config::HeaderCasePolicy::default(),
+            connection_lifetime: crate::server_config::ConnectionLifetime::default(),
             #[cfg(feature = "http3")]
             h3_tls: None,
             #[cfg(all(feature = "rest", feature = "tls"))]
@@ -291,6 +293,8 @@ impl AppBuilder {
     #[must_use] pub const fn with_dispatch_profile(mut self, profile: crate::server_config::DispatchProfile) -> Self { self.dispatch_profile = profile; self }
     /// Selects the response header-name casing policy (`Lowercase` by default).
     #[must_use] pub const fn with_header_case(mut self, case: crate::server_config::HeaderCasePolicy) -> Self { self.header_case = case; self }
+    /// Enables an opt-in lifetime cap for persistent HTTP/1.x connections.
+    #[must_use] pub const fn with_connection_lifetime(mut self, lifetime: crate::server_config::ConnectionLifetime) -> Self { self.connection_lifetime = lifetime; self }
 
     /// Installs explicit HTTP/read/write/request phase timeouts for serving paths.
     #[must_use]
@@ -355,7 +359,7 @@ impl AppBuilder {
             metrics_registry: self.metrics_registry.clone(), route_status_metrics: self.route_status_metrics, route_duration_metrics: self.route_duration_metrics, response_compression: self.response_compression, compression_level: self.compression_level, slo_window: self.slo_window,
             cancellation: self.cancellation,
             shutdown_drain_ms: self.shutdown_drain_ms,
-            timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case,
+            timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,
             timeout_exempt_paths: self.timeout_exempt_paths.clone(),
             h2_settings: self.h2_settings,
             #[cfg(feature = "http3")]

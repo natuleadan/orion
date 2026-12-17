@@ -13,8 +13,9 @@ use crate::error::SecurityError;
 ///
 /// # Errors
 ///
-/// Returns [`SecurityError::InvalidUrl`] on a literal `%25`, or when the
-/// decoded path still contains traversal, backslash or NUL bytes.
+/// Returns [`SecurityError::InvalidUrl`] on a literal `%25`, on invalid
+/// percent-encoded UTF-8 sequences, or when the decoded path still contains
+/// traversal, backslash or NUL bytes.
 pub fn canonicalize_path(input: &str) -> Result<String, SecurityError> {
     if input
         .as_bytes()
@@ -23,7 +24,7 @@ pub fn canonicalize_path(input: &str) -> Result<String, SecurityError> {
     {
         return Err(SecurityError::InvalidUrl);
     }
-    let decoded = percent_decode_once(input);
+    let decoded = percent_decode_once(input)?;
     if decoded.contains("..") || decoded.contains('\\') || decoded.contains('\0') {
         return Err(SecurityError::InvalidUrl);
     }
@@ -42,7 +43,7 @@ pub fn canonicalize_path(input: &str) -> Result<String, SecurityError> {
     Ok(out)
 }
 
-fn percent_decode_once(input: &str) -> String {
+fn percent_decode_once(input: &str) -> Result<String, SecurityError> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -58,7 +59,7 @@ fn percent_decode_once(input: &str) -> String {
             index += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).map_err(|_err| SecurityError::InvalidUrl)
 }
 
 fn hex_value(byte: u8) -> Option<u8> {
@@ -83,5 +84,7 @@ mod tests {
         assert!(canonicalize_path("/%252e%252e/x").is_err());
         assert!(canonicalize_path("/%2525252e").is_err());
         assert!(canonicalize_path("/static/%2541").is_err());
+        assert!(canonicalize_path("/users/%ff").is_err(), "invalid utf-8 percent bytes are rejected");
+        assert!(canonicalize_path("/users/%c3%28").is_err(), "truncated utf-8 sequence is rejected");
     }
 }

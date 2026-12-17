@@ -368,7 +368,7 @@ pub use reload::{
     fn_source, invalid_reload, run_reload_loop, FnReloadSource, ReloadOutcome, ReloadSignal,
     ReloadSource, Reloadable, SignalReceiver,
 };
-pub use server_config::{DispatchProfile, HeaderCasePolicy, HttpLimits, HttpVersionPolicy, HostSettings, ServerListener, ServerTimeouts, TlsPaths};
+pub use server_config::{ConnectionLifetime, DispatchProfile, HeaderCasePolicy, HttpLimits, HttpVersionPolicy, HostSettings, ServerListener, ServerTimeouts, TlsPaths};
 pub use orion_codec::CompressionLevel;
 pub use orion_contracts::{AuthPrincipal, error_codes};
 pub use orion_runtime::HookEvent;

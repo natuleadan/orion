@@ -70,7 +70,7 @@ pub fn handle_with_method_fallback(
             response.body = METHOD_NOT_ALLOWED_BODY.as_bytes().to_vec();
             response
         }
-        RouteResolution::Matched | RouteResolution::NotFound => pipeline.handle(request),
+        RouteResolution::Matched | RouteResolution::NotFound | RouteResolution::BadRequest => pipeline.handle(request),
     }
 }
 
@@ -457,7 +457,9 @@ pub fn api_first_match<'a, H>(
     fallback_policy: &'a RoutePolicy,
 ) -> Option<RouteMatch<'a, H>> {
     let canonical = normalize_spa_path(path);
-    if let Some(matched) = router.match_route(method, &canonical) {
+    // Malformed encodings on SPA/API fallbacks are handled as no match here;
+    // pipelines reject them earlier through canonical path validation.
+    if let Some(matched) = router.match_route_checked(method, &canonical).ok().flatten() {
         return Some(matched);
     }
     if is_api_path(&canonical) {

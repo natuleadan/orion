@@ -63,6 +63,7 @@ pub struct App {
     pub(crate) http_limits: crate::server_config::HttpLimits,
     pub(crate) dispatch_profile: crate::server_config::DispatchProfile,
     pub(crate) header_case: crate::server_config::HeaderCasePolicy,
+    pub(crate) connection_lifetime: crate::server_config::ConnectionLifetime,
     pub(crate) timeout_exempt_paths: Vec<String>,
     pub(crate) h2_settings: crate::h2_settings::H2Settings,
     #[cfg(feature = "http3")]
@@ -232,7 +233,7 @@ impl App {
                         span_exporter: self.span_exporter.clone(),
                         route_status_metrics: self.route_status_metrics, route_duration_metrics: self.route_duration_metrics, response_compression: self.response_compression, compression_level: self.compression_level,
                         health_probes: self.health_probes.clone(),
-                        timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case,
+                        timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,
                         timeout_exempt_paths: self.timeout_exempt_paths.clone(),
                         h2_settings: self.h2_settings,
                         #[cfg(feature = "rest-formats")]
@@ -275,7 +276,7 @@ impl App {
             #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
             trusted_proxies: Vec::new(),
             live_trusted_proxies: self.live_trusted_proxies.clone(),
-            timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case,
+            timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,
             timeout_exempt_paths: self.timeout_exempt_paths.clone(),
             h2_settings: self.h2_settings,
             #[cfg(feature = "rest-formats")]
@@ -317,7 +318,7 @@ impl App {
             #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
             trusted_proxies: Vec::new(),
             live_trusted_proxies: self.live_trusted_proxies.clone(),
-            timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case,
+            timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,
             timeout_exempt_paths: self.timeout_exempt_paths.clone(),
             h2_settings: self.h2_settings,
             #[cfg(feature = "rest-formats")]

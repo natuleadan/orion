@@ -221,7 +221,14 @@ impl OperationInvoker for RestRouterInvoker {
     ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
         Box::pin(async move {
             let (method, path, raw_query) = split_operation(&call.operation);
-            if let Some(matched) = self.router.match_route(method, path) {
+            let Ok(matched) = self.router.match_route_checked(method, path) else {
+                return Err(DomainError::new(
+                    ErrorKind::InvalidInput,
+                    "REST_BAD_REQUEST",
+                    "invalid path parameter encoding",
+                ));
+            };
+            if let Some(matched) = matched {
                 let (headers, query) = extract_headers_and_query(&call.metadata, raw_query);
                 let req = RestRequest {
                     ctx,
@@ -267,6 +274,11 @@ impl OperationInvoker for RestRouterInvoker {
                     ErrorKind::MethodNotAllowed,
                     "REST_METHOD_NOT_ALLOWED",
                     "HTTP method not allowed for this route",
+                )),
+                RouteResolution::BadRequest => Err(DomainError::new(
+                    ErrorKind::InvalidInput,
+                    "REST_BAD_REQUEST",
+                    "invalid path parameter encoding",
                 )),
                 _ => Err(DomainError::new(
                     ErrorKind::NotFound,

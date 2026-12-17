@@ -92,6 +92,7 @@ pub(crate) async fn try_handle_fast_probe<S>(
     request_count: usize,
     log_capture: Option<&LogCapture>,
     started: std::time::Instant,
+    connection_started: std::time::Instant,
 ) -> Option<ConnectionDisposition>
 where
     S: tokio::io::AsyncWrite + Unpin,
@@ -107,6 +108,11 @@ where
     }
     let (status, body, extra) = crate::http_probe::fast_get_probe_response(request, &targets.policies)?;
     let requested = crate::http_conn::compute_disposition(request, request_count, &targets.cancellation);
+    let requested = crate::http_conn::apply_connection_lifetime(
+        requested,
+        connection_started.elapsed(),
+        targets.policies.connection_lifetime,
+    );
     let written = write_response_with_disposition(
         stream,
         status,

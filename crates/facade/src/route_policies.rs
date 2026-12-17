@@ -103,6 +103,8 @@ pub struct RoutePolicies {
     pub(crate) dispatch_profile: crate::server_config::DispatchProfile,
     /// Response header name casing policy.
     pub(crate) header_case: crate::server_config::HeaderCasePolicy,
+    /// Opt-in persistent HTTP/1.x connection lifetime cap.
+    pub(crate) connection_lifetime: crate::server_config::ConnectionLifetime,
     /// Explicit HTTP/2 frame, flow-control and keep-alive settings (`h2c` and TLS `h2`).
     pub(crate) h2_settings: crate::h2_settings::H2Settings,
     /// Shared live Server-Sent Events hub (`GET` streaming + replay + channel caps).
@@ -454,7 +456,6 @@ mod tests {
         let (_, policy) = table.policy_for("/price/current").expect("group");
         assert_eq!(policy.timeout_error().status_code(), 408);
     }
-
     #[test]
     fn route_table_lists_routes_groups_and_inventory() {
         let table = RouteTable::new()
@@ -481,9 +482,7 @@ mod tests {
                 super::RouteInventoryEntry { prefix: String::from("/api/users"), group: String::from("api") },
             ]
         );
-
     }
-
     #[cfg(feature = "resilience")]
     #[test]
     fn pipeline_route_inventory_reflects_the_attached_table() {

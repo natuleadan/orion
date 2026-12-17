@@ -9,25 +9,23 @@ use crate::http_server::MAX_HEADER_BYTES;
 use crate::http_util::bad_request;
 use crate::pipeline::HttpKeepAliveBuffer;
 
-/// Reads one CRLF-terminated line and returns its byte range as an owned `Vec` copy
-/// only of the line payload (no intermediate `String` per line).
-async fn read_crlf_line<S: tokio::io::AsyncRead + Unpin>(
+/// Ensures one CRLF-terminated line is buffered and returns its byte length excluding CRLF.
+///
+/// The line stays in the buffer for in-place parsing; callers consume `length + 2` bytes.
+async fn ensure_crlf_line<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
     buffer: &mut HttpKeepAliveBuffer,
     max_line: usize,
-) -> Result<Vec<u8>, DomainError> {
+) -> Result<usize, DomainError> {
     loop {
         if let Some(pos) = buffer.raw_buf().windows(2).position(|w| w == b"\r\n") {
             if pos > max_line {
                 return Err(bad_request("chunk line too large"));
             }
-            let line = buffer.raw_buf()[..pos].to_vec();
-            // Reject non-ASCII-printable control bytes early without str::from_utf8 allocation.
-            if line.iter().any(|b| *b < 0x20 || *b == 0x7f) {
+            if buffer.raw_buf()[..pos].iter().any(|b| *b < 0x20 || *b == 0x7f) {
                 return Err(bad_request("invalid chunk line"));
             }
-            buffer.drain_raw(pos + 2);
-            return Ok(line);
+            return Ok(pos);
         }
         if buffer.raw_buf().len() > max_line {
             return Err(bad_request("chunk line too large"));
@@ -64,16 +62,18 @@ pub(crate) async fn decode_chunked_body<S: tokio::io::AsyncRead + Unpin>(
     tokio::time::timeout(body_budget, async {
         let mut out = Vec::new();
         loop {
-            let size_line = read_crlf_line(stream, buffer, 1_024).await?;
-            let chunk_len = parse_chunk_size(&size_line)?;
+            let size_len = ensure_crlf_line(stream, buffer, 1_024).await?;
+            let chunk_len = parse_chunk_size(&buffer.raw_buf()[..size_len])?;
+            buffer.drain_raw(size_len + 2);
             if chunk_len == 0 {
                 let mut trailer_bytes = 0_usize;
                 loop {
-                    let trailer = read_crlf_line(stream, buffer, MAX_HEADER_BYTES).await?;
-                    if trailer.is_empty() {
+                    let trailer_len = ensure_crlf_line(stream, buffer, MAX_HEADER_BYTES).await?;
+                    buffer.drain_raw(trailer_len + 2);
+                    if trailer_len == 0 {
                         return Ok(out);
                     }
-                    trailer_bytes = trailer_bytes.saturating_add(trailer.len() + 2);
+                    trailer_bytes = trailer_bytes.saturating_add(trailer_len + 2);
                     if trailer_bytes > MAX_HEADER_BYTES {
                         return Err(bad_request("chunk trailers too large"));
                     }
@@ -111,8 +111,11 @@ pub(crate) async fn decode_chunked_body<S: tokio::io::AsyncRead + Unpin>(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_chunk_size;
+    use super::{decode_chunked_body, parse_chunk_size};
+    use crate::pipeline::HttpKeepAliveBuffer;
     use orion_contracts::ErrorKind;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt as _;
 
     #[test]
     fn chunk_size_parses_hex_with_optional_extension_and_rejects_junk() {
@@ -124,5 +127,24 @@ mod tests {
             let err = parse_chunk_size(bad).expect_err("junk rejected");
             assert_eq!(err.kind(), ErrorKind::InvalidInput, "invalid chunk size is a bad request: {bad:?}");
         }
+    }
+
+    #[test]
+    fn chunked_body_decodes_in_place_with_extension_and_trailer() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        runtime.block_on(async {
+            let (mut client, mut server) = tokio::io::duplex(4_096);
+            client
+                .write_all(b"5;ext=1\r\nhello\r\n4\r\n wor\r\n0\r\nx-t: 1\r\n\r\n")
+                .await
+                .expect("write chunked");
+            drop(client);
+            let mut buffer = HttpKeepAliveBuffer::new();
+            let body = decode_chunked_body(&mut server, &mut buffer, 1_024, Duration::from_secs(2))
+                .await
+                .expect("chunked body");
+            assert_eq!(body, b"hello wor", "payload bytes reassembled verbatim");
+            assert!(buffer.raw_buf().is_empty(), "chunked framing fully consumed");
+        });
     }
 }

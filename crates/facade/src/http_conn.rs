@@ -345,13 +345,32 @@ where
     Ok(guard)
 }
 
+/// Applies the opt-in persistent connection lifetime cap to a request's disposition.
+pub(crate) fn apply_connection_lifetime(
+    requested: ConnectionDisposition,
+    elapsed: std::time::Duration,
+    lifetime: crate::server_config::ConnectionLifetime,
+) -> ConnectionDisposition {
+    if lifetime.is_expired(elapsed) {
+        ConnectionDisposition::Close
+    } else {
+        requested
+    }
+}
+
+/// Per-connection loop state reused across sequential requests.
+struct ConnectionLoopState {
+    keepalive_buffer: HttpKeepAliveBuffer,
+    header_timer: HeaderTimer,
+    connection_started: std::time::Instant,
+}
+
 async fn run_one_http_request<S>(
     stream: &mut S,
     peer: SocketAddr,
     targets: &ConnectionTargets,
     version: crate::HttpTransportVersion,
-    keepalive_buffer: &mut HttpKeepAliveBuffer,
-    header_timer: &mut HeaderTimer,
+    state: &mut ConnectionLoopState,
     request_count: usize,
 ) -> ConnectionDisposition
 where
@@ -368,10 +387,10 @@ where
     };
     let read_outcome = read_request_buffered_with_continue(
         stream,
-        keepalive_buffer,
+        &mut state.keepalive_buffer,
         |path| factory().effective_max_body_bytes(path),
         options,
-        Some(header_timer),
+        Some(&mut state.header_timer),
     )
     .await;
     let mut request = match read_outcome {
@@ -385,7 +404,7 @@ where
         }
     };
     request.is_http2 = version == crate::HttpTransportVersion::Http2;
-    let response_version = keepalive_buffer.last_http10();
+    let response_version = state.keepalive_buffer.last_http10();
     let req_id = crate::request_hooks::request_id_from(&request);
     let log_capture = targets
         .policies
@@ -394,7 +413,7 @@ where
         .map(|_| capture_log_fields(&request));
 
     if let Some(disposition) =
-        crate::http_probe::try_handle_fast_probe(stream, &request, targets, request_count, log_capture.as_ref(), started).await
+        crate::http_probe::try_handle_fast_probe(stream, &request, targets, request_count, log_capture.as_ref(), started, state.connection_started).await
     {
         return disposition;
     }
@@ -416,6 +435,11 @@ where
     }
 
     let requested = compute_disposition(&request, request_count, &targets.cancellation);
+    let requested = apply_connection_lifetime(
+        requested,
+        state.connection_started.elapsed(),
+        targets.policies.connection_lifetime,
+    );
     if let Some(actual) = crate::http_stream::try_handle_streaming_http(
         stream, &request, peer, targets, requested, &req_id, log_capture.as_ref(), started,
     ).await {
@@ -438,16 +462,18 @@ pub(crate) async fn handle_connection_loop<S>(
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let socket_guard = conn_guard;
-    let mut keepalive_buffer = HttpKeepAliveBuffer::new();
-    let mut header_timer = HeaderTimer::new();
+    let mut state = ConnectionLoopState {
+        keepalive_buffer: HttpKeepAliveBuffer::new(),
+        header_timer: HeaderTimer::new(),
+        connection_started: std::time::Instant::now(),
+    };
     for request_count in 0..MAX_KEEPALIVE_REQUESTS {
         if run_one_http_request(
             &mut stream,
             peer,
             &targets,
             version,
-            &mut keepalive_buffer,
-            &mut header_timer,
+            &mut state,
             request_count,
         )
         .await

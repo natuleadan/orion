@@ -64,6 +64,48 @@ pub(crate) const fn status_forbids_body(status: u16) -> bool {
     status == 204 || status == 304 || (status >= 100 && status < 200)
 }
 
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/// Formats Unix seconds as an RFC 7231 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`).
+pub(crate) fn format_http_date(epoch_secs: u64) -> String {
+    let days = epoch_secs / 86_400;
+    let secs_of_day = epoch_secs % 86_400;
+    let weekday = WEEKDAYS[usize::try_from((days + 4) % 7).unwrap_or(0)];
+    // Civil date from days since 1970-01-01 (proleptic Gregorian).
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    format!(
+        "{weekday}, {day:02} {} {year:04} {hour:02}:{minute:02}:{second:02} GMT",
+        MONTHS[usize::try_from(month - 1).unwrap_or(0)]
+    )
+}
+
+/// Returns the current RFC 7231 date, cached for one wall-clock second.
+pub(crate) fn cached_http_date() -> String {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static CACHE: OnceLock<Mutex<(u64, String)>> = OnceLock::new();
+    let epoch_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
+    let cache = CACHE.get_or_init(|| Mutex::new((u64::MAX, String::new())));
+    let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.0 != epoch_secs {
+        *guard = (epoch_secs, format_http_date(epoch_secs));
+    }
+    guard.1.clone()
+}
+
 /// Returns the pre-validated, pre-rendered security header block for a transport posture.
 ///
 /// The default policy is immutable configuration: it is sanitised and lower-cased
@@ -185,9 +227,9 @@ pub(crate) fn format_response_head_for(
         ("HTTP/1.1", ConnectionDisposition::KeepAlive) => "keep-alive",
         _ => "close",
     };
-    let mut head = if status_forbids_body(status) {
-        format!("{version} {status} {reason}\r\nconnection: {conn_val}\r\n")
-    } else {
+    let mut head = String::with_capacity(256);
+    let _ = write!(head, "{version} {status} {reason}\r\n");
+    if !status_forbids_body(status) {
         let content_type = extra
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
@@ -200,14 +242,15 @@ pub(crate) fn format_response_head_for(
         } else {
             content_type
         };
-        let framing = match content_len {
-            Some(len) => format!("content-length: {len}"),
-            None => String::from("transfer-encoding: chunked"),
-        };
-        format!(
-            "{version} {status} {reason}\r\ncontent-type: {content_type}\r\n{framing}\r\nconnection: {conn_val}\r\n"
-        )
-    };
+        let _ = write!(head, "content-type: {content_type}\r\n");
+        match content_len {
+            Some(len) => {
+                let _ = write!(head, "content-length: {len}\r\n");
+            }
+            None => head.push_str("transfer-encoding: chunked\r\n"),
+        }
+    }
+    let _ = write!(head, "connection: {conn_val}\r\n");
     let defaults = default_security_headers(security);
     for (sec_name, sec_value) in defaults {
         if extra.keys().any(|name| name.eq_ignore_ascii_case(sec_name)) {
@@ -238,6 +281,11 @@ pub(crate) fn format_response_head_for(
         }
         let safe_value = HeaderSanitize::sanitize_component(value);
         let _ = write!(head, "{safe_name}: {safe_value}\r\n");
+    }
+    if !extra.keys().any(|name| name.eq_ignore_ascii_case("date")) {
+        head.push_str("date: ");
+        head.push_str(&cached_http_date());
+        head.push_str("\r\n");
     }
     head.push_str("\r\n");
     head

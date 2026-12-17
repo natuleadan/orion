@@ -80,6 +80,9 @@ impl HttpPipeline {
         {
             return (slot.0)(request);
         }
+        if matches!(resolution, RouteResolution::BadRequest) {
+            return Self::error_response_for(request, &RestError::BadRequest("invalid path parameter encoding"));
+        }
         Self::error_response_for(request, &RestError::NotFound)
     }
 }

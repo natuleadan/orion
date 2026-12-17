@@ -2,15 +2,18 @@
 
 use crate::http_server::HttpRequest;
 
+mod head;
 pub(crate) mod read;
+mod timer;
 mod write;
 
 pub(crate) use read::{
-    HeaderTimer, ReadOptions, read_into_buffer, read_request_buffered_with_continue,
+    ReadOptions, read_into_buffer, read_request_buffered_with_continue,
     read_request_default, read_request_with_timeouts,
 };
+pub(crate) use timer::HeaderTimer;
 pub(crate) use write::{
-    ResponseVersion, ResponseWriteOptions, WRITE_CHUNK_SIZE, format_response_head,
+    ResponseVersion, ResponseWriteOptions, WRITE_CHUNK_SIZE, cached_http_date, format_response_head,
     write_response_with_disposition, write_response_with_timeouts, write_response_with_version,
 };
 #[cfg(feature = "h2c")]
@@ -19,7 +22,7 @@ pub(crate) use write::status_forbids_body;
 #[cfg(test)]
 pub(crate) use read::{find_header_end, read_request_buffered_with_limits};
 #[cfg(test)]
-pub(crate) use write::format_response_head_for;
+pub(crate) use write::{format_http_date, format_response_head_for};
 
 /// Socket disposition after writing an HTTP/1.1 response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -23,7 +23,7 @@ const ADMIN_MAX_CONNECTIONS: usize = 64;
 /// Serves admin probes on a dedicated listener.
 ///
 /// # Errors
-/// Returns [`DomainError`] on bind or accept failure.
+/// Returns [`DomainError`] on bind or listener setup failure.
 pub async fn serve_admin(
     addr: SocketAddr,
     cancellation: CancellationToken,
@@ -35,7 +35,7 @@ pub async fn serve_admin(
 /// Serves admin probes with an explicit probe configuration.
 ///
 /// # Errors
-/// Returns [`DomainError`] on bind or accept failure.
+/// Returns [`DomainError`] on bind or listener setup failure.
 pub async fn serve_admin_with_config(
     addr: SocketAddr,
     cancellation: CancellationToken,
@@ -111,7 +111,7 @@ pub(crate) async fn evaluate_registered_probe(
 /// Serves admin probes with an optional custom metrics registry.
 ///
 /// # Errors
-/// Returns [`DomainError`] on bind or accept failure.
+/// Returns [`DomainError`] on bind or listener setup failure.
 pub(crate) async fn serve_admin_with_registry(
     addr: SocketAddr,
     cancellation: CancellationToken,
@@ -139,7 +139,7 @@ pub(crate) async fn serve_admin_with_registry(
 /// Serves admin probes and metrics with the full bundled runtime configuration.
 ///
 /// # Errors
-/// Returns [`DomainError`] on bind or accept failure.
+/// Returns [`DomainError`] on bind or listener setup failure.
 pub(crate) async fn serve_admin_runtime(
     addr: SocketAddr,
     cancellation: CancellationToken,
@@ -156,7 +156,7 @@ pub(crate) async fn serve_admin_runtime(
     loop {
         tokio::select! {
             accepted = crate::tcp_accept::accept_tcp(&listener) => {
-                let (mut stream, peer) = accepted.map_err(|_err| internal("admin accept failed"))?;
+                let (mut stream, peer) = accepted;
                 let conn_guard = match admission.accept() {
                     Ok(guard) => guard,
                     Err(err) => {
