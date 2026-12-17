@@ -92,7 +92,7 @@ pub use http_envelopes::{cursor_page_response, page_response};
 pub use runtime_metrics::{RuntimeMetricsSnapshot, runtime_metrics};
 pub use runtime_tuning::{RuntimeTuning, TunedRuntime};
 mod tcp_accept;
-pub use tcp_accept::AcceptControl;
+pub use tcp_accept::{AcceptControl, TcpAcceptOptions};
 #[cfg(feature = "resilience")]
 pub mod http_server;
 #[cfg(all(feature = "resilience", feature = "rest", feature = "tls"))]

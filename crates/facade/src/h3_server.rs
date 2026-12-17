@@ -125,6 +125,7 @@ pub(crate) async fn serve_h3_with_drain_ms(
                 let conn_guard = match state.admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
                     Some(Ok(guard)) => Some(guard),
                     Some(Err(_err)) => {
+                        drop(crate::http_metrics::ConnectionCountGuard::new());
                         drop(incoming);
                         continue;
                     }
@@ -132,6 +133,7 @@ pub(crate) async fn serve_h3_with_drain_ms(
                 };
                 let conn_state = state.clone();
                 tokio::spawn(async move {
+                    let _count_guard = crate::http_metrics::ConnectionCountGuard::new();
                     handle_h3_connection(conn_state, peer, incoming, conn_guard).await;
                 });
             }

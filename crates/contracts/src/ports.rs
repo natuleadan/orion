@@ -56,6 +56,12 @@ pub trait OperationInvoker: Send + Sync {
         ctx: &'a CallContext,
         call: OperationCall,
     ) -> BoxFuture<'a, Result<OperationOutput, DomainError>>;
+
+ /// Returns the canonical trailing-slash target for `(method, target)` when
+ /// this invoker declares an opt-in redirect for it, or `None` otherwise.
+ fn trailing_slash_target(&self, _method: &str, _target: &str) -> Option<String> {
+    None
+ }
 }
 
 /// Transaction unit-of-work port supporting safe downcast without `unsafe`.

@@ -150,8 +150,9 @@ fn route_timeout_status_408_skips_breaker_while_504_trips_it() {
         let tripped = p504
             .invoke(PipelineRequest::new(&ctx, &call_u, &SlowInvoker, &empty, "GET", "/upstream-slow"))
             .await
-            .expect_err("breaker opens after 504");
-        assert_eq!(tripped.kind(), ErrorKind::Unavailable);
+            .expect("global breaker opens after 504 as a 503 output");
+        assert_eq!(tripped.status, 503, "open global breaker maps to 503");
+        assert!(tripped.metadata.contains_key("Retry-After"), "open global breaker carries Retry-After: {:?}", tripped.metadata);
     });
 }
 

@@ -9,7 +9,7 @@ use std::vec::Vec;
 
 use orion_contracts::{DomainError, ErrorKind, OperationOutput, TenantScope};
 use orion_crypto::sha256;
-use orion_resilience::{BulkheadPermit, CallOutcome, FailurePolicy, IdempotentReplay, RateLimitDimension, decide};
+use orion_resilience::{BulkheadPermit, FailurePolicy, IdempotentReplay, RateLimitDimension, decide};
 use orion_runtime::PipelineStage;
 use orion_security::{
     AuthTransport, CsrfBody, CsrfRoute, HeaderSanitize, canonicalize_path, verify_csrf_request,
@@ -18,6 +18,16 @@ use orion_security::{
 use crate::route_policies::{CsrfEnforcement, RoutePolicy};
 use crate::transport_profile::has_parity_stages;
 use super::{AuthIdentity, IdempotencyContext, Pipeline, PipelineRequest, ResolvedRequest};
+
+/// Typed failure of the authorize-and-quota stage (domain error or quota rejection).
+#[derive(Debug)]
+pub(super) enum QuotaAuthError {
+    /// Domain failure from guards.
+    Domain(DomainError),
+    /// Typed quota rejection rendered by the caller as a `429` output.
+    Quota(crate::pipeline::quota_headers::RateLimited),
+}
+
 
 impl Pipeline {    /// Skips one consumed quota permit per limiter after a server failure.
     pub(super)fn release_quotas(&mut self, req: &PipelineRequest<'_>, subject: Option<&str>) {
@@ -28,9 +38,7 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
             };
             self.resolved_rate_key(req, fallback)
         };
-        if let Some(shared) = self.pre_rate.as_mut() {
-            shared.lock().release(&pre_key);
-        }
+        if let Some(shared) = self.pre_rate.as_mut() { shared.lock().release(&pre_key); }
         let post_key = {
             let fallback = match subject {
                 Some(sub) => RateLimitDimension::Identity.scoped_key(sub),
@@ -41,19 +49,14 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
             };
             self.resolved_rate_key(req, fallback)
         };
-        if let Some(shared) = self.post_rate.as_mut() {
-            shared.lock().release(&post_key);
-        }
+        if let Some(shared) = self.post_rate.as_mut() { shared.lock().release(&post_key); }
     }
 
     /// Resolves the canonical path, skip flag, route policy and preflight.
     ///
     /// Runs once at ingress: a single shared canonicalization whose output
     /// every later stage reuses, so guards never diverge across path forms.
-    pub(super)fn resolve_request(
-        &self,
-        req: &PipelineRequest<'_>,
-    ) -> Result<ResolvedRequest, DomainError> {
+    pub(super)fn resolve_request(&self, req: &PipelineRequest<'_>) -> Result<ResolvedRequest, DomainError> {
         let canonical = canonicalize_path(req.path())?;
         let skip = self
             .skip_paths
@@ -230,10 +233,7 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
         Ok(())
     }
     /// Enforces route `auth_modes`: at least one listed credential kind must be present.
-    pub(super)fn check_auth_modes(
-        req: &PipelineRequest<'_>,
-        route: Option<(&str, &RoutePolicy)>,
-    ) -> Result<(), DomainError> {
+    pub(super)fn check_auth_modes(req: &PipelineRequest<'_>, route: Option<(&str, &RoutePolicy)>) -> Result<(), DomainError> {
         let Some((_, policy)) = route else {
             return Ok(());
         };
@@ -266,12 +266,7 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
         }
     }
     /// Runs auth pre-policies, the brute-force gate, authentication and auth modes.
-    pub(super)fn authenticate_stage(
-        &mut self,
-        req: &PipelineRequest<'_>,
-        now_ms: u64,
-        route: Option<(&str, &RoutePolicy)>,
-    ) -> Result<Option<AuthIdentity>, DomainError> {
+    pub(super)fn authenticate_stage(&mut self, req: &PipelineRequest<'_>, now_ms: u64, route: Option<(&str, &RoutePolicy)>) -> Result<Option<AuthIdentity>, DomainError> {
         self.apply_pre_policies(req, now_ms, route)?;
         if let Some(shared) = self.bruteforce.as_mut() {
             let protector = shared.lock();
@@ -311,32 +306,33 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
         Self::check_auth_modes(req, route)?;
         Ok(identity)
     }
-    pub(super)fn authorize_and_quota(
-        &mut self,
-        req: &PipelineRequest<'_>,
-        subject: Option<&str>,
-        now_ms: u64,
-        route: Option<(&str, &RoutePolicy)>,
-    ) -> Result<(), DomainError> {
+    pub(super)fn authorize_and_quota(&mut self, req: &PipelineRequest<'_>, subject: Option<&str>, now_ms: u64, route: Option<(&str, &RoutePolicy)>) -> Result<(), QuotaAuthError> {
         if let Some(ref guard) = self.guard
             && let Err(error) = guard.authorize_ctx(req.ctx(), subject, &req.call().operation)
         {
             if error.kind() == ErrorKind::Forbidden {
                 self.emit_guard_denied("<global>");
             }
-            return Err(DomainError::with_owned_message(error.kind(), error.code(), String::from("route guard denied access")));
+            return Err(QuotaAuthError::Domain(DomainError::with_owned_message(error.kind(), error.code(), String::from("route guard denied access"))));
         }
-        self.check_named_guards(req.ctx(), route, subject, &req.call().operation)?;
+        self.check_named_guards(req.ctx(), route, subject, &req.call().operation).map_err(QuotaAuthError::Domain)?;
         // Anonymous routes have no authenticated subject and omit post-auth quotas.
         let resolved_post = match post_auth_key(subject) {
             Some(fallback) => Some(self.resolved_rate_key(req, fallback)),
             None => self.custom_rate_key(req),
         };
         if let Some(shared) = self.post_rate.as_mut() && let Some(key) = resolved_post {
-            shared.lock().check_post_auth(&key, now_ms)?;
+            let mut guard = shared.lock();
+            if guard.check_post_auth(&key, now_ms).is_err() {
+                return Err(QuotaAuthError::Quota(crate::pipeline::quota_headers::RateLimited {
+                    retry_after_ms: guard.window_resets_in_ms(&key, now_ms),
+                    limit: u64::from(guard.effective_limit(&key)),
+                    remaining: u64::from(guard.remaining_post_auth(&key, now_ms)),
+                }));
+            }
         }
-        self.check_token_bucket(req, subject, now_ms)?;
-        self.check_sliding_window(req, subject, now_ms)?;
+        self.check_token_bucket(req, subject, now_ms).map_err(QuotaAuthError::Quota)?;
+        self.check_sliding_window(req, subject, now_ms).map_err(QuotaAuthError::Quota)?;
         Ok(())
     }
     #[expect(clippy::unused_self, reason = "kept as instance stage for composition")]
@@ -382,12 +378,34 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
             None => Ok(None),
         }
     }
-    pub(super)fn check_breaker(
-        &mut self,
-        now_ms: u64,
-        failure_policy: FailurePolicy,
-    ) -> Result<(), DomainError> {
-        match self.breaker.as_mut() {
+    /// Admits through exactly one breaker: the route breaker when the template
+    /// has one, otherwise the global breaker (never both, so a half-open probe
+    /// is never leaked and the recorded outcome reaches the same breaker).
+    ///
+    /// On refusal, returns the terminal `503` output with `Retry-After` taken
+    /// from that same breaker; other admission failures stay errors.
+    pub(super)fn check_selected_breaker(&mut self, route_template: Option<&str>, now_ms: u64, failure_policy: FailurePolicy) -> Result<Option<OperationOutput>, DomainError> {
+        let has_route = route_template.is_some_and(|template| self.route_breakers.contains_key(template));
+        let key = if has_route { route_template } else { None };
+        let retry_after_ms = self.selected_breaker_retry_after_ms(key, now_ms);
+        match self.check_breaker_for(key, now_ms, failure_policy) {
+            Ok(()) => Ok(None),
+            Err(error) if error.code() == "RES_CIRCUIT_OPEN" => Ok(Some(crate::pipeline::quota_headers::circuit_open_output(&error, retry_after_ms))),
+            Err(error) => Err(error),
+        }
+    }
+    fn selected_breaker_retry_after_ms(&mut self, route_template: Option<&str>, now_ms: u64) -> u64 {
+        let selected = route_template.and_then(|template| self.route_breakers.get_mut(template));
+        let shared = selected.or(self.breaker.as_mut());
+        shared.map_or(0, |breaker| {
+            let breaker = breaker.lock();
+            breaker.opened_at_ms().saturating_add(breaker.cooldown_ms()).saturating_sub(now_ms)
+        })
+    }
+    pub(super)fn check_breaker_for(&mut self, route_template: Option<&str>, now_ms: u64, failure_policy: FailurePolicy) -> Result<(), DomainError> {
+        let selected = route_template.and_then(|template| self.route_breakers.get_mut(template));
+        let shared = selected.or(self.breaker.as_mut());
+        match shared {
             Some(shared) => {
                 let mut breaker = shared.lock();
                 match breaker.allow(now_ms, self.breaker_observer.as_deref()) {
@@ -406,20 +424,8 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
             None => Ok(()),
         }
     }
-    pub(super)fn record_breaker(&mut self, outcome: &Result<OperationOutput, DomainError>, now_ms: u64) {
-        if let Some(shared) = self.breaker.as_mut() {
-            let mut breaker = shared.lock();
-            let call_outcome = match outcome {
-                Ok(_) => CallOutcome::Success,
-                Err(err) if err.kind().http_status() < 500 => CallOutcome::ClientError,
-                Err(_) => CallOutcome::ServerFailure,
-            };
-            breaker.record_outcome(call_outcome, now_ms, self.breaker_observer.as_deref());
-        }
-    }
     #[expect(clippy::unused_self, reason = "kept as instance stage for composition")]
-    pub(super)fn translate(&self, outcome: Result<OperationOutput, DomainError>) -> Result<OperationOutput, DomainError> {
-        outcome.map_err(|err| {
+    pub(super)fn translate(&self, outcome: Result<OperationOutput, DomainError>) -> Result<OperationOutput, DomainError> { outcome.map_err(|err| {
             let status = err.kind().http_status();
             let message = if status >= 500 { String::from("internal operation failure") } else { HeaderSanitize::sanitize_component(err.message()) };
             let translated = DomainError::with_owned_message(err.kind(), err.code(), message);

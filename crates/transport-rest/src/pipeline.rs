@@ -222,6 +222,19 @@ impl HttpPipeline {
         if self.policy.redirect == RedirectPolicy::Https {
             return Self::redirect_response(host, request);
         }
+        let target = if request.query().is_empty() {
+            String::from(request.path())
+        } else {
+            format!("{}?{}", request.path(), request.query())
+        };
+        if let crate::router::RouteResolution::TrailingSlashRedirect { location } =
+            self.router.resolve(request.method().as_str(), &target)
+        {
+            let mut response = HttpResponse::new(307);
+            response.push_header("Location", &location);
+            response.push_header("Cache-Control", "no-store");
+            return response;
+        }
         let matched = match self.router.match_route_checked(request.method().as_str(), canonical) {
             Ok(matched) => matched,
             Err(error) => return Self::error_response_for(request, &error),
@@ -366,6 +379,9 @@ impl HttpPipeline {
         let mut response = HttpResponse::new(429);
         response.push_header("Cache-Control", "no-store");
         response.push_header("RateLimit", &format!("limit={limit}, remaining=0, reset={retry_seconds}"));
+        response.push_header("RateLimit-Limit", &limit.to_string());
+        response.push_header("RateLimit-Remaining", "0");
+        response.push_header("RateLimit-Reset", &retry_seconds.to_string());
         response.push_header("RateLimit-Policy", &format!("{limit};w={window_seconds};burst={limit}"));
         response.push_header("Retry-After", &retry_seconds.to_string());
         response.body = RestError::RateLimited.to_problem_json().into_bytes();

@@ -71,15 +71,15 @@ impl AcceptControl {
 /// applied best-effort only with the `socket-keepalive` feature; without it
 /// they are recorded but not applied, so no socket option is forced.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct TcpAcceptOptions {
+pub struct TcpAcceptOptions {
     /// Idle time before TCP keep-alive probes start, or zero to disable.
-    pub(crate) keepalive_idle: Duration,
+    pub keepalive_idle: Duration,
     /// Interval between TCP keep-alive probes once started, or zero for default.
-    pub(crate) keepalive_interval: Duration,
+    pub keepalive_interval: Duration,
     /// Retries before a dead keep-alive peer is declared gone, or zero for default.
-    pub(crate) keepalive_retries: u32,
+    pub keepalive_retries: u32,
     /// Linger duration on close, or `None` to leave the default.
-    pub(crate) linger: Option<Duration>,
+    pub linger: Option<Duration>,
 }
 
 impl TcpAcceptOptions {

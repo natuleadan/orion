@@ -363,7 +363,9 @@ fn shared_breaker_tripped_by_one_pipeline_blocks_the_next() {
         let mut second = Pipeline::new().with_shared_bundle(&bundle);
         let call2 = mk_call("orders.create", b"{}");
         let req2 = PipelineRequest::new(&ctx, &call2, &echo, &empty, "POST", "/orders");
-        second.invoke(req2).await.expect_err("breaker open");
+        let rejected = second.invoke(req2).await.expect("shared open breaker is a 503 output");
+        assert_eq!(rejected.status, 503, "shared open breaker maps to 503");
+        assert!(rejected.metadata.contains_key("Retry-After"), "shared open breaker carries Retry-After: {:?}", rejected.metadata);
         assert_eq!(echo.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     });
 }

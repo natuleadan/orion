@@ -62,6 +62,12 @@ pub fn handle_with_method_fallback(
             response.body = Vec::new();
             response
         }
+        RouteResolution::TrailingSlashRedirect { location } => {
+            let mut response = HttpResponse::new(307);
+            response.push_header("Location", &location);
+            response.push_header("Cache-Control", "no-store");
+            response
+        }
         RouteResolution::MethodNotAllowed { allow } => {
             let mut response = HttpResponse::new(405);
             response.push_header("Allow", &allow);

@@ -315,3 +315,25 @@ async fn finish_connection_forces_close_for_http10_even_when_keepalive_requested
         assert!(text.starts_with("HTTP/1.0 200") && text.contains("connection: close"), "1.0 close emitted: {text}");
 }
 
+#[tokio::test]
+async fn real_socket_open_and_close_advance_connection_counters() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral");
+        let addr = listener.local_addr().expect("local addr");
+        let targets = ConnectionTargets { mux: Arc::new(crate::mux::ProtocolMux::new()), invoker: Arc::new(OkInvoker), factory: Arc::new(Pipeline::new), admission: None, policies: RoutePolicies::default(), cancellation: orion_contracts::CancellationToken::new(), hooks: None, transport_security: TransportSecurity::Plain, peer_credentials: None };
+        let server_task = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.expect("accept client");
+            crate::http_dispatch::handle_connection(stream, peer, targets, crate::HttpTransportVersion::Http1).await;
+        });
+        let opened_before = crate::http_metrics::connections_opened();
+        let closed_before = crate::http_metrics::connections_closed();
+        let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect client");
+        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.expect("write request");
+        let mut out = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut out)).await;
+        let text = String::from_utf8_lossy(&out).into_owned();
+        assert!(text.starts_with("HTTP/1.1 200"), "socket request served: {text}");
+        assert!(read.is_ok(), "socket closes after the response");
+        server_task.await.expect("server task joins");
+        assert!(crate::http_metrics::connections_opened() > opened_before, "opened counter advanced over a real socket");
+        assert!(crate::http_metrics::connections_closed() > closed_before, "closed counter advanced over a real socket");
+}

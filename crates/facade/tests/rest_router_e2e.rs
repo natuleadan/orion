@@ -121,3 +121,70 @@ async fn rest_router_invoker_dispatches_params_from_call_and_http_statuses_over_
     cancel.cancel();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn trailing_slash_opt_in_redirects_307_over_tcp_without_running_the_handler() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    drop(listener);
+
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = std::sync::Arc::clone(&calls);
+    let router = RestRouterInvoker::new().route_with_policy(
+        "GET",
+        "/orders",
+        &orion_facade::RoutePolicy::new().with_trailing_slash_redirect(),
+        move |_req: RestRequest<'_>| {
+            let seen = std::sync::Arc::clone(&seen);
+            Box::pin(async move {
+                seen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Ok(OperationOutput { status: 200, payload: b"ok".to_vec(), metadata: BTreeMap::new() })
+            })
+        },
+    );
+
+    let cancel = CancellationToken::new();
+    let app = AppBuilder::new()
+        .with_bind(BindAddress::Tcp(addr))
+        .with_invoker(Arc::new(router))
+        .with_cancellation(cancel.clone())
+        .build()
+        .expect("app");
+    let server = tokio::spawn(async move { app.run().await });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "listener did not become ready on {addr}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let redirect = send_raw(
+        addr,
+        b"GET /orders/?page=2 HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(redirect.contains("HTTP/1.1 307"), "opt-in slash form redirects over TCP: {redirect}");
+    assert!(redirect.to_ascii_lowercase().contains("location: /orders?page=2"), "safe query preserved: {redirect}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 0, "handler must not run for a redirect");
+
+    let canonical = send_raw(
+        addr,
+        b"GET /orders HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(canonical.contains("HTTP/1.1 200"), "canonical form serves: {canonical}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 1, "canonical handler ran once");
+
+    let options = send_raw(
+        addr,
+        b"OPTIONS /orders/ HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(!options.contains("307"), "OPTIONS never redirects: {options}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 1, "OPTIONS does not run the GET handler");
+
+    cancel.cancel();
+    let _ = server.await;
+}

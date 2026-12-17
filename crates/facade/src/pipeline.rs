@@ -9,8 +9,8 @@ use std::sync::Arc;
 use self::stages::{cancelled, now_millis};
 use orion_contracts::{CallContext, DomainError, ErrorKind, OperationOutput};
 use orion_resilience::{
-    BruteForceProtector, Bulkhead, TripGate, FailurePolicy, IdempotencyGuard, LoadShedder,
-    RateLimiter, RetryPolicy, SlidingWindowLimiter, TokenBucketLimiter,
+    BruteForceProtector, Bulkhead, TripGate, FailurePolicy, GcraLimiter, IdempotencyGuard,
+    LoadShedder, RateLimiter, RetryPolicy, SlidingWindowLimiter, TokenBucketLimiter,
 };
 use orion_runtime::{HookRegistry, PipelineStage, StageChain};
 use orion_security::AllowedHosts;
@@ -19,9 +19,9 @@ use crate::route_policies::{RoutePolicy, RouteTable};
 use crate::shared::{Shared, SharedGuards};
 pub use crate::pipeline_request::PipelineRequest;
 use crate::transport_quotas::UniformQuota;
-
 mod stages;
 mod quotas;
+pub(crate) mod quota_headers;
 mod error_chain;
 mod invoke;
 mod pre_filter;
@@ -45,7 +45,6 @@ pub trait AuthHook: Send + Sync {
         &self,
         headers: &BTreeMap<String, String>,
     ) -> Result<Option<String>, DomainError>;
-
     /// Resolves full identity metadata (subject, optional tenant, assigned roles).
     ///
     /// # Errors
@@ -57,7 +56,6 @@ pub trait AuthHook: Send + Sync {
     ) -> Result<Option<AuthIdentity>, DomainError> {
         self.authenticate(headers).map(|opt| opt.map(AuthIdentity::new))
     }
-
     /// Verifies a fresh MFA step-up token for an authenticated subject.
     ///
     /// # Errors
@@ -75,24 +73,19 @@ pub trait AuthHook: Send + Sync {
 }
 /// Shared live feature-flag evaluator used by route gates.
 type FeatureChecker = Arc<dyn Fn(&str) -> bool + Send + Sync>;
-
 /// Seven-stage pipeline composed from Sans-IO policies and the operation port.
 pub struct Pipeline {
-    allowed_hosts: Option<AllowedHosts>,
-    allowed_origins: Option<Vec<String>>,
-    skip_paths: Vec<String>,
+    allowed_hosts: Option<AllowedHosts>, allowed_origins: Option<Vec<String>>, skip_paths: Vec<String>,
     max_body_bytes: Option<u64>, max_response_bytes: Option<u64>, uniform_quota: Option<UniformQuota>,
-    pre_rate: Option<Shared<RateLimiter>>,
-    post_rate: Option<Shared<RateLimiter>>,
-    token_bucket: Option<Shared<TokenBucketLimiter>>,
+    pre_rate: Option<Shared<RateLimiter>>, pre_gcra: Option<Shared<GcraLimiter>>,
+    post_rate: Option<Shared<RateLimiter>>, token_bucket: Option<Shared<TokenBucketLimiter>>,
     #[cfg(feature = "resilience")]
     error_chain: crate::request_hooks::ErrorRecoveryChain,
-    window_limiter: Option<Shared<SlidingWindowLimiter>>,
-    auth: Option<Box<dyn AuthHook>>, guard: Option<Box<dyn RouteGuard>>,
+    window_limiter: Option<Shared<SlidingWindowLimiter>>, auth: Option<Box<dyn AuthHook>>, guard: Option<Box<dyn RouteGuard>>,
     named_guards: BTreeMap<String, Arc<dyn RouteGuard>>,
     exception_filters: Vec<Arc<dyn crate::interceptor::ErrorRecoverer>>,
     idempotency: Option<Shared<IdempotencyGuard>>,
-    breaker: Option<Shared<TripGate>>, bulkhead: Option<Shared<Bulkhead>>,
+    breaker: Option<Shared<TripGate>>, route_breakers: std::collections::BTreeMap<String, Shared<TripGate>>, bulkhead: Option<Shared<Bulkhead>>,
     breaker_observer: Option<Arc<dyn orion_resilience::BreakerObserver>>,
     shedder: Option<LoadShedder>,
     bruteforce: Option<Shared<BruteForceProtector>>,
@@ -120,7 +113,7 @@ impl Default for Pipeline {
             allowed_origins: None,
             skip_paths: Vec::new(),
             max_body_bytes: None, max_response_bytes: None, uniform_quota: None,
-            pre_rate: None,
+            pre_rate: None, pre_gcra: None,
             post_rate: None,
             token_bucket: None,
             #[cfg(feature = "resilience")]
@@ -131,7 +124,7 @@ impl Default for Pipeline {
             exception_filters: Vec::new(),
             idempotency: None,
             breaker: None,
-            breaker_observer: None,
+            route_breakers: std::collections::BTreeMap::new(), breaker_observer: None,
             bulkhead: None,
             shedder: None,
             bruteforce: None,
@@ -259,6 +252,12 @@ impl Pipeline {
     /// Sets the pre-authentication quota from a listener-wide shared slot.
     #[must_use]
     pub fn with_shared_pre_rate_limit(mut self, limiter: Shared<RateLimiter>) -> Self { self.pre_rate = Some(limiter); self }
+    /// Sets the GCRA pre-authentication quota for stage 3 (owned or shared slot).
+    #[must_use]
+    pub fn with_pre_gcra_limit(mut self, limiter: GcraLimiter) -> Self { self.pre_gcra = Some(Shared::Owned(limiter)); self }
+    /// Sets the GCRA pre-authentication quota from a listener-wide shared slot (see [`Self::with_pre_gcra_limit`]).
+    #[must_use]
+    pub fn with_shared_pre_gcra_limit(mut self, limiter: Shared<GcraLimiter>) -> Self { self.pre_gcra = Some(limiter); self }
     /// Sets the post-authentication quota for stage 4.
     #[must_use]
     pub fn with_post_rate_limit(mut self, limiter: RateLimiter) -> Self { self.post_rate = Some(Shared::Owned(limiter)); self }
@@ -274,6 +273,9 @@ impl Pipeline {
     /// Sets the circuit breaker for stage 6.
     #[must_use]
     pub fn with_breaker(mut self, breaker: TripGate) -> Self { self.breaker = Some(Shared::Owned(breaker)); self }
+    /// Installs an opt-in circuit breaker keyed by route prefix instead of the global breaker.
+    #[must_use]
+    pub fn with_route_breaker(mut self, template: impl Into<String>, breaker: TripGate) -> Self { self.route_breakers.insert(template.into(), Shared::Owned(breaker)); self }
     /// Attaches a [`BreakerObserver`](orion_resilience::BreakerObserver) to observe breaker transitions.
     #[must_use]
     pub fn with_breaker_observer(mut self, observer: Arc<dyn orion_resilience::BreakerObserver>) -> Self { self.breaker_observer = Some(observer); self }
@@ -295,6 +297,7 @@ impl Pipeline {
         if let Some(shared) = bundle.pre_rate_limiter() {
             self.pre_rate = Some(shared);
         }
+        if let Some(shared) = bundle.pre_gcra_limiter() { self.pre_gcra = Some(shared); }
         if let Some(shared) = bundle.post_rate_limiter() {
             self.post_rate = Some(shared);
         }
@@ -310,6 +313,7 @@ impl Pipeline {
         if let Some(shared) = bundle.circuit_breaker() {
             self.breaker = Some(shared);
         }
+        for (template, shared) in bundle.route_breakers() { self.route_breakers.entry(template).or_insert(Shared::Shared(shared)); }
         if let Some(shared) = bundle.concurrency_bulkhead() {
             self.bulkhead = Some(shared);
         }
@@ -395,10 +399,7 @@ impl Pipeline {
     /// Attaches request-scoped providers resolved once per call correlation.
     #[must_use]
     pub fn with_request_scope(mut self, registry: Arc<crate::scoped_providers::ScopedProviderRegistry>) -> Self { self.request_scope = Some(registry); self }
-    pub(crate) fn with_request_scope_opt(mut self, registry: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>) -> Self {
-        if let Some(registry) = registry { self.request_scope = Some(registry); }
-        self
-    }
+    pub(crate) fn with_request_scope_opt(mut self, registry: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>) -> Self { if let Some(registry) = registry { self.request_scope = Some(registry); } self }
     /// Installs a consumer rate-limit key resolver for this pipeline.
     #[must_use]
     pub fn with_rate_key_resolver(mut self, resolver: impl Fn(&orion_contracts::CallContext, &std::collections::BTreeMap<String, String>) -> Option<String> + Send + Sync + 'static) -> Self { self.rate_key_resolver = Some(Arc::new(resolver)); self }
@@ -432,7 +433,6 @@ impl Pipeline {
         crate::access_log::record_http_outcome(status, started);
         result
     }
-
     async fn invoke_inner(&mut self, req: PipelineRequest<'_>) -> Result<OperationOutput, DomainError> {
         let _scope_guard = self.request_scope.as_ref().map(|registry| registry.scope_guard(req.ctx()));
         self.stages.clear();

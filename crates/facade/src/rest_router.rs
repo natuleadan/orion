@@ -72,6 +72,7 @@ type BoxRestHandler = Arc<
 pub struct RestRouterInvoker {
     router: Router<BoxRestHandler>,
     declared: Vec<(String, String)>,
+    trailing_slash_redirects: Vec<(String, String)>,
 }
 
 impl Default for RestRouterInvoker {
@@ -79,6 +80,7 @@ impl Default for RestRouterInvoker {
         Self {
             router: Router::new(),
             declared: Vec::new(),
+            trailing_slash_redirects: Vec::new(),
         }
     }
 }
@@ -111,6 +113,28 @@ impl RestRouterInvoker {
         let upper = method.to_ascii_uppercase();
         self.declared.push((upper.clone(), String::from(pattern)));
         self.router.add_route(&upper, pattern, Arc::new(handler));
+        self
+    }
+
+    /// Registers a handler with an explicit per-route [`RoutePolicy`](crate::route_policies::RoutePolicy).
+    #[must_use]
+    pub fn route_with_policy<F>(mut self, method: &str, pattern: &str, policy: &crate::route_policies::RoutePolicy, handler: F) -> Self
+    where
+        F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let upper = method.to_ascii_uppercase();
+        self.declared.push((upper.clone(), String::from(pattern)));
+        if policy.trailing_slash_redirect {
+            self.trailing_slash_redirects.push((upper.clone(), String::from(pattern)));
+        }
+        let mut transport_policy = orion_transport_rest::router::RoutePolicy::new();
+        if policy.trailing_slash_redirect {
+            transport_policy = transport_policy.with_trailing_slash_redirect();
+        }
+        self.router.add_route_with_policy(&upper, pattern, Arc::new(handler), transport_policy);
         self
     }
 
@@ -179,6 +203,12 @@ impl RestRouterInvoker {
     pub fn routes(&self) -> &[(String, String)] {
         &self.declared
     }
+
+    /// Returns the opt-in trailing-slash routes declared via [`Self::route_with_policy`].
+    #[must_use]
+    pub fn trailing_slash_routes(&self) -> &[(String, String)] {
+        &self.trailing_slash_redirects
+    }
 }
 
 fn split_operation(operation: &str) -> (&str, &str, &str) {
@@ -214,6 +244,10 @@ fn extract_headers_and_query(
 }
 
 impl OperationInvoker for RestRouterInvoker {
+    fn trailing_slash_target(&self, method: &str, target: &str) -> Option<String> {
+        self.router.trailing_slash_target(method, target)
+    }
+
     fn invoke<'a>(
         &'a self,
         ctx: &'a CallContext,
@@ -221,6 +255,17 @@ impl OperationInvoker for RestRouterInvoker {
     ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
         Box::pin(async move {
             let (method, path, raw_query) = split_operation(&call.operation);
+            let target = if raw_query.is_empty() { String::from(path) } else { format!("{path}?{raw_query}") };
+            if let RouteResolution::TrailingSlashRedirect { location } = self.router.resolve(method, &target) {
+                return Ok(OperationOutput {
+                    status: 307,
+                    payload: Vec::new(),
+                    metadata: BTreeMap::from([
+                        (String::from("Location"), location),
+                        (String::from("Cache-Control"), String::from("no-store")),
+                    ]),
+                });
+            }
             let Ok(matched) = self.router.match_route_checked(method, path) else {
                 return Err(DomainError::new(
                     ErrorKind::InvalidInput,
@@ -270,6 +315,14 @@ impl OperationInvoker for RestRouterInvoker {
                         "no route matched the requested path",
                     ))
                 }
+                RouteResolution::TrailingSlashRedirect { location } => Ok(OperationOutput {
+                    status: 307,
+                    payload: Vec::new(),
+                    metadata: BTreeMap::from([
+                        (String::from("Location"), location),
+                        (String::from("Cache-Control"), String::from("no-store")),
+                    ]),
+                }),
                 RouteResolution::MethodNotAllowed { allow } => Ok(OperationOutput {
                     status: 405,
                     payload: Vec::new(),
@@ -326,6 +379,32 @@ mod tests {
         let out = router.invoke(&ctx, call("POST /orders/7")).await.expect("405 output");
         assert_eq!(out.status, 405, "wrong method returns 405");
         assert_eq!(out.metadata.get("allow").map(String::as_str), Some("GET, HEAD"), "canonical Allow header");
+    }
+
+    #[tokio::test]
+    async fn trailing_slash_opt_in_redirects_307_without_running_the_handler() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&calls);
+        let router = RestRouterInvoker::new().route_with_policy(
+            "GET",
+            "/orders",
+            &crate::route_policies::RoutePolicy::new().with_trailing_slash_redirect(),
+            move |_req| {
+                let seen = std::sync::Arc::clone(&seen);
+                Box::pin(async move {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    Ok(OperationOutput { status: 200, payload: Vec::new(), metadata: BTreeMap::new() })
+                })
+            },
+        );
+        let ctx = context();
+        let out = router.invoke(&ctx, call("GET /orders/?page=2")).await.expect("307 output");
+        assert_eq!(out.status, 307, "opt-in trailing slash redirects");
+        assert_eq!(out.metadata.get("Location").map(String::as_str), Some("/orders?page=2"), "safe query preserved");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 0, "handler must not run for a redirect");
+        let plain = router.invoke(&ctx, call("GET /orders")).await.expect("canonical form runs the handler");
+        assert_eq!(plain.status, 200, "canonical form does not redirect");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 1, "canonical handler ran once");
     }
 
     #[tokio::test]

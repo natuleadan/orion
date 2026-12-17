@@ -66,6 +66,8 @@ pub(crate) struct AdminRuntimeConfig {
     pub(crate) timeouts: Option<ServerTimeouts>,
     /// Optional runtime switch pausing TCP acceptance across clones.
     pub(crate) accept_control: Option<std::sync::Arc<crate::tcp_accept::AcceptControl>>,
+    /// Per-socket options applied to every accepted admin TCP connection.
+    pub(crate) tcp_accept_options: crate::tcp_accept::TcpAcceptOptions,
 }
 
 /// Evaluates registered health indicators on `/_live`, `/_ready`, `/_health`,
@@ -162,7 +164,7 @@ pub(crate) async fn serve_admin_runtime(
         .map_err(|_err| internal("admin bind failed"))?;
     loop {
         tokio::select! {
-            accepted = crate::tcp_accept::accept_tcp_with_options(&listener, crate::tcp_accept::TcpAcceptOptions::default(), runtime.accept_control.as_deref()) => {
+            accepted = crate::tcp_accept::accept_tcp_with_options(&listener, runtime.tcp_accept_options, runtime.accept_control.as_deref()) => {
                 let (mut stream, peer) = accepted;
                 let conn_guard = match admission.accept() {
                     Ok(guard) => guard,

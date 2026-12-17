@@ -471,6 +471,7 @@ pub(crate) async fn handle_connection_loop<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
+    let _count_guard = crate::http_metrics::ConnectionCountGuard::new();
     let socket_guard = conn_guard;
     let mut state = ConnectionLoopState {
         keepalive_buffer: HttpKeepAliveBuffer::new(),

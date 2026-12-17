@@ -233,14 +233,30 @@ impl RateLimiter {
     #[must_use]
     pub fn with_role_limits(mut self, limits: PerRoleLimits) -> Self { self.role_limits = Some(limits); self }
 
+    /// Returns the effective permit limit for `key` (role rule, dynamic cap, or base limit).
+    #[must_use]
+    pub fn effective_limit(&self, key: &str) -> u32 {
+        self.role_limits.as_ref().and_then(|rules| rules.limit_for(key))
+            .or_else(|| self.ceiling_resolver.map(|cap| cap.evaluate(key))).unwrap_or(self.limit)
+    }
+
+    /// Returns remaining post-auth permits for `key` under its effective limit.
+    #[must_use]
+    pub fn remaining_post_auth(&self, key: &str, now_ms: u64) -> u32 {
+        let limit = self.effective_limit(key);
+        match self.buckets.get(key) {
+            Some((start, used)) if now_ms.saturating_sub(*start) < self.window_ms => limit.saturating_sub(*used),
+            _ => limit,
+        }
+    }
+
     /// Consumes one post-auth permit under the first matching role or dynamic cap.
     ///
     /// # Errors
     ///
     /// Returns [`ResilienceError::RateLimited`] when the effective cap is exhausted.
     pub fn check_post_auth(&mut self, key: &str, now_ms: u64) -> Result<u32, ResilienceError> {
-        let limit = self.role_limits.as_ref().and_then(|rules| rules.limit_for(key))
-            .or_else(|| self.ceiling_resolver.map(|cap| cap.evaluate(key))).unwrap_or(self.limit);
+        let limit = self.effective_limit(key);
         let entry = self.buckets.entry(String::from(key)).or_insert((now_ms, 0));
         if now_ms.saturating_sub(entry.0) >= self.window_ms { *entry = (now_ms, 0); }
         if entry.1 >= limit { return Err(ResilienceError::RateLimited); }
@@ -289,16 +305,10 @@ impl RateLimiter {
     }
 
     /// Releases one consumed permit for `key` (skip failed requests on errors).
-    pub fn release(&mut self, key: &str) {
-        if let Some(entry) = self.buckets.get_mut(key) {
-            entry.1 = entry.1.saturating_sub(1);
-        }
-    }
+    pub fn release(&mut self, key: &str) { if let Some(entry) = self.buckets.get_mut(key) { entry.1 = entry.1.saturating_sub(1); } }
 
     /// Drops the whole bucket for `key` (cancel on persistent failures).
-    pub fn reset(&mut self, key: &str) {
-        let _ = self.buckets.remove(key);
-    }
+    pub fn reset(&mut self, key: &str) { let _ = self.buckets.remove(key); }
 }
 
 /// Wall-clock-aligned fixed-window limiter (windows are `floor(now / period)`).
@@ -366,14 +376,10 @@ impl AlignedPeriodLimiter {
 
     /// Returns milliseconds until the aligned window containing `now_ms` rolls over.
     #[must_use]
-    pub fn window_resets_in_ms(&self, now_ms: u64) -> u64 {
-        self.period_ms - (now_ms % self.period_ms)
-    }
+    pub fn window_resets_in_ms(&self, now_ms: u64) -> u64 { self.period_ms - (now_ms % self.period_ms) }
 
     /// Drops the whole bucket for `key`.
-    pub fn reset(&mut self, key: &str) {
-        let _ = self.buckets.remove(key);
-    }
+    pub fn reset(&mut self, key: &str) { let _ = self.buckets.remove(key); }
 }
 
 /// Dimension naming for keyed rate limiting.

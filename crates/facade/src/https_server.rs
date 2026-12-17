@@ -51,7 +51,7 @@ pub async fn serve_https_with_drain_ms(
     }
     loop {
         tokio::select! {
-            accepted = crate::tcp_accept::accept_tcp_with_options(&listener, crate::tcp_accept::TcpAcceptOptions::default(), policies.accept_control.as_deref()) => {
+            accepted = crate::tcp_accept::accept_tcp_with_options(&listener, policies.tcp_accept_options, policies.accept_control.as_deref()) => {
                 let (stream, peer) = accepted;
                 let conn_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
                     Some(Ok(guard)) => Some(guard),

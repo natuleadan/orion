@@ -43,6 +43,28 @@ impl Pipeline {
         executed_hooks: &mut BTreeSet<String>,
     ) -> Result<PreHandlerOutcome, DomainError> {
         let auth_presence = if self.auth.is_some() { AuthPresence::Configured } else { AuthPresence::Absent };
+        let gcra_key = if self.pre_gcra.is_some() {
+            let fallback = match req.client_ip() {
+                Some(ip) => orion_resilience::RateLimitDimension::Ip.scoped_key(ip),
+                None => String::from("global"),
+            };
+            Some(self.resolved_rate_key(req, fallback))
+        } else {
+            None
+        };
+        if let (Some(shared), Some(key)) = (self.pre_gcra.as_mut(), gcra_key) {
+            let mut guard = shared.lock();
+            if let Err(rejection) = guard.try_acquire(&key, now_ms) {
+                let burst = u64::from(guard.policy().burst().get());
+                return Ok(PreHandlerOutcome::Early(crate::pipeline::quota_headers::rate_limited_output_typed(
+                    crate::pipeline::quota_headers::RateLimited {
+                        retry_after_ms: rejection.retry_after_ms(),
+                        limit: burst,
+                        remaining: 0,
+                    },
+                )));
+            }
+        }
         let mut identity: Option<AuthIdentity> = None;
         if self.allows("ingress") {
             if let Some(output) = self.run_stage_hooks("ingress", req.ctx(), executed_hooks)? {
@@ -92,6 +114,11 @@ impl Pipeline {
                 lease_guard,
             }),
             Ok((_, _, Some(early))) => Ok(PreHandlerOutcome::Early(early)),
+            Err(error) if error.kind() == ErrorKind::RateLimited && error.code() == "RES_RATE_LIMITED" => {
+                Ok(PreHandlerOutcome::Early(crate::pipeline::quota_headers::rate_limited_output_typed(
+                    crate::pipeline::quota_headers::RateLimited { retry_after_ms: 1_000, limit: 0, remaining: 0 },
+                )))
+            }
             Err(error) => Ok(PreHandlerOutcome::PostAuthErr {
                 effective_ctx,
                 error,
@@ -115,7 +142,14 @@ impl Pipeline {
             }
             self.stages.push(PipelineStage::AccessGate);
             if matches!(auth_skip, AuthSkip::Enforce) {
-                self.authorize_and_quota(eff_req, subject, now_ms, route)?;
+                match self.authorize_and_quota(eff_req, subject, now_ms, route) {
+                    Ok(()) => {}
+                    Err(super::stages::QuotaAuthError::Quota(rejection)) => {
+                        return Ok((dummy_idem(), None, Some(crate::pipeline::quota_headers::rate_limited_output_typed(rejection))));
+                    }
+                    Err(super::stages::QuotaAuthError::Domain(error)) => return Err(error),
+                }
+                // Token and sliding rejections arrive as typed quota errors above.
             }
         }
         Self::validate_route_body(eff_req, route)?;

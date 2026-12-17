@@ -118,6 +118,7 @@ pub(crate) async fn serve_h2_stream<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let _count_guard = crate::http_metrics::ConnectionCountGuard::new();
     let _socket_guard = conn_guard;
     let settings = targets.policies.h2_settings;
     let drain_ms = targets.policies.timeouts.shutdown_drain_ms.max(1);

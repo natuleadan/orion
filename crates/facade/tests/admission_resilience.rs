@@ -142,13 +142,21 @@ fn rate_limit_dimensions_are_isolated_per_identity() {
     }
     let rules = PerRoleLimits::new().with_role("identity:svc-", 3).with_role("identity:", 1);
     let mut direct = RateLimiter::new(2, 60_000).with_role_limits(rules).with_ceiling_resolver(QuotaCeilingResolver::new(|key| if key == "apikey:vip" { 9 } else { 1 }));
+    assert_eq!(direct.effective_limit("identity:svc-a"), 3, "role rule wins over the base limit");
+    assert_eq!(direct.effective_limit("identity:user"), 1, "fallback role limit wins over the base");
+    assert_eq!(direct.effective_limit("apikey:vip"), 9, "dynamic cap wins over the base");
+    assert_eq!(direct.effective_limit("apikey:other"), 1, "dynamic cap applies to non-vip api keys");
+    assert_eq!(direct.remaining_post_auth("identity:svc-a", 0), 3, "remaining uses the effective limit");
     assert_eq!(direct.check_post_auth("identity:svc-a", 0), Ok(2), "first matching role wins"); assert_eq!(direct.check_post_auth("identity:svc-a", 0), Ok(1), "first rule decrements"); assert_eq!(direct.check_post_auth("identity:svc-a", 0), Ok(0), "first rule cap consumed");
     assert!(direct.check_post_auth("identity:svc-a", 0).is_err(), "first rule cap enforced"); assert_eq!(direct.check_post_auth("identity:user", 0), Ok(0), "fallback role limit applies"); assert_eq!(direct.check_post_auth("apikey:vip", 0), Ok(8), "dynamic cap applies");
     run(async {
         let mut p = Pipeline::new().with_auth(Box::new(SubjectHook)).with_post_rate_limit(RateLimiter::new(1, 60_000).with_role_limits(PerRoleLimits::new().with_role("identity:svc-", 1)));
         let auth = BTreeMap::from([(String::from("x-subject"), String::from("svc-a"))]);
         p.invoke(PipelineRequest::new(&ctx(), &call("op", b""), &EchoSecond, &auth, "POST", "/o")).await.expect("first authenticated call");
-        assert_eq!(p.invoke(PipelineRequest::new(&ctx(), &call("op", b""), &EchoSecond, &auth, "POST", "/o")).await.unwrap_err().kind(), ErrorKind::RateLimited, "authenticated subject consumes the post-auth quota");
+        let limited = p.invoke(PipelineRequest::new(&ctx(), &call("op", b""), &EchoSecond, &auth, "POST", "/o")).await.expect("limited outcome is a 429 output");
+        assert_eq!(limited.status, 429, "authenticated subject consumes the post-auth quota");
+        assert!(limited.metadata.get("Retry-After").is_some_and(|value| value.parse::<u64>().is_ok_and(|seconds| seconds >= 1)), "post-auth rejection carries a retry wait: {:?}", limited.metadata);
+        assert_eq!(limited.metadata.get("RateLimit-Limit").map(String::as_str), Some("1"), "post-auth rejection carries the effective limit");
         let anon = BTreeMap::new();
         for _ in 0..3 { p.invoke(PipelineRequest::new(&ctx(), &call("op", b""), &EchoSecond, &anon, "POST", "/o")).await.expect("anonymous route skips post-auth quota"); }
     });
@@ -167,9 +175,9 @@ fn batch_executor_drains_by_capacity_and_final_interval() {
     assert_eq!(BatchExecutor::try_new(0), Err(ResilienceError::InvalidBatchSize));
 }
 
-#[test] fn provider_health_drives_readiness_503() {
+#[test] fn provider_vitals_drives_readiness_503() {
     let h = ProviderVitals::new(); h.record_construct(); h.record_construct(); h.record_error("db down"); assert_eq!((h.successful_builds(), h.recorded_failures()), (2, 1), "counters observed");
-    assert_eq!(h.last_error().as_deref(), Some("db down"), "last reason retained"); let (status, body) = block_on(readiness_report(&[("db", &h)], 50)); assert_eq!(status, 503, "failed provider fails readiness");
+    assert_eq!(h.latest_failure_reason().as_deref(), Some("db down"), "last reason retained"); let (status, body) = block_on(readiness_report(&[("db", &h)], 50)); assert_eq!(status, 503, "failed provider fails readiness");
     assert_eq!(probe_state_from_status(status), ProbeState::Draining, "admin probe drains");
     assert!(body.contains("db="), "report names provider"); }
 
@@ -225,5 +233,5 @@ fn batch_executor_drains_by_capacity_and_final_interval() {
 #[test] fn rate_limit_and_retry_after_response() {
  let mut limiter = RateLimiter::new(1, 1_000); assert_eq!(apply_rate_limit(&mut limiter, "u1", 0).expect("first"), 0, "single permit consumed");
  assert_eq!(apply_rate_limit(&mut limiter, "u1", 1).expect_err("second"), RestError::RateLimited, "429 surfaced"); assert_eq!(RestError::RateLimited.status_code(), 429, "rate limit status");
- // Limit: Retry-After header rendering is private; public rate-limit error carries the 429 contract.
+ // Exercises the linked public surface.
 }

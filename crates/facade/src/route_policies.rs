@@ -90,6 +90,8 @@ pub struct RoutePolicies {
     pub(crate) response_compression: bool,
     /// Optional runtime switch pausing TCP acceptance across clones.
     pub(crate) accept_control: Option<std::sync::Arc<crate::tcp_accept::AcceptControl>>,
+    /// Per-socket options applied to every accepted TCP connection (opt-in).
+    pub(crate) tcp_accept_options: crate::tcp_accept::TcpAcceptOptions,
     /// Compression effort level used when response compression is active.
     pub(crate) compression_level: orion_codec::CompressionLevel,
     /// Registered health indicators evaluated on public probe endpoints when non-empty.
@@ -167,6 +169,13 @@ impl RoutePolicies {
         self.redirects = redirects;
         self
     }
+
+    /// Sets the per-socket options applied to every accepted TCP connection.
+    #[must_use]
+    pub fn with_tcp_accept_options(mut self, options: crate::tcp_accept::TcpAcceptOptions) -> Self {
+        self.tcp_accept_options = options;
+        self
+    }
 }
 
 /// Whether CSRF double-submit verification applies to a route.
@@ -235,6 +244,8 @@ pub struct RoutePolicy {
     pub output_schema: Option<&'static SchemaDescriptor>,
     /// Maximum age in seconds for a dedicated MFA step-up token.
     pub mfa_step_up_max_age_secs: Option<u64>,
+    /// Opt-in: answer `307` when only the trailing slash differs from this route.
+    pub trailing_slash_redirect: bool,
 }
 
 impl RoutePolicy {
@@ -246,31 +257,19 @@ impl RoutePolicy {
 
     /// Sets the CORS policy for the route.
     #[must_use]
-    pub fn with_cors(mut self, cors: CorsPolicy) -> Self {
-        self.cors = Some(cors);
-        self
-    }
+    pub fn with_cors(mut self, cors: CorsPolicy) -> Self { self.cors = Some(cors); self }
 
     /// Sets CSRF enforcement for the route.
     #[must_use]
-    pub fn with_csrf(mut self, csrf: CsrfEnforcement) -> Self {
-        self.csrf = csrf;
-        self
-    }
+    pub fn with_csrf(mut self, csrf: CsrfEnforcement) -> Self { self.csrf = csrf; self }
 
     /// Sets the prebuilt `Content-Security-Policy` header value.
     #[must_use]
-    pub fn with_csp(mut self, csp: &str) -> Self {
-        self.csp = Some(String::from(csp));
-        self
-    }
+    pub fn with_csp(mut self, csp: &str) -> Self { self.csp = Some(String::from(csp)); self }
 
     /// Restricts the route to the given credential kinds.
     #[must_use]
-    pub fn with_auth_modes(mut self, modes: &[&str]) -> Self {
-        self.auth_modes = modes.iter().map(|mode| String::from(*mode)).collect();
-        self
-    }
+    pub fn with_auth_modes(mut self, modes: &[&str]) -> Self { self.auth_modes = modes.iter().map(|mode| String::from(*mode)).collect(); self }
 
     /// Sets the per-route JWT issuer verification (rotation grace included).
     ///
@@ -286,10 +285,7 @@ impl RoutePolicy {
 
     /// Overrides the request body cap for the route.
     #[must_use]
-    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
-        self.max_bytes = Some(max_bytes);
-        self
-    }
+    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self { self.max_bytes = Some(max_bytes); self }
 
     /// Sets the levelled error-status chain for this route's group
     /// (only the route and group slots are read from a route policy).
@@ -302,10 +298,7 @@ impl RoutePolicy {
 
     /// Overrides the upstream timeout for the route.
     #[must_use]
-    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.timeout_ms = Some(timeout_ms);
-        self
-    }
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self { self.timeout_ms = Some(timeout_ms); self }
 
     /// Selects whether this route reports a timeout as `408` or `504`.
     #[cfg(feature = "rest")]
@@ -391,6 +384,10 @@ impl RoutePolicy {
         self.mfa_step_up_max_age_secs = Some(max_age_secs);
         self
     }
+
+    /// Enables the opt-in `307` trailing-slash redirect for this route.
+    #[must_use]
+    pub fn with_trailing_slash_redirect(mut self) -> Self { self.trailing_slash_redirect = true; self }
 }
 
 /// One registered route binding in a [`RouteTable`] inventory.

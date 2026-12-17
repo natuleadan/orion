@@ -21,8 +21,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use orion_resilience::{
-    BruteForceProtector, Bulkhead, TripGate, IdempotencyGuard, RateLimiter, SlidingWindowLimiter,
-    TokenBucketLimiter,
+    BruteForceProtector, Bulkhead, TripGate, GcraLimiter, IdempotencyGuard, RateLimiter,
+    SlidingWindowLimiter, TokenBucketLimiter,
 };
 
 /// Consumer rate-limit key resolver: maps a call to a custom bucket key.
@@ -142,11 +142,13 @@ impl core::fmt::Display for DegradeNotice {
 #[derive(Default, Clone)]
 pub struct SharedGuards {
     pre_rate: Option<Arc<Mutex<RateLimiter>>>,
+    pre_gcra: Option<Arc<Mutex<GcraLimiter>>>,
     post_rate: Option<Arc<Mutex<RateLimiter>>>,
     token_bucket: Option<Arc<Mutex<TokenBucketLimiter>>>,
     window_limiter: Option<Arc<Mutex<SlidingWindowLimiter>>>,
     idempotency: Option<Arc<Mutex<IdempotencyGuard>>>,
     breaker: Option<Arc<Mutex<TripGate>>>,
+    route_breakers: BTreeMap<String, Arc<Mutex<TripGate>>>,
     bulkhead: Option<Arc<Mutex<Bulkhead>>>,
     bruteforce: Option<Arc<Mutex<BruteForceProtector>>>,
     kv_ref: Option<KvRef>,
@@ -158,11 +160,13 @@ impl core::fmt::Debug for SharedGuards {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SharedGuards")
             .field("pre_rate", &self.pre_rate.is_some())
+            .field("pre_gcra", &self.pre_gcra.is_some())
             .field("post_rate", &self.post_rate.is_some())
             .field("token_bucket", &self.token_bucket.is_some())
             .field("window_limiter", &self.window_limiter.is_some())
             .field("idempotency", &self.idempotency.is_some())
             .field("breaker", &self.breaker.is_some())
+            .field("route_breakers", &self.route_breakers.len())
             .field("bulkhead", &self.bulkhead.is_some())
             .field("bruteforce", &self.bruteforce.is_some())
             .field("kv_ref", &self.kv_ref.is_some())
@@ -182,6 +186,12 @@ impl SharedGuards {
     #[must_use]
     pub fn with_pre_rate_limiter(mut self, limiter: RateLimiter) -> Self {
         self.pre_rate = Some(Arc::new(Mutex::new(limiter)));
+        self
+    }
+    /// Shares one GCRA pre-authentication quota across pipelines.
+    #[must_use]
+    pub fn with_pre_gcra_limiter(mut self, limiter: GcraLimiter) -> Self {
+        self.pre_gcra = Some(Arc::new(Mutex::new(limiter)));
         self
     }
     /// Shares one post-authentication quota across pipelines.
@@ -207,6 +217,16 @@ impl SharedGuards {
     pub fn with_idempotency(mut self, guard: IdempotencyGuard) -> Self {
         self.idempotency = Some(Arc::new(Mutex::new(guard)));
         self
+    }
+    /// Shares one route-keyed circuit breaker across pipelines.
+    #[must_use]
+    pub fn with_route_breaker(mut self, template: impl Into<String>, breaker: TripGate) -> Self {
+        self.route_breakers.insert(template.into(), Arc::new(Mutex::new(breaker)));
+        self
+    }
+    /// Returns the shared route breakers keyed by template, cloned for wiring.
+    pub(crate) fn route_breakers(&self) -> BTreeMap<String, Arc<Mutex<TripGate>>> {
+        self.route_breakers.clone()
     }
     /// Shares one circuit breaker across pipelines.
     #[must_use]
@@ -283,6 +303,9 @@ impl SharedGuards {
         if self.pre_rate.is_none() {
             self.pre_rate = other.pre_rate;
         }
+        if self.pre_gcra.is_none() {
+            self.pre_gcra = other.pre_gcra;
+        }
         if self.post_rate.is_none() {
             self.post_rate = other.post_rate;
         }
@@ -297,6 +320,9 @@ impl SharedGuards {
         }
         if self.breaker.is_none() {
             self.breaker = other.breaker;
+        }
+        for (template, breaker) in other.route_breakers {
+            self.route_breakers.entry(template).or_insert(breaker);
         }
         if self.bulkhead.is_none() {
             self.bulkhead = other.bulkhead;
@@ -362,6 +388,13 @@ impl SharedGuards {
     #[must_use]
     pub fn pre_rate_limiter(&self) -> Option<Shared<RateLimiter>> {
         self.pre_rate
+            .as_ref()
+            .map(|slot| Shared::Shared(Arc::clone(slot)))
+    }
+    /// Returns the shared GCRA pre-authentication quota, if configured.
+    #[must_use]
+    pub fn pre_gcra_limiter(&self) -> Option<Shared<GcraLimiter>> {
+        self.pre_gcra
             .as_ref()
             .map(|slot| Shared::Shared(Arc::clone(slot)))
     }

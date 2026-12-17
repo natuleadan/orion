@@ -105,13 +105,23 @@ impl Pipeline {
     /// # Errors
     ///
     /// Returns [`DomainError`] (`RES_RATE_LIMITED`) when the bucket is empty.
-    pub(crate) fn check_token_bucket(&mut self, req: &super::PipelineRequest<'_>, subject: Option<&str>, now_ms: u64) -> Result<(), DomainError> {
+    pub(crate) fn check_token_bucket(&mut self, req: &super::PipelineRequest<'_>, subject: Option<&str>, now_ms: u64) -> crate::pipeline::quota_headers::QuotaResult<()> {
         let key = match super::stages::post_auth_key(subject) {
             Some(fallback) => Some(self.resolved_rate_key(req, fallback)),
             None => self.custom_rate_key(req),
         };
         match (self.token_bucket.as_mut(), key) {
-            (Some(bucket), Some(key)) => bucket.lock().check_and_consume(&key, now_ms).map(|_| ()).map_err(DomainError::from),
+            (Some(bucket), Some(key)) => {
+                let mut guard = bucket.lock();
+                match guard.check_and_consume(&key, now_ms) {
+                    Ok(_) => Ok(()),
+                    Err(_) => Err(crate::pipeline::quota_headers::RateLimited {
+                        retry_after_ms: guard.retry_after_ms(&key, now_ms),
+                        limit: u64::from(guard.burst().get()),
+                        remaining: u64::from(guard.remaining(&key, now_ms)),
+                    }),
+                }
+            }
             _ => Ok(()),
         }
     }
@@ -121,13 +131,23 @@ impl Pipeline {
     /// # Errors
     ///
     /// Returns [`DomainError`] (`RES_RATE_LIMITED`) when the window is full.
-    pub(crate) fn check_sliding_window(&mut self, req: &super::PipelineRequest<'_>, subject: Option<&str>, now_ms: u64) -> Result<(), DomainError> {
+    pub(crate) fn check_sliding_window(&mut self, req: &super::PipelineRequest<'_>, subject: Option<&str>, now_ms: u64) -> crate::pipeline::quota_headers::QuotaResult<()> {
         let key = match super::stages::post_auth_key(subject) {
             Some(fallback) => Some(self.resolved_rate_key(req, fallback)),
             None => self.custom_rate_key(req),
         };
         match (self.window_limiter.as_mut(), key) {
-            (Some(window), Some(key)) => window.lock().check_and_consume(&key, now_ms).map(|_| ()).map_err(DomainError::from),
+            (Some(window), Some(key)) => {
+                let mut guard = window.lock();
+                match guard.check_and_consume(&key, now_ms) {
+                    Ok(_) => Ok(()),
+                    Err(_) => Err(crate::pipeline::quota_headers::RateLimited {
+                        retry_after_ms: guard.retry_after_ms(&key, now_ms),
+                        limit: u64::from(guard.limit()),
+                        remaining: u64::from(guard.remaining(&key, now_ms)),
+                    }),
+                }
+            }
             _ => Ok(()),
         }
     }
@@ -248,5 +268,149 @@ mod tests {
             429,
             "without a resolver the fallback bucket is shared"
         );
+    }
+
+    #[tokio::test]
+    async fn post_auth_token_bucket_rejection_carries_rate_headers() {
+        struct SubjectInvoker;
+        impl OperationInvoker for SubjectInvoker {
+            fn invoke<'a>(&'a self, _ctx: &'a CallContext, _call: OperationCall) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+                Box::pin(async { Ok(OperationOutput { status: 200, payload: Vec::new(), metadata: BTreeMap::new() }) })
+            }
+        }
+        struct AllowAuth;
+        impl crate::pipeline::AuthHook for AllowAuth {
+            fn authenticate(&self, _headers: &BTreeMap<String, String>) -> Result<Option<String>, DomainError> {
+                Ok(Some(String::from("subject-1")))
+            }
+        }
+        let bucket = orion_resilience::TokenBucketLimiter::new(
+            orion_resilience::TokensPerSecond::new(1),
+            orion_resilience::BurstTokens::new(1),
+        );
+        let mut pipeline = Pipeline::new().with_auth(Box::new(AllowAuth)).with_token_bucket(bucket);
+        let ctx = context();
+        let call = call();
+        let invoker = SubjectInvoker;
+        let first = pipeline.invoke(PipelineRequest::new(&ctx, &call, &invoker, &BTreeMap::new(), "GET", "/probe")).await.expect("first passes");
+        assert_eq!(first.status, 200, "first token consumed");
+        let second = pipeline.invoke(PipelineRequest::new(&ctx, &call, &invoker, &BTreeMap::new(), "GET", "/probe")).await.expect("limited is an output");
+        assert_eq!(second.status, 429, "empty bucket maps to 429");
+        assert_eq!(second.metadata.get("Retry-After").map(String::as_str), Some("1"), "exact wait from the limiter");
+        assert_eq!(second.metadata.get("RateLimit-Limit").map(String::as_str), Some("1"), "burst rendered as limit");
+        assert_eq!(second.metadata.get("RateLimit-Remaining").map(String::as_str), Some("0"), "nothing remains");
+    }
+
+    #[tokio::test]
+    async fn route_breaker_opens_with_retry_after_after_failures() {
+        struct FailingInvoker;
+        impl OperationInvoker for FailingInvoker {
+            fn invoke<'a>(&'a self, _ctx: &'a CallContext, _call: OperationCall) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+                Box::pin(async { Err(DomainError::new(orion_contracts::ErrorKind::Internal, "DOWN", "downstream down")) })
+            }
+        }
+        let route_table = crate::route_policies::RouteTable::new().group("g", crate::route_policies::RoutePolicy::new()).route("/probe", "g");
+        let mut pipeline = Pipeline::new().with_route_table(route_table).with_route_breaker("/probe", orion_resilience::TripGate::new(2, 30_000));
+        let ctx = context();
+        let call = call();
+        let invoker = FailingInvoker;
+        for attempt in 0..2 {
+            let _ = pipeline.invoke(PipelineRequest::new(&ctx, &call, &invoker, &BTreeMap::new(), "GET", "/probe")).await;
+            let _ = attempt;
+        }
+        let rejected = pipeline.invoke(PipelineRequest::new(&ctx, &call, &invoker, &BTreeMap::new(), "GET", "/probe")).await.expect("open circuit is an output, not a panic");
+        assert_eq!(rejected.status, 503, "open route breaker maps to 503");
+        assert!(rejected.metadata.get("Retry-After").is_some_and(|value| value.parse::<u64>().is_ok_and(|seconds| seconds >= 29)), "retry-after near the cooldown: {:?}", rejected.metadata);
+    }
+
+    #[tokio::test]
+    async fn gcra_pre_auth_rejection_carries_exact_wait() {
+        struct EchoOk;
+        impl OperationInvoker for EchoOk {
+            fn invoke<'a>(&'a self, _ctx: &'a CallContext, _call: OperationCall) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+                Box::pin(async { Ok(OperationOutput { status: 200, payload: Vec::new(), metadata: BTreeMap::new() }) })
+            }
+        }
+        let limiter = orion_resilience::GcraLimiter::try_from_parts(1_000, 1).expect("valid gcra policy");
+        let mut pipeline = Pipeline::new().with_pre_gcra_limit(limiter);
+        let ctx = context();
+        let call = call();
+        let invoker = EchoOk;
+        // Same logical instant: first admitted, second paced by exactly one interval.
+        let first = pipeline.invoke(PipelineRequest::new(&ctx, &call, &invoker, &BTreeMap::new(), "GET", "/probe")).await.expect("first passes");
+        assert_eq!(first.status, 200, "first gcra call admitted");
+        let second = pipeline.invoke(PipelineRequest::new(&ctx, &call, &invoker, &BTreeMap::new(), "GET", "/probe")).await.expect("paced is an output");
+        assert_eq!(second.status, 429, "paced gcra call maps to 429");
+        assert_eq!(second.metadata.get("Retry-After").map(String::as_str), Some("1"), "exact gcra wait ceiled to seconds");
+        assert_eq!(second.metadata.get("RateLimit-Limit").map(String::as_str), Some("1"), "burst rendered as limit");
+    }
+
+    #[tokio::test]
+    async fn route_breaker_counts_ok_5xx_outputs_as_failures() {
+        struct FivexxInvoker;
+        impl OperationInvoker for FivexxInvoker {
+            fn invoke<'a>(&'a self, _ctx: &'a CallContext, _call: OperationCall) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+                Box::pin(async { Ok(OperationOutput { status: 503, payload: Vec::new(), metadata: BTreeMap::new() }) })
+            }
+        }
+        let route_table = crate::route_policies::RouteTable::new().group("g", crate::route_policies::RoutePolicy::new()).route("/probe", "g");
+        let mut pipeline = Pipeline::new().with_route_table(route_table).with_route_breaker("/probe", orion_resilience::TripGate::new(2, 30_000));
+        let ctx = context();
+        let call = call();
+        let invoker = FivexxInvoker;
+        for _ in 0..2 {
+            let out = pipeline.invoke(PipelineRequest::new(&ctx, &call, &invoker, &BTreeMap::new(), "GET", "/probe")).await.expect("failure output");
+            assert_eq!(out.status, 503, "handler 5xx output passes through");
+        }
+        let rejected = pipeline.invoke(PipelineRequest::new(&ctx, &call, &invoker, &BTreeMap::new(), "GET", "/probe")).await.expect("open circuit is an output");
+        assert_eq!(rejected.status, 503, "open circuit maps to 503");
+        assert!(rejected.metadata.contains_key("Retry-After"), "open circuit carries Retry-After: {:?}", rejected.metadata);
+    }
+
+    #[tokio::test]
+    async fn route_breaker_refusal_refunds_authorized_quota() {
+        struct FailingEcho;
+        impl OperationInvoker for FailingEcho {
+            fn invoke<'a>(&'a self, _ctx: &'a CallContext, _call: OperationCall) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+                Box::pin(async { Err(DomainError::new(orion_contracts::ErrorKind::Internal, "PROBE_DOWN", "probe downstream down")) })
+            }
+        }
+        let route_table = crate::route_policies::RouteTable::new().group("g", crate::route_policies::RoutePolicy::new()).route("/probe", "g");
+        let mut pipeline = Pipeline::new()
+            .with_route_table(route_table)
+            .with_pre_rate_limit(RateLimiter::new(1, 60_000))
+            .with_route_breaker("/probe", orion_resilience::TripGate::new(1, 30_000));
+        let ctx = context();
+        let call = call();
+        let invoker = FailingEcho;
+        let first = pipeline.invoke(PipelineRequest::new(&ctx, &call, &invoker, &BTreeMap::new(), "GET", "/probe").with_client_ip("203.0.113.9")).await;
+        assert!(first.is_err(), "first call reaches the failing handler and opens the breaker");
+        for _ in 0..3 {
+            let refused = pipeline.invoke(PipelineRequest::new(&ctx, &call, &invoker, &BTreeMap::new(), "GET", "/probe").with_client_ip("203.0.113.9")).await.expect("refusal is an output");
+            assert_eq!(refused.status, 503, "refunded quota never turns the open-breaker refusal into a 429");
+            assert!(refused.metadata.contains_key("Retry-After"), "refusal carries Retry-After: {:?}", refused.metadata);
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_breaker_never_double_admits_with_global_and_route() {
+        struct OkFailInvoker;
+        impl OperationInvoker for OkFailInvoker {
+            fn invoke<'a>(&'a self, _ctx: &'a CallContext, _call: OperationCall) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+                Box::pin(async { Ok(OperationOutput { status: 200, payload: Vec::new(), metadata: BTreeMap::new() }) })
+            }
+        }
+        let route_table = crate::route_policies::RouteTable::new().group("g", crate::route_policies::RoutePolicy::new()).route("/probe", "g");
+        let mut pipeline = Pipeline::new()
+            .with_route_table(route_table)
+            .with_breaker(orion_resilience::TripGate::new(100, 30_000))
+            .with_route_breaker("/probe", orion_resilience::TripGate::new(100, 30_000));
+        let ctx = context();
+        let call = call();
+        let invoker = OkFailInvoker;
+        for _ in 0..3 {
+            let out = pipeline.invoke(PipelineRequest::new(&ctx, &call, &invoker, &BTreeMap::new(), "GET", "/probe")).await.expect("call passes");
+            assert_eq!(out.status, 200, "both breakers configured still admit once");
+        }
     }
 }

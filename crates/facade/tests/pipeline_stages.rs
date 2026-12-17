@@ -383,8 +383,9 @@ fn circuit_breaker_opens_after_server_failure() {
         assert_eq!(err.kind(), ErrorKind::Internal);
         assert_eq!(err.message(), "internal operation failure");
         let second = PipelineRequest::new(&ctx, &call, &invoker, &hdrs, "POST", "/orders");
-        let err = pipeline.invoke(second).await.expect_err("breaker open");
-        assert_eq!(err.kind(), ErrorKind::Unavailable);
+        let rejected = pipeline.invoke(second).await.expect("open global breaker is a 503 output");
+        assert_eq!(rejected.status, 503, "open global breaker maps to 503");
+        assert!(rejected.metadata.contains_key("Retry-After"), "open global breaker carries Retry-After: {:?}", rejected.metadata);
         assert!(!pipeline.stages().contains(&PipelineStage::Handler));
     });
 }

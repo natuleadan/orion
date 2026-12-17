@@ -58,7 +58,12 @@ pub(crate) fn render_slo_section(window_requests: u64, target_permille: u32) -> 
 
 /// Renders the slow-drain close counter as a Prometheus text family.
 fn slow_drain_metric_line() -> String {
-    format!("# TYPE orion_http_slow_drain_closes counter\norion_http_slow_drain_closes {}\n", slow_drain_closes())
+    format!(
+        "# TYPE orion_http_slow_drain_closes counter\norion_http_slow_drain_closes {}\n# TYPE orion_http_connections_opened_total counter\norion_http_connections_opened_total {}\n# TYPE orion_http_connections_closed_total counter\norion_http_connections_closed_total {}\n",
+        slow_drain_closes(),
+        connections_opened(),
+        connections_closed()
+    )
 }
 
 /// Renders the process counters plus, when configured, the consumer
@@ -82,6 +87,47 @@ pub(crate) fn prometheus_body_with(
 }
 
 static SLOW_DRAIN_CLOSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CONNECTIONS_OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CONNECTIONS_CLOSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Records a newly accepted socket entering the connection loop.
+pub(crate) fn record_connection_opened() {
+    CONNECTIONS_OPENED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// Records a connection loop leaving its socket.
+pub(crate) fn record_connection_closed() {
+    CONNECTIONS_CLOSED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// RAII guard counting one connection: opened on creation, closed on drop
+/// (including panic unwinds), so the pair never drifts apart.
+#[derive(Debug)]
+pub(crate) struct ConnectionCountGuard;
+
+impl ConnectionCountGuard {
+    /// Opens one counted connection.
+    pub(crate) fn new() -> Self {
+        record_connection_opened();
+        Self
+    }
+}
+
+impl Drop for ConnectionCountGuard {
+    fn drop(&mut self) {
+        record_connection_closed();
+    }
+}
+
+/// Returns how many connection loops have opened.
+pub(crate) fn connections_opened() -> u64 {
+    CONNECTIONS_OPENED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Returns how many connection loops have closed.
+pub(crate) fn connections_closed() -> u64 {
+    CONNECTIONS_CLOSED.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// Records a streaming response closed after exhausting its inactivity budget.
 pub(crate) fn record_slow_drain_close() {
@@ -90,13 +136,25 @@ pub(crate) fn record_slow_drain_close() {
 
 #[cfg(test)]
 mod drain_tests {
-    use super::{record_slow_drain_close, slow_drain_closes};
+    use super::{connections_opened, prometheus_body_with, record_connection_closed, record_connection_opened, record_slow_drain_close, slow_drain_closes};
 
     #[test]
     fn slow_drain_close_counter_advances() {
         let before = slow_drain_closes();
         record_slow_drain_close();
         assert!(slow_drain_closes() > before, "counter advances after a slow-drain close");
+    }
+
+    #[test]
+    fn connection_counters_render_in_prometheus_body() {
+        let opened_before = connections_opened();
+        record_connection_opened();
+        record_connection_closed();
+        let (_, body) = prometheus_body_with(None, None);
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("orion_http_connections_opened_total"), "opened family rendered: {text}");
+        assert!(connections_opened() > opened_before, "opened counter advances");
+        assert!(text.contains("orion_http_connections_closed_total"), "closed family rendered: {text}");
     }
 }
 

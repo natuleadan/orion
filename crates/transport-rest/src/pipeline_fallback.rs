@@ -65,7 +65,13 @@ impl HttpPipeline {
     }
 
     pub(crate) fn fallback_response(&self, request: &HttpRequest, canonical: &str) -> HttpResponse {
-        let resolution = self.router.resolve(request.method().as_str(), canonical);
+        let target = if request.query().is_empty() {
+            String::from(request.path())
+        } else {
+            format!("{}?{}", request.path(), request.query())
+        };
+        let resolution = self.router.resolve(request.method().as_str(), &target);
+        let _ = canonical;
         if let RouteResolution::MethodNotAllowed { allow } = &resolution
             && let Some(slot) = &self.method_not_allowed_handler
         {
@@ -73,6 +79,12 @@ impl HttpPipeline {
             if response.header("allow").is_none() {
                 response.push_header("allow", allow);
             }
+            return response;
+        }
+        if let RouteResolution::TrailingSlashRedirect { location } = &resolution {
+            let mut response = HttpResponse::new(307);
+            response.push_header("Location", location);
+            response.push_header("Cache-Control", "no-store");
             return response;
         }
         if matches!(resolution, RouteResolution::NotFound)

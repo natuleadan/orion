@@ -107,6 +107,10 @@ pub(crate) fn method_aware_dispatch(
                 return Ok(Some((reply.status, Vec::new(), reply.headers)));
             }
         }
+        RouteResolution::TrailingSlashRedirect { location } => {
+            let extra = BTreeMap::from([(String::from("Location"), location), (String::from("Cache-Control"), String::from("no-store"))]);
+            return Ok(Some((307, Vec::new(), extra)));
+        }
         RouteResolution::MethodNotAllowed { allow } => {
             let headers: Vec<(String, String)> =
                 request.headers.iter().map(|(n, v)| (n.clone(), v.clone())).collect();

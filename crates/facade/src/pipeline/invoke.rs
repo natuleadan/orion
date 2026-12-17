@@ -19,11 +19,12 @@ pub(super) enum TimeoutOutcomeKind {
 }
 
 /// Dispatch budget bundled so `run_intercepted_handler` stays concise.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct DispatchBudget {
     pub(super) timeout_ms: Option<u64>,
     pub(super) failure_policy: FailurePolicy,
     pub(super) timeout_kind: TimeoutOutcomeKind,
+    pub(super) route_template: Option<String>,
 }
 
 pub(super) fn dispatch_budget(
@@ -48,6 +49,7 @@ pub(super) fn dispatch_budget(
         },
         failure_policy: route.and_then(|(_, policy)| policy.failure_policy).unwrap_or(default_failure_policy),
         timeout_kind,
+        route_template: route.map(|(pattern, _policy)| String::from(pattern)),
     }
 }
 
@@ -207,7 +209,7 @@ impl Pipeline {
         let (limit, window_ms, reset_ms) = match &mut self.pre_rate {
             Some(shared) => {
                 let limiter = shared.lock();
-                (limiter.limit(), limiter.window_ms(), limiter.window_resets_in_ms(&key, now_ms))
+                (limiter.effective_limit(&key), limiter.window_ms(), limiter.window_resets_in_ms(&key, now_ms))
             }
             None => (0, 60_000, 0),
         };
@@ -217,6 +219,9 @@ impl Pipeline {
         let mut metadata = BTreeMap::new();
         metadata.insert(String::from("Content-Type"), String::from("application/problem+json"));
         metadata.insert(String::from("RateLimit"), format!("limit={limit}, remaining=0, reset={retry_seconds}"));
+        metadata.insert(String::from("RateLimit-Limit"), limit.to_string());
+        metadata.insert(String::from("RateLimit-Remaining"), String::from("0"));
+        metadata.insert(String::from("RateLimit-Reset"), retry_seconds.to_string());
         metadata.insert(String::from("RateLimit-Policy"), format!("{limit};w={window_seconds};burst={limit}"));
         metadata.insert(String::from("Retry-After"), retry_seconds.to_string());
         OperationOutput { status: 429, payload: crate::http_dispatch::error_body(&err), metadata }
@@ -350,6 +355,7 @@ impl Pipeline {
         )
         .await;
         let mut charged = false;
+        let mut quota_refund_due = false;
         let mut outcome = if let Some(failure) = before.failure {
             Err(failure)
         } else if let Some(output) = before.short_circuit {
@@ -358,9 +364,10 @@ impl Pipeline {
             match self.acquire_concurrency() {
                 Err(error) => Err(error),
                 Ok(permit) => {
-                    let core = if let Err(error) = self.check_breaker(now_ms, budget.failure_policy) {
-                        Err(error)
-                    } else {
+                    let core = match self.check_selected_breaker(budget.route_template.as_deref(), now_ms, budget.failure_policy) {
+                        Ok(Some(output)) => { quota_refund_due = true; Ok(output) }
+                        Err(error) => Err(error),
+                        Ok(None) => {
                         self.stages.push(PipelineStage::Handler);
                         if let Err(error) =
                             self.charge_uniform_ingress(req.call().payload.len(), now_ms)
@@ -377,6 +384,7 @@ impl Pipeline {
                             )
                             .await
                         }
+                        }
                     };
                     drop(permit);
                     core
@@ -386,6 +394,7 @@ impl Pipeline {
         if charged {
             self.release_uniform_ingress(req.call().payload.len());
         }
+        if quota_refund_due { self.release_quotas(req, subject); }
         crate::interceptor::run_after_chain(
             if has_route_match {
                 &active_interceptors
@@ -451,9 +460,17 @@ impl Pipeline {
             if !server_failure {
                 break responded;
             }
-            let state = self
-                .breaker
-                .as_mut()
+            let has_route_breaker = budget
+                .route_template
+                .as_deref()
+                .is_some_and(|template| self.route_breakers.contains_key(template));
+            let selected = if has_route_breaker {
+                budget.route_template.as_deref().and_then(|template| self.route_breakers.get_mut(template))
+            } else {
+                None
+            };
+            let state = selected
+                .or(self.breaker.as_mut())
                 .map_or(TripPhase::Closed, |shared| shared.lock().state());
             if decide(state, budget.failure_policy).is_err() {
                 break responded;
@@ -475,7 +492,7 @@ impl Pipeline {
         if matches!(&outcome, Err(error) if error.kind().http_status() >= 500) {
             self.release_quotas(req, subject);
         }
-        self.record_breaker(&outcome, now_ms);
+        self.record_breaker_for(budget.route_template.as_deref(), &outcome, now_ms);
         outcome
     }
 }

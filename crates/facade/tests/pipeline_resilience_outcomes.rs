@@ -184,8 +184,9 @@ fn route_failure_policy_overrides_pipeline_default() {
         let closed_call = mk_call("orders.create", b"{}");
         let closed_req =
             PipelineRequest::new(&ctx, &closed_call, &invoker, &empty, "GET", "/closed");
-        let closed_err = closed_pipeline.invoke(closed_req).await.expect_err("breaker open");
-        assert_eq!(closed_err.code(), "RES_CIRCUIT_OPEN");
+        let closed_out = closed_pipeline.invoke(closed_req).await.expect("global breaker opens as a 503 output");
+        assert_eq!(closed_out.status, 503, "FailClosed route maps the open global breaker to 503");
+        assert!(closed_out.metadata.contains_key("Retry-After"), "open global breaker carries Retry-After: {:?}", closed_out.metadata);
         assert_eq!(calls.load(Ordering::SeqCst), 3, "FailClosed route never reaches handler");
     });
 }
@@ -315,11 +316,12 @@ fn retry_storm_alone_never_opens_the_logical_breaker() {
         // recording were per attempt, it would have opened during
         // the very first logical call.
         let call = mk_call("orders.create", b"{}");
-        let err = pipeline
+        let rejected = pipeline
             .invoke(PipelineRequest::new(&ctx, &call, &invoker, &empty, "POST", "/orders"))
             .await
-            .expect_err("breaker open");
-        assert_eq!(err.code(), "RES_CIRCUIT_OPEN");
+            .expect("global breaker opens as a 503 output");
+        assert_eq!(rejected.status, 503, "open global breaker maps to 503");
+        assert!(rejected.metadata.contains_key("Retry-After"), "open global breaker carries Retry-After: {:?}", rejected.metadata);
         assert_eq!(calls.load(Ordering::SeqCst), 9, "open breaker never reaches the handler");
     });
 }
@@ -376,8 +378,9 @@ fn token_bucket_denies_after_burst_and_skips_anonymous() {
         let req = PipelineRequest::new(&ctx, &call, &Echo, &auth, "POST", "/orders");
         assert_eq!(pipeline.invoke(req).await.expect("burst token").status, 200);
         let req2 = PipelineRequest::new(&ctx, &call, &Echo, &auth, "POST", "/orders");
-        let err = pipeline.invoke(req2).await.expect_err("empty bucket denies");
-        assert_eq!(err.code(), "RES_RATE_LIMITED", "token bucket denial keeps the quota code");
+        let limited = pipeline.invoke(req2).await.expect("empty bucket is a 429 output");
+        assert_eq!(limited.status, 429, "token bucket denial maps to 429");
+        assert!(limited.metadata.contains_key("Retry-After"), "token bucket denial carries Retry-After: {:?}", limited.metadata);
         // Anonymous calls carry no subject and are not charged.
         let anon = PipelineRequest::new(&ctx, &call, &Echo, &empty, "POST", "/orders");
         assert_eq!(pipeline.invoke(anon).await.expect("anonymous skipped").status, 200);
@@ -396,8 +399,9 @@ fn sliding_window_denies_inside_window_and_opt_out_is_unlimited() {
         let first = PipelineRequest::new(&ctx, &call, &Echo, &auth, "POST", "/orders");
         assert_eq!(limited.invoke(first).await.expect("first in window").status, 200);
         let second = PipelineRequest::new(&ctx, &call, &Echo, &auth, "POST", "/orders");
-        let err = limited.invoke(second).await.expect_err("window full denies");
-        assert_eq!(err.code(), "RES_RATE_LIMITED", "sliding denial keeps the quota code");
+        let denied = limited.invoke(second).await.expect("window full is a 429 output");
+        assert_eq!(denied.status, 429, "sliding denial maps to 429");
+        assert_eq!(denied.metadata.get("RateLimit-Limit").map(String::as_str), Some("1"), "sliding denial carries the limit");
         // Without either limiter configured, nothing changes (opt-out = unlimited).
         let mut plain = Pipeline::new().with_auth(Box::new(SubjectAuth));
         for _ in 0..3 {
@@ -479,7 +483,7 @@ fn shared_token_bucket_spans_pipeline_instances() {
         assert_eq!(first.invoke(req).await.expect("first instance consumes").status, 200);
         let mut second = Pipeline::new().with_auth(Box::new(SubjectAuth)).with_shared_bundle(&bundle);
         let req2 = PipelineRequest::new(&ctx, &call, &Echo, &auth, "POST", "/orders");
-        let err = second.invoke(req2).await.expect_err("shared bucket already spent");
-        assert_eq!(err.code(), "RES_RATE_LIMITED", "shared bundle spans pipeline instances");
+        let denied = second.invoke(req2).await.expect("shared bucket denial is a 429 output");
+        assert_eq!(denied.status, 429, "shared bundle spans pipeline instances");
     });
 }

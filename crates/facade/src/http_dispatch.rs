@@ -16,10 +16,8 @@ use orion_contracts::{
 use orion_security::{HeaderSanitize, ProxyTrust};
 use crate::header_sanitize::sanitize_inbound_headers;
 use crate::http_server::HttpRequest;
-
 #[path = "http_finish.rs"]
 mod finish_impl;
-
 pub(crate) use finish_impl::finish_connection;
 use crate::http_targets::ConnectionTargets;
 use crate::http_util::fnv_digest;
@@ -167,6 +165,7 @@ pub(crate) async fn handle_connection<S>(mut stream: S, peer: SocketAddr, target
     let conn_guard = match targets.admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
         Some(Ok(guard)) => Some(guard),
         Some(Err(err)) => {
+            drop(crate::http_metrics::ConnectionCountGuard::new());
             crate::access_log::reject_observed_with_security_mode(&mut stream, targets.policies.access_log.as_ref(), None, started, 503, &err, targets.transport_security, crate::http_io::ResponseBodyMode::Normal).await;
             return;
         }
@@ -187,7 +186,6 @@ pub(crate) async fn handle_connection_guarded<S>(
     crate::http_conn::handle_connection_loop(stream, peer, targets, version, conn_guard).await;
 }
 
-
 #[cfg(test)]
 pub(crate) async fn dispatch(
     mux: &ProtocolMux,
@@ -200,7 +198,6 @@ pub(crate) async fn dispatch(
 ) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
     dispatch_with_peer(mux, invoker, factory, request, peer, policies, cancellation, None).await
 }
-
 #[expect(clippy::too_many_arguments, reason = "forwards request context and optional UDS peer credentials")]
 pub(crate) async fn dispatch_with_peer(
     mux: &ProtocolMux,
@@ -308,6 +305,14 @@ async fn dispatch_early(
     #[cfg(feature = "rest")]
     if let Some(reply) = crate::http_redirect::apply_table(&request.path, &policies.redirects) {
         return Some(Ok(reply));
+    }
+    #[cfg(feature = "rest")]
+    if let Some(location) = invoker.trailing_slash_target(&request.method, &request.path) {
+        let extra = BTreeMap::from([
+            (String::from("Location"), location),
+            (String::from("Cache-Control"), String::from("no-store")),
+        ]);
+        return Some(Ok((307, Vec::new(), extra)));
     }
     if let Some(reply) = crate::http_probe::dispatch_probe_paths(&request.path, policies, cancellation).await {
         return Some(reply);
@@ -456,7 +461,6 @@ fn pipeline_view<'a>(
 }
 
 pub(crate) type DispatchResult = Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError>;
-
 pub(crate) fn correlation_headers(request_id: &str, timestamp_ms: u64) -> BTreeMap<String, String> {
     let mut headers = BTreeMap::new();
     headers.insert(String::from("x-request-id"), HeaderSanitize::sanitize_component(request_id));
@@ -486,11 +490,9 @@ fn format_error_json(err: &DomainError, correlation: Option<(&str, u64)>) -> Vec
     } else { String::new() };
     format!("{{\"type\":\"about:blank\",\"title\":\"{title}\",\"status\":{status},\"detail\":\"{detail}\",\"code\":\"{code}\"{corr_part}{backtrace_part}}}").into_bytes()
 }
-
 pub(crate) fn error_body_correlated(err: &DomainError, request_id: &str, timestamp_ms: u64) -> Vec<u8> {
     format_error_json(err, Some((request_id, timestamp_ms)))
 }
-
 pub(crate) fn error_body(err: &DomainError) -> Vec<u8> {
     format_error_json(err, None)
 }

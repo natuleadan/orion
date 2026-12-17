@@ -58,6 +58,31 @@ impl SlidingWindowLimiter {
         Ok(self.limit - used - 1)
     }
 
+    /// Returns the per-window permit limit.
+    #[must_use]
+    pub const fn limit(&self) -> u32 {
+        self.limit
+    }
+
+    /// Returns the trailing window length in milliseconds.
+    #[must_use]
+    pub const fn window_ms(&self) -> u64 {
+        self.window_ms
+    }
+
+    /// Returns milliseconds until the oldest retained permit expires (0 when not full).
+    #[must_use]
+    pub fn retry_after_ms(&self, key: &str, now_ms: u64) -> u64 {
+        let Some(seen) = self.timestamps.get(key) else {
+            return 0;
+        };
+        let oldest = seen.iter().copied().filter(|&ts| now_ms.saturating_sub(ts) <= self.window_ms).min();
+        match oldest {
+            Some(ts) => ts.saturating_add(self.window_ms).saturating_sub(now_ms),
+            None => 0,
+        }
+    }
+
     /// Drops the whole timestamp ledger for `key`.
     pub fn reset(&mut self, key: &str) {
         let _ = self.timestamps.remove(key);

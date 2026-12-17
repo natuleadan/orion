@@ -142,6 +142,35 @@ impl TokenBucketLimiter {
         Ok(u32::try_from(remaining_milli / MILLI_PER_TOKEN).unwrap_or(u32::MAX))
     }
 
+    /// Returns the refill rate in tokens per second.
+    #[must_use]
+    pub const fn rate_per_sec(&self) -> TokensPerSecond {
+        self.rate_per_sec
+    }
+
+    /// Returns the burst capacity in tokens.
+    #[must_use]
+    pub const fn burst(&self) -> BurstTokens {
+        self.burst
+    }
+
+    /// Returns milliseconds until one whole token is available for `key` (0 when satisfied).
+    #[must_use]
+    pub fn retry_after_ms(&self, key: &str, now_ms: u64) -> u64 {
+        let cap_milli = u64::from(self.burst.get()) * MILLI_PER_TOKEN;
+        let state = self.buckets.get(key).copied().unwrap_or((cap_milli, now_ms));
+        let (balance_milli, _) = self.refilled(state, now_ms);
+        if balance_milli >= MILLI_PER_TOKEN {
+            return 0;
+        }
+        let rate = u64::from(self.rate_per_sec.get());
+        if rate == 0 {
+            return u64::MAX;
+        }
+        let missing = MILLI_PER_TOKEN - balance_milli;
+        missing.div_ceil(rate)
+    }
+
     /// Refunds one token to `key`, capped at the burst.
     pub fn release(&mut self, key: &str) {
         let cap_milli = u64::from(self.burst.get()) * MILLI_PER_TOKEN;

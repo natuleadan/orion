@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::RestError;
+use crate::extract::query_is_safe;
 
 mod segments;
 use segments::{Segment, match_segments, segments_conflict, split_path};
@@ -29,6 +30,8 @@ pub struct RoutePolicy {
     pub max_bytes: Option<u64>,
  /// Names a policy group for downstream CORS/CSRF/CSP wiring.
     pub group: Option<String>,
+ /// Opt-in: answer `307` when only the trailing slash differs from a registered route.
+    pub trailing_slash_redirect: bool,
 }
 
 impl RoutePolicy {
@@ -38,6 +41,7 @@ impl RoutePolicy {
         Self {
             max_bytes: None,
             group: None,
+            trailing_slash_redirect: false,
         }
     }
 
@@ -45,6 +49,13 @@ impl RoutePolicy {
     #[must_use]
     pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
         self.max_bytes = Some(max_bytes);
+        self
+    }
+
+ /// Enables the opt-in `307` trailing-slash redirect for this route.
+    #[must_use]
+    pub fn with_trailing_slash_redirect(mut self) -> Self {
+        self.trailing_slash_redirect = true;
         self
     }
 
@@ -93,6 +104,7 @@ struct RouteEntry<H> {
     segments: Vec<Segment>,
     handler: H,
     policy: RoutePolicy,
+    trailing_slash: bool,
 }
 
 /// Deterministic REST router enforcing exact precedence: `exact >:param > *rest`.
@@ -113,6 +125,11 @@ pub enum RouteResolution {
     MethodNotAllowed {
         /// Sorted `Allow` header value for this path.
         allow: String,
+    },
+    /// The path matches only with the opposite trailing slash; redirect `307` preserving the query when safe.
+    TrailingSlashRedirect {
+        /// Canonical target path (with query preserved when validated).
+        location: String,
     },
     /// The path contains a malformed or non-UTF-8 percent-encoded parameter.
     BadRequest,
@@ -157,6 +174,7 @@ impl<H> Router<H> {
             segments,
             handler,
             policy: RoutePolicy::new(),
+            trailing_slash: pattern.ends_with('/') && pattern.len() > 1,
         });
     }
 
@@ -251,6 +269,11 @@ impl<H> Router<H> {
                 return RouteResolution::BadRequest;
             }
         }
+        if upper != "OPTIONS"
+            && let Some(location) = self.trailing_slash_target(&upper, path)
+        {
+            return RouteResolution::TrailingSlashRedirect { location };
+        }
         if upper != "OPTIONS" && self.match_route_checked(&upper, path).ok().flatten().is_some() {
             return RouteResolution::Matched;
         }
@@ -278,6 +301,43 @@ impl<H> Router<H> {
             methods.insert("HEAD");
         }
         methods.into_iter().collect::<Vec<_>>().join(", ")
+    }
+
+    /// Canonical target when only the trailing slash differs from an opt-in route.
+    #[must_use]
+    pub fn trailing_slash_target(&self, method: &str, path: &str) -> Option<String> {
+        let (bare, query) = path.split_once('?').unwrap_or((path, ""));
+        if bare == "/" || bare.is_empty() {
+            return None;
+        }
+        let upper = method.to_ascii_uppercase();
+        if upper == "OPTIONS" {
+            return None;
+        }
+        let flipped = if bare.ends_with('/') {
+            let stripped = bare.trim_end_matches('/');
+            if stripped.is_empty() { return None; }
+            String::from(stripped)
+        } else {
+            format!("{bare}/")
+        };
+        let incoming_slash = bare.ends_with('/') && bare.len() > 1;
+        for entry in &self.routes {
+            if !entry.policy.trailing_slash_redirect || entry.trailing_slash == incoming_slash {
+                continue;
+            }
+            let allowed = entry.method == upper || (upper == "HEAD" && entry.method == "GET");
+            if allowed && self.match_route_checked(entry.method.as_str(), &flipped).ok().flatten().is_some() {
+                if query.is_empty() {
+                    return Some(flipped);
+                }
+                if query_is_safe(query) {
+                    return Some(format!("{flipped}?{query}"));
+                }
+                return Some(flipped);
+            }
+        }
+        None
     }
 }
 
@@ -315,5 +375,52 @@ mod tests {
         let mut router = super::Router::new();
         router.add_route("GET", "/files/:id", "one");
         router.add_route("GET", "/files/:id", "two");
+    }
+
+    #[test]
+    fn trailing_slash_redirect_is_opt_in_and_preserves_query() {
+        let mut router = super::Router::new();
+        router.add_route_with_policy("GET", "/orders", "orders", super::RoutePolicy::new().with_trailing_slash_redirect());
+        assert_eq!(
+            router.resolve("GET", "/orders/"),
+            super::RouteResolution::TrailingSlashRedirect { location: String::from("/orders") },
+            "slash form redirects to canonical without slash"
+        );
+        assert_eq!(
+            router.resolve("GET", "/orders/?page=2"),
+            super::RouteResolution::TrailingSlashRedirect { location: String::from("/orders?page=2") },
+            "safe query is preserved"
+        );
+        assert_eq!(router.resolve("GET", "/orders"), super::RouteResolution::Matched, "canonical form still matches");
+        assert_eq!(router.resolve("GET", "/"), super::RouteResolution::NotFound, "root never redirects");
+
+        let mut plain = super::Router::new();
+        plain.add_route("GET", "/orders", "orders");
+        assert_eq!(plain.resolve("GET", "/orders/"), super::RouteResolution::Matched, "without opt-in the collapsed match is preserved");
+        assert_eq!(
+            router.resolve("GET", "/orders//"),
+            super::RouteResolution::TrailingSlashRedirect { location: String::from("/orders") },
+            "multiple trailing slashes collapse to the canonical target in one hop"
+        );
+        assert_eq!(
+            router.resolve("GET", "/orders/?page=2&page=3"),
+            super::RouteResolution::TrailingSlashRedirect { location: String::from("/orders") },
+            "unsafe duplicate query is dropped, never forwarded"
+        );
+
+        let mut posting = super::Router::new();
+        posting.add_route_with_policy("POST", "/submit", "submit", super::RoutePolicy::new().with_trailing_slash_redirect());
+        assert_eq!(
+            posting.resolve("POST", "/submit/"),
+            super::RouteResolution::TrailingSlashRedirect { location: String::from("/submit") },
+            "307 preserves the POST method on redirect"
+        );
+        assert_eq!(posting.resolve("POST", "/submit"), super::RouteResolution::Matched, "canonical POST still matches");
+
+        assert_eq!(router.trailing_slash_target("OPTIONS", "/orders/"), None, "OPTIONS never redirects");
+        let mut options_router = super::Router::new();
+        options_router.add_route_with_policy("OPTIONS", "/opts", "opts", super::RoutePolicy::new().with_trailing_slash_redirect());
+        assert_eq!(options_router.trailing_slash_target("OPTIONS", "/opts/"), None, "even an opt-in OPTIONS route never redirects");
+        assert_ne!(options_router.resolve("OPTIONS", "/opts/"), super::RouteResolution::TrailingSlashRedirect { location: String::from("/opts") }, "resolve never redirects OPTIONS");
     }
 }
