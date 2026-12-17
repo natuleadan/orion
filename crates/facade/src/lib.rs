@@ -383,10 +383,12 @@ pub mod rest_router;
 pub use rest_router::{RestRequest, RestRouterInvoker};
 pub mod idempotency;
 pub use idempotency::{IdempotencyConfig, IdempotencyInvoker};
+#[cfg(any(feature = "resilience", feature = "rest"))]
+mod http_date;
 #[cfg(feature = "rest")]
 pub mod static_files;
 #[cfg(feature = "rest")]
-pub use static_files::{StaticFilesConfig, StaticFilesInvoker};
+pub use static_files::{HiddenPathPolicy, StaticFilesConfig, StaticFilesInvoker};
 pub use test_client::TestClient;
 pub use harness_stub::{RecordedCall, StubInvoker};
 pub use harness_response::FromJsonValue;

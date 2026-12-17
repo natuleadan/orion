@@ -7,11 +7,11 @@ use orion_contracts::{DomainError, ErrorKind};
 use tokio::io::AsyncReadExt;
 
 use crate::http_server::{HttpRequest, MAX_BODY_BYTES};
-use crate::http_util::bad_request;
+use crate::http_util::{bad_request, headers_too_large};
 use crate::pipeline::HttpKeepAliveBuffer;
 use crate::server_config::{ContinueMode, HttpLimits, ServerTimeouts};
 
-use super::{ReadRequestOutcome, RequestSlot, ResponseVersion};
+use super::{ReadRequestOutcome, RequestSlot};
 use super::head::{expects_continue, parse_head_lines, write_continue};
 use super::timer::HeaderTimer;
 
@@ -117,7 +117,7 @@ pub(crate) async fn wait_first_byte_or_eof<S: tokio::io::AsyncRead + Unpin>(
 /// Resolves the body framing from the parsed head, rejecting conflicting or unsupported headers.
 fn resolve_body_framing(headers: &BTreeMap<String, String>, max_body: usize) -> Result<Option<usize>, DomainError> {
     if headers.contains_key("transfer-encoding") && headers.contains_key("content-length") {
-        return Err(DomainError::new(ErrorKind::InvalidInput, "HTTP_SMUGGLING_CONFLICT", "conflicting transfer-encoding and content-length headers"));
+        return Err(DomainError::new(ErrorKind::BadRequest, "HTTP_SMUGGLING_CONFLICT", "conflicting transfer-encoding and content-length headers"));
     }
     let Some(te) = headers.get("transfer-encoding") else { return Ok(Some(max_body)) };
     let codings: Vec<String> = te.split(',').map(|c| c.trim().to_ascii_lowercase()).filter(|c| !c.is_empty()).collect();
@@ -138,13 +138,12 @@ async fn read_head<S: tokio::io::AsyncRead + Unpin>(
     let head_budget = Duration::from_millis(timeouts.read_header_ms.max(1));
     let head_end = read_header_end(stream, buffer, head_budget, timer, limits).await?;
     let head = std::str::from_utf8(&buffer.raw_buf()[..head_end]).map_err(|_err| bad_request("invalid head"))?;
-    let version = head.split_whitespace().nth(2).unwrap_or("HTTP/1.1");
-    let (method, path, headers) = parse_head_lines(head, limits.max_headers, limits.http_version)?;
-    let http10 = version == "HTTP/1.0";
-    let continue_requested = matches!(options.continue_mode, ContinueMode::Enabled) && expects_continue(version, &headers);
+    let parsed = parse_head_lines(head, limits.max_headers, limits.http_version)?;
+    let continue_requested = matches!(options.continue_mode, ContinueMode::Enabled)
+        && expects_continue(&parsed.headers, parsed.version);
     buffer.drain_raw(head_end);
-    buffer.set_last_http10(if http10 { ResponseVersion::Http10 } else { ResponseVersion::Http11 });
-    Ok((method, path, headers, continue_requested))
+    buffer.set_last_http10(parsed.version);
+    Ok((parsed.method, parsed.path, parsed.headers, continue_requested))
 }
 
 #[expect(clippy::too_many_arguments, reason = "request-reading pipeline carries stream, buffer, head fields and limits")]
@@ -214,10 +213,10 @@ async fn read_header_end_with<S: tokio::io::AsyncRead + Unpin>(
     let mut scanned = 0_usize;
     loop {
         if let Some(pos) = find_header_end(buffer.raw_buf(), &mut scanned) {
-            return if pos > max_header_bytes { Err(bad_request("header block too large")) } else { Ok(pos) };
+            return if pos > max_header_bytes { Err(headers_too_large("header block too large")) } else { Ok(pos) };
         }
         if buffer.raw_buf().len() > max_header_bytes {
-            return Err(bad_request("header block too large"));
+            return Err(headers_too_large("header block too large"));
         }
         let read_fut = read_into_buffer(stream, buffer);
         let read = match sleep.as_mut() {
@@ -246,10 +245,10 @@ pub(crate) async fn read_header_end<S: tokio::io::AsyncRead + Unpin>(
     let max_header_bytes = limits.max_header_bytes.max(1);
     let mut scanned = 0_usize;
     if let Some(pos) = find_header_end(buffer.raw_buf(), &mut scanned) {
-        return if pos > max_header_bytes { Err(bad_request("header block too large")) } else { Ok(pos) };
+        return if pos > max_header_bytes { Err(headers_too_large("header block too large")) } else { Ok(pos) };
     }
     if buffer.raw_buf().len() > max_header_bytes {
-        return Err(bad_request("header block too large"));
+        return Err(headers_too_large("header block too large"));
     }
     if let Some(timer) = timer {
         let sleep = timer.armed(head_budget);
@@ -297,9 +296,11 @@ pub(crate) async fn read_fixed_body<S: tokio::io::AsyncRead + Unpin>(
             }
         }
     }
-    let available = body_len.min(buffer.raw_buf().len());
-    let body = buffer.raw_buf()[..available].to_vec();
-    buffer.drain_raw(available);
+    if buffer.raw_buf().len() < body_len {
+        return Err(bad_request("incomplete request body"));
+    }
+    let body = buffer.raw_buf()[..body_len].to_vec();
+    buffer.drain_raw(body_len);
     Ok(body)
 }
 

@@ -1,16 +1,30 @@
-//! Opt-in static file serving adapter over [`orion_transport_rest`] `ETag` and byte-range primitives.
+//! Opt-in static file serving adapter over `orion_transport_rest` validators and byte ranges.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use orion_contracts::{
     BoxFuture, CallContext, DomainError, ErrorKind, OperationCall, OperationInvoker,
     OperationOutput,
 };
-use orion_transport_rest::range::{range_response, unsatisfiable_range_response};
+
+#[path = "static_encoding.rs"]
+mod encoding;
 
 #[path = "static_listing.rs"]
 mod listing;
+#[path = "static_range.rs"]
+mod range_impl;
+#[path = "static_response.rs"]
+mod response;
+
+use response::FileRepresentation;
+
+#[path = "static_policy.rs"]
+mod policy;
+
+pub use policy::HiddenPathPolicy;
 
 /// Configuration for [`StaticFilesInvoker`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +36,7 @@ pub struct StaticFilesConfig {
     index_names: Vec<String>,
     browse: bool,
     download_attachment: bool,
+    hidden_path_policy: HiddenPathPolicy,
 }
 
 impl StaticFilesConfig {
@@ -36,6 +51,7 @@ impl StaticFilesConfig {
             index_names: vec![String::from("index.html")],
             browse: false,
             download_attachment: false,
+            hidden_path_policy: HiddenPathPolicy::WellKnownOnly,
         }
     }
 
@@ -98,6 +114,28 @@ impl StaticFilesConfig {
         self.download_attachment = true;
         self
     }
+
+    /// Sets the hidden-files policy applied to URI segments and resolved paths (listings always omit dot entries).
+    #[must_use]
+    pub const fn with_hidden_path_policy(mut self, policy: HiddenPathPolicy) -> Self {
+        self.hidden_path_policy = policy;
+        self
+    }
+
+    /// Returns the configured hidden-files policy.
+    #[must_use]
+    pub const fn hidden_path_policy(&self) -> HiddenPathPolicy {
+        self.hidden_path_policy
+    }
+}
+
+/// Request method supported by the static-files adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RequestMode {
+    /// Serve response headers and body bytes (`GET`).
+    Get,
+    /// Serve response headers only (`HEAD`).
+    Head,
 }
 
 /// Opt-in [`OperationInvoker`] serving static files from a local root directory.
@@ -113,21 +151,21 @@ impl StaticFilesInvoker {
         Self { config }
     }
 
-    /// Serves one static file request with path-traversal protection, `ETag`/`304`, and `Range`/`206`.
+    /// Serves one static file request with traversal protection, validators, ranges and negotiation.
     ///
     /// # Errors
     ///
-    /// Returns [`DomainError`] with `MethodNotAllowed`, `Forbidden`, `NotFound`, or `Validation`.
+    /// Returns [`DomainError`] with `MethodNotAllowed`, `Forbidden`, `NotFound`, or `InvalidInput`.
     pub fn serve_request(
         &self,
         method: &str,
         raw_path: &str,
         headers: &BTreeMap<String, String>,
     ) -> Result<OperationOutput, DomainError> {
-        let body_mode = if method.eq_ignore_ascii_case("GET") {
-            BodyMode::Full
+        let mode = if method.eq_ignore_ascii_case("GET") {
+            RequestMode::Get
         } else if method.eq_ignore_ascii_case("HEAD") {
-            BodyMode::HeadOnly
+            RequestMode::Head
         } else {
             return Err(DomainError::new(
                 ErrorKind::MethodNotAllowed,
@@ -139,87 +177,139 @@ impl StaticFilesInvoker {
         let path_only = raw_path.split('?').next().unwrap_or(raw_path);
         let rel = self.strip_prefix(path_only)?;
         let decoded = decode_percent(&rel)?;
-        let resolved = self.resolve_safe_path(&decoded)?;
-
-        let meta = std::fs::metadata(&resolved).map_err(|_err| {
-            DomainError::new(ErrorKind::NotFound, "STATIC_NOT_FOUND", "static file not found")
+        self.check_hidden_segments(&decoded)?;
+        let canonical_root = std::fs::canonicalize(&self.config.root).map_err(|_err| {
+            DomainError::new(
+                ErrorKind::NotFound,
+                "STATIC_ROOT_NOT_FOUND",
+                "static root directory does not exist",
+            )
         })?;
-        if meta.is_dir() {
-            let base = format!("{}/", path_only.trim_end_matches('/'));
-            return self.browse_listing(&resolved, body_mode, &base);
-        }
-        let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-        if file_len > self.config.max_file_bytes {
-            return Err(DomainError::new(
-                ErrorKind::InvalidInput,
-                "STATIC_FILE_TOO_LARGE",
-                "static file exceeds max_file_bytes",
-            ));
-        }
-        let bytes = std::fs::read(&resolved).map_err(|_err| {
-            DomainError::new(ErrorKind::NotFound, "STATIC_NOT_FOUND", "static file not readable")
-        })?;
-
-        let etag = compute_etag(&bytes);
-        let content_type = content_type_for(&resolved);
-        if header_value(headers, "if-none-match")
-            .is_some_and(|val| val.trim() == etag || val.trim() == "*")
-        {
-            let mut out = OperationOutput {
-                status: 304,
-                payload: Vec::new(),
-                metadata: BTreeMap::new(),
-            };
-            out.metadata.insert(String::from("etag"), etag);
-            out.metadata
-                .insert(String::from("cache-control"), self.config.cache_control.clone());
-            return Ok(out);
-        }
-
-        if let Some(range_hdr) = header_value(headers, "range") {
-            let mut out = build_range_output(
-                &bytes,
-                range_hdr,
-                &etag,
-                content_type,
-                &self.config.cache_control,
-                body_mode,
-            );
-            if self.config.download_attachment {
-                out.metadata
-                    .insert(String::from("content-disposition"), listing::attachment_header(&resolved));
+        let candidates = encoding::negotiate_encodings(header_value(headers, "accept-encoding"));
+        let resolved = match self.resolve_safe_path(&canonical_root, &decoded) {
+            Ok(path) => path,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let Some((variant_path, coding)) = self.resolve_missing_variant(&canonical_root, &decoded, &candidates) else {
+                    return Err(error);
+                };
+                return self.serve_loaded_file(Path::new(&decoded), &variant_path, Some(coding), mode, headers);
             }
-            return Ok(out);
-        }
-
-        let total_len = bytes.len().to_string();
-        let payload = match body_mode {
-            BodyMode::Full => bytes,
-            BodyMode::HeadOnly => Vec::new(),
+            Err(error) => return Err(error),
         };
-        let mut out = OperationOutput {
-            status: 200,
-            payload,
-            metadata: BTreeMap::new(),
-        };
-        out.metadata
-            .insert(String::from("content-type"), String::from(content_type));
-        out.metadata
-            .insert(String::from("content-length"), total_len);
-        out.metadata.insert(String::from("etag"), etag);
-        out.metadata
-            .insert(String::from("cache-control"), self.config.cache_control.clone());
-        out.metadata
-            .insert(String::from("accept-ranges"), String::from("bytes"));
-        if self.config.download_attachment {
-            out.metadata
-                .insert(String::from("content-disposition"), listing::attachment_header(&resolved));
+        let original_meta = std::fs::metadata(&resolved).ok();
+        if let Some(meta) = &original_meta
+            && meta.is_dir()
+        {
+            let base = format!("{}/", path_only.trim_end_matches('/'));
+            return listing::browse_listing(&resolved, mode, &self.config.cache_control, &base);
         }
-        Ok(out)
+        let variant = candidates
+            .iter()
+            .find_map(|coding| self.resolve_variant(&canonical_root, &resolved, coding));
+        let (file_path, coding) = variant
+            .as_ref()
+            .map_or((resolved.as_path(), None), |(path, coding)| (path.as_path(), Some(*coding)));
+        self.serve_loaded_file(&resolved, file_path, coding, mode, headers)
     }
 
-    fn browse_listing(&self, dir: &Path, body_mode: BodyMode, base: &str) -> Result<OperationOutput, DomainError> {
-        listing::browse_listing(dir, body_mode, &self.config.cache_control, base)
+    fn serve_loaded_file(
+        &self,
+        logical_path: &Path,
+        file_path: &Path,
+        content_encoding: Option<&'static str>,
+        mode: RequestMode,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<OperationOutput, DomainError> {
+        let file_meta = std::fs::metadata(file_path).map_err(|_err| not_found("static file not found"))?;
+        let file_len = usize::try_from(file_meta.len()).unwrap_or(usize::MAX);
+        if file_len > self.config.max_file_bytes {
+            return Err(file_too_large());
+        }
+        let bytes = std::fs::read(file_path).map_err(|_err| not_found("static file not readable"))?;
+        let etag = compute_etag(&bytes);
+        let content_type = content_type_for(logical_path);
+        let content_disposition = self
+            .config
+            .download_attachment
+            .then(|| listing::attachment_header(logical_path));
+        let representation = FileRepresentation {
+            bytes: &bytes,
+            etag: &etag,
+            last_modified: modified_seconds(&file_meta),
+            content_type,
+            cache_control: &self.config.cache_control,
+            content_encoding,
+            content_disposition: content_disposition.as_deref(),
+        };
+        Ok(response::build_file_response(&representation, mode, headers))
+    }
+
+    fn resolve_missing_variant(
+        &self,
+        canonical_root: &Path,
+        decoded_rel: &str,
+        candidates: &[&'static str],
+    ) -> Option<(PathBuf, &'static str)> {
+        let rel_path = validate_relative_path(decoded_rel).ok()?;
+        for coding in candidates {
+            let (extension, header) = match *coding {
+                "br" => (".br", "br"),
+                "gzip" => (".gz", "gzip"),
+                "zstd" => (".zst", "zstd"),
+                _ => continue,
+            };
+            let mut candidate_os = canonical_root.join(rel_path).into_os_string();
+            candidate_os.push(extension);
+            let Ok(canonical) = std::fs::canonicalize(PathBuf::from(candidate_os)) else {
+                continue;
+            };
+            if !canonical.starts_with(canonical_root)
+                || !self.config.hidden_path_policy.allows_relative_path(canonical_root, &canonical)
+            {
+                continue;
+            }
+            if std::fs::metadata(&canonical).is_ok_and(|meta| meta.is_file()) {
+                return Some((canonical, header));
+            }
+        }
+        None
+    }
+
+    fn resolve_variant(
+        &self,
+        canonical_root: &Path,
+        resolved: &Path,
+        coding: &str,
+    ) -> Option<(PathBuf, &'static str)> {
+        let (extension, header) = match coding {
+            "br" => (".br", "br"),
+            "gzip" => (".gz", "gzip"),
+            "zstd" => (".zst", "zstd"),
+            _ => return None,
+        };
+        let mut candidate_os = resolved.as_os_str().to_os_string();
+        candidate_os.push(extension);
+        let canonical = std::fs::canonicalize(PathBuf::from(candidate_os)).ok()?;
+        if !canonical.starts_with(canonical_root)
+            || !self
+                .config
+                .hidden_path_policy
+                .allows_relative_path(canonical_root, &canonical)
+        {
+            return None;
+        }
+        let meta = std::fs::metadata(&canonical).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some((canonical, header))
+    }
+
+    fn check_hidden_segments(&self, decoded_rel: &str) -> Result<(), DomainError> {
+        if !self.config.hidden_path_policy.allows_decoded_path(decoded_rel) {
+            return Err(not_found("static file not found"));
+        }
+        Ok(())
     }
 
     fn strip_prefix(&self, path: &str) -> Result<String, DomainError> {
@@ -232,35 +322,11 @@ impl StaticFilesInvoker {
         let with_slash = format!("{}/", self.config.url_prefix);
         path.strip_prefix(&with_slash)
             .map(String::from)
-            .ok_or_else(|| {
-                DomainError::new(
-                    ErrorKind::NotFound,
-                    "STATIC_NOT_FOUND",
-                    "request path is outside configured static prefix",
-                )
-            })
+            .ok_or_else(|| not_found("request path is outside configured static prefix"))
     }
 
-    fn resolve_safe_path(&self, decoded_rel: &str) -> Result<PathBuf, DomainError> {
-        if decoded_rel.contains('\0') || decoded_rel.contains('\\') {
-            return Err(traversal_error());
-        }
-        let rel_path = Path::new(decoded_rel);
-        for component in rel_path.components() {
-            match component {
-                Component::Normal(_) | Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(traversal_error());
-                }
-            }
-        }
-        let canonical_root = std::fs::canonicalize(&self.config.root).map_err(|_err| {
-            DomainError::new(
-                ErrorKind::NotFound,
-                "STATIC_ROOT_NOT_FOUND",
-                "static root directory does not exist",
-            )
-        })?;
+    fn resolve_safe_path(&self, canonical_root: &Path, decoded_rel: &str) -> Result<PathBuf, DomainError> {
+        let rel_path = validate_relative_path(decoded_rel)?;
         let mut candidate = canonical_root.join(rel_path);
         if candidate.is_dir() {
             let mut index_candidate = None;
@@ -274,18 +340,19 @@ impl StaticFilesInvoker {
             if let Some(attempt) = index_candidate {
                 candidate = attempt;
             } else if !self.config.browse {
-                return Err(DomainError::new(
-                    ErrorKind::NotFound,
-                    "STATIC_NOT_FOUND",
-                    "directory listing is disabled",
-                ));
+                return Err(not_found("directory listing is disabled"));
             }
         }
-        let canonical_file = std::fs::canonicalize(&candidate).map_err(|_err| {
-            DomainError::new(ErrorKind::NotFound, "STATIC_NOT_FOUND", "static file not found")
-        })?;
-        if !canonical_file.starts_with(&canonical_root) {
+        let canonical_file = std::fs::canonicalize(&candidate).map_err(|_err| not_found("static file not found"))?;
+        if !canonical_file.starts_with(canonical_root) {
             return Err(traversal_error());
+        }
+        if !self
+            .config
+            .hidden_path_policy
+            .allows_relative_path(canonical_root, &canonical_file)
+        {
+            return Err(not_found("static file not found"));
         }
         Ok(canonical_file)
     }
@@ -313,6 +380,34 @@ impl OperationInvoker for StaticFilesInvoker {
     }
 }
 
+fn validate_relative_path(decoded_rel: &str) -> Result<&Path, DomainError> {
+    if decoded_rel.contains('\0') || decoded_rel.contains('\\') {
+        return Err(traversal_error());
+    }
+    let rel_path = Path::new(decoded_rel);
+    for component in rel_path.components() {
+        match component {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(traversal_error());
+            }
+        }
+    }
+    Ok(rel_path)
+}
+
+fn not_found(message: &'static str) -> DomainError {
+    DomainError::new(ErrorKind::NotFound, "STATIC_NOT_FOUND", message)
+}
+
+fn file_too_large() -> DomainError {
+    DomainError::new(
+        ErrorKind::InvalidInput,
+        "STATIC_FILE_TOO_LARGE",
+        "static file exceeds max_file_bytes",
+    )
+}
+
 fn traversal_error() -> DomainError {
     DomainError::new(
         ErrorKind::Forbidden,
@@ -324,126 +419,48 @@ fn traversal_error() -> DomainError {
 fn header_value<'a>(headers: &'a BTreeMap<String, String>, target: &str) -> Option<&'a str> {
     headers
         .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(target))
-        .map(|(_, v)| v.as_str())
+        .find(|(key, _)| key.eq_ignore_ascii_case(target))
+        .map(|(_, value)| value.as_str())
+}
+
+fn modified_seconds(meta: &std::fs::Metadata) -> Option<u64> {
+    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    let seconds = modified.as_secs();
+    (seconds < 253_402_300_800).then_some(seconds)
 }
 
 fn decode_percent(input: &str) -> Result<String, DomainError> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
                 return Err(traversal_error());
             }
-            let hi = hex_val(bytes[i + 1]).ok_or_else(traversal_error)?;
-            let lo = hex_val(bytes[i + 2]).ok_or_else(traversal_error)?;
-            let decoded = (hi << 4) | lo;
+            let high = hex_val(bytes[index + 1]).ok_or_else(traversal_error)?;
+            let low = hex_val(bytes[index + 2]).ok_or_else(traversal_error)?;
+            let decoded = (high << 4) | low;
             if decoded == 0 {
                 return Err(traversal_error());
             }
             out.push(decoded);
-            i += 3;
+            index += 3;
         } else {
-            out.push(bytes[i]);
-            i += 1;
+            out.push(bytes[index]);
+            index += 1;
         }
     }
     String::from_utf8(out).map_err(|_err| traversal_error())
 }
 
-const fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
+const fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
-}
-
-#[derive(Clone, Copy)]
-enum BodyMode {
-    Full,
-    HeadOnly,
-}
-
-fn build_range_output(
-    bytes: &[u8],
-    range_hdr: &str,
-    etag: &str,
-    content_type: &str,
-    cache_control: &str,
-    body_mode: BodyMode,
-) -> OperationOutput {
-    let total = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    let parsed = parse_single_byte_range(range_hdr, bytes.len());
-    if let Some((start, end)) = parsed {
-        let (status, range_headers) = range_response(
-            u64::try_from(start).unwrap_or(u64::MAX),
-            u64::try_from(end).unwrap_or(u64::MAX),
-            total,
-        );
-        let slice = &bytes[start..=end];
-        let len = slice.len().to_string();
-        let payload = match body_mode {
-            BodyMode::Full => slice.to_vec(),
-            BodyMode::HeadOnly => Vec::new(),
-        };
-        let mut out = OperationOutput {
-            status,
-            payload,
-            metadata: BTreeMap::new(),
-        };
-        out.metadata
-            .insert(String::from("content-type"), String::from(content_type));
-        out.metadata.insert(String::from("content-length"), len);
-        out.metadata.insert(String::from("etag"), String::from(etag));
-        out.metadata
-            .insert(String::from("cache-control"), String::from(cache_control));
-        for (k, v) in range_headers {
-            out.metadata.insert(k.to_ascii_lowercase(), v);
-        }
-        return out;
-    }
-    let mut out = OperationOutput {
-        status: 416,
-        payload: Vec::new(),
-        metadata: BTreeMap::new(),
-    };
-    for (k, v) in unsatisfiable_range_response(total) {
-        out.metadata.insert(k.to_ascii_lowercase(), v);
-    }
-    out
-}
-
-fn parse_single_byte_range(header: &str, total: usize) -> Option<(usize, usize)> {
-    if total == 0 {
-        return None;
-    }
-    let spec = header.trim().strip_prefix("bytes=")?;
-    if spec.contains(',') {
-        return None;
-    }
-    let (start_s, end_s) = spec.split_once('-')?;
-    if start_s.is_empty() {
-        let suffix: usize = end_s.parse().ok()?;
-        if suffix == 0 {
-            return None;
-        }
-        let start = total.saturating_sub(suffix);
-        return Some((start, total - 1));
-    }
-    let start: usize = start_s.parse().ok()?;
-    if start >= total {
-        return None;
-    }
-    let end = if end_s.is_empty() {
-        total - 1
-    } else {
-        end_s.parse::<usize>().ok()?.min(total - 1)
-    };
-    (start <= end).then_some((start, end))
 }
 
 fn compute_etag(bytes: &[u8]) -> String {

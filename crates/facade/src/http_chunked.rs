@@ -4,10 +4,16 @@ use std::time::Duration;
 
 use orion_contracts::{DomainError, ErrorKind};
 
-use crate::http_io::read_into_buffer;
+use crate::http_io::{read_into_buffer, validate_header_line};
 use crate::http_server::MAX_HEADER_BYTES;
-use crate::http_util::bad_request;
+use crate::http_util::{bad_request, headers_too_large, is_tchar};
 use crate::pipeline::HttpKeepAliveBuffer;
+
+#[derive(Clone, Copy)]
+enum LineLimit {
+    BadRequest,
+    HeadersTooLarge,
+}
 
 /// Ensures one CRLF-terminated line is buffered and returns its byte length excluding CRLF.
 ///
@@ -16,11 +22,16 @@ async fn ensure_crlf_line<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
     buffer: &mut HttpKeepAliveBuffer,
     max_line: usize,
+    limit: LineLimit,
 ) -> Result<usize, DomainError> {
+    let too_large = || match limit {
+        LineLimit::BadRequest => bad_request("chunk line too large"),
+        LineLimit::HeadersTooLarge => headers_too_large("chunk line too large"),
+    };
     loop {
         if let Some(pos) = buffer.raw_buf().windows(2).position(|w| w == b"\r\n") {
             if pos > max_line {
-                return Err(bad_request("chunk line too large"));
+                return Err(too_large());
             }
             if buffer.raw_buf()[..pos].iter().any(|b| *b < 0x20 || *b == 0x7f) {
                 return Err(bad_request("invalid chunk line"));
@@ -28,7 +39,7 @@ async fn ensure_crlf_line<S: tokio::io::AsyncRead + Unpin>(
             return Ok(pos);
         }
         if buffer.raw_buf().len() > max_line {
-            return Err(bad_request("chunk line too large"));
+            return Err(too_large());
         }
         if read_into_buffer(stream, buffer).await? == 0 {
             return Err(bad_request("truncated chunked body"));
@@ -36,14 +47,108 @@ async fn ensure_crlf_line<S: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+/// Maximum number of trailer header lines accepted after the final chunk.
+const MAX_TRAILERS: usize = 32;
+
 fn parse_chunk_size(line: &[u8]) -> Result<usize, DomainError> {
     let hex_end = line.iter().position(|b| *b == b';').unwrap_or(line.len());
-    let hex_part = line[..hex_end].trim_ascii();
-    if hex_part.is_empty() {
+    let mut hex_part = &line[..hex_end];
+    if hex_end < line.len() {
+        while hex_part.last().is_some_and(|b| *b == b' ' || *b == b'\t') {
+            hex_part = &hex_part[..hex_part.len() - 1];
+        }
+    }
+    if hex_part.is_empty() || !hex_part.iter().all(u8::is_ascii_hexdigit) {
         return Err(bad_request("invalid chunk size"));
     }
     let text = std::str::from_utf8(hex_part).map_err(|_err| bad_request("invalid chunk size"))?;
-    usize::from_str_radix(text, 16).map_err(|_err| bad_request("invalid chunk size"))
+    let size = usize::from_str_radix(text, 16).map_err(|_err| bad_request("invalid chunk size"))?;
+    if hex_end < line.len() {
+        validate_chunk_extensions(&line[hex_end..])?;
+    }
+    Ok(size)
+}
+
+fn validate_chunk_extensions(bytes: &[u8]) -> Result<(), DomainError> {
+    let mut index = 0_usize;
+    loop {
+        while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
+            index += 1;
+        }
+        if index == bytes.len() {
+            return Ok(());
+        }
+        if bytes[index] != b';' {
+            return Err(bad_request("invalid chunk extension"));
+        }
+        index += 1;
+        while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
+            index += 1;
+        }
+        let name_start = index;
+        while index < bytes.len() && is_tchar(bytes[index]) {
+            index += 1;
+        }
+        if index == name_start {
+            return Err(bad_request("invalid chunk extension"));
+        }
+        while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
+            index += 1;
+        }
+        if index < bytes.len() && bytes[index] == b'=' {
+            index += 1;
+            while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
+                index += 1;
+            }
+            if index < bytes.len() && bytes[index] == b'"' {
+                index += 1;
+                let mut closed = false;
+                while index < bytes.len() {
+                    match bytes[index] {
+                        b'"' => {
+                            index += 1;
+                            closed = true;
+                            break;
+                        }
+                        b'\\' => {
+                            index += 1;
+                            if index >= bytes.len() || !is_quoted_pair_byte(bytes[index]) {
+                                return Err(bad_request("invalid chunk extension"));
+                            }
+                            index += 1;
+                        }
+                        byte if is_qdtext(byte) => index += 1,
+                        _ => return Err(bad_request("invalid chunk extension")),
+                    }
+                }
+                if !closed {
+                    return Err(bad_request("invalid chunk extension"));
+                }
+            } else {
+                let value_start = index;
+                while index < bytes.len() && is_tchar(bytes[index]) {
+                    index += 1;
+                }
+                if index == value_start {
+                    return Err(bad_request("invalid chunk extension"));
+                }
+            }
+        }
+        while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
+            index += 1;
+        }
+        if index < bytes.len() && bytes[index] != b';' {
+            return Err(bad_request("invalid chunk extension"));
+        }
+    }
+}
+
+fn is_qdtext(byte: u8) -> bool {
+    byte == b'\t' || byte == b' ' || byte == 0x21 || (0x23..=0x5b).contains(&byte) || (0x5d..=0x7e).contains(&byte) || byte >= 0x80
+}
+
+fn is_quoted_pair_byte(byte: u8) -> bool {
+    byte == b'\t' || byte == b' ' || (0x21..=0x7e).contains(&byte) || byte >= 0x80
 }
 
 /// Decodes a `Transfer-Encoding: chunked` body from `buffer` and `stream`.
@@ -62,20 +167,57 @@ pub(crate) async fn decode_chunked_body<S: tokio::io::AsyncRead + Unpin>(
     tokio::time::timeout(body_budget, async {
         let mut out = Vec::new();
         loop {
-            let size_len = ensure_crlf_line(stream, buffer, 1_024).await?;
+            let size_len = ensure_crlf_line(stream, buffer, 1_024, LineLimit::BadRequest).await?;
             let chunk_len = parse_chunk_size(&buffer.raw_buf()[..size_len])?;
             buffer.drain_raw(size_len + 2);
             if chunk_len == 0 {
                 let mut trailer_bytes = 0_usize;
+                let mut trailer_lines = 0_usize;
                 loop {
-                    let trailer_len = ensure_crlf_line(stream, buffer, MAX_HEADER_BYTES).await?;
+                    let trailer_len = ensure_crlf_line(stream, buffer, MAX_HEADER_BYTES, LineLimit::HeadersTooLarge).await?;
+                    let trailer = if trailer_len == 0 {
+                        String::new()
+                    } else {
+                        std::str::from_utf8(&buffer.raw_buf()[..trailer_len])
+                            .map_err(|_err| bad_request("invalid trailer header"))?
+                            .to_owned()
+                    };
                     buffer.drain_raw(trailer_len + 2);
                     if trailer_len == 0 {
                         return Ok(out);
                     }
+                    trailer_lines += 1;
+                    if trailer_lines > MAX_TRAILERS {
+                        return Err(headers_too_large("too many trailer headers"));
+                    }
                     trailer_bytes = trailer_bytes.saturating_add(trailer_len + 2);
                     if trailer_bytes > MAX_HEADER_BYTES {
-                        return Err(bad_request("chunk trailers too large"));
+                        return Err(headers_too_large("chunk trailers too large"));
+                    }
+                    let (key, _value) = validate_header_line(&trailer)?;
+                    if matches!(
+                        key.as_str(),
+                        "content-length"
+                            | "transfer-encoding"
+                            | "host"
+                            | "connection"
+                            | "upgrade"
+                            | "trailer"
+                            | "content-encoding"
+                            | "content-type"
+                            | "content-range"
+                            | "content-disposition"
+                            | "authorization"
+                            | "proxy-authorization"
+                            | "set-cookie"
+                            | "range"
+                            | "if-match"
+                            | "if-none-match"
+                            | "if-modified-since"
+                            | "if-unmodified-since"
+                            | "if-range"
+                    ) {
+                        return Err(bad_request("forbidden trailer field"));
                     }
                 }
             }
@@ -121,11 +263,23 @@ mod tests {
     fn chunk_size_parses_hex_with_optional_extension_and_rejects_junk() {
         assert_eq!(parse_chunk_size(b"1a").expect("hex"), 26, "1a hex = 26");
         assert_eq!(parse_chunk_size(b"1A").expect("upper hex"), 26, "upper-case hex accepted");
-        assert_eq!(parse_chunk_size(b"10;ext=1").expect("extension ignored"), 16, "chunk extension ignored");
-        assert_eq!(parse_chunk_size(b"  2 ").expect("trimmed"), 2, "surrounding spaces trimmed");
-        for bad in [&b""[..], b"zz", b"-1", b"1g", b";x"] {
+        assert_eq!(parse_chunk_size(b"10;ext=1").expect("extension accepted"), 16, "chunk extension parsed");
+        assert_eq!(parse_chunk_size(b"5 ; e=\"a\\\"b\"").expect("quoted extension"), 5, "quoted-pair accepted");
+        for bad in [
+            &b""[..],
+            b"zz",
+            b"-1",
+            b"1g",
+            b";x",
+            b"+1",
+            b" 2 ",
+            b"1 2",
+            b"1;",
+            b"1;x=\"unterminated",
+            b"1;x=\x01",
+        ] {
             let err = parse_chunk_size(bad).expect_err("junk rejected");
-            assert_eq!(err.kind(), ErrorKind::InvalidInput, "invalid chunk size is a bad request: {bad:?}");
+            assert_eq!(err.kind(), ErrorKind::BadRequest, "invalid chunk size is a bad request: {bad:?}");
         }
     }
 
@@ -145,6 +299,56 @@ mod tests {
                 .expect("chunked body");
             assert_eq!(body, b"hello wor", "payload bytes reassembled verbatim");
             assert!(buffer.raw_buf().is_empty(), "chunked framing fully consumed");
+        });
+    }
+
+    #[test]
+    fn chunked_body_rejects_forbidden_and_oversized_trailers() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        runtime.block_on(async {
+            for raw in [
+                &b"0\r\ncontent-length: 5\r\n\r\n"[..],
+                &b"0\r\nhost: evil\r\n\r\n"[..],
+                &b"0\r\ntransfer-encoding: chunked\r\n\r\n"[..],
+                &b"0\r\nconnection: close\r\n\r\n"[..],
+                &b"0\r\nupgrade: websocket\r\n\r\n"[..],
+                &b"0\r\ntrailer: x\r\n\r\n"[..],
+                &b"0\r\ncontent-type: text/plain\r\n\r\n"[..],
+                &b"0\r\nauthorization: Bearer x\r\n\r\n"[..],
+            ] {
+                let (mut client, mut server) = tokio::io::duplex(4_096);
+                client.write_all(raw).await.expect("write trailers");
+                drop(client);
+                let mut buffer = HttpKeepAliveBuffer::new();
+                let err = decode_chunked_body(&mut server, &mut buffer, 1_024, Duration::from_secs(2))
+                    .await
+                    .expect_err("forbidden trailer rejected");
+                assert_eq!(err.kind(), ErrorKind::BadRequest, "trailer rejected: {raw:?}");
+            }
+            let mut many = String::from("0\r\n");
+            for idx in 0..33 {
+                use std::fmt::Write as _;
+                let _ = write!(many, "x-t{idx}: 1\r\n");
+            }
+            many.push_str("\r\n");
+            let (mut client, mut server) = tokio::io::duplex(8_192);
+            client.write_all(many.as_bytes()).await.expect("write many trailers");
+            drop(client);
+            let mut buffer = HttpKeepAliveBuffer::new();
+            let err = decode_chunked_body(&mut server, &mut buffer, 1_024, Duration::from_secs(2))
+                .await
+                .expect_err("too many trailers rejected");
+            assert_eq!(err.kind(), ErrorKind::HeadersTooLarge, "trailer count overflow is 431");
+
+            let long_line = format!("0\r\ntrailer: {}\r\n\r\n", "a".repeat(9_000));
+            let (mut client, mut server) = tokio::io::duplex(16_384);
+            client.write_all(long_line.as_bytes()).await.expect("write long trailer");
+            drop(client);
+            let mut buffer = HttpKeepAliveBuffer::new();
+            let err = decode_chunked_body(&mut server, &mut buffer, 1_024, Duration::from_secs(2))
+                .await
+                .expect_err("long trailer rejected");
+            assert_eq!(err.kind(), ErrorKind::HeadersTooLarge, "long trailer line is 431");
         });
     }
 }

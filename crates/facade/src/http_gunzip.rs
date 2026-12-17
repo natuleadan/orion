@@ -25,7 +25,7 @@ pub(crate) fn decode_gzip_if_needed(
     }
     if !body.starts_with(&[0x1F, 0x8B]) {
         return Err(DomainError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::BadRequest,
             "HTTP_GUNZIP_INVALID",
             "gzip body is malformed",
         ));
@@ -72,7 +72,7 @@ mod gunzip_tests {
 
         let mut bogus = headers_with("gzip");
         let err = decode_gzip_if_needed(&mut bogus, b"not gzip".to_vec(), 1024).expect_err("malformed rejected");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::BadRequest);
 
         let mut plain = headers_with("br");
         let body = decode_gzip_if_needed(&mut plain, b"raw".to_vec(), 1024).expect("non-gzip untouched");

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::{correlation_headers, dispatch_isolated, error_body_correlated};
 use crate::access_log::{capture_log_fields, elapsed_ms};
-use crate::http_io::{ConnectionDisposition, ResponseVersion, ResponseWriteOptions};
+use crate::http_io::{ConnectionDisposition, ResponseBodyMode, ResponseVersion, ResponseWriteOptions};
 use crate::http_server::HttpRequest;
 use crate::http_targets::ConnectionTargets;
 use crate::server_span::ServerSpanCapture;
@@ -98,12 +98,14 @@ where
     let request_method = crate::server_span::static_method(&request.method);
     let subject_slot = access_log.as_ref().is_some_and(crate::access_log::AccessLogRuntime::includes_subject).then(|| Arc::new(std::sync::Mutex::new(None)));
     let graceful = targets.cancellation.clone();
+    let body_mode = ResponseBodyMode::for_method(&request.method);
     let write_options = ResponseWriteOptions {
         security: transport_security,
         timeouts,
         disposition: requested,
         version: response_version,
         header_case: targets.policies.header_case,
+        body_mode,
     };
     let response = dispatch_isolated(targets, request, peer, &request_id, subject_slot.clone()).await;
     if let (Some(captured), Some(slot)) = (&mut log_capture, &subject_slot) && let Ok(mut guard) = slot.lock() {

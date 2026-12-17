@@ -6,11 +6,11 @@ use std::path::Path;
 use crate::error::RestError;
 use crate::multipart::{
     MultipartLimits, boundary_from, check_safe_upload_name, check_upload_extension,
-    detect_mime_from_bytes, find_subslice, parse_part_header_block,
+    detect_mime_from_bytes, find_subslice,
 };
+use crate::multipart_header::{MAX_BOUNDARY_BYTES, MAX_PART_HEADER_BYTES, parse_part_header_block};
 use crate::server::upload::{SpoolError, BodyStorageMode, SpoolStorage, UploadSpool};
 
-const MAX_PART_HEADER_BYTES: usize = 8 * 1024;
 const READER_CHUNK_SIZE: usize = 8 * 1024;
 
 /// One decoded multipart part backed by [`UploadSpool`] (`Memory` or `Disk`).
@@ -186,7 +186,7 @@ impl StreamingMultipartParser {
         spill_threshold: u64,
     ) -> Result<Self, RestError> {
         let boundary = boundary_from(content_type)?;
-        if boundary.is_empty() || boundary.len() > 200 {
+        if boundary.is_empty() || boundary.len() > MAX_BOUNDARY_BYTES {
             return Err(RestError::BadRequest("invalid multipart boundary"));
         }
         let delimiter = format!("--{boundary}").into_bytes();
@@ -277,13 +277,13 @@ impl StreamingMultipartParser {
                 ParseState::ReadPartHeaders => {
                     let Some(split) = find_subslice(&self.buf, b"\r\n\r\n") else {
                         if self.buf.len() > MAX_PART_HEADER_BYTES {
-                            return Err(RestError::BadRequest("multipart header exceeds cap"));
+                            return Err(RestError::PayloadLimitExceeded);
                         }
                         self.state = ParseState::ReadPartHeaders;
                         return Ok(());
                     };
                     if split > MAX_PART_HEADER_BYTES {
-                        return Err(RestError::BadRequest("multipart header exceeds cap"));
+                        return Err(RestError::PayloadLimitExceeded);
                     }
                     let (name, filename, content_type) = parse_part_header_block(&self.buf[..split])?;
                     self.buf.drain(..split + 4);

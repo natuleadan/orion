@@ -25,7 +25,7 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
 fn header_limits_cap_bytes_and_count_with_opt_in() {
     run(async {
         let limits = HttpLimits::new().with_max_header_bytes(256).with_max_headers(3);
-        let req = b"GET / HTTP/1.1\r\nh: 1\r\nh2: 2\r\nh3: 3\r\nh4: 4\r\n\r\n";
+        let req = b"GET / HTTP/1.1\r\nhost: a\r\nh: 1\r\nh2: 2\r\nh3: 3\r\nh4: 4\r\n\r\n";
         let (mut client, mut server) = tokio::io::duplex(4_096);
         client.write_all(req).await.expect("write");
         drop(client);
@@ -35,7 +35,7 @@ fn header_limits_cap_bytes_and_count_with_opt_in() {
         let err = read_request_buffered_with_limits(&mut server, &mut buffer, |_| 64, options, Some(&mut timer))
         .await
         .expect_err("four headers exceed max_headers=3");
-        assert_eq!(err.kind(), orion_contracts::ErrorKind::InvalidInput, "count cap is a bad request");
+        assert_eq!(err.kind(), orion_contracts::ErrorKind::HeadersTooLarge, "count cap is 431");
         // Without the opt-in the same four headers are accepted (defaults unchanged).
         let (mut client, mut server) = tokio::io::duplex(4_096);
         client.write_all(req).await.expect("write");
@@ -53,7 +53,7 @@ fn header_limits_cap_bytes_and_count_with_opt_in() {
 fn header_byte_limit_rejects_oversized_head_with_opt_in() {
     run(async {
         let limits = HttpLimits::new().with_max_header_bytes(32);
-        let req = b"GET / HTTP/1.1\r\nhost: a-long-host-name.example\r\n\r\n";
+        let req = b"GET / HTTP/1.1\r\nhost: a-long-host-name.example\r\nextra: padding-value\r\n\r\n";
         let (mut client, mut server) = tokio::io::duplex(4_096);
         client.write_all(req).await.expect("write");
         drop(client);
@@ -63,7 +63,7 @@ fn header_byte_limit_rejects_oversized_head_with_opt_in() {
         let err = read_request_buffered_with_limits(&mut server, &mut buffer, |_| 64, options, Some(&mut timer))
         .await
         .expect_err("head over 32 bytes is rejected");
-        assert_eq!(err.kind(), orion_contracts::ErrorKind::InvalidInput, "oversized head is a bad request");
+        assert_eq!(err.kind(), orion_contracts::ErrorKind::HeadersTooLarge, "oversized head is 431");
         // Default byte limit is 8 KiB: the same head passes without the opt-in.
         let (mut client, mut server) = tokio::io::duplex(4_096);
         client.write_all(req).await.expect("write");
@@ -121,7 +121,7 @@ fn http10_allowed_only_when_opted_in_and_answers_http10() {
         let err = read_request_buffered_with_limits(&mut server, &mut buffer, |_| 64, options, Some(&mut timer))
         .await
         .expect_err("HTTP/1.0 rejected by default");
-        assert_eq!(err.kind(), orion_contracts::ErrorKind::InvalidInput, "1.0 is a bad request by default");
+        assert_eq!(err.kind(), orion_contracts::ErrorKind::BadRequest, "1.0 is a bad request by default");
 
         let (mut client, mut server) = tokio::io::duplex(4_096);
         client.write_all(req).await.expect("write");

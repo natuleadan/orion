@@ -6,12 +6,17 @@ use std::sync::Arc;
 use orion_contracts::{CancellationToken, DomainError};
 use tokio::net::TcpListener;
 
-use crate::access_log::{AccessLogRuntime, capture_log_fields, elapsed_ms, record_http_outcome, reject_observed, unix_ms_u64};
+use crate::access_log::{
+    AccessLogRuntime, capture_log_fields, elapsed_ms, record_http_outcome, reject_observed,
+    reject_observed_with_security_mode, unix_ms_u64,
+};
 use crate::admission::ConnectionAdmission;
 use crate::http_dispatch::{correlation_headers, internal, sanitize_inbound};
-use crate::http_io::{read_request_with_timeouts, write_response_with_timeouts};
-use crate::http_metrics::metrics_body;
-use crate::http_probe::{liveness_report_indicators, probe_state, readiness_report_indicators};
+use crate::http_io::{
+    ConnectionDisposition, ResponseBodyMode, ResponseWriteOptions, read_request_with_timeouts,
+    write_response_with_version,
+};
+use crate::http_probe::{liveness_report_indicators, readiness_report_indicators};
 use crate::http_server::wait_cancelled;
 use crate::http_version::TransportSecurity;
 use crate::mux::ProtocolMux;
@@ -180,6 +185,7 @@ pub(crate) async fn serve_admin_runtime(
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "admin connection wires parse, rejection modes, logging and response")]
 async fn handle_admin_connection(
     mut stream: tokio::net::TcpStream,
     peer: SocketAddr,
@@ -201,6 +207,7 @@ async fn handle_admin_connection(
             return;
         }
     };
+    let body_mode = ResponseBodyMode::for_method(&request.method);
     let mut capture = runtime.access_log.as_ref().map(|_| capture_log_fields(&request));
     let span_capture = runtime.span_runtime.as_ref().map(|sr| {
         crate::server_span::ServerSpanCapture::capture(&request, &ProtocolMux::new(), sr.clone())
@@ -215,7 +222,17 @@ async fn handle_admin_connection(
         Some(Ok(guard)) => Some(guard),
         Some(Err(err)) => {
             let status = err.kind().http_status();
-            reject_observed(&mut stream, runtime.access_log.as_ref(), capture.as_ref(), started, status, &err).await;
+            reject_observed_with_security_mode(
+                &mut stream,
+                runtime.access_log.as_ref(),
+                capture.as_ref(),
+                started,
+                status,
+                &err,
+                TransportSecurity::Plain,
+                body_mode,
+            )
+            .await;
             if let Some(span) = &span_capture { span.finish(status); }
             return;
         }
@@ -229,13 +246,23 @@ async fn handle_admin_connection(
     };
     if let Err(err) = sanitize_inbound(&mut request, peer, &admin_policies) {
         let status = err.kind().http_status();
-        reject_observed(&mut stream, runtime.access_log.as_ref(), capture.as_ref(), started, status, &err).await;
+        reject_observed_with_security_mode(
+            &mut stream,
+            runtime.access_log.as_ref(),
+            capture.as_ref(),
+            started,
+            status,
+            &err,
+            TransportSecurity::Plain,
+            body_mode,
+        )
+        .await;
         if let Some(span) = &span_capture { span.finish(status); }
         return;
     }
     let request_id = crate::request_hooks::request_id_from(&request);
     let ts_ms = unix_ms_u64();
-    let response = render_admin_response(&request, runtime, cancellation).await;
+    let response = render::render_admin_response(&request, runtime, cancellation).await;
     record_http_outcome(response.0, started);
     if let Some(access_log) = &runtime.access_log {
         let err_code = (response.0 >= 400).then_some("ADMIN_HTTP_ERROR");
@@ -267,57 +294,17 @@ async fn handle_admin_connection(
         };
         extra.insert(String::from("content-type"), String::from(content_type));
     }
-    let _ = write_response_with_timeouts(&mut stream, response.0, &response.1, &extra, TransportSecurity::Plain, timeouts).await;
+    let options = ResponseWriteOptions::http11(
+        TransportSecurity::Plain,
+        timeouts,
+        ConnectionDisposition::Close,
+    )
+    .with_body_mode(body_mode);
+    let _ = write_response_with_version(&mut stream, response.0, &response.1, &extra, options).await;
 }
 
-async fn render_admin_response(
-    request: &crate::http_server::HttpRequest,
-    runtime: &AdminRuntimeConfig,
-    cancellation: &CancellationToken,
-) -> (u16, Vec<u8>) {
-    let config = runtime.probe_config.as_ref();
-    if request.path == "/metrics" && request.method == "GET" {
-        let (status, mut body) =
-            crate::http_metrics::prometheus_body_with(runtime.registry.as_deref(), runtime.slo);
-        if let Some(span_rt) = runtime.span_runtime.as_ref() {
-            let dropped_name = orion_contracts::observe::SPAN_CHANNEL_DROPPED_TOTAL;
-            let failures_name = orion_contracts::observe::SPAN_EXPORT_FAILURES_TOTAL;
-            body.extend_from_slice(
-                format!(
-                    "# HELP {dropped_name} Spans dropped by the bounded batch channel.\n# TYPE {dropped_name} counter\n{dropped_name} {}\n# HELP {failures_name} Span export or shutdown failures reported by sinks.\n# TYPE {failures_name} counter\n{failures_name} {}\n",
-                    span_rt.dropped_spans(),
-                    span_rt.export_failures(),
-                )
-                .as_bytes(),
-            );
-        }
-        return (status, body);
-    }
-    if request.path == "/metrics" {
-        return (405, b"{\"error\":\"method not allowed\"}".to_vec());
-    }
-    #[cfg(feature = "profiling")]
-    if request.path == "/_profile" {
-        return crate::profiling::render_profile_response(&request.method);
-    }
-    if let Some((status, text)) =
-        evaluate_registered_probe(&request.path, cancellation, &runtime.health_probes).await
-    {
-        return (status, text.into_bytes());
-    }
-    match runtime.metrics.as_ref() {
-        Some(health) if request.path == "/_metrics" => metrics_body(health).await,
-        _ => ProtocolMux::handle_admin_probe_configured(
-            &request.path,
-            probe_state(cancellation),
-            crate::mux::ProbeScope::Admin,
-            config.unwrap_or(&crate::mux::ProbeConfig::default()),
-        )
-        .map_or((404, b"{\"error\":\"not found\"}".to_vec()), |(status, text)| {
-            (status, text.as_bytes().to_vec())
-        }),
-    }
-}
+#[path = "admin_render.rs"]
+mod render;
 
 #[cfg(test)]
 mod tests {

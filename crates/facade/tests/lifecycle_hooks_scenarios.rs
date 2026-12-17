@@ -9,7 +9,7 @@ use orion_contracts::{
 };
 use orion_facade::{AppBuilder, BindAddress, StartMode};
 use orion_runtime::{
-    ALL_HOOKS, HookRegistry, LifecycleHook, PRE_READY_STARTUP_HOOKS, SHUTDOWN_HOOKS,
+    ALL_HOOKS, HookRegistry, LifecycleEvent, PRE_READY_STARTUP_HOOKS, SHUTDOWN_HOOKS,
 };
 
 #[derive(Debug)]
@@ -31,7 +31,7 @@ impl OperationInvoker for EchoInvoker {
     }
 }
 
-fn recording_registry() -> (Arc<HookRegistry>, Arc<Mutex<Vec<LifecycleHook>>>) {
+fn recording_registry() -> (Arc<HookRegistry>, Arc<Mutex<Vec<LifecycleEvent>>>) {
     let mut registry = HookRegistry::new();
     let seen = Arc::new(Mutex::new(Vec::new()));
     for hook in ALL_HOOKS {
@@ -74,7 +74,7 @@ impl orion_facade::HttpProtocolAdapter for FailingAdapter {
 
 
 #[test]
-fn serve_without_bind_emits_eight_hooks_and_never_server_ready() {
+fn serve_without_bind_emits_eight_hooks_and_never_listener_ready() {
     let (hooks, seen) = recording_registry();
     let app = AppBuilder::new()
         .with_mode(StartMode::Serve)
@@ -95,14 +95,14 @@ fn serve_without_bind_emits_eight_hooks_and_never_server_ready() {
         assert_eq!(err.kind(), ErrorKind::Unavailable);
     }
 
-    let expected: Vec<LifecycleHook> = PRE_READY_STARTUP_HOOKS
+    let expected: Vec<LifecycleEvent> = PRE_READY_STARTUP_HOOKS
         .iter()
         .chain(SHUTDOWN_HOOKS.iter())
         .cloned()
         .collect();
     let seen = seen.lock().expect("hook mutex");
     assert_eq!(*seen, expected);
-    assert!(!seen.contains(&LifecycleHook::ListenerReady), "no ready without a bound listener");
+    assert!(!seen.contains(&LifecycleEvent::ListenerReady), "no ready without a bound listener");
 }
 
 #[test]
@@ -120,7 +120,7 @@ fn all_mode_with_precancelled_token_emits_the_same_eight_hooks() {
         .expect("build");
     let _ = runtime().block_on(app.run());
 
-    let expected: Vec<LifecycleHook> = PRE_READY_STARTUP_HOOKS
+    let expected: Vec<LifecycleEvent> = PRE_READY_STARTUP_HOOKS
         .iter()
         .chain(SHUTDOWN_HOOKS.iter())
         .cloned()
@@ -134,7 +134,7 @@ async fn request_hooks_fire_on_success_and_error_paths() {
     use orion_facade::{
         HttpRequest, ProtocolMux, RoutePolicies, TestHarness, dispatch_with_hooks,
     };
-    use orion_runtime::LifecycleHook;
+    use orion_runtime::LifecycleEvent;
 
     let (hooks, seen) = recording_registry();
     let request = HttpRequest {
@@ -178,9 +178,9 @@ async fn request_hooks_fire_on_success_and_error_paths() {
 
     let fired = seen.lock().expect("hook mutex").clone();
     for hook in [
-        LifecycleHook::OnRequestInit,
-        LifecycleHook::OnRequestDestroy,
-        LifecycleHook::OnError,
+        LifecycleEvent::RequestOpened,
+        LifecycleEvent::RequestClosed,
+        LifecycleEvent::RequestFaulted,
     ] {
         assert!(fired.contains(&hook), "missing {hook:?}");
     }
@@ -223,7 +223,7 @@ async fn production_listener_emits_request_hooks() {
         .expect("build");
     let server = tokio::spawn(async move { app.run().await });
     for _ in 0..100 {
-        if seen.lock().expect("hook mutex").contains(&orion_runtime::LifecycleHook::ListenerReady) {
+        if seen.lock().expect("hook mutex").contains(&orion_runtime::LifecycleEvent::ListenerReady) {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -233,7 +233,7 @@ async fn production_listener_emits_request_hooks() {
     assert!(!ok.is_empty(), "listener must answer");
     let bad = send(addr, "bad/host").await;
     assert!(
-        String::from_utf8_lossy(&bad).contains("FACADE_HOST_INVALID"),
+        String::from_utf8_lossy(&bad).contains("HTTP/1.1 400"),
         "hostile host must be rejected"
     );
     cancellation.cancel();
@@ -241,9 +241,9 @@ async fn production_listener_emits_request_hooks() {
 
     let fired = seen.lock().expect("hook mutex").clone();
     for hook in [
-        orion_runtime::LifecycleHook::OnRequestInit,
-        orion_runtime::LifecycleHook::OnRequestDestroy,
-        orion_runtime::LifecycleHook::OnError,
+        orion_runtime::LifecycleEvent::RequestOpened,
+        orion_runtime::LifecycleEvent::RequestClosed,
+        orion_runtime::LifecycleEvent::RequestFaulted,
     ] {
         assert!(fired.contains(&hook), "production listener missing {hook:?}");
     }
@@ -254,10 +254,10 @@ fn embedded_shutdown_isolates_panicking_observer_and_stores_report() {
     let mut registry = HookRegistry::new();
     let after_seen = Arc::new(Mutex::new(Vec::new()));
     let after_recorder = Arc::clone(&after_seen);
-    registry.subscribe("after-recorder", LifecycleHook::AfterShutdown, move |_hook| {
+    registry.subscribe("after-recorder", LifecycleEvent::ShutdownComplete, move |_hook| {
         after_recorder.lock().expect("hook mutex").push("after");
     });
-    registry.subscribe("destroy-panic", LifecycleHook::OnModuleDestroy, |_hook| {
+    registry.subscribe("destroy-panic", LifecycleEvent::ModuleTeardown, |_hook| {
         panic!("destroy observer failed");
     });
     let hooks = Arc::new(registry);
@@ -276,7 +276,7 @@ fn embedded_shutdown_isolates_panicking_observer_and_stores_report() {
     let report = hooks.last_shutdown_report().expect("shutdown report stored");
     assert!(
         report.failures().iter().any(|failure| {
-            failure.hook == LifecycleHook::OnModuleDestroy
+            failure.hook == LifecycleEvent::ModuleTeardown
                 && failure.fault == orion_runtime::HookFault::Panic
         }),
         "panic recorded as a contained fault: {:?}",
@@ -285,7 +285,7 @@ fn embedded_shutdown_isolates_panicking_observer_and_stores_report() {
 }
 
 #[tokio::test]
-async fn server_ready_fires_once_after_bind_in_startup_order() {
+async fn listener_ready_fires_once_after_bind_in_startup_order() {
     let (hooks, seen) = recording_registry();
     let addr: std::net::SocketAddr = std::net::TcpListener::bind("127.0.0.1:0")
         .expect("ephemeral")
@@ -303,7 +303,7 @@ async fn server_ready_fires_once_after_bind_in_startup_order() {
     let server = tokio::spawn(async move { app.run().await });
     let mut ready = false;
     for _ in 0..100 {
-        if seen.lock().expect("hook mutex").contains(&LifecycleHook::ListenerReady) {
+        if seen.lock().expect("hook mutex").contains(&LifecycleEvent::ListenerReady) {
             ready = true;
             break;
         }
@@ -316,24 +316,24 @@ async fn server_ready_fires_once_after_bind_in_startup_order() {
     server.await.expect("server task").expect("run completes");
 
     let seen = seen.lock().expect("hook mutex").clone();
-    let position = |hook: LifecycleHook| {
+    let position = |hook: LifecycleEvent| {
         seen.iter().position(|candidate| *candidate == hook).expect("hook recorded")
     };
-    assert!(position(LifecycleHook::OnModuleConfigure) < position(LifecycleHook::AsyncModuleInit));
-    assert!(position(LifecycleHook::AsyncModuleInit) < position(LifecycleHook::OnModuleInit));
-    assert!(position(LifecycleHook::OnModuleInit) < position(LifecycleHook::OnApplicationBootstrap));
-    assert!(position(LifecycleHook::OnApplicationBootstrap) < position(LifecycleHook::ListenerReady));
+    assert!(position(LifecycleEvent::ModuleConfigured) < position(LifecycleEvent::ModulesAsyncInitialized));
+    assert!(position(LifecycleEvent::ModulesAsyncInitialized) < position(LifecycleEvent::ModuleInitialized));
+    assert!(position(LifecycleEvent::ModuleInitialized) < position(LifecycleEvent::ApplicationBooted));
+    assert!(position(LifecycleEvent::ApplicationBooted) < position(LifecycleEvent::ListenerReady));
     assert_eq!(
-        seen.iter().filter(|hook| **hook == LifecycleHook::ListenerReady).count(),
+        seen.iter().filter(|hook| **hook == LifecycleEvent::ListenerReady).count(),
         1,
         "server-ready fired exactly once"
     );
     assert_eq!(
-        seen.iter().filter(|hook| **hook == LifecycleHook::BeforeShutdown).count(),
+        seen.iter().filter(|hook| **hook == LifecycleEvent::PreShutdown).count(),
         1,
         "before-shutdown fired exactly once"
     );
-    assert!(position(LifecycleHook::BeforeShutdown) < position(LifecycleHook::OnModuleDestroy));
+    assert!(position(LifecycleEvent::PreShutdown) < position(LifecycleEvent::ModuleTeardown));
 }
 
 #[derive(Debug)]
@@ -354,7 +354,7 @@ impl orion_facade::StreamProtocolAdapter for SlowDrainAdapter {
 }
 
 #[tokio::test]
-async fn before_shutdown_fires_before_drain_completes() {
+async fn pre_shutdown_fires_before_drain_completes() {
     let (hooks, seen) = recording_registry();
     let addr: std::net::SocketAddr = std::net::TcpListener::bind("127.0.0.1:0")
         .expect("ephemeral")
@@ -374,7 +374,7 @@ async fn before_shutdown_fires_before_drain_completes() {
         .expect("build");
     let server = tokio::spawn(async move { app.run().await });
     for _ in 0..100 {
-        if seen.lock().expect("hook mutex").contains(&LifecycleHook::ListenerReady) {
+        if seen.lock().expect("hook mutex").contains(&LifecycleEvent::ListenerReady) {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -383,7 +383,7 @@ async fn before_shutdown_fires_before_drain_completes() {
 
     let mut before_seen_while_draining = false;
     for _ in 0..25 {
-        if seen.lock().expect("hook mutex").contains(&LifecycleHook::BeforeShutdown) {
+        if seen.lock().expect("hook mutex").contains(&LifecycleEvent::PreShutdown) {
             before_seen_while_draining = !server.is_finished();
             break;
         }
@@ -399,7 +399,7 @@ async fn before_shutdown_fires_before_drain_completes() {
 #[tokio::test]
 async fn panicking_ready_observer_does_not_abort_serving_startup() {
     let mut registry = HookRegistry::new();
-    registry.subscribe("ready-panic", LifecycleHook::ListenerReady, |_hook| {
+    registry.subscribe("ready-panic", LifecycleEvent::ListenerReady, |_hook| {
         panic!("ready observer failed");
     });
     let hooks = Arc::new(registry);
@@ -431,7 +431,7 @@ async fn panicking_ready_observer_does_not_abort_serving_startup() {
     let report = hooks.last_shutdown_report().expect("contained fault recorded");
     assert!(
         report.failures().iter().any(|failure| {
-            failure.hook == LifecycleHook::ListenerReady
+            failure.hook == LifecycleEvent::ListenerReady
                 && failure.fault == orion_runtime::HookFault::Panic
         }),
         "ready panic recorded as contained fault: {:?}",
@@ -440,14 +440,14 @@ async fn panicking_ready_observer_does_not_abort_serving_startup() {
 }
 
 #[tokio::test]
-async fn panicking_before_shutdown_observer_still_drains_and_completes() {
+async fn panicking_pre_shutdown_observer_still_drains_and_completes() {
     let mut registry = HookRegistry::new();
     let ready_seen = Arc::new(Mutex::new(Vec::new()));
     let ready_recorder = Arc::clone(&ready_seen);
-    registry.subscribe("ready-recorder", LifecycleHook::ListenerReady, move |hook| {
+    registry.subscribe("ready-recorder", LifecycleEvent::ListenerReady, move |hook| {
         ready_recorder.lock().expect("hook mutex").push(hook);
     });
-    registry.subscribe("before-panic", LifecycleHook::BeforeShutdown, |_hook| {
+    registry.subscribe("before-panic", LifecycleEvent::PreShutdown, |_hook| {
         panic!("before-shutdown observer failed");
     });
     let hooks = Arc::new(registry);
@@ -479,7 +479,7 @@ async fn panicking_before_shutdown_observer_still_drains_and_completes() {
     let report = hooks.last_shutdown_report().expect("contained fault recorded");
     assert!(
         report.failures().iter().any(|failure| {
-            failure.hook == LifecycleHook::BeforeShutdown
+            failure.hook == LifecycleEvent::PreShutdown
                 && failure.fault == orion_runtime::HookFault::Panic
         }),
         "before-shutdown panic recorded as contained fault: {:?}",

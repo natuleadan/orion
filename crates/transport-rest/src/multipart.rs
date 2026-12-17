@@ -1,6 +1,7 @@
 //! Bounded `multipart/form-data` extractor without external dependencies.
 
 use crate::error::RestError;
+use crate::multipart_header::{MAX_BOUNDARY_BYTES, MAX_PART_HEADER_BYTES, parse_part_header_block};
 
 /// Limits applied while parsing an untrusted multipart body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,7 +306,7 @@ pub fn parse_multipart(
         return Err(RestError::PayloadLimitExceeded);
     }
     let boundary = boundary_from(content_type)?;
-    if boundary.is_empty() || boundary.len() > 200 {
+    if boundary.is_empty() || boundary.len() > MAX_BOUNDARY_BYTES {
         return Err(RestError::BadRequest("invalid multipart boundary"));
     }
     let delimiter = format!("--{boundary}");
@@ -323,6 +324,9 @@ pub fn parse_multipart(
         }
         let split = find_subslice(segment, b"\r\n\r\n")
             .ok_or(RestError::BadRequest("multipart part has no header terminator"))?;
+        if split > MAX_PART_HEADER_BYTES {
+            return Err(RestError::PayloadLimitExceeded);
+        }
 
         let raw_value = &segment[split + 4..];
         let value = raw_value.strip_suffix(b"\r\n").unwrap_or(raw_value);
@@ -360,36 +364,6 @@ pub fn fuzz_parse_multipart(data: &[u8]) {
         "multipart/form-data; boundary=b",
         MultipartLimits::default(),
     );
-}
-
-pub(crate) fn parse_part_header_block(
-    raw: &[u8],
-) -> Result<(String, Option<String>, Option<String>), RestError> {
-    let head = std::str::from_utf8(raw)
-        .map_err(|_err| RestError::BadRequest("invalid multipart header"))?;
-    let mut name = None;
-    let mut filename = None;
-    let mut part_type = None;
-    for line in head.split("\r\n") {
-        let (key, val) = line.split_once(':').unwrap_or(("", ""));
-        if key.eq_ignore_ascii_case("content-disposition") {
-            for param in val.split(';').skip(1) {
-                let (pname, pval) = param.split_once('=').unwrap_or(("", ""));
-                let clean = pval.trim().trim_matches('"');
-                match pname.trim() {
-                    "name" => name = Some(clean.to_owned()),
-                    "filename" => filename = Some(clean.to_owned()),
-                    _ => {}
-                }
-            }
-        } else if key.eq_ignore_ascii_case("content-type") {
-            part_type = Some(val.trim().to_owned());
-        }
-    }
-    let Some(name) = name else {
-        return Err(RestError::BadRequest("multipart part has no name"));
-    };
-    Ok((name, filename, part_type))
 }
 
 pub(crate) fn boundary_from(content_type: &str) -> Result<&str, RestError> {

@@ -12,7 +12,20 @@ pub(crate) fn fnv_digest(method: &str, path: &str, body: &[u8]) -> u64 {
 }
 
 pub(crate) fn bad_request(message: &'static str) -> DomainError {
-    DomainError::new(ErrorKind::InvalidInput, "HTTP_BAD_REQUEST", message)
+    DomainError::new(ErrorKind::BadRequest, "HTTP_BAD_REQUEST", message)
+}
+
+pub(crate) fn headers_too_large(message: &'static str) -> DomainError {
+    DomainError::new(ErrorKind::HeadersTooLarge, "HTTP_HEADERS_TOO_LARGE", message)
+}
+
+/// RFC 9110 `tchar` token character.
+pub(crate) const fn is_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
 }
 
 /// Decides whether a concrete request path satisfies a mux template.

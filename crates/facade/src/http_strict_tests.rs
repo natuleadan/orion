@@ -1,0 +1,260 @@
+//! Strict HTTP/1 request parsing, framing taxonomy and HEAD suppression tests.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+
+use orion_contracts::{DomainError, ErrorKind};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+use super::{
+    ConnectionDisposition, HeaderTimer, ReadOptions, ReadRequestOutcome, RequestSlot,
+    ResponseBodyMode, ResponseWriteOptions, format_response_head_with_mode,
+    read_request_buffered_with_limits, write_response_with_version,
+};
+use crate::http_version::TransportSecurity;
+use crate::pipeline::HttpKeepAliveBuffer;
+use crate::server_config::{HttpLimits, ServerTimeouts};
+
+fn run<F: Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime")
+        .block_on(future)
+}
+
+async fn read_raw(raw: &[u8], options: ReadOptions) -> Result<ReadRequestOutcome, DomainError> {
+    let (mut client, mut server) = tokio::io::duplex(16_384);
+    client.write_all(raw).await.expect("write raw request");
+    drop(client);
+    let mut buffer = HttpKeepAliveBuffer::new();
+    let mut timer = HeaderTimer::new();
+    read_request_buffered_with_limits(&mut server, &mut buffer, |_| 4_096, options, Some(&mut timer)).await
+}
+
+fn default_options() -> ReadOptions {
+    ReadOptions::new(ServerTimeouts::default(), RequestSlot::Initial)
+}
+
+fn assert_rejected(raw: &[u8], label: &str) {
+    run(async move {
+        let err = read_raw(raw, default_options()).await.expect_err(label);
+        assert_eq!(err.kind(), ErrorKind::BadRequest, "{label}: {err:?}");
+    });
+}
+
+#[test]
+fn strict_request_line_and_header_syntax_are_enforced() {
+    run(async {
+        let valid = b"GET http://example.test/a?b=1 HTTP/1.1\r\nhost: example.test\r\n\r\n";
+        let outcome = read_raw(valid, default_options()).await.expect("absolute-form accepted");
+        match outcome {
+            ReadRequestOutcome::Request(request) => {
+                assert_eq!(request.path, "/a?b=1", "absolute-form normalized to origin path");
+            }
+            ReadRequestOutcome::Eof => panic!("expected request"),
+        }
+        let options = b"OPTIONS * HTTP/1.1\r\nhost: example.test\r\n\r\n";
+        let outcome = read_raw(options, default_options()).await.expect("asterisk OPTIONS accepted");
+        match outcome {
+            ReadRequestOutcome::Request(request) => assert_eq!(request.path, "*", "asterisk target preserved"),
+            ReadRequestOutcome::Eof => panic!("expected request"),
+        }
+        let leading = b"\r\nGET / HTTP/1.1\r\nhost: example.test\r\n\r\n";
+        let outcome = read_raw(leading, default_options()).await.expect("leading CRLF ignored");
+        match outcome {
+            ReadRequestOutcome::Request(request) => assert_eq!(request.path, "/", "leading CRLF request path"),
+            ReadRequestOutcome::Eof => panic!("expected request"),
+        }
+    });
+    for (raw, label) in [
+        (&b"GET  / HTTP/1.1\r\nhost: a\r\n\r\n"[..], "double space"),
+        (&b"GET / HTTP/1.1 extra\r\nhost: a\r\n\r\n"[..], "extra token"),
+        (&b"GET /\r\nhost: a\r\n\r\n"[..], "missing version"),
+        (&b"GE(T) / HTTP/1.1\r\nhost: a\r\n\r\n"[..], "method not token"),
+        (&b"GET /a#b HTTP/1.1\r\nhost: a\r\n\r\n"[..], "fragment target"),
+        (&b"GET * HTTP/1.1\r\nhost: a\r\n\r\n"[..], "asterisk non-options"),
+        (&b"GET http://user@host/a HTTP/1.1\r\nhost: a\r\n\r\n"[..], "userinfo authority"),
+        (&b"GET http:///a HTTP/1.1\r\nhost: a\r\n\r\n"[..], "empty authority"),
+        (&b"GET http://a\\b/x HTTP/1.1\r\nhost: a\r\n\r\n"[..], "authority backslash"),
+        (&b"GET / HTTP/1.1\r\nHost : a\r\n\r\n"[..], "space before colon"),
+        (&b"GET / HTTP/1.1\r\nx@y: 1\r\nhost: a\r\n\r\n"[..], "invalid name char"),
+        (&b"GET / HTTP/1.1\r\nhost: a\r\nx: a\x00b\r\n\r\n"[..], "nul in value"),
+        (&b"GET / HTTP/1.1\r\nhost: a\r\nx: a\x7fb\r\n\r\n"[..], "del in value"),
+    ] {
+        assert_rejected(raw, label);
+    }
+}
+
+#[test]
+fn host_length_and_header_duplicates_are_strict() {
+    for (raw, label) in [
+        (&b"GET / HTTP/1.1\r\nx: 1\r\n\r\n"[..], "missing host"),
+        (&b"GET / HTTP/1.1\r\nhost: a\r\nhost: b\r\n\r\n"[..], "duplicate host"),
+        (&b"GET / HTTP/1.1\r\nhost:\r\n\r\n"[..], "empty host"),
+        (&b"GET / HTTP/1.1\r\nhost: a@b\r\n\r\n"[..], "host userinfo"),
+        (&b"GET / HTTP/1.1\r\nhost: a/b\r\n\r\n"[..], "host slash"),
+        (&b"GET / HTTP/1.1\r\nhost: a?b\r\n\r\n"[..], "host query"),
+        (&b"GET / HTTP/1.1\r\nhost: a#b\r\n\r\n"[..], "host fragment"),
+        (&b"GET / HTTP/1.1\r\nhost: a b\r\n\r\n"[..], "host space"),
+        (&b"GET / HTTP/1.1\r\nhost: a\\b\r\n\r\n"[..], "host backslash"),
+        (
+            &b"POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 1\r\ncontent-length: 1\r\n\r\nx"[..],
+            "duplicate content-length",
+        ),
+        (&b"POST / HTTP/1.1\r\nhost: a\r\ncontent-length: +5\r\n\r\nhello"[..], "signed content-length"),
+        (&b"POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 5x\r\n\r\n"[..], "junk content-length"),
+        (
+            &b"POST / HTTP/1.1\r\nhost: a\r\ncontent-type: application/json\r\ncontent-type: text/plain\r\ncontent-length: 0\r\n\r\n"[..],
+            "duplicate content-type",
+        ),
+        (
+            &b"POST / HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n"[..],
+            "duplicate transfer-encoding",
+        ),
+        (
+            &b"POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 0\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n"[..],
+            "conflicting content-length and transfer-encoding",
+        ),
+    ] {
+        assert_rejected(raw, label);
+    }
+    run(async {
+        let options = ReadOptions {
+            limits: HttpLimits::new().with_allow_http10(),
+            ..default_options()
+        };
+        for (raw, label) in [
+            (&b"POST / HTTP/1.0\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n"[..], "te on 1.0"),
+            (&b"POST / HTTP/1.0\r\nhost: a\r\n\r\n"[..], "post 1.0 without length"),
+        ] {
+            let err = read_raw(raw, options).await.expect_err(label);
+            assert_eq!(err.kind(), ErrorKind::BadRequest, "{label}: {err:?}");
+        }
+    });
+}
+
+#[test]
+fn truncated_fixed_body_is_rejected_instead_of_truncated() {
+    run(async {
+        let raw = b"POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 5\r\n\r\nab";
+        let err = read_raw(raw, default_options()).await.expect_err("truncated body rejected");
+        assert_eq!(err.kind(), ErrorKind::BadRequest, "truncated fixed body: {err:?}");
+        assert_eq!(err.code(), "HTTP_BAD_REQUEST", "stable bad request code");
+    });
+}
+
+#[test]
+fn chunked_extensions_reject_invalid_quoted_data() {
+    run(async {
+        let raw = b"POST / HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n1;x=\"unterminated\r\na\r\n0\r\n\r\n";
+        let err = read_raw(raw, default_options()).await.expect_err("bad extension rejected");
+        assert_eq!(err.kind(), ErrorKind::BadRequest, "invalid extension: {err:?}");
+    });
+}
+
+#[test]
+fn transport_error_taxonomy_maps_400_and_431() {
+    assert_eq!(ErrorKind::BadRequest.http_status(), 400, "bad request is 400");
+    assert_eq!(ErrorKind::HeadersTooLarge.http_status(), 431, "header overflow is 431");
+    assert_eq!(ErrorKind::InvalidInput.http_status(), 422, "validation remains 422");
+    let err = crate::http_util::headers_too_large("too many headers");
+    assert_eq!(err.kind(), ErrorKind::HeadersTooLarge, "helper uses HeadersTooLarge");
+    assert_eq!(err.code(), "HTTP_HEADERS_TOO_LARGE", "stable code");
+    run(async {
+        let limits = HttpLimits::new().with_max_header_bytes(16);
+        let options = ReadOptions { limits, ..default_options() };
+        let err = read_raw(b"GET / HTTP/1.1\r\nhost: a\r\n\r\n", options)
+            .await
+            .expect_err("head over limit");
+        assert_eq!(err.kind(), ErrorKind::HeadersTooLarge, "head overflow kind");
+    });
+}
+
+#[test]
+fn head_responses_suppress_body_and_preserve_content_length() {
+    run(async {
+        let extra = BTreeMap::from([(String::from("content-type"), String::from("text/plain"))]);
+        let options = ResponseWriteOptions::http11(
+            TransportSecurity::Plain,
+            ServerTimeouts::default(),
+            ConnectionDisposition::Close,
+        )
+        .with_body_mode(ResponseBodyMode::HeadOnly);
+        let (mut client, mut server) = tokio::io::duplex(1_024);
+        write_response_with_version(&mut server, 200, b"hello", &extra, options)
+            .await
+            .expect("head write");
+        drop(server);
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).await.expect("read head response");
+        let text = String::from_utf8(wire).expect("utf8 head");
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "status line: {text}");
+        assert!(text.contains("content-length: 5\r\n"), "representation length kept: {text}");
+        assert!(text.ends_with("\r\n\r\n"), "no body bytes after head: {text}");
+        assert!(!text.contains("hello"), "body suppressed: {text}");
+
+        let extra_wrong = BTreeMap::from([
+            (String::from("content-type"), String::from("text/plain")),
+            (String::from("content-length"), String::from("99")),
+        ]);
+        let (mut client, mut server) = tokio::io::duplex(1_024);
+        let options = ResponseWriteOptions::http11(
+            TransportSecurity::Plain,
+            ServerTimeouts::default(),
+            ConnectionDisposition::Close,
+        )
+        .with_body_mode(ResponseBodyMode::HeadOnly);
+        write_response_with_version(&mut server, 200, b"hello", &extra_wrong, options)
+            .await
+            .expect("head write with stale length");
+        drop(server);
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).await.expect("read head response");
+        let text = String::from_utf8(wire).expect("utf8 head");
+        assert!(text.contains("content-length: 5\r\n"), "HEAD length follows representation: {text}");
+
+        let error_options = ResponseWriteOptions::http11(
+            TransportSecurity::Plain,
+            ServerTimeouts::default(),
+            ConnectionDisposition::Close,
+        )
+        .with_body_mode(ResponseBodyMode::HeadOnly);
+        let (mut client, mut server) = tokio::io::duplex(1_024);
+        write_response_with_version(&mut server, 400, b"problem", &extra, error_options)
+            .await
+            .expect("head error write");
+        drop(server);
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).await.expect("read error head");
+        let text = String::from_utf8(wire).expect("utf8 error head");
+        assert!(text.starts_with("HTTP/1.1 400 Bad Request"), "error status: {text}");
+        assert!(text.contains("content-length: 7\r\n"), "error length kept: {text}");
+        assert!(text.ends_with("\r\n\r\n"), "error body suppressed: {text}");
+    });
+}
+
+#[test]
+fn not_modified_keeps_explicit_content_length() {
+    let extra = BTreeMap::from([(String::from("content-length"), String::from("13"))]);
+    let head = format_response_head_with_mode(
+        304,
+        Some(0),
+        &extra,
+        TransportSecurity::Plain,
+        ConnectionDisposition::KeepAlive,
+        ResponseBodyMode::Normal,
+    );
+    assert!(head.contains("content-length: 13\r\n"), "explicit 304 length kept: {head}");
+    assert!(!head.contains("transfer-encoding"), "no chunked framing: {head}");
+    let invalid = BTreeMap::from([(String::from("content-length"), String::from("+13"))]);
+    let head = format_response_head_with_mode(
+        304,
+        Some(0),
+        &invalid,
+        TransportSecurity::Plain,
+        ConnectionDisposition::KeepAlive,
+        ResponseBodyMode::Normal,
+    );
+    assert!(!head.contains("content-length"), "signed 304 length dropped: {head}");
+}

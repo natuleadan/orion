@@ -1,6 +1,7 @@
 //! Unit tests for `parse_multipart` and `MultipartFields` helpers and extension validation.
 
 use super::*;
+use crate::multipart_stream::StreamingMultipartParser;
 
 fn body() -> Vec<u8> {
     b"--b\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n".to_vec()
@@ -237,4 +238,106 @@ fn detect_mime_from_bytes_recognizes_json_and_html() {
     assert_eq!(detect_mime_from_bytes(b"<!DOCTYPE html><html>"), "text/html");
     assert_eq!(detect_mime_from_bytes(b"<HTML>hi"), "text/html");
     assert_eq!(detect_mime_from_bytes(b"plain text"), "text/plain");
+}
+
+#[test]
+fn bounded_part_headers_reject_oversized_and_too_many_lines() {
+    let content_type = "multipart/form-data; boundary=b";
+    let oversized = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"field\"\r\nx-pad: {}\r\n\r\nvalue\r\n--b--\r\n",
+        "a".repeat(9_000)
+    );
+    assert_eq!(
+        parse_multipart(oversized.as_bytes(), content_type, MultipartLimits::default()).expect_err("oversized part header"),
+        RestError::PayloadLimitExceeded
+    );
+    let mut parser = StreamingMultipartParser::new(content_type, MultipartLimits::default(), 64 * 1024).expect("parser");
+    let feed = parser.feed(oversized.as_bytes()).expect_err("streaming oversized header");
+    assert_eq!(feed, RestError::PayloadLimitExceeded);
+
+    let mut header = String::from("--b\r\nContent-Disposition: form-data; name=\"field\"\r\n");
+    for index in 0..33 {
+        use std::fmt::Write as _;
+        let _ = write!(header, "x-h{index}: v\r\n");
+    }
+    header.push_str("\r\nvalue\r\n--b--\r\n");
+    assert_eq!(
+        parse_multipart(header.as_bytes(), content_type, MultipartLimits::default()).expect_err("too many part headers"),
+        RestError::PayloadLimitExceeded
+    );
+    let mut parser = StreamingMultipartParser::new(content_type, MultipartLimits::default(), 64 * 1024).expect("parser2");
+    assert_eq!(parser.feed(header.as_bytes()).expect_err("streaming too many headers"), RestError::PayloadLimitExceeded);
+}
+
+#[test]
+fn part_header_syntax_nested_multipart_and_boundary_cap_are_enforced() {
+    let content_type = "multipart/form-data; boundary=b";
+    for raw in [
+        &b"--b\r\nContent-Disposition : form-data; name=\"f\"\r\n\r\nv\r\n--b--\r\n"[..],
+        &b"--b\r\nContent-Disposition: form-data; name=\"f\"\r\nbad name: v\r\n\r\nv\r\n--b--\r\n"[..],
+        &b"--b\r\nContent-Disposition: form-data; name=\"f\"\r\nx: a\x00b\r\n\r\nv\r\n--b--\r\n"[..],
+        &b"--b\r\nContent-Disposition: form-data; name=\"f\"\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\nv\r\n--b--\r\n"[..],
+        &b"--b\r\nContent-Disposition: form-data; name=\"f\"\r\nContent-Disposition: form-data; name=\"g\"\r\n\r\nv\r\n--b--\r\n"[..],
+    ] {
+        let err = parse_multipart(raw, content_type, MultipartLimits::default()).expect_err("malformed part header");
+        assert!(matches!(err, RestError::BadRequest(_)), "bad request expected: {err:?}");
+    }
+    let boundary70 = "a".repeat(70);
+    let boundary71 = "a".repeat(71);
+    let body70 = format!(
+        "--{boundary70}\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n--{boundary70}--\r\n"
+    );
+    let content_type70 = format!("multipart/form-data; boundary={boundary70}");
+    let parts = parse_multipart(body70.as_bytes(), &content_type70, MultipartLimits::default()).expect("70 boundary accepted");
+    assert_eq!(parts.len(), 1, "one part parsed with 70-char boundary");
+    assert_eq!(parts[0].name, "field", "part name parsed");
+    assert_eq!(parts[0].bytes, b"value", "part bytes parsed");
+    let mut parser = StreamingMultipartParser::new(&content_type70, MultipartLimits::default(), 1_024).expect("streaming 70 boundary");
+    for chunk in body70.as_bytes().chunks(3) {
+        parser.feed(chunk).expect("chunked feed");
+    }
+    let spooled = parser.finish().expect("streaming finish");
+    assert_eq!(spooled.len(), 1, "streaming parses 70-char boundary in chunks");
+    assert_eq!(spooled[0].name(), "field", "streaming part name");
+    assert_eq!(spooled[0].read_bytes().expect("read spooled"), b"value", "streaming part bytes");
+    assert_eq!(
+        parse_multipart(body70.as_bytes(), &format!("multipart/form-data; boundary={boundary71}"), MultipartLimits::default())
+            .expect_err("71-char boundary rejected"),
+        RestError::BadRequest("invalid multipart boundary")
+    );
+    assert!(StreamingMultipartParser::new(&format!("multipart/form-data; boundary={boundary71}"), MultipartLimits::default(), 1024).is_err());
+}
+
+#[test]
+fn part_header_quoted_parameters_duplicates_and_empty_names_are_strict() {
+    let content_type = "multipart/form-data; boundary=b";
+    let quoted = b"--b\r\nContent-Disposition: form-data; name=\"field\"; filename=\"a;b.txt\"\r\n\r\nv\r\n--b--\r\n";
+    let parts = parse_multipart(quoted, content_type, MultipartLimits::default()).expect("quoted semicolon");
+    assert_eq!(parts[0].filename.as_deref(), Some("a;b.txt"), "semicolon stays inside quoted value");
+    let escaped = b"--b\r\nContent-Disposition: form-data; name=\"field\"; filename=\"a\\\"b.txt\"\r\n\r\nv\r\n--b--\r\n";
+    let parts = parse_multipart(escaped, content_type, MultipartLimits::default()).expect("escaped quote");
+    assert_eq!(parts[0].filename.as_deref(), Some("a\"b.txt"), "escaped quote decoded");
+    for raw in [
+        &b"--b\r\nContent-Disposition: form-data; name=\"\"\r\n\r\nv\r\n--b--\r\n"[..],
+        &b"--b\r\nContent-Disposition: form-data\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nv\r\n--b--\r\n"[..],
+        &b"--b\r\nContent-Disposition: form-data; name=\"field; filename=\"unterminated\r\n\r\nv\r\n--b--\r\n"[..],
+        &b"--b\r\nContent-Disposition: form-data; name=\"field\"\r\nContent-Type: text/plain\r\nContent-Type: text/plain\r\n\r\nv\r\n--b--\r\n"[..],
+        &b"--b\r\nContent-Disposition: form-data; name=a b\r\n\r\nv\r\n--b--\r\n"[..],
+    ] {
+        let err = parse_multipart(raw, content_type, MultipartLimits::default()).expect_err("invalid disposition");
+        assert!(matches!(err, RestError::BadRequest(_)), "bad request expected: {err:?}");
+    }
+    let oversized = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"field\"\r\nx-pad: {}\r\n\r\nv\r\n--b--\r\n",
+        "a".repeat(9_000)
+    );
+    let mut parser = StreamingMultipartParser::new(content_type, MultipartLimits::default(), 1_048_576).expect("parser");
+    let mut failed = None;
+    for chunk in oversized.as_bytes().chunks(64) {
+        if let Err(err) = parser.feed(chunk) {
+            failed = Some(err);
+            break;
+        }
+    }
+    assert_eq!(failed, Some(RestError::PayloadLimitExceeded), "split oversized header still bounded");
 }

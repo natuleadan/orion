@@ -6,7 +6,8 @@ use std::net::SocketAddr;
 use orion_contracts::CancellationToken;
 
 use crate::access_log::{
-    LogCapture, capture_log_fields, elapsed_ms, reject_observed_with_security, unix_ms_u64,
+    LogCapture, capture_log_fields, elapsed_ms, reject_observed_with_security,
+    reject_observed_with_security_mode, unix_ms_u64,
 };
 use crate::admission::ConnectionGuard;
 use crate::http_dispatch::{
@@ -14,7 +15,7 @@ use crate::http_dispatch::{
 };
 use crate::http_io::{
     ConnectionDisposition, HeaderTimer, ReadOptions, ReadRequestOutcome, RequestSlot,
-    read_request_buffered_with_continue, write_response_with_disposition,
+    ResponseBodyMode, read_request_buffered_with_continue,
 };
 use crate::http_server::HttpRequest;
 use crate::http_targets::ConnectionTargets;
@@ -48,6 +49,7 @@ pub(crate) fn compute_disposition(
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "correlated error writer carries request logging and body mode")]
 async fn write_correlated_error<S: tokio::io::AsyncWrite + Unpin>(
     stream: &mut S,
     status: u16,
@@ -56,21 +58,19 @@ async fn write_correlated_error<S: tokio::io::AsyncWrite + Unpin>(
     log_capture: Option<&LogCapture>,
     started: std::time::Instant,
     targets: &ConnectionTargets,
+    body_mode: ResponseBodyMode,
 ) {
     let ts_ms = unix_ms_u64();
     let body = error_body_correlated(error, req_id, ts_ms);
     let mut headers = correlation_headers(req_id, ts_ms);
     headers.insert(String::from("content-type"), String::from("application/problem+json"));
-    let _ = write_response_with_disposition(
-        stream,
-        status,
-        &body,
-        &headers,
+    let options = crate::http_io::ResponseWriteOptions::http11(
         targets.transport_security,
         targets.policies.timeouts,
         ConnectionDisposition::Close,
     )
-    .await;
+    .with_body_mode(body_mode);
+    let _ = crate::http_io::write_response_with_version(stream, status, &body, &headers, options).await;
     if let Some(runtime) = &targets.policies.access_log {
         runtime.emit_captured(
             log_capture,
@@ -120,7 +120,7 @@ where
                 status,
                 &err,
             );
-            write_correlated_error(stream, status, &err, req_id, log_capture, started, targets)
+            write_correlated_error(stream, status, &err, req_id, log_capture, started, targets, ResponseBodyMode::for_method(&request.method))
                 .await;
             return LiveProtocol::Handled;
         }
@@ -163,7 +163,7 @@ where
                 status,
                 &err,
             );
-            reject_observed_with_security(
+            reject_observed_with_security_mode(
                 stream,
                 targets.policies.access_log.as_ref(),
                 log_capture,
@@ -171,6 +171,7 @@ where
                 status,
                 &err,
                 targets.transport_security,
+                ResponseBodyMode::for_method(&request.method),
             )
             .await;
             LiveProtocol::Handled
@@ -222,6 +223,7 @@ async fn try_handle_live_sse<S: tokio::io::AsyncWrite + Unpin>(
                 log_capture.as_ref(),
                 started,
                 targets,
+                ResponseBodyMode::for_method(&request.method),
             )
             .await;
             return true;
@@ -274,6 +276,7 @@ async fn try_handle_live_sse<S: tokio::io::AsyncWrite + Unpin>(
                 log_capture.as_ref(),
                 started,
                 targets,
+                ResponseBodyMode::for_method(&request.method),
             )
             .await;
             true
@@ -307,7 +310,7 @@ where
                 status,
                 &err,
             );
-            reject_observed_with_security(
+            reject_observed_with_security_mode(
                 stream,
                 targets.policies.access_log.as_ref(),
                 log_capture,
@@ -315,6 +318,7 @@ where
                 status,
                 &err,
                 targets.transport_security,
+                ResponseBodyMode::for_method(&request.method),
             )
             .await;
             return Err(());
@@ -329,7 +333,7 @@ where
             status,
             &error,
         );
-        reject_observed_with_security(
+        reject_observed_with_security_mode(
             stream,
             targets.policies.access_log.as_ref(),
             log_capture,
@@ -337,6 +341,7 @@ where
             status,
             &error,
             targets.transport_security,
+            ResponseBodyMode::for_method(&request.method),
         )
         .await;
         drop(guard);

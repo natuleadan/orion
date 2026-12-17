@@ -182,7 +182,7 @@ fn pre_dispatch_rejections_emit_access_log_and_red() {
 
         // A head that cannot be parsed never reaches dispatch.
         let garbage = roundtrip(Arc::new(Echo), access_log.clone(), b"GARBAGE\r\n\r\n").await;
-        assert!(garbage.starts_with("HTTP/1.1 422"), "unreadable head response: {garbage}");
+        assert!(garbage.starts_with("HTTP/1.1 400"), "unreadable head response: {garbage}");
 
         // Request admission rejects after capture but before sanitization.
         let limited = roundtrip_with(
@@ -207,7 +207,7 @@ fn pre_dispatch_rejections_emit_access_log_and_red() {
         assert_eq!(lines.len(), 4, "one line per pre-dispatch rejection: {lines:?}");
         assert!(lines[0].contains("method= path= status=503"), "empty fields before parse: {}", lines[0]);
         assert!(lines[0].contains("duration_ms="), "duration recorded: {}", lines[0]);
-        assert!(lines[1].contains("status=422"), "read failure status: {}", lines[1]);
+        assert!(lines[1].contains("status=400"), "read failure status: {}", lines[1]);
         assert!(lines[2].contains("path=/pre"), "captured before request admission: {}", lines[2]);
         assert!(lines[2].contains("request_id=req-pre"), "request id captured: {}", lines[2]);
         assert!(lines[3].contains("path=/bidi"), "captured before sanitization: {}", lines[3]);
@@ -227,7 +227,7 @@ fn pre_dispatch_rejections_emit_access_log_and_red() {
         );
         assert!(
             after.client_error > before.client_error,
-            "422 read failure recorded in RED: {before:?} -> {after:?}"
+            "400 read failure recorded in RED: {before:?} -> {after:?}"
         );
     });
 }

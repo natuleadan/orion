@@ -172,7 +172,7 @@ fn https_redirect_is_canonical_and_rejects_hostile_hosts() {
         assert!(ok.contains("Location: https://api.example.test/orders?a=1"));
 
         let hostile = request(addr, "GET /orders HTTP/1.1\r\nHost: invalid/path\r\nConnection: close\r\n\r\n").await;
-        assert!(hostile.contains("FACADE_HOST_INVALID"), "{hostile}");
+        assert!(hostile.starts_with("HTTP/1.1 400"), "hostile host rejected at parse: {hostile}");
 
         token.cancel();
         let _ = task.await;

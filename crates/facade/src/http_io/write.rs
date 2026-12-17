@@ -11,6 +11,8 @@ use tokio::io::AsyncWriteExt;
 
 use crate::http_dispatch::internal;
 use crate::http_server::reason_phrase;
+
+use crate::http_date::cached_http_date;
 use crate::http_version::TransportSecurity;
 use crate::server_config::{HeaderCasePolicy, ServerTimeouts};
 
@@ -28,6 +30,26 @@ pub(crate) enum ResponseVersion {
 /// Maximum bytes written in a single `write_chunk_ms` budget window.
 pub(crate) const WRITE_CHUNK_SIZE: usize = 16 * 1024;
 
+/// Whether a response writes its body bytes or only the representation headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResponseBodyMode {
+    /// Write the response body normally.
+    Normal,
+    /// `HEAD` response: emit headers only, preserving the representation length.
+    HeadOnly,
+}
+
+impl ResponseBodyMode {
+    /// Selects [`Self::HeadOnly`] for `HEAD` requests and [`Self::Normal`] otherwise.
+    pub(crate) fn for_method(method: &str) -> Self {
+        if method.eq_ignore_ascii_case("HEAD") {
+            Self::HeadOnly
+        } else {
+            Self::Normal
+        }
+    }
+}
+
 /// Transport, disposition and rendering options for one response write.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ResponseWriteOptions {
@@ -41,6 +63,8 @@ pub(crate) struct ResponseWriteOptions {
     pub(crate) version: ResponseVersion,
     /// Header-name casing policy.
     pub(crate) header_case: HeaderCasePolicy,
+    /// Body write mode (`HEAD` suppresses body bytes while keeping headers).
+    pub(crate) body_mode: ResponseBodyMode,
 }
 
 impl ResponseWriteOptions {
@@ -56,54 +80,19 @@ impl ResponseWriteOptions {
             disposition,
             version: ResponseVersion::Http11,
             header_case: HeaderCasePolicy::Lowercase,
+            body_mode: ResponseBodyMode::Normal,
         }
+    }
+
+    /// Overrides the response body mode.
+    pub(crate) const fn with_body_mode(mut self, body_mode: ResponseBodyMode) -> Self {
+        self.body_mode = body_mode;
+        self
     }
 }
 
 pub(crate) const fn status_forbids_body(status: u16) -> bool {
     status == 204 || status == 304 || (status >= 100 && status < 200)
-}
-
-const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
-/// Formats Unix seconds as an RFC 7231 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`).
-pub(crate) fn format_http_date(epoch_secs: u64) -> String {
-    let days = epoch_secs / 86_400;
-    let secs_of_day = epoch_secs % 86_400;
-    let weekday = WEEKDAYS[usize::try_from((days + 4) % 7).unwrap_or(0)];
-    // Civil date from days since 1970-01-01 (proleptic Gregorian).
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { year + 1 } else { year };
-    let hour = secs_of_day / 3_600;
-    let minute = (secs_of_day % 3_600) / 60;
-    let second = secs_of_day % 60;
-    format!(
-        "{weekday}, {day:02} {} {year:04} {hour:02}:{minute:02}:{second:02} GMT",
-        MONTHS[usize::try_from(month - 1).unwrap_or(0)]
-    )
-}
-
-/// Returns the current RFC 7231 date, cached for one wall-clock second.
-pub(crate) fn cached_http_date() -> String {
-    use std::sync::{Mutex, OnceLock};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static CACHE: OnceLock<Mutex<(u64, String)>> = OnceLock::new();
-    let epoch_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
-    let cache = CACHE.get_or_init(|| Mutex::new((u64::MAX, String::new())));
-    let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.0 != epoch_secs {
-        *guard = (epoch_secs, format_http_date(epoch_secs));
-    }
-    guard.1.clone()
 }
 
 /// Returns the pre-validated, pre-rendered security header block for a transport posture.
@@ -136,6 +125,7 @@ fn default_security_headers(security: TransportSecurity) -> &'static [(&'static 
 }
 
 /// Formats an HTTP/1.1 response head (`Some(len)` -> `content-length`, `None` -> `transfer-encoding: chunked`).
+#[cfg(test)]
 pub(crate) fn format_response_head(
     status: u16,
     content_len: Option<usize>,
@@ -151,10 +141,32 @@ pub(crate) fn format_response_head(
         disposition,
         ResponseVersion::Http11,
         HeaderCasePolicy::Lowercase,
+        ResponseBodyMode::Normal,
+    )
+}
+
+/// Formats an HTTP/1.1 response head with an explicit body mode.
+pub(crate) fn format_response_head_with_mode(
+    status: u16,
+    content_len: Option<usize>,
+    extra: &BTreeMap<String, String>,
+    security: TransportSecurity,
+    disposition: ConnectionDisposition,
+    body_mode: ResponseBodyMode,
+) -> String {
+    format_response_head_for_mode(
+        status,
+        content_len,
+        extra,
+        security,
+        disposition,
+        ResponseVersion::Http11,
+        body_mode,
     )
 }
 
 /// Formats a response head with explicit version and header-casing policy.
+#[expect(clippy::too_many_arguments, reason = "head writer mirrors framing, casing and body mode")]
 pub(crate) fn format_response_head_styled(
     status: u16,
     content_len: Option<usize>,
@@ -163,8 +175,17 @@ pub(crate) fn format_response_head_styled(
     disposition: ConnectionDisposition,
     version: ResponseVersion,
     header_case: HeaderCasePolicy,
+    body_mode: ResponseBodyMode,
 ) -> String {
-    let head = format_response_head_for(status, content_len, extra, security, disposition, version);
+    let head = format_response_head_for_mode(
+        status,
+        content_len,
+        extra,
+        security,
+        disposition,
+        version,
+        body_mode,
+    );
     if matches!(header_case, HeaderCasePolicy::Lowercase) {
         return head;
     }
@@ -210,6 +231,7 @@ fn title_case_header(name: &str) -> String {
 }
 
 /// Formats a response head with the requested version; `HTTP/1.0` forces `connection: close`.
+#[cfg(test)]
 pub(crate) fn format_response_head_for(
     status: u16,
     content_len: Option<usize>,
@@ -217,6 +239,26 @@ pub(crate) fn format_response_head_for(
     security: TransportSecurity,
     disposition: ConnectionDisposition,
     version: ResponseVersion,
+) -> String {
+    format_response_head_for_mode(
+        status,
+        content_len,
+        extra,
+        security,
+        disposition,
+        version,
+        ResponseBodyMode::Normal,
+    )
+}
+
+fn format_response_head_for_mode(
+    status: u16,
+    content_len: Option<usize>,
+    extra: &BTreeMap<String, String>,
+    security: TransportSecurity,
+    disposition: ConnectionDisposition,
+    version: ResponseVersion,
+    body_mode: ResponseBodyMode,
 ) -> String {
     let reason = reason_phrase(status);
     let version = match version {
@@ -228,6 +270,7 @@ pub(crate) fn format_response_head_for(
         _ => "close",
     };
     let mut head = String::with_capacity(256);
+    let head_only = matches!(body_mode, ResponseBodyMode::HeadOnly);
     let _ = write!(head, "{version} {status} {reason}\r\n");
     if !status_forbids_body(status) {
         let content_type = extra
@@ -247,7 +290,18 @@ pub(crate) fn format_response_head_for(
             Some(len) => {
                 let _ = write!(head, "content-length: {len}\r\n");
             }
-            None => head.push_str("transfer-encoding: chunked\r\n"),
+            None if !head_only => head.push_str("transfer-encoding: chunked\r\n"),
+            None => {}
+        }
+    } else if status == 304
+        && let Some((_, value)) = extra
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+    {
+        let safe = HeaderSanitize::sanitize_component(value);
+        let trimmed = safe.trim();
+        if !trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+            let _ = write!(head, "content-length: {trimmed}\r\n");
         }
     }
     let _ = write!(head, "connection: {conn_val}\r\n");
@@ -322,22 +376,48 @@ pub(crate) async fn write_response_with_version<S: tokio::io::AsyncWrite + Unpin
     extra: &BTreeMap<String, String>,
     options: ResponseWriteOptions,
 ) -> Result<(), DomainError> {
-    let ResponseWriteOptions { security, timeouts, disposition, version, header_case } = options;
+    let ResponseWriteOptions { security, timeouts, disposition, version, header_case, body_mode } = options;
     let disposition = match version {
         ResponseVersion::Http11 => disposition,
         ResponseVersion::Http10 => ConnectionDisposition::Close,
     };
-    let effective_body = if status_forbids_body(status) { &[][..] } else { body };
-    let content_len = if effective_body.is_empty() {
-        extra
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-            .and_then(|(_, val)| val.trim().parse::<usize>().ok())
-            .unwrap_or(0)
+    let forbidden = status_forbids_body(status);
+    let head_only = matches!(body_mode, ResponseBodyMode::HeadOnly);
+    let effective_body = if forbidden || head_only { &[][..] } else { body };
+    let explicit_len = extra
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, val)| {
+            let trimmed = val.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+                None
+            } else {
+                trimmed.parse::<usize>().ok()
+            }
+        });
+    let content_len = if forbidden {
+        explicit_len.unwrap_or(0)
+    } else if head_only {
+        if body.is_empty() {
+            explicit_len.unwrap_or(0)
+        } else {
+            body.len()
+        }
+    } else if effective_body.is_empty() {
+        explicit_len.unwrap_or(0)
     } else {
         effective_body.len()
     };
-    let head = format_response_head_styled(status, Some(content_len), extra, security, disposition, version, header_case);
+    let head = format_response_head_styled(
+        status,
+        Some(content_len),
+        extra,
+        security,
+        disposition,
+        version,
+        header_case,
+        body_mode,
+    );
     let write_budget = Duration::from_millis(timeouts.write_chunk_ms.max(1));
     if head.len() + effective_body.len() <= WRITE_CHUNK_SIZE {
         let mut owned_slices = [IoSlice::new(head.as_bytes()), IoSlice::new(effective_body)];

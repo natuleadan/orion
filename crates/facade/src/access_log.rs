@@ -16,10 +16,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use orion_contracts::{AccessLogMode, DomainError, LogSink};
+use orion_contracts::{AccessLogMode, LogSink};
+use crate::http_server::HttpRequest;
 use orion_security::log::LogValue;
 
-use crate::http_server::{HttpRequest, TransportSecurity, write_response_with_security};
 
 /// Controls whether the authenticated subject is emitted in access-log lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -319,61 +319,12 @@ pub(crate) fn record_http_outcome(status: u16, started: Instant) {
     }
 }
 
-/// Writes a pre-dispatch rejection response, then records it.
-///
-/// The wire status is `status` (callers pass the exact code they used to
-/// write before this helper existed); the problem body keeps the shape
-/// of `err`. Access-log policy and sampling still decide emission.
-pub(crate) async fn reject_observed<S>(
-    stream: &mut S,
-    runtime: Option<&AccessLogRuntime>,
-    capture: Option<&LogCapture>,
-    started: Instant,
-    status: u16,
-    err: &DomainError,
-) where
-    S: tokio::io::AsyncWrite + Unpin,
-{
-    reject_observed_with_security(
-        stream,
-        runtime,
-        capture,
-        started,
-        status,
-        err,
-        TransportSecurity::Plain,
-    )
-    .await;
-}
+#[path = "access_reject.rs"]
+mod reject;
 
-/// Writes a pre-dispatch rejection with explicit [`TransportSecurity`], then records it.
-pub(crate) async fn reject_observed_with_security<S>(
-    stream: &mut S,
-    runtime: Option<&AccessLogRuntime>,
-    capture: Option<&LogCapture>,
-    started: Instant,
-    status: u16,
-    err: &DomainError,
-    security: TransportSecurity,
-) where
-    S: tokio::io::AsyncWrite + Unpin,
-{
-    let duration_ms = elapsed_ms(started);
-    record_http_outcome(status, started);
-    let ts = unix_ms_u64();
-    let request_id = capture
-        .map(|cap| cap.request_id.as_str())
-        .filter(|id| !id.is_empty())
-        .map_or_else(|| format!("req-{ts:016x}"), str::to_owned);
-    let body = crate::http_dispatch::error_body_correlated(err, &request_id, ts);
-    if let Some(runtime) = runtime {
-        let response_body_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
-        runtime.emit_captured(capture, status, duration_ms, response_body_bytes, Some(err.code()));
-    }
-    let mut headers = crate::http_dispatch::correlation_headers(&request_id, ts);
-    headers.insert(String::from("content-type"), String::from("application/problem+json"));
-    let _ = write_response_with_security(stream, status, &body, &headers, security).await;
-}
+pub(crate) use reject::{
+    reject_observed, reject_observed_with_security, reject_observed_with_security_mode,
+};
 
 #[cfg(test)]
 mod tests {

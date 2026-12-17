@@ -312,7 +312,7 @@ fn dedicated_admin_listener_serves_probes() {
 }
 
 #[test]
-fn admin_metrics_reflect_provider_health() {
+fn admin_metrics_reflect_provider_vitals() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -427,7 +427,7 @@ fn malformed_request_gets_bad_request() {
         })
         .await
         .expect("join");
-        assert!(response.starts_with("HTTP/1.1 422 Unprocessable Content"), "{response}");
+        assert!(response.starts_with("HTTP/1.1 400 Bad Request"), "{response}");
         token.cancel();
         task.await.expect("join").expect("run");
     });
