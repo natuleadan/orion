@@ -361,6 +361,7 @@ fn json_to_toml(value: &orion_codec::JsonValue) -> Option<TomlValue> {
         orion_codec::JsonValue::Null | orion_codec::JsonValue::Float(_) => None,
         orion_codec::JsonValue::Bool(flag) => Some(TomlValue::Boolean(*flag)),
         orion_codec::JsonValue::Integer(number) => Some(TomlValue::Integer(*number)),
+        orion_codec::JsonValue::RawNumber(lexeme) => lexeme.parse::<i64>().ok().map(TomlValue::Integer),
         orion_codec::JsonValue::String(text) => Some(TomlValue::String(text.clone())),
         orion_codec::JsonValue::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
@@ -469,5 +470,20 @@ impl FlagGateGuard {
         let candidate =
             parse_operational_config_with(input, &orion_codec::toml::OsEnvSource, &BTreeMap::new())?;
         self.reload(candidate)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::json_to_toml;
+    use orion_codec::JsonValue;
+    use orion_codec::toml::TomlValue;
+
+    #[test]
+    fn raw_number_converts_only_when_it_fits_i64() {
+        let small = JsonValue::RawNumber(String::from("42"));
+        assert_eq!(json_to_toml(&small), Some(TomlValue::Integer(42)), "in-range raw lexeme converts");
+        let huge = JsonValue::RawNumber(String::from("9223372036854775808"));
+        assert_eq!(json_to_toml(&huge), None, "out-of-i64 raw lexeme fails closed");
     }
 }

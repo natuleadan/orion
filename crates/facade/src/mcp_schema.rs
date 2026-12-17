@@ -211,6 +211,9 @@ fn node_matches(node: &'static SchemaNode, value: &JsonValue) -> bool {
 fn primitive_matches(kind: PrimitiveKind, value: &JsonValue) -> bool {
     match (kind, value) {
         (PrimitiveKind::U32 | PrimitiveKind::U64, JsonValue::Integer(number)) => *number >= 0,
+        (PrimitiveKind::U32, JsonValue::RawNumber(lexeme)) => lexeme.parse::<u32>().is_ok(),
+        (PrimitiveKind::U64, JsonValue::RawNumber(lexeme)) => lexeme.parse::<u64>().is_ok(),
+        (PrimitiveKind::F64, JsonValue::RawNumber(lexeme)) => lexeme.parse::<f64>().is_ok_and(f64::is_finite),
         (PrimitiveKind::Bool, JsonValue::Bool(_))
         | (PrimitiveKind::I32 | PrimitiveKind::I64, JsonValue::Integer(_))
         | (PrimitiveKind::F64, JsonValue::Float(_) | JsonValue::Integer(_))
@@ -236,7 +239,7 @@ mod tests {
         Sensitivity, UnknownFieldsPolicy,
     };
 
-    use super::{validate_arguments, ViolationKind};
+    use super::{primitive_matches, validate_arguments, ViolationKind};
     use crate::mcp::{McpOriginGuard, ToolAccess, ToolPolicy};
     use crate::mcp_adapter::{EchoToolHandler, McpAdapter};
 
@@ -256,6 +259,15 @@ mod tests {
         unknown_fields: UnknownFieldsPolicy::Reject,
         fields: ECHO_FIELDS,
     };
+
+    #[test]
+    fn raw_number_matches_numeric_primitives() {
+        let raw = orion_codec::JsonValue::RawNumber(String::from("9223372036854775808"));
+        assert!(primitive_matches(PrimitiveKind::U64, &raw), "raw above i64 matches U64");
+        assert!(!primitive_matches(PrimitiveKind::U32, &raw), "raw above i64 does not match U32");
+        assert!(!primitive_matches(PrimitiveKind::I64, &raw), "raw above i64 does not match I64");
+        assert!(primitive_matches(PrimitiveKind::F64, &raw), "finite raw lexeme matches F64");
+    }
 
     fn adapter() -> McpAdapter {
         McpAdapter::new(McpOriginGuard::new(["https://app.example.com"]))

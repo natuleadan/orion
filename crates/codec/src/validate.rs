@@ -93,44 +93,28 @@ pub fn validate_json(value: &JsonValue, schema: &SchemaDescriptor) -> Result<(),
     }
 }
 
-fn field_key<'a>(
-    map: &'a BTreeMap<String, JsonValue>,
-    field: &FieldDescriptor,
-) -> Option<&'a str> {
+fn field_key<'a>(map: &'a BTreeMap<String, JsonValue>, field: &FieldDescriptor) -> Option<&'a str> {
     if map.contains_key(field.name) {
         return Some(field.name);
     }
     field.alias.filter(|alias| map.contains_key(*alias))
 }
 
-fn validate_object(
-    map: &BTreeMap<String, JsonValue>,
-    schema: &SchemaDescriptor,
-    path: &str,
-) -> Result<(), DomainError> {
+fn validate_object(map: &BTreeMap<String, JsonValue>, schema: &SchemaDescriptor, path: &str) -> Result<(), DomainError> {
     for field in schema.fields {
         match field_key(map, field) {
             Some(key) => validate_field(&map[key], field, &alloc::format!("{path}.{key}"))?,
             None if matches!(field.presence, Presence::Required) => {
-                return Err(failure(
-                    path,
-                    "VALIDATION_REQUIRED", &alloc::format!("{} is required", field.name),
-                ));
+                return Err(failure(path, "VALIDATION_REQUIRED", &alloc::format!("{} is required", field.name)));
             }
             None => {}
         }
     }
     if matches!(schema.unknown_fields, UnknownFieldsPolicy::Reject) {
         for key in map.keys() {
-            let declared = schema
-                .fields
-                .iter()
-                .any(|field| field.name == key.as_str() || field.alias == Some(key.as_str()));
+            let declared = schema.fields.iter().any(|field| field.name == key.as_str() || field.alias == Some(key.as_str()));
             if !declared {
-                return Err(failure(
-                    &alloc::format!("{path}.{key}"),
-                    "VALIDATION_UNKNOWN_FIELD", &alloc::format!("{key} is not declared"),
-                ));
+                return Err(failure(&alloc::format!("{path}.{key}"), "VALIDATION_UNKNOWN_FIELD", &alloc::format!("{key} is not declared")));
             }
         }
     }
@@ -155,6 +139,7 @@ fn scalar_text(value: &JsonValue) -> Option<String> {
         JsonValue::String(text) => Some(text.clone()),
         JsonValue::Integer(number) => Some(number.to_string()),
         JsonValue::Float(number) => Some(number.to_string()),
+        JsonValue::RawNumber(lexeme) => Some(lexeme.clone()),
         JsonValue::Bool(flag) => Some(flag.to_string()),
         JsonValue::Null | JsonValue::Array(_) | JsonValue::Object(_) => None,
     }
@@ -176,6 +161,10 @@ fn validate_constraint_json(constraint: &Constraint, value: &JsonValue, path: &s
             JsonValue::Integer(_) => {
                 Err(failure(path, "CONSTRAINT_RANGE_U64", "unsigned integer value out of bounds"))
             }
+            JsonValue::RawNumber(lexeme) => match lexeme.parse::<u64>() {
+                Ok(number) => constraint.validate_u64(number).map_err(|f| constraint_failure(path, &f)),
+                Err(_) => Err(failure(path, "CONSTRAINT_RANGE_U64", "unsigned integer value out of bounds")),
+            },
             _ => Err(type_failure(path, "unsigned integer for range constraint")),
         },
         _ => match scalar_text(value) {
@@ -253,7 +242,19 @@ fn validate_enum(
     }
 }
 
+fn validate_raw_number(lexeme: &str, kind: PrimitiveKind, path: &str) -> Result<(), DomainError> {
+    let ok = match kind {
+        PrimitiveKind::U64 => lexeme.parse::<u64>().is_ok(),
+        PrimitiveKind::F64 => lexeme.parse::<f64>().is_ok_and(f64::is_finite),
+        _ => false,
+    };
+    if ok { Ok(()) } else { Err(type_failure(path, "number")) }
+}
+
 fn validate_primitive(value: &JsonValue, kind: PrimitiveKind, path: &str) -> Result<(), DomainError> {
+    if let JsonValue::RawNumber(lexeme) = value {
+        return validate_raw_number(lexeme, kind, path);
+    }
     match kind {
         PrimitiveKind::Str | PrimitiveKind::Bytes | PrimitiveKind::Timestamp => match value {
             JsonValue::String(_) => Ok(()),

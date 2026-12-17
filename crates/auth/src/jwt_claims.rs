@@ -93,14 +93,31 @@ pub(crate) fn write_identity_claims(pay: &mut BTreeMap<String, JsonValue>, claim
 
 pub(crate) fn extract_u64(map: &BTreeMap<String, JsonValue>, key: &str) -> Result<u64, AccessFailure> {
     match map.get(key) {
-        Some(JsonValue::Integer(n)) => u64::try_from(*n).map_err(|_e| AccessFailure::InvalidToken),
-        _ => Err(AccessFailure::InvalidToken),
+        Some(value) => as_u64(value),
+        None => Err(AccessFailure::InvalidToken),
     }
 }
 
 pub(crate) fn as_u64(value: &JsonValue) -> Result<u64, AccessFailure> {
     match value {
         JsonValue::Integer(n) => u64::try_from(*n).map_err(|_e| AccessFailure::InvalidToken),
+        JsonValue::RawNumber(lexeme) => lexeme.parse::<u64>().map_err(|_e| AccessFailure::InvalidToken),
         _ => Err(AccessFailure::InvalidToken),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::as_u64;
+    use orion_codec::JsonValue;
+    use std::string::String;
+
+    #[test]
+    fn as_u64_accepts_raw_number_above_i64() {
+        let raw = JsonValue::RawNumber(String::from("18446744073709551615"));
+        assert_eq!(as_u64(&raw), Ok(u64::MAX), "raw lexeme at u64 max extracts");
+        let negative = JsonValue::RawNumber(String::from("-5"));
+        assert!(as_u64(&negative).is_err(), "negative raw lexeme rejected for u64");
+        assert_eq!(as_u64(&JsonValue::Integer(42)), Ok(42), "plain integer still extracts");
     }
 }

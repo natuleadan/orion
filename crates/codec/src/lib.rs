@@ -12,6 +12,10 @@ pub mod content_codec;
 pub mod error;
 #[cfg(feature = "json")]
 pub mod json;
+#[cfg(feature = "json")]
+pub mod json_pointer;
+#[cfg(feature = "json")]
+pub mod json_write;
 #[cfg(feature = "json5")]
 pub mod json5;
 #[cfg(feature = "json")]
@@ -40,9 +44,18 @@ pub use error::CodecError;
 pub use json5::{parse_json5, parse_json5_with_limits};
 #[cfg(feature = "json")]
 pub use json::{
-    JsonLimits, JsonValue, NdjsonDecoder, fuzz_parse_json, parse_json, parse_json_with_limits,
+    JsonLimits, JsonParseError, JsonValue, NdjsonDecoder, fuzz_parse_json, parse_json,
+    parse_json_detailed, parse_json_with_limits, parse_json_with_limits_detailed,
     reject_unknown_fields, to_json_string,
 };
+#[cfg(feature = "json")]
+pub use json_pointer::{
+    JsonPointerSegment, get_by_json_pointer, get_by_pointer, parse_json_pointer,
+};
+#[cfg(feature = "json")]
+pub use json_write::to_json_string_pretty_with_indent;
+#[cfg(feature = "json")]
+pub use json_write::to_json_string_pretty;
 #[cfg(feature = "json")]
 pub use safe::{SafeStr, escape_html};
 #[cfg(feature = "json")]

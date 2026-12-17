@@ -7,7 +7,7 @@
 //! are rejected so every loaded value stays serializable as strict JSON.
 
 use alloc::collections::BTreeMap;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::error::CodecError;
@@ -351,7 +351,7 @@ impl Json5Parser<'_> {
             return Ok(if let Ok(integer) = i64::try_from(signed) {
                 JsonValue::Integer(integer)
             } else {
-                JsonValue::Float(i128_to_f64(signed))
+                JsonValue::RawNumber(signed.to_string())
             });
         }
         let mut digits = 0_usize;
@@ -409,19 +409,11 @@ impl Json5Parser<'_> {
         } else if let Ok(integer) = text.parse::<i64>() {
             Ok(JsonValue::Integer(integer))
         } else {
-            let parsed: f64 = text.parse().map_err(|_err| CodecError::InvalidJson)?;
-            if !parsed.is_finite() {
-                return Err(CodecError::NonFiniteNumber);
-            }
-            Ok(JsonValue::Float(parsed))
+            Ok(JsonValue::RawNumber(String::from(text)))
         }
     }
 }
 
-#[expect(clippy::as_conversions, clippy::cast_precision_loss, reason = "hex magnitudes beyond i64 convert for JSON5 numbers")]
-fn i128_to_f64(value: i128) -> f64 {
-    value as f64
-}
 
 #[cfg(test)]
 mod tests {
@@ -480,6 +472,8 @@ mod tests {
     #[test]
     fn json5_rejects_hostile_and_non_finite_inputs() {
         assert_eq!(parse_json5("{a:1,a:2}"), Err(CodecError::DuplicateKey), "duplicate key");
+        assert_eq!(parse_json5("9223372036854775808").expect("big decimal"), JsonValue::RawNumber(String::from("9223372036854775808")), "decimal beyond i64 preserved");
+        assert_eq!(parse_json5("0xFFFFFFFFFFFFFFFF").expect("big hex"), JsonValue::RawNumber(String::from("18446744073709551615")), "hex beyond i64 preserved as decimal lexeme");
         assert_eq!(parse_json5("[Infinity]"), Err(CodecError::NonFiniteNumber), "infinity literal");
         assert_eq!(parse_json5("[NaN]"), Err(CodecError::NonFiniteNumber), "nan literal");
         assert_eq!(parse_json5("[1e999]"), Err(CodecError::NonFiniteNumber), "overflow");

@@ -188,6 +188,24 @@ fn encode_fields_to_vec(
                 push_varint((field_num << 3) | 1, &mut scratch, &mut out)?;
                 out.extend_from_slice(&f.to_bits().to_le_bytes());
             }
+            (
+                SchemaNode::Primitive(
+                    PrimitiveKind::I32 | PrimitiveKind::I64 | PrimitiveKind::U32 | PrimitiveKind::U64,
+                ),
+                JsonValue::RawNumber(lexeme),
+            ) => {
+                let u: u64 = lexeme.parse().map_err(|_e| GrpcStatus::InvalidArgument)?;
+                push_varint(field_num << 3, &mut scratch, &mut out)?;
+                push_varint(u, &mut scratch, &mut out)?;
+            }
+            (SchemaNode::Primitive(PrimitiveKind::F64), JsonValue::RawNumber(lexeme)) => {
+                let f: f64 = lexeme.parse().map_err(|_e| GrpcStatus::InvalidArgument)?;
+                if !f.is_finite() {
+                    return Err(GrpcStatus::InvalidArgument);
+                }
+                push_varint((field_num << 3) | 1, &mut scratch, &mut out)?;
+                out.extend_from_slice(&f.to_bits().to_le_bytes());
+            }
             (SchemaNode::Primitive(PrimitiveKind::Bytes), JsonValue::String(s)) => {
                 let bytes = hex_decode(&s)?;
                 encode_tag_and_bytes(field_num, &bytes, &mut scratch, &mut out)?;
@@ -293,4 +311,46 @@ fn encode_tag_and_bytes(
     push_varint(len_u64, scratch, out)?;
     out.extend_from_slice(bytes);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use orion_contracts::{
+        FieldDescriptor, Presence, PrimitiveKind, ProjectionRole, SchemaDescriptor, SchemaNode,
+        Sensitivity, UnknownFieldsPolicy,
+    };
+
+    use super::translate_json_to_tlv;
+
+    static U64_NODE: SchemaNode = SchemaNode::Primitive(PrimitiveKind::U64);
+    static F64_NODE: SchemaNode = SchemaNode::Primitive(PrimitiveKind::F64);
+    static FIELDS: &[FieldDescriptor] = &[
+        FieldDescriptor {
+            name: "big", alias: None, schema: &U64_NODE, presence: Presence::Required,
+            sensitivity: Sensitivity::Normal, constraints: &[],
+            default_value: None, min_role: ProjectionRole::Public,
+        },
+        FieldDescriptor {
+            name: "ratio", alias: None, schema: &F64_NODE, presence: Presence::Required,
+            sensitivity: Sensitivity::Normal, constraints: &[],
+            default_value: None, min_role: ProjectionRole::Public,
+        },
+    ];
+    static DTO: SchemaDescriptor = SchemaDescriptor {
+        name: "Numbers",
+        unknown_fields: UnknownFieldsPolicy::Reject,
+        fields: FIELDS,
+    };
+
+    #[test]
+    fn raw_number_encodes_for_u64_and_f64_fields() {
+        let encoded = translate_json_to_tlv(br#"{"big":18446744073709551615,"ratio":9223372036854775808}"#, &DTO)
+            .expect("raw numbers encode");
+        let expected: Vec<u8> = vec![
+            0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+            0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xE0, 0x43,
+        ];
+        assert_eq!(encoded, expected, "exact TLV bytes for u64::MAX varint and 2^63 f64 bits");
+        assert!(translate_json_to_tlv(br#"{"big":-5,"ratio":1}"#, &DTO).is_err(), "negative raw rejected for u64 field");
+    }
 }

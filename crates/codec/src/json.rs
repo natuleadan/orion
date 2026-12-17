@@ -1,8 +1,7 @@
 //! Strict `#![no_std]` RFC 8259 JSON parser, serializer, and `NdjsonDecoder`.
 use alloc::collections::BTreeMap;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 use crate::error::CodecError;
 /// JSON value AST.
 #[derive(Debug, Clone, PartialEq)]
@@ -16,6 +15,8 @@ pub enum JsonValue {
     Integer(i64),
  /// Finite IEEE-754 float.
     Float(f64),
+ /// Integer lexeme that does not fit `i64`, preserved verbatim (validated JSON number text).
+    RawNumber(String),
  /// UTF-8 string.
     String(String),
  /// Ordered JSON array.
@@ -34,13 +35,7 @@ pub struct JsonLimits {
     pub reject_duplicate_keys: bool,
 }
 impl Default for JsonLimits {
-    fn default() -> Self {
-        Self {
-            max_depth: 64,
-            max_bytes: 1_048_576,
-            reject_duplicate_keys: true,
-        }
-    }
+    fn default() -> Self { Self { max_depth: 64, max_bytes: 1_048_576, reject_duplicate_keys: true } }
 }
 /// Parses a strict RFC 8259 JSON payload using default [`JsonLimits`].
 ///
@@ -58,93 +53,107 @@ pub fn parse_json(input: &str) -> Result<JsonValue, CodecError> {
 /// Returns [`CodecError`] on syntax errors, duplicate keys, broken surrogates,
 /// non-finite floats, or limit violations.
 pub fn parse_json_with_limits(input: &str, limits: JsonLimits) -> Result<JsonValue, CodecError> {
-    if input.len() > limits.max_bytes {
-        return Err(CodecError::SizeLimitExceeded);
-    }
-    let mut parser = JsonParser {
-        bytes: input.as_bytes(),
-        pos: 0,
-        limits,
-    };
-    parser.skip_ws();
-    if parser.pos >= parser.bytes.len() {
-        return Err(CodecError::InvalidJson);
-    }
-    let value = parser.parse_value(0)?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err(CodecError::InvalidJson);
-    }
-    Ok(value)
+    parse_inner(input, limits).map_err(|(error, _offset)| error)
 }
-/// Serializes a [`JsonValue`] into compact RFC 8259 JSON text.
+
+/// Parses a strict RFC 8259 JSON payload and reports the failure position.
 ///
 /// # Errors
 ///
-/// Returns [`CodecError::NonFiniteNumber`] if a float is `NaN` or infinite.
-pub fn to_json_string(value: &JsonValue) -> Result<String, CodecError> {
-    let mut out = String::new();
-    write_json_value(value, &mut out)?;
-    Ok(out)
+/// Returns [`JsonParseError`] carrying the underlying [`CodecError`] plus the
+/// byte offset, line and column where the parser stopped.
+pub fn parse_json_detailed(input: &str) -> Result<JsonValue, JsonParseError> {
+    parse_json_with_limits_detailed(input, JsonLimits::default())
 }
-fn write_json_value(value: &JsonValue, out: &mut String) -> Result<(), CodecError> {
-    match value {
-        JsonValue::Null => out.push_str("null"),
-        JsonValue::Bool(true) => out.push_str("true"),
-        JsonValue::Bool(false) => out.push_str("false"),
-        JsonValue::Integer(n) => out.push_str(&n.to_string()),
-        JsonValue::Float(f) => {
-            if !f.is_finite() {
-                return Err(CodecError::NonFiniteNumber);
+
+/// Parses with explicit [`JsonLimits`] and reports the failure position.
+///
+/// # Errors
+///
+/// Returns [`JsonParseError`] carrying the underlying [`CodecError`] plus the
+/// byte offset, line and column where the parser stopped.
+pub fn parse_json_with_limits_detailed(input: &str, limits: JsonLimits) -> Result<JsonValue, JsonParseError> {
+    parse_inner(input, limits).map_err(|(error, offset)| JsonParseError::at(input, error, offset))
+}
+
+/// A [`CodecError`] located at a byte offset in the input (line/column are 1-based byte positions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonParseError {
+    kind: CodecError,
+    offset: usize,
+    line: usize,
+    column: usize,
+}
+impl JsonParseError {
+    fn at(input: &str, kind: CodecError, offset: usize) -> Self {
+        let offset = offset.min(input.len());
+        let prefix = &input.as_bytes()[..offset];
+        let mut line = 1usize;
+        for byte in prefix {
+            if *byte == b'\n' {
+                line += 1;
             }
-            let _ = write!(out, "{f}");
         }
-        JsonValue::String(s) => write_escaped_string(s, out),
-        JsonValue::Array(items) => {
-            out.push('[');
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                write_json_value(item, out)?;
-            }
-            out.push(']');
-        }
-        JsonValue::Object(map) => {
-            out.push('{');
-            for (idx, (k, v)) in map.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                write_escaped_string(k, out);
-                out.push(':');
-                write_json_value(v, out)?;
-            }
-            out.push('}');
-        }
+        let column = 1 + prefix.iter().rev().take_while(|&&byte| byte != b'\n').count();
+        Self { kind, offset, line, column }
     }
-    Ok(())
+    /// Returns the underlying codec error kind.
+    #[must_use] pub const fn kind(&self) -> &CodecError { &self.kind }
+    /// Returns the byte offset where the parser stopped.
+    #[must_use] pub const fn offset(&self) -> usize { self.offset }
+    /// Returns the 1-based line number of the failure offset.
+    #[must_use] pub const fn line(&self) -> usize { self.line }
+    /// Returns the 1-based byte column of the failure offset within its line.
+    #[must_use] pub const fn column(&self) -> usize { self.column }
 }
-fn write_escaped_string(s: &str, out: &mut String) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                let code = u32::from(c);
-                let _ = write!(out, "\\u{code:04x}");
-            }
-            c => out.push(c),
-        }
+impl core::fmt::Display for JsonParseError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} at line {} column {}", self.kind, self.line, self.column)
     }
-    out.push('"');
 }
+impl core::error::Error for JsonParseError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { Some(&self.kind) }
+}
+fn parse_inner(input: &str, limits: JsonLimits) -> Result<JsonValue, (CodecError, usize)> {
+    if input.len() > limits.max_bytes {
+        return Err((CodecError::SizeLimitExceeded, limits.max_bytes.min(input.len())));
+    }
+    let mut parser = JsonParser { bytes: input.as_bytes(), pos: 0, limits };
+    parser.skip_ws();
+    if parser.pos >= parser.bytes.len() {
+        return Err((CodecError::InvalidJson, parser.pos));
+    }
+    let value = parser.parse_value(0).map_err(|error| (error, parser.pos))?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err((CodecError::InvalidJson, parser.pos));
+    }
+    Ok(value)
+}
+/// Returns `true` when `lexeme` is a syntactically valid RFC 8259 number.
+pub(crate) fn is_valid_number_lexeme(lexeme: &str) -> bool {
+    let bytes = lexeme.as_bytes();
+    let mut pos = 0usize;
+    if bytes.get(pos) == Some(&b'-') { pos += 1; }
+    match bytes.get(pos) {
+        Some(b'0') => pos += 1,
+        Some(b'1'..=b'9') => { pos += 1; while matches!(bytes.get(pos), Some(b'0'..=b'9')) { pos += 1; } }
+        _ => return false,
+    }
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        if !matches!(bytes.get(pos), Some(b'0'..=b'9')) { return false; }
+        while matches!(bytes.get(pos), Some(b'0'..=b'9')) { pos += 1; }
+    }
+    if matches!(bytes.get(pos), Some(b'e' | b'E')) {
+        pos += 1;
+        if matches!(bytes.get(pos), Some(b'+' | b'-')) { pos += 1; }
+        if !matches!(bytes.get(pos), Some(b'0'..=b'9')) { return false; }
+        while matches!(bytes.get(pos), Some(b'0'..=b'9')) { pos += 1; }
+    }
+    pos == bytes.len()
+}
+pub use crate::json_write::{to_json_string, to_json_string_pretty, to_json_string_pretty_with_indent};
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -152,7 +161,24 @@ struct JsonParser<'a> {
 }
 impl JsonParser<'_> {
     fn skip_ws(&mut self) {
+        while self.pos + 8 <= self.bytes.len()
+            && self.bytes[self.pos..self.pos + 8]
+                .iter()
+                .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            self.pos += 8;
+        }
         while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
+            self.pos += 1;
+        }
+    }
+    fn skip_digits(&mut self) {
+        while self.pos + 8 <= self.bytes.len()
+            && self.bytes[self.pos..self.pos + 8].iter().all(u8::is_ascii_digit)
+        {
+            self.pos += 8;
+        }
+        while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
             self.pos += 1;
         }
     }
@@ -239,16 +265,26 @@ impl JsonParser<'_> {
             }
         }
     }
+    fn flush_segment(&self, out: &mut String, start: usize) -> Result<(), CodecError> {
+        if start < self.pos {
+            let segment = core::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_utf| CodecError::InvalidUtf8)?;
+            out.push_str(segment);
+        }
+        Ok(())
+    }
     fn parse_string(&mut self) -> Result<String, CodecError> {
         self.pos += 1;
         let mut out = String::new();
+        let mut segment_start = self.pos;
         while let Some(b) = self.peek() {
             match b {
                 b'"' => {
+                    self.flush_segment(&mut out, segment_start)?;
                     self.pos += 1;
                     return Ok(out);
                 }
                 b'\\' => {
+                    self.flush_segment(&mut out, segment_start)?;
                     self.pos += 1;
                     let esc = self.peek().ok_or(CodecError::InvalidJson)?;
                     self.pos += 1;
@@ -264,14 +300,11 @@ impl JsonParser<'_> {
                         b'u' => out.push(self.parse_unicode_escape()?),
                         _ => return Err(CodecError::InvalidJson),
                     }
+                    segment_start = self.pos;
                 }
                 0x00..=0x1f => return Err(CodecError::InvalidJson),
                 _ => {
-                    let rest = core::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_utf| CodecError::InvalidUtf8)?;
-                    let ch = rest.chars().next().ok_or(CodecError::InvalidJson)?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
+                    self.pos += 1;
                 }
             }
         }
@@ -320,9 +353,8 @@ impl JsonParser<'_> {
                 }
             }
             Some(b'1'..=b'9') => {
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
+                self.pos += 1;
+                self.skip_digits();
             }
             _ => return Err(CodecError::InvalidJson),
         }
@@ -333,9 +365,7 @@ impl JsonParser<'_> {
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
                 return Err(CodecError::InvalidJson);
             }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
+            self.skip_digits();
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
             is_float = true;
@@ -346,9 +376,7 @@ impl JsonParser<'_> {
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
                 return Err(CodecError::InvalidJson);
             }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
+            self.skip_digits();
         }
         let slice = core::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_utf| CodecError::InvalidUtf8)?;
@@ -361,11 +389,9 @@ impl JsonParser<'_> {
         } else if let Ok(n) = slice.parse::<i64>() {
             Ok(JsonValue::Integer(n))
         } else {
-            let f: f64 = slice.parse().map_err(|_err| CodecError::InvalidJson)?;
-            if !f.is_finite() {
-                return Err(CodecError::NonFiniteNumber);
-            }
-            Ok(JsonValue::Float(f))
+            // Grammar-validated integer lexeme outside `i64`: keep it verbatim
+            // instead of degrading to a lossy finite `f64` approximation.
+            Ok(JsonValue::RawNumber(alloc::string::String::from(slice)))
         }
     }
 }
