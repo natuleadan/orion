@@ -334,3 +334,4 @@ async fn dispatch_early_custom_405_covers_templated_routes_and_head() {
         .expect("head reply");
     assert_eq!(head_resp.0, 200, "head fallback preserved, custom 405 not triggered");
 }
+

@@ -38,7 +38,7 @@ pub struct KeepAliveView<'a> {
 pub struct HttpKeepAliveBuffer {
     raw: Vec<u8>,
     read_offset: usize,
-    last_http10: bool,
+    last_version: crate::http_io::ResponseVersion,
     method: String,
     path: String,
     body: Vec<u8>,
@@ -53,7 +53,7 @@ impl HttpKeepAliveBuffer {
         Self {
             raw: Vec::new(),
             read_offset: 0,
-            last_http10: false,
+            last_version: crate::http_io::ResponseVersion::Http11,
             method: String::new(),
             path: String::new(),
             body: Vec::new(),
@@ -99,20 +99,16 @@ impl HttpKeepAliveBuffer {
         }
     }
 
-    /// Marks the version of the most recently parsed request.
+    /// Marks the response version of the most recently parsed request.
     #[cfg(feature = "resilience")]
     pub(crate) fn set_last_http10(&mut self, version: crate::http_io::ResponseVersion) {
-        self.last_http10 = matches!(version, crate::http_io::ResponseVersion::Http10);
+        self.last_version = version;
     }
 
     /// Returns the version to answer the most recently parsed request with.
     #[cfg(feature = "resilience")]
     pub(crate) fn last_http10(&self) -> crate::http_io::ResponseVersion {
-        if self.last_http10 {
-            crate::http_io::ResponseVersion::Http10
-        } else {
-            crate::http_io::ResponseVersion::Http11
-        }
+        self.last_version
     }
 
     /// Returns the retained capacity of the raw read buffer.

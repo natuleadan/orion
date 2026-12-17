@@ -19,9 +19,10 @@ use crate::server_config::{HeaderCasePolicy, ServerTimeouts};
 use super::ConnectionDisposition;
 
 /// Whether a response head is rendered as `HTTP/1.1` or `HTTP/1.0`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ResponseVersion {
     /// `HTTP/1.1` response line honouring the requested disposition.
+    #[default]
     Http11,
     /// `HTTP/1.0` response line; always forces `connection: close`.
     Http10,

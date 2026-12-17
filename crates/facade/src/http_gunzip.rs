@@ -1,4 +1,5 @@
-//! Transparent gzip request-body decoding for the ingress paths.
+//! Request-body `Content-Encoding` handling: a single `gzip` coding is
+//! decompressed; `identity` passes through; anything else is rejected.
 
 use std::collections::BTreeMap;
 
@@ -13,8 +14,15 @@ pub(crate) fn decode_gzip_if_needed(
         return Ok(body);
     };
     let codings: Vec<&str> = encoding.split(',').map(str::trim).filter(|token| !token.is_empty()).collect();
-    if !codings.iter().any(|token| token.eq_ignore_ascii_case("gzip")) {
+    if codings.len() == 1 && codings[0].eq_ignore_ascii_case("identity") {
         return Ok(body);
+    }
+    if !codings.iter().any(|token| token.eq_ignore_ascii_case("gzip")) {
+        return Err(DomainError::new(
+            ErrorKind::UnsupportedMediaType,
+            "HTTP_CONTENT_ENCODING_UNSUPPORTED",
+            "request content encoding is not supported",
+        ));
     }
     if codings.len() > 1 {
         return Err(DomainError::new(
@@ -75,7 +83,12 @@ mod gunzip_tests {
         assert_eq!(err.kind(), ErrorKind::BadRequest);
 
         let mut plain = headers_with("br");
-        let body = decode_gzip_if_needed(&mut plain, b"raw".to_vec(), 1024).expect("non-gzip untouched");
+        let err = decode_gzip_if_needed(&mut plain, b"raw".to_vec(), 1024).expect_err("unsupported encoding rejected");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedMediaType);
+        assert_eq!(err.code(), "HTTP_CONTENT_ENCODING_UNSUPPORTED");
+
+        let mut identity = headers_with("identity");
+        let body = decode_gzip_if_needed(&mut identity, b"raw".to_vec(), 1024).expect("identity untouched");
         assert_eq!(body, b"raw");
     }
 }

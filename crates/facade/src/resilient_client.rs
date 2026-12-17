@@ -76,6 +76,26 @@ impl ResilientEndpointPool {
     }
 }
 
+/// Deterministic entropy source for jitter: same seed yields the same bytes.
+struct SeedEntropy {
+    state: u64,
+}
+
+impl SeedEntropy {
+    const fn new(seed: u64) -> Self {
+        Self { state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed } }
+    }
+}
+
+impl orion_contracts::EntropySource for SeedEntropy {
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for slot in dest {
+            self.state = self.state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            *slot = u8::try_from((self.state >> 33) & 0xFF).unwrap_or(0);
+        }
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -116,6 +136,21 @@ impl ResilientClient {
     #[must_use]
     pub fn pool(&self) -> &Arc<ResilientEndpointPool> {
         &self.pool
+    }
+
+    /// Computes the capped backoff delay for one reconnect attempt.
+    ///
+    /// Uses deterministic equal jitter (`+/-25%`) drawn from `seed`; the delay
+    /// doubles per attempt and never exceeds `max_delay_ms`. Returns `None`
+    /// when `attempt >= max_attempts`.
+    #[must_use]
+    pub fn reconnect_delay_ms(attempt: u32, base_delay_ms: u64, max_delay_ms: u64, max_attempts: u32, seed: u64) -> Option<u64> {
+        let mut machine = orion_resilience::ReconnectStateMachine::new(base_delay_ms, max_delay_ms, max_attempts);
+        let mut entropy = SeedEntropy::new(seed);
+        for _ in 0..attempt {
+            machine.next_delay_ms()?;
+        }
+        machine.next_delay_with_jitter_ms(&mut entropy)
     }
 
     /// Performs one pooled request, injecting `traceparent` when supplied and absent.
@@ -226,5 +261,22 @@ mod tests {
         pool.update_endpoints(vec![String::from("10.0.0.3:9090")]).expect("update");
         let (_, ep) = pool.acquire(200).expect("acquire updated");
         assert_eq!(ep, "10.0.0.3:9090");
+    }
+
+    #[test]
+    fn reconnect_delay_is_capped_and_deterministic_per_seed() {
+        let first = super::ResilientClient::reconnect_delay_ms(0, 100, 1_000, 5, 7).expect("first attempt");
+        let second = super::ResilientClient::reconnect_delay_ms(1, 100, 1_000, 5, 7).expect("second attempt");
+        let capped = super::ResilientClient::reconnect_delay_ms(10, 100, 1_000, 20, 7).expect("capped attempt");
+        assert!((75..=125).contains(&first), "attempt 0 jitter stays within 25%: {first}");
+        for seed in [0_u64, 1, 2, 3, 42, 99] {
+            let value = super::ResilientClient::reconnect_delay_ms(4, 100, 1_000, 20, seed).expect("delay");
+            assert!(value <= 1_000, "jitter never exceeds the cap for seed {seed}: {value}");
+        }
+        assert!((150..=250).contains(&second), "attempt 1 doubles the base: {second}");
+        assert!((750..=1_000).contains(&capped), "attempt past the ceiling is capped with jitter: {capped}");
+        assert_eq!(super::ResilientClient::reconnect_delay_ms(0, 100, 1_000, 5, 7), Some(first), "same seed reproduces delay");
+        assert_ne!(super::ResilientClient::reconnect_delay_ms(0, 100, 1_000, 5, 8), Some(first), "different seed changes jitter");
+        assert_eq!(super::ResilientClient::reconnect_delay_ms(5, 100, 1_000, 5, 7), None, "attempt budget exhausted");
     }
 }

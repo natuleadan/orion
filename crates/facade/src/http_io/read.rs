@@ -11,7 +11,7 @@ use crate::http_util::{bad_request, headers_too_large};
 use crate::pipeline::HttpKeepAliveBuffer;
 use crate::server_config::{ContinueMode, HttpLimits, ServerTimeouts};
 
-use super::{ReadRequestOutcome, RequestSlot};
+use super::{ReadRequestOutcome, RequestSlot, ResponseVersion};
 use super::head::{expects_continue, parse_head_lines, write_continue};
 use super::timer::HeaderTimer;
 
@@ -138,7 +138,15 @@ async fn read_head<S: tokio::io::AsyncRead + Unpin>(
     let head_budget = Duration::from_millis(timeouts.read_header_ms.max(1));
     let head_end = read_header_end(stream, buffer, head_budget, timer, limits).await?;
     let head = std::str::from_utf8(&buffer.raw_buf()[..head_end]).map_err(|_err| bad_request("invalid head"))?;
-    let parsed = parse_head_lines(head, limits.max_headers, limits.http_version)?;
+    let parsed = match parse_head_lines(head, limits.max_headers, limits.http_version) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            if head.lines().next().is_some_and(|line| line.ends_with(" HTTP/1.0")) {
+                buffer.set_last_http10(ResponseVersion::Http10);
+            }
+            return Err(err);
+        }
+    };
     let continue_requested = matches!(options.continue_mode, ContinueMode::Enabled)
         && expects_continue(&parsed.headers, parsed.version);
     buffer.drain_raw(head_end);

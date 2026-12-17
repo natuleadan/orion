@@ -174,7 +174,7 @@ fn batch_executor_drains_by_capacity_and_final_interval() {
     assert!(body.contains("db="), "report names provider"); }
 
 #[test] fn connection_admission_enforces_independent_limits() {
-    let a = ConnectionAdmission::new(1, 2); let socket = a.accept().expect("first socket"); assert!(a.accept().is_err(), "second socket rejected"); assert_eq!(a.active_connections(), 1, "socket counted");
+    let a = ConnectionAdmission::new(1, 2); let socket = a.accept().expect("first socket"); assert!(a.accept().is_err(), "second socket rejected"); assert_eq!(a.rejected_accepts(), 1, "rejection counted"); assert_eq!(a.active_connections(), 1, "socket counted");
     let one = a.start_request().expect("first request"); let two = a.start_request().expect("second request"); assert!(a.start_request().is_err(), "third stream rejected");
     assert_eq!(a.active_requests(), 2, "requests counted separately"); drop(socket); drop(one); drop(two);
     assert_eq!((a.active_connections(), a.active_requests()), (0, 0), "guards release on drop"); }

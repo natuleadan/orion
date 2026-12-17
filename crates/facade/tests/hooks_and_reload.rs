@@ -19,7 +19,7 @@ use orion_facade::{
     AppBuilder, AppLogger, BindAddress, ConnectionAdmission, FlagGateGuard, HookEvent,
     OperationalConfig, StartMode,
 };
-use orion_runtime::{DynamicModuleLoader, HookRegistry, LifecycleHook, ModuleGraph};
+use orion_runtime::{DynamicModuleLoader, HookRegistry, LifecycleEvent, ModuleGraph};
 
 #[derive(Debug, Default)]
 struct TestLogSink {
@@ -80,12 +80,12 @@ fn free_addr() -> SocketAddr {
 fn record_all_hooks(events: &Arc<Mutex<Vec<HookEvent>>>) -> HookRegistry {
     let mut registry = HookRegistry::new();
     for hook in [
-        LifecycleHook::OnModuleLoad,
-        LifecycleHook::OnModuleUnload,
-        LifecycleHook::OnRequestInit,
-        LifecycleHook::OnError,
-        LifecycleHook::OnRequestDestroy,
-        LifecycleHook::BeforeShutdown,
+        LifecycleEvent::ModuleLoaded,
+        LifecycleEvent::ModuleUnloaded,
+        LifecycleEvent::RequestOpened,
+        LifecycleEvent::RequestFaulted,
+        LifecycleEvent::RequestClosed,
+        LifecycleEvent::PreShutdown,
     ] {
         let sink = Arc::clone(events);
         registry.subscribe_event("recorder", hook, move |event| {
@@ -170,15 +170,15 @@ fn hook_events_carry_payloads_across_module_serverless_rejection_panic_and_shutd
     server.join().expect("join").expect("clean server exit");
 
     let recorded = events.lock().expect("events lock");
-    assert!(recorded.iter().any(|ev| *ev.hook() == LifecycleHook::OnModuleLoad && ev.module() == Some("payments")));
-    assert!(recorded.iter().any(|ev| *ev.hook() == LifecycleHook::OnModuleUnload && ev.module() == Some("payments")));
-    assert!(recorded.iter().any(|ev| *ev.hook() == LifecycleHook::OnRequestInit && ev.request_id() == Some("sls-42")));
-    assert!(recorded.iter().any(|ev| *ev.hook() == LifecycleHook::OnError && ev.request_id() == Some("sls-bad") && ev.status_code() == Some(422)));
-    assert!(recorded.iter().any(|ev| *ev.hook() == LifecycleHook::OnError && ev.request_id() == Some("tcp-panic") && ev.status_code() == Some(500) && ev.error_code() == Some("PIPELINE_PANIC")));
-    assert!(recorded.iter().any(|ev| *ev.hook() == LifecycleHook::OnError && ev.request_id() == Some("tcp-pre") && ev.status_code() == Some(422)));
-    assert!(recorded.iter().any(|ev| *ev.hook() == LifecycleHook::OnRequestDestroy && ev.request_id() == Some("tcp-pre")));
-    assert!(recorded.iter().any(|ev| *ev.hook() == LifecycleHook::OnRequestDestroy && ev.request_id() == Some("tcp-panic")));
-    assert!(recorded.iter().any(|ev| *ev.hook() == LifecycleHook::BeforeShutdown && ev.signal() == Some("cancellation")));
+    assert!(recorded.iter().any(|ev| *ev.hook() == LifecycleEvent::ModuleLoaded && ev.module() == Some("payments")));
+    assert!(recorded.iter().any(|ev| *ev.hook() == LifecycleEvent::ModuleUnloaded && ev.module() == Some("payments")));
+    assert!(recorded.iter().any(|ev| *ev.hook() == LifecycleEvent::RequestOpened && ev.request_id() == Some("sls-42")));
+    assert!(recorded.iter().any(|ev| *ev.hook() == LifecycleEvent::RequestFaulted && ev.request_id() == Some("sls-bad") && ev.status_code() == Some(422)));
+    assert!(recorded.iter().any(|ev| *ev.hook() == LifecycleEvent::RequestFaulted && ev.request_id() == Some("tcp-panic") && ev.status_code() == Some(500) && ev.error_code() == Some("PIPELINE_PANIC")));
+    assert!(recorded.iter().any(|ev| *ev.hook() == LifecycleEvent::RequestFaulted && ev.request_id() == Some("tcp-pre") && ev.status_code() == Some(422)));
+    assert!(recorded.iter().any(|ev| *ev.hook() == LifecycleEvent::RequestClosed && ev.request_id() == Some("tcp-pre")));
+    assert!(recorded.iter().any(|ev| *ev.hook() == LifecycleEvent::RequestClosed && ev.request_id() == Some("tcp-panic")));
+    assert!(recorded.iter().any(|ev| *ev.hook() == LifecycleEvent::PreShutdown && ev.signal() == Some("cancellation")));
 }
 
 fn send_http(addr: SocketAddr, req: &str) -> String {
@@ -293,3 +293,4 @@ fn live_config_reload_updates_all_seven_operational_keys_without_restart() {
     cancel.cancel();
     handle.join().expect("join").expect("clean app shutdown");
 }
+

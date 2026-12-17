@@ -51,7 +51,7 @@ pub struct App {
     pub(crate) logger: Option<crate::app_logger::AppLogger>,
     pub(crate) health_probes: crate::health_probes::RegisteredHealthProbes,
     pub(crate) metrics_registry: Option<Arc<orion_contracts::metrics_registry::InstrumentCatalog>>,
-    pub(crate) route_status_metrics: bool, pub(crate) route_duration_metrics: bool, pub(crate) response_compression: bool, pub(crate) compression_level: orion_codec::CompressionLevel,
+    pub(crate) route_status_metrics: bool, pub(crate) route_duration_metrics: bool, pub(crate) response_compression: bool, pub(crate) compression_level: orion_codec::CompressionLevel, pub(crate) accept_control: Option<std::sync::Arc<crate::tcp_accept::AcceptControl>>,
     pub(crate) slo_window: Option<(u64, u32)>,
     pub(crate) mux: Arc<ProtocolMux>,
     pub(crate) invoker: Option<Arc<dyn OperationInvoker>>,
@@ -231,7 +231,7 @@ impl App {
                         https_policy: self.https_policy,
                         access_log: self.access_log.clone(),
                         span_exporter: self.span_exporter.clone(),
-                        route_status_metrics: self.route_status_metrics, route_duration_metrics: self.route_duration_metrics, response_compression: self.response_compression, compression_level: self.compression_level,
+                        route_status_metrics: self.route_status_metrics, route_duration_metrics: self.route_duration_metrics, response_compression: self.response_compression, compression_level: self.compression_level, accept_control: self.accept_control.clone(),
                         health_probes: self.health_probes.clone(),
                         timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,
                         timeout_exempt_paths: self.timeout_exempt_paths.clone(),
@@ -311,7 +311,7 @@ impl App {
             https_policy: self.https_policy,
             access_log: self.access_log.clone(),
             span_exporter: self.span_exporter.clone(),
-            route_status_metrics: self.route_status_metrics, route_duration_metrics: self.route_duration_metrics, response_compression: self.response_compression, compression_level: self.compression_level,
+            route_status_metrics: self.route_status_metrics, route_duration_metrics: self.route_duration_metrics, response_compression: self.response_compression, compression_level: self.compression_level, accept_control: self.accept_control.clone(),
             health_probes: self.health_probes.clone(),
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             trusted_proxies: self.trusted_proxies.clone(),
@@ -392,6 +392,7 @@ impl App {
                     trusted_proxies: self.trusted_proxies.clone(),
                     live_trusted_proxies: self.live_trusted_proxies.clone(),
                     timeouts: Some(self.timeouts),
+                    accept_control: self.accept_control.clone(),
                 };
                 tokio::select! {
                     result = serve_fut => result,

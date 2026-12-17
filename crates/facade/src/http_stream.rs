@@ -21,7 +21,7 @@ use crate::http_dispatch::{
 use crate::http_io::{
     ConnectionDisposition, ResponseBodyMode, WRITE_CHUNK_SIZE, format_response_head_with_mode,
 };
-use crate::http_metrics::{InFlightGuard, record_route_status};
+use crate::http_metrics::{InFlightGuard, record_slow_drain_close, record_route_status};
 use crate::http_server::HttpRequest;
 use crate::http_targets::ConnectionTargets;
 use crate::http_version::TransportSecurity;
@@ -235,6 +235,9 @@ async fn handle_streaming_failure<S: AsyncWrite + Unpin>(
     record_http_outcome(status, started);
     match stage {
         StreamFailureStage::AfterHead(bytes_written) => {
+            if error.kind() == ErrorKind::Timeout && error.code() == "HTTP_WRITE_TIMEOUT" {
+                record_slow_drain_close();
+            }
             if let Some(runtime) = &targets.policies.access_log {
                 runtime.emit_captured(log_capture, status, elapsed_ms(started), bytes_written, Some(error.code()));
             }
@@ -442,5 +445,55 @@ mod hex_tests {
         assert_eq!(&out[..n], b"abcd\r\n", "multi-digit hex size");
         let n = write_chunk_prefix(&mut out, 1);
         assert_eq!(&out[..n], b"1\r\n", "single digit");
+    }
+
+    struct DummyInvoker;
+    impl orion_contracts::OperationInvoker for DummyInvoker {
+        fn invoke<'a>(
+            &'a self,
+            _ctx: &'a orion_contracts::CallContext,
+            _call: orion_contracts::OperationCall,
+        ) -> orion_contracts::BoxFuture<'a, Result<orion_contracts::OperationOutput, orion_contracts::DomainError>> {
+            Box::pin(async { Ok(orion_contracts::OperationOutput { status: 200, payload: Vec::new(), metadata: std::collections::BTreeMap::new() }) })
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_timeout_after_head_counts_slow_drain_close() {
+        use super::{handle_streaming_failure, StreamFailureStage};
+        use crate::http_metrics::slow_drain_closes;
+        use crate::http_targets::ConnectionTargets;
+        use std::sync::Arc;
+        let (mut client, mut server) = tokio::io::duplex(16);
+        let targets = ConnectionTargets {
+            mux: Arc::new(crate::mux::ProtocolMux::new()),
+            invoker: Arc::new(DummyInvoker),
+            factory: Arc::new(crate::pipeline::Pipeline::new),
+            admission: None,
+            policies: crate::route_policies::RoutePolicies::default(),
+            cancellation: orion_contracts::CancellationToken::new(),
+            hooks: None,
+            transport_security: crate::http_version::TransportSecurity::Plain,
+            peer_credentials: None,
+        };
+        let _ = &mut client;
+        let error = orion_contracts::DomainError::new(
+            orion_contracts::ErrorKind::Timeout,
+            "HTTP_WRITE_TIMEOUT",
+            "write chunk timeout",
+        );
+        let before = slow_drain_closes();
+        handle_streaming_failure(
+            &mut server,
+            &error,
+            StreamFailureStage::AfterHead(64),
+            "req-1",
+            None,
+            std::time::Instant::now(),
+            &targets,
+            crate::http_io::ResponseBodyMode::Normal,
+        )
+        .await;
+        assert!(slow_drain_closes() > before, "slow drain close counter advances");
     }
 }

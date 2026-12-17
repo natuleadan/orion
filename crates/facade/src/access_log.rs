@@ -323,7 +323,7 @@ pub(crate) fn record_http_outcome(status: u16, started: Instant) {
 mod reject;
 
 pub(crate) use reject::{
-    reject_observed, reject_observed_with_security, reject_observed_with_security_mode,
+    reject_observed, reject_observed_with_security_mode, reject_observed_with_version,
 };
 
 #[cfg(test)]

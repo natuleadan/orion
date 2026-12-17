@@ -118,7 +118,11 @@ where
     let logging = ExchangeLogging { access_log, log_capture, span_capture };
     let metrics = RouteMetrics { template: route_template, method: request_method, record_status, record_duration, path_has_template };
     let mut write_failed = false;
-    let mut actual = if graceful.is_cancelled() { ConnectionDisposition::Close } else { requested };
+    let mut actual = if graceful.is_cancelled() || response_version == ResponseVersion::Http10 {
+        ConnectionDisposition::Close
+    } else {
+        requested
+    };
     let mut outcome_error_code: Option<String> = None;
     let outcome_response_bytes: u64 = match response {
         Ok((status, body, mut extra)) => {

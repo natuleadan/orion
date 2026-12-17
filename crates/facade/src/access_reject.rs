@@ -5,7 +5,8 @@ use std::time::Instant;
 use orion_contracts::DomainError;
 
 use crate::http_io::{
-    ConnectionDisposition, ResponseBodyMode, ResponseWriteOptions, write_response_with_version,
+    ConnectionDisposition, ResponseBodyMode, ResponseVersion, ResponseWriteOptions,
+    write_response_with_version,
 };
 use crate::http_server::TransportSecurity;
 
@@ -61,6 +62,43 @@ pub(crate) async fn reject_observed_with_security<S>(
         ResponseBodyMode::Normal,
     )
     .await;
+}
+
+/// Writes a pre-dispatch rejection with an explicit response version (1.0 forces close).
+#[expect(clippy::too_many_arguments, reason = "rejection writer carries logging context, mode and version")]
+pub(crate) async fn reject_observed_with_version<S>(
+    stream: &mut S,
+    runtime: Option<&AccessLogRuntime>,
+    capture: Option<&LogCapture>,
+    started: Instant,
+    status: u16,
+    err: &DomainError,
+    security: TransportSecurity,
+    version: ResponseVersion,
+) where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    let duration_ms = elapsed_ms(started);
+    record_http_outcome(status, started);
+    let ts = unix_ms_u64();
+    let request_id = capture
+        .map(|cap| cap.request_id.as_str())
+        .filter(|id| !id.is_empty())
+        .map_or_else(|| format!("req-{ts:016x}"), str::to_owned);
+    let body = crate::http_dispatch::error_body_correlated(err, &request_id, ts);
+    if let Some(runtime) = runtime {
+        let response_body_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        runtime.emit_captured(capture, status, duration_ms, response_body_bytes, Some(err.code()));
+    }
+    let mut headers = crate::http_dispatch::correlation_headers(&request_id, ts);
+    headers.insert(String::from("content-type"), String::from("application/problem+json"));
+    let mut options = ResponseWriteOptions::http11(
+        security,
+        crate::server_config::ServerTimeouts::default(),
+        ConnectionDisposition::Close,
+    );
+    options.version = version;
+    let _ = write_response_with_version(stream, status, &body, &headers, options).await;
 }
 
 /// Writes a pre-dispatch rejection honoring the response body mode (`HEAD` suppresses body bytes).

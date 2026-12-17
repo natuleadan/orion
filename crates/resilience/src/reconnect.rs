@@ -95,7 +95,8 @@ impl ReconnectStateMachine {
         let quarter = base / 4;
         let span = quarter.saturating_mul(2).saturating_add(1);
         let jitter = u64::from_le_bytes(buf) % span;
-        Some(base.saturating_sub(quarter).saturating_add(jitter))
+        let jittered = base.saturating_sub(quarter).saturating_add(jitter);
+        Some(if jittered > self.max_delay_ms { self.max_delay_ms } else { jittered })
     }
 
     /// Records the last processed event sequence cursor for stream resumption.

@@ -556,6 +556,7 @@ dependencies = [
  "orion-transport-rest",
  "orion-transport-wss",
  "orion-wire",
+ "socket2",
  "tokio",
 ]
 

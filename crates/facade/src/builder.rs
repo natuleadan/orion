@@ -63,7 +63,7 @@ pub struct AppBuilder {
     shared_guards: crate::shared::SharedGuards,
     cancellation: CancellationToken, pub(crate) shutdown_drain_ms: u64,
     pub(crate) transport_family: Option<crate::transport_profile::TransportFamily>,
-    hooks: Option<Arc<orion_runtime::HookRegistry>>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, pub(crate) response_compression: bool, pub(crate) compression_level: orion_codec::CompressionLevel,
+    hooks: Option<Arc<orion_runtime::HookRegistry>>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, pub(crate) response_compression: bool, pub(crate) compression_level: orion_codec::CompressionLevel, pub(crate) accept_control: Option<std::sync::Arc<crate::tcp_accept::AcceptControl>>,
     uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
     timeouts: crate::server_config::ServerTimeouts, pub(crate) timeout_exempt_paths: Vec<String>, pub(crate) h2_settings: crate::h2_settings::H2Settings,
     pub(crate) http_limits: crate::server_config::HttpLimits, pub(crate) dispatch_profile: crate::server_config::DispatchProfile, pub(crate) header_case: crate::server_config::HeaderCasePolicy,
@@ -107,7 +107,7 @@ impl Default for AppBuilder {
             logger: None,
             #[cfg(feature = "resilience")]
             health_probes: Vec::new(),
-            metrics_registry: None, route_status_metrics: false, route_duration_metrics: false, slo_window: None,
+            metrics_registry: None, route_status_metrics: false, route_duration_metrics: false, accept_control: None, slo_window: None,
             mux: ProtocolMux::new(), extra_http: Vec::new(),
             invoker: None, streaming_invoker: None, factory: Arc::new(Pipeline::new),
             shared_guards: crate::shared::SharedGuards::new(),
@@ -266,6 +266,10 @@ impl AppBuilder {
     #[must_use]
     pub fn with_response_compression(mut self) -> Self { self.response_compression = true; self }
 
+    /// Pauses and resumes TCP acceptance through `control` without closing the listener.
+    #[must_use]
+    pub fn with_accept_control(mut self, control: std::sync::Arc<crate::tcp_accept::AcceptControl>) -> Self { self.accept_control = Some(control); self }
+
     /// Shares a cancellation token with the composed application.
     #[must_use]
     pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
@@ -356,7 +360,7 @@ impl AppBuilder {
             span_exporter: self.span_exporter.clone(),
             logger: self.logger.clone(),
             health_probes: crate::health_probes::RegisteredHealthProbes(Arc::from(self.health_probes)),
-            metrics_registry: self.metrics_registry.clone(), route_status_metrics: self.route_status_metrics, route_duration_metrics: self.route_duration_metrics, response_compression: self.response_compression, compression_level: self.compression_level, slo_window: self.slo_window,
+            metrics_registry: self.metrics_registry.clone(), route_status_metrics: self.route_status_metrics, route_duration_metrics: self.route_duration_metrics, response_compression: self.response_compression, compression_level: self.compression_level, accept_control: self.accept_control, slo_window: self.slo_window,
             cancellation: self.cancellation,
             shutdown_drain_ms: self.shutdown_drain_ms,
             timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,

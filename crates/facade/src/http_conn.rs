@@ -6,8 +6,8 @@ use std::net::SocketAddr;
 use orion_contracts::CancellationToken;
 
 use crate::access_log::{
-    LogCapture, capture_log_fields, elapsed_ms, reject_observed_with_security,
-    reject_observed_with_security_mode, unix_ms_u64,
+    LogCapture, capture_log_fields, elapsed_ms,
+    reject_observed_with_security_mode, reject_observed_with_version, unix_ms_u64,
 };
 use crate::admission::ConnectionGuard;
 use crate::http_dispatch::{
@@ -15,7 +15,7 @@ use crate::http_dispatch::{
 };
 use crate::http_io::{
     ConnectionDisposition, HeaderTimer, ReadOptions, ReadRequestOutcome, RequestSlot,
-    ResponseBodyMode, read_request_buffered_with_continue,
+    ResponseBodyMode, ResponseVersion, read_request_buffered_with_continue,
 };
 use crate::http_server::HttpRequest;
 use crate::http_targets::ConnectionTargets;
@@ -25,12 +25,7 @@ use crate::pipeline::HttpKeepAliveBuffer;
 pub(crate) const MAX_KEEPALIVE_REQUESTS: usize = 1_000;
 
 fn header_requests_close(headers: &BTreeMap<String, String>) -> bool {
-    headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("connection")
-            && value
-                .split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("close"))
-    })
+    headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("connection") && value.split(',').any(|token| token.trim().eq_ignore_ascii_case("close")))
 }
 
 /// Computes whether the persistent socket may remain open after this exchange.
@@ -370,6 +365,15 @@ struct ConnectionLoopState {
     connection_started: std::time::Instant,
 }
 
+/// Chooses the response version for a parse-time rejection (`HTTP/1.0` only when the buffer marked it).
+pub(crate) fn rejection_version_for(
+    buffer: &HttpKeepAliveBuffer,
+    err: &orion_contracts::DomainError,
+) -> ResponseVersion {
+    let _ = err;
+    buffer.last_http10()
+}
+
 async fn run_one_http_request<S>(
     stream: &mut S,
     peer: SocketAddr,
@@ -404,7 +408,8 @@ where
         Err(err) => {
             let status = err.kind().http_status();
             crate::request_hooks::emit_pre_dispatch_rejection(targets.hooks.as_ref(), None, status, &err);
-            reject_observed_with_security(stream, targets.policies.access_log.as_ref(), None, started, status, &err, targets.transport_security).await;
+            let version = rejection_version_for(&state.keepalive_buffer, &err);
+            reject_observed_with_version(stream, targets.policies.access_log.as_ref(), None, started, status, &err, targets.transport_security, version).await;
             return ConnectionDisposition::Close;
         }
     };
@@ -439,7 +444,7 @@ where
         return ConnectionDisposition::Close;
     }
 
-    let requested = compute_disposition(&request, request_count, &targets.cancellation);
+    let requested = if response_version == ResponseVersion::Http10 { ConnectionDisposition::Close } else { compute_disposition(&request, request_count, &targets.cancellation) };
     let requested = apply_connection_lifetime(
         requested,
         state.connection_started.elapsed(),

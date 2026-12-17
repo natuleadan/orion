@@ -167,7 +167,7 @@ pub(crate) async fn handle_connection<S>(mut stream: S, peer: SocketAddr, target
     let conn_guard = match targets.admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
         Some(Ok(guard)) => Some(guard),
         Some(Err(err)) => {
-            crate::access_log::reject_observed_with_security(&mut stream, targets.policies.access_log.as_ref(), None, started, 503, &err, targets.transport_security).await;
+            crate::access_log::reject_observed_with_security_mode(&mut stream, targets.policies.access_log.as_ref(), None, started, 503, &err, targets.transport_security, crate::http_io::ResponseBodyMode::Normal).await;
             return;
         }
         None => None,
@@ -286,6 +286,7 @@ async fn dispatch_inner(
     Ok((output.status, output.payload, output.metadata))
 }
 
+#[expect(clippy::too_many_lines, reason = "dispatch early wires many adapter stages in one place")]
 async fn dispatch_early(
     mux: &ProtocolMux,
     invoker: &dyn OperationInvoker,
@@ -344,13 +345,15 @@ async fn dispatch_early(
             #[cfg(feature = "rest")]
             if reply.0 == 405
                 && let Some(slot) = &policies.method_not_allowed_handler
-                && let Some(allow) = mux_method_not_allowed(mux, &request.method, &request.path)
             {
-                let (status, body, mut headers) = (slot.0)(request, &allow);
-                if !headers.keys().any(|name| name.eq_ignore_ascii_case("allow")) {
-                    headers.insert(String::from("allow"), allow);
+                let allow = reply.2.iter().find(|(k, _)| k.eq_ignore_ascii_case("allow")).map(|(_, v)| v.clone()).or_else(|| mux_method_not_allowed(mux, &request.method, &request.path));
+                if let Some(allow) = allow {
+                    let (status, body, mut headers) = (slot.0)(request, &allow);
+                    if !headers.keys().any(|name| name.eq_ignore_ascii_case("allow")) {
+                        headers.insert(String::from("allow"), allow);
+                    }
+                    return Some(Ok((status, body, headers)));
                 }
-                return Some(Ok((status, body, headers)));
             }
             return Some(Ok(reply));
         }
@@ -358,7 +361,22 @@ async fn dispatch_early(
         Err(error) => return Some(Err(error)),
     }
     match mux.dispatch_http_with(&request.method, &request.path, &request.body, &request.headers, invoker) {
-        Some(Ok(out)) => return Some(Ok((out.status, out.body, out.headers))),
+        Some(Ok(out)) => {
+            #[cfg(feature = "rest")]
+            if out.status == 405
+                && let Some(slot) = &policies.method_not_allowed_handler
+            {
+                let allow = out.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("allow")).map(|(_, v)| v.clone()).or_else(|| mux_method_not_allowed(mux, &request.method, &request.path));
+                if let Some(allow) = allow {
+                    let (status, body, mut headers) = (slot.0)(request, &allow);
+                    if !headers.keys().any(|name| name.eq_ignore_ascii_case("allow")) {
+                        headers.insert(String::from("allow"), allow);
+                    }
+                    return Some(Ok((status, body, headers)));
+                }
+            }
+            return Some(Ok((out.status, out.body, out.headers)));
+        }
         Some(Err(error)) => return Some(Err(error)),
         None => {}
     }
@@ -380,8 +398,7 @@ async fn dispatch_early(
     }
     None
 }
-/// Returns the sorted `Allow` value when `path` matches a mux route
-/// pattern under a different method (HEAD counts as GET), else `None`.
+/// Sorted `Allow` value when `path` matches a mux route under another method, else `None`.
 #[cfg(feature = "rest")]
 fn mux_method_not_allowed(mux: &ProtocolMux, method: &str, path: &str) -> Option<String> {
     let wanted = if method.eq_ignore_ascii_case("HEAD") { "GET" } else { method };
@@ -390,28 +407,19 @@ fn mux_method_not_allowed(mux: &ProtocolMux, method: &str, path: &str) -> Option
     for (route_method, pattern) in mux.routes_metadata() {
         if facade_pattern_matches(pattern, path) {
             path_matched = true;
-            if route_method.eq_ignore_ascii_case(wanted) {
-                return None;
-            }
+            if route_method.eq_ignore_ascii_case(wanted) { return None; }
             let upper = route_method.to_ascii_uppercase();
-            if !allow.contains(&upper) {
-                allow.push(upper);
-            }
+            if !allow.contains(&upper) { allow.push(upper); }
         }
     }
     if path_matched {
-        if allow.iter().any(|method| method == "GET") && !allow.iter().any(|method| method == "HEAD") {
-            allow.push(String::from("HEAD"));
-        }
+        if allow.iter().any(|m| m == "GET") && !allow.iter().any(|m| m == "HEAD") { allow.push(String::from("HEAD")); }
         allow.sort();
         Some(allow.join(", "))
-    } else {
-        None
-    }
+    } else { None }
 }
 
-/// Matches a facade mux pattern against a concrete path, accepting
-/// `{param}`, `:param`, and `*rest` placeholder spellings.
+/// Decides whether a facade mux pattern accepts a concrete path (`{param}`/`:param`/`*rest`).
 #[cfg(feature = "rest")]
 fn facade_pattern_matches(pattern: &str, path: &str) -> bool {
     let bare = path.split('?').next().unwrap_or(path);
@@ -422,11 +430,8 @@ fn facade_pattern_matches(pattern: &str, path: &str) -> bool {
             (None, None) => return true,
             (Some(segment), _) if segment.starts_with('*') => return true,
             (Some(segment), Some(value)) => {
-                let placeholder = (segment.starts_with('{') && segment.ends_with('}'))
-                    || segment.starts_with(':');
-                if !placeholder && segment != value {
-                    return false;
-                }
+                let placeholder = (segment.starts_with('{') && segment.ends_with('}')) || segment.starts_with(':');
+                if !placeholder && segment != value { return false; }
             }
             _ => return false,
         }
@@ -477,16 +482,9 @@ fn format_error_json(err: &DomainError, correlation: Option<(&str, u64)>) -> Vec
         None => String::new(),
     };
     let backtrace_part = if cfg!(debug_assertions) {
-        err.backtrace().map_or_else(String::new, |trace| {
-            format!(",\"backtrace\":\"{}\"", orion_security::escape_json_string(trace))
-        })
-    } else {
-        String::new()
-    };
-    format!(
-        "{{\"type\":\"about:blank\",\"title\":\"{title}\",\"status\":{status},\"detail\":\"{detail}\",\"code\":\"{code}\"{corr_part}{backtrace_part}}}"
-    )
-    .into_bytes()
+        err.backtrace().map_or_else(String::new, |trace| format!(",\"backtrace\":\"{}\"", orion_security::escape_json_string(trace)))
+    } else { String::new() };
+    format!("{{\"type\":\"about:blank\",\"title\":\"{title}\",\"status\":{status},\"detail\":\"{detail}\",\"code\":\"{code}\"{corr_part}{backtrace_part}}}").into_bytes()
 }
 
 pub(crate) fn error_body_correlated(err: &DomainError, request_id: &str, timestamp_ms: u64) -> Vec<u8> {

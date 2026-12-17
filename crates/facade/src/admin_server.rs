@@ -64,6 +64,8 @@ pub(crate) struct AdminRuntimeConfig {
     pub(crate) trusted_proxies: Vec<String>,
     pub(crate) live_trusted_proxies: Option<Arc<std::sync::RwLock<Vec<String>>>>,
     pub(crate) timeouts: Option<ServerTimeouts>,
+    /// Optional runtime switch pausing TCP acceptance across clones.
+    pub(crate) accept_control: Option<std::sync::Arc<crate::tcp_accept::AcceptControl>>,
 }
 
 /// Evaluates registered health indicators on `/_live`, `/_ready`, `/_health`,
@@ -160,7 +162,7 @@ pub(crate) async fn serve_admin_runtime(
         .map_err(|_err| internal("admin bind failed"))?;
     loop {
         tokio::select! {
-            accepted = crate::tcp_accept::accept_tcp(&listener) => {
+            accepted = crate::tcp_accept::accept_tcp_with_options(&listener, crate::tcp_accept::TcpAcceptOptions::default(), runtime.accept_control.as_deref()) => {
                 let (mut stream, peer) = accepted;
                 let conn_guard = match admission.accept() {
                     Ok(guard) => guard,

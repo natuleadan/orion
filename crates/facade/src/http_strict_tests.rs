@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 
 use orion_contracts::{DomainError, ErrorKind};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::AsyncWriteExt;
 
 use super::{
     ConnectionDisposition, HeaderTimer, ReadOptions, ReadRequestOutcome, RequestSlot,
@@ -12,6 +12,16 @@ use super::{
     read_request_buffered_with_limits, write_response_with_version,
 };
 use crate::http_version::TransportSecurity;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::AsyncReadExt as _;
+
+use crate::http_targets::ConnectionTargets;
+use crate::pipeline::Pipeline;
+use crate::http_io::ResponseVersion;
+use crate::http_server::HttpRequest;
+use crate::route_policies::RoutePolicies;
 use crate::pipeline::HttpKeepAliveBuffer;
 use crate::server_config::{HttpLimits, ServerTimeouts};
 
@@ -258,3 +268,50 @@ fn not_modified_keeps_explicit_content_length() {
     );
     assert!(!head.contains("content-length"), "signed 304 length dropped: {head}");
 }
+
+struct OkInvoker;
+
+impl orion_contracts::OperationInvoker for OkInvoker {
+    fn invoke<'a>(
+        &'a self,
+        _ctx: &'a orion_contracts::CallContext,
+        _call: orion_contracts::OperationCall,
+    ) -> orion_contracts::BoxFuture<'a, Result<orion_contracts::OperationOutput, DomainError>> {
+        Box::pin(async { Ok(orion_contracts::OperationOutput { status: 200, payload: b"ok".to_vec(), metadata: BTreeMap::new() }) })
+    }
+}
+
+#[tokio::test]
+async fn http10_response_uses_10_line_and_closes_even_with_a_second_request_queued() {
+        let policies = RoutePolicies { http_limits: crate::server_config::HttpLimits::new().with_allow_http10(), ..RoutePolicies::default() };
+        let targets = ConnectionTargets { mux: Arc::new(crate::mux::ProtocolMux::new()), invoker: Arc::new(OkInvoker), factory: Arc::new(Pipeline::new), admission: None, policies, cancellation: orion_contracts::CancellationToken::new(), hooks: None, transport_security: crate::http_version::TransportSecurity::Plain, peer_credentials: None };
+        let (mut client, server) = tokio::io::duplex(8_192);
+        let payload = b"GET /one HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\nGET /two HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        client.write_all(payload).await.expect("write");
+        let peer: std::net::SocketAddr = "127.0.0.1:4321".parse().expect("peer");
+        let server_task = tokio::spawn(async move {
+            crate::http_conn::handle_connection_loop(server, peer, targets, crate::HttpTransportVersion::Http1, None).await;
+        });
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut out)).await;
+        server_task.await.expect("server task");
+        let text = String::from_utf8_lossy(&out).into_owned();
+        assert!(text.starts_with("HTTP/1.0 200"), "1.0 request answered with 1.0 line: {text}");
+        assert!(text.contains("connection: close"), "1.0 response closes: {text}");
+        assert_eq!(text.matches("200 OK").count(), 1, "only the first request is answered: {text}");
+}
+
+#[tokio::test]
+async fn finish_connection_forces_close_for_http10_even_when_keepalive_requested() {
+        let targets = ConnectionTargets { mux: Arc::new(crate::mux::ProtocolMux::new()), invoker: Arc::new(OkInvoker), factory: Arc::new(Pipeline::new), admission: None, policies: RoutePolicies::default(), cancellation: orion_contracts::CancellationToken::new(), hooks: None, transport_security: crate::http_version::TransportSecurity::Plain, peer_credentials: None };
+        let (mut client, mut server) = tokio::io::duplex(4_096);
+        let request = HttpRequest { method: String::from("GET"), path: String::from("/"), headers: BTreeMap::new(), body: Vec::new(), is_http2: false };
+        let peer: std::net::SocketAddr = "127.0.0.1:4321".parse().expect("peer");
+        let disposition = crate::http_dispatch::finish_connection(&mut server, targets, request, peer, ConnectionDisposition::KeepAlive, ResponseVersion::Http10).await;
+        assert_eq!(disposition, ConnectionDisposition::Close, "HTTP/1.0 forces close despite keep-alive request");
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut out)).await;
+        let text = String::from_utf8_lossy(&out).into_owned();
+        assert!(text.starts_with("HTTP/1.0 200") && text.contains("connection: close"), "1.0 close emitted: {text}");
+}
+

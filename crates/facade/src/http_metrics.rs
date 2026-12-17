@@ -56,6 +56,11 @@ pub(crate) fn render_slo_section(window_requests: u64, target_permille: u32) -> 
     text
 }
 
+/// Renders the slow-drain close counter as a Prometheus text family.
+fn slow_drain_metric_line() -> String {
+    format!("# TYPE orion_http_slow_drain_closes counter\norion_http_slow_drain_closes {}\n", slow_drain_closes())
+}
+
 /// Renders the process counters plus, when configured, the consumer
 /// registry families, any recorded per-template route counters, and
 /// the SLO section for a completed window.
@@ -72,7 +77,32 @@ pub(crate) fn prometheus_body_with(
         body.extend_from_slice(render_slo_section(window, target).as_bytes());
     }
     body.extend_from_slice(render_route_duration().as_bytes());
+    body.extend_from_slice(slow_drain_metric_line().as_bytes());
     (status, body)
+}
+
+static SLOW_DRAIN_CLOSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Records a streaming response closed after exhausting its inactivity budget.
+pub(crate) fn record_slow_drain_close() {
+    SLOW_DRAIN_CLOSES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::{record_slow_drain_close, slow_drain_closes};
+
+    #[test]
+    fn slow_drain_close_counter_advances() {
+        let before = slow_drain_closes();
+        record_slow_drain_close();
+        assert!(slow_drain_closes() > before, "counter advances after a slow-drain close");
+    }
+}
+
+/// Returns how many streaming responses were closed for slow draining.
+pub(crate) fn slow_drain_closes() -> u64 {
+    SLOW_DRAIN_CLOSES.load(std::sync::atomic::Ordering::Acquire)
 }
 
 static ROUTE_DURATION: OnceLock<Mutex<BTreeMap<(String, String), orion_contracts::BoundedSummary>>> =

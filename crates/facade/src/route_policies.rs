@@ -88,6 +88,8 @@ pub struct RoutePolicies {
     pub(crate) route_duration_metrics: bool,
     /// Whether gzip response compression is negotiated (opt-in).
     pub(crate) response_compression: bool,
+    /// Optional runtime switch pausing TCP acceptance across clones.
+    pub(crate) accept_control: Option<std::sync::Arc<crate::tcp_accept::AcceptControl>>,
     /// Compression effort level used when response compression is active.
     pub(crate) compression_level: orion_codec::CompressionLevel,
     /// Registered health indicators evaluated on public probe endpoints when non-empty.

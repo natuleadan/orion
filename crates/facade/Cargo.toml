@@ -32,6 +32,7 @@ auth = ["dep:orion-auth", "orion-auth/std"]
 pq = ["dep:orion-pq", "dep:orion-wire", "orion-wire/alloc", "orion-wire/pq", "orion-auth?/pq"]
 serverless = ["resilience"]
 test-util = ["orion-contracts/test-util"]
+socket-keepalive = ["dep:socket2"]
 profiling = []
 
 [dependencies]
@@ -50,6 +51,7 @@ orion-transport-wss = { path = "../transport-wss", optional = true }
 orion-transport-grpc = { path = "../transport-grpc", optional = true }
 orion-transport-h3 = { path = "../transport-h3", optional = true, features = ["http3"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "io-util", "sync", "macros"] }
+socket2 = { version = "=0.6.5", optional = true, default-features = false }
 hyper = { version = "=1.12.0", optional = true, default-features = false, features = ["http1", "http2", "client"] }
 http-body = { version = "=1.1.0", optional = true }
 

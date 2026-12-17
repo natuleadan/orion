@@ -147,6 +147,18 @@ fn http10_allowed_only_when_opted_in_and_answers_http10() {
 
 
 #[test]
+fn rejection_version_prefers_http10_only_for_bad_requests_marked_10() {
+    let mut buffer = crate::pipeline::HttpKeepAliveBuffer::new();
+    buffer.set_last_http10(ResponseVersion::Http10);
+    let bad = orion_contracts::DomainError::new(orion_contracts::ErrorKind::BadRequest, "T", "t");
+    let other = orion_contracts::DomainError::new(orion_contracts::ErrorKind::PayloadTooLarge, "T", "t");
+    assert_eq!(crate::http_conn::rejection_version_for(&buffer, &bad), ResponseVersion::Http10, "1.0 bad request rejected as 1.0");
+    assert_eq!(crate::http_conn::rejection_version_for(&buffer, &other), ResponseVersion::Http10, "1.0 rejection keeps 1.0 for any parse error");
+    let fresh = crate::pipeline::HttpKeepAliveBuffer::new();
+    assert_eq!(crate::http_conn::rejection_version_for(&fresh, &bad), ResponseVersion::Http11, "fresh buffer answers 1.1");
+}
+
+#[test]
 fn graceful_cancel_mid_request_closes_after_response() {
     run(async {
         let cancel = orion_contracts::CancellationToken::new();
@@ -188,6 +200,7 @@ fn graceful_cancel_mid_request_closes_after_response() {
         assert!(text.starts_with("HTTP/1.1 200"), "in-flight request still completes: {text}");
     });
 }
+
 
 #[derive(Clone)]
 struct CancelDuringInvoke {

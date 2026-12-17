@@ -270,11 +270,11 @@ impl OperationInvoker for RestRouterInvoker {
                         "no route matched the requested path",
                     ))
                 }
-                RouteResolution::MethodNotAllowed { .. } => Err(DomainError::new(
-                    ErrorKind::MethodNotAllowed,
-                    "REST_METHOD_NOT_ALLOWED",
-                    "HTTP method not allowed for this route",
-                )),
+                RouteResolution::MethodNotAllowed { allow } => Ok(OperationOutput {
+                    status: 405,
+                    payload: Vec::new(),
+                    metadata: BTreeMap::from([(String::from("allow"), allow)]),
+                }),
                 RouteResolution::BadRequest => Err(DomainError::new(
                     ErrorKind::InvalidInput,
                     "REST_BAD_REQUEST",
@@ -287,5 +287,54 @@ impl OperationInvoker for RestRouterInvoker {
                 )),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RestRouterInvoker;
+    use orion_contracts::{
+        CallContext, CorrelationId, OperationCall, OperationInvoker, OperationOutput,
+        ProjectionRole, ReadConsistency, TenantScope,
+    };
+    use std::collections::BTreeMap;
+
+    fn context() -> CallContext {
+        CallContext::new(
+            TenantScope::Global,
+            CorrelationId::new(orion_contracts::Uuid::from_bytes([1; 16])),
+            orion_contracts::CancellationToken::new(),
+            ReadConsistency::Primary,
+            ProjectionRole::Public,
+        )
+    }
+
+    fn call(operation: &str) -> OperationCall {
+        OperationCall {
+            operation: String::from(operation),
+            payload: Vec::new(),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_method_returns_405_with_allow_metadata() {
+        let router = RestRouterInvoker::new().get("/orders/:id", |_req| {
+            Box::pin(async { Ok(OperationOutput { status: 200, payload: Vec::new(), metadata: BTreeMap::new() }) })
+        });
+        let ctx = context();
+        let out = router.invoke(&ctx, call("POST /orders/7")).await.expect("405 output");
+        assert_eq!(out.status, 405, "wrong method returns 405");
+        assert_eq!(out.metadata.get("allow").map(String::as_str), Some("GET, HEAD"), "canonical Allow header");
+    }
+
+    #[tokio::test]
+    async fn unmatched_path_returns_404_without_running_a_handler() {
+        let router = RestRouterInvoker::new().get("/orders", |_req| {
+            Box::pin(async { panic!("handler must not run for unmatched paths") })
+        });
+        let ctx = context();
+        let err = router.invoke(&ctx, call("GET /missing")).await.expect_err("404 error");
+        assert_eq!(err.kind().http_status(), 404, "unmatched path maps to 404");
     }
 }

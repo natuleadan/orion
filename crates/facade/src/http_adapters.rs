@@ -107,7 +107,7 @@ pub(crate) fn method_aware_dispatch(
                 return Ok(Some((reply.status, Vec::new(), reply.headers)));
             }
         }
-        RouteResolution::MethodNotAllowed { .. } => {
+        RouteResolution::MethodNotAllowed { allow } => {
             let headers: Vec<(String, String)> =
                 request.headers.iter().map(|(n, v)| (n.clone(), v.clone())).collect();
             let rest = RestHttpRequest::new(rest_method, path_only, query, &headers, &request.body, 0);
@@ -117,6 +117,9 @@ pub(crate) fn method_aware_dispatch(
                 if let Some(value) = response.header(name) {
                     extra.insert(String::from(name), String::from(value));
                 }
+            }
+            if !extra.keys().any(|key| key.eq_ignore_ascii_case("allow")) {
+                extra.insert(String::from("Allow"), allow);
             }
             return Ok(Some((response.status(), response.body().to_vec(), extra)));
         }
