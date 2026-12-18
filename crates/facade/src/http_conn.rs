@@ -415,7 +415,6 @@ where
     };
     request.is_http2 = version == crate::HttpTransportVersion::Http2;
     let response_version = state.keepalive_buffer.last_http10();
-    let req_id = crate::request_hooks::request_id_from(&request);
     let log_capture = targets
         .policies
         .access_log
@@ -428,6 +427,7 @@ where
         return disposition;
     }
 
+    let req_id = crate::request_hooks::request_id_from(&request);
     let Ok(request_guard) = admit_and_sanitize(stream, &mut request, &req_id, log_capture.as_ref(), started, peer, targets, state.keepalive_buffer.last_http10()).await else {
         return ConnectionDisposition::Close;
     };
@@ -456,7 +456,7 @@ where
         drop(request_guard);
         return actual;
     }
-    let actual = finish_connection(stream, targets.clone(), request, peer, requested, response_version).await;
+    let actual = finish_connection(stream, targets.clone(), req_id, request, peer, requested, response_version).await;
     drop(request_guard);
     actual
 }

@@ -68,6 +68,7 @@ fn record_route_outcome(metrics: RouteMetrics, status: u16, recorded: u16, start
 pub(crate) async fn finish_connection<S>(
     stream: &mut S,
     targets: ConnectionTargets,
+    request_id: String,
     request: HttpRequest,
     peer: SocketAddr,
     requested: ConnectionDisposition,
@@ -78,12 +79,12 @@ where
 {
     let transport_security = targets.transport_security;
     let timeouts = targets.policies.timeouts;
-    let request_id = crate::request_hooks::request_id_from(&request);
     let ts_ms = crate::access_log::unix_ms_u64();
     let started = std::time::Instant::now();
     let _in_flight = crate::http_metrics::InFlightGuard::new();
     let access_log = targets.policies.access_log.clone();
     let mut log_capture = access_log.as_ref().map(|_| capture_log_fields(&request));
+    if let Some(captured) = &mut log_capture { request_id.clone_into(&mut captured.request_id); }
     let span_capture = targets.policies.span_exporter.as_ref().map(|runtime| ServerSpanCapture::capture(&request, &targets.mux, runtime.clone()));
     if let (Some(captured), Some(span)) = (&mut log_capture, &span_capture) {
         captured.span_id = crate::access_log::hex_bytes(&span.context().span_id);

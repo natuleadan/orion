@@ -186,6 +186,7 @@ fn graceful_cancel_mid_request_closes_after_response() {
         let disposition = crate::http_dispatch::finish_connection(
             &mut server,
             targets,
+            crate::request_hooks::request_id_from(&req),
             req,
             peer,
             ConnectionDisposition::KeepAlive,

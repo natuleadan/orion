@@ -207,17 +207,13 @@ fn h3_security_headers(existing: &mut BTreeMap<String, String>, alt_svc: &str) {
     }
 }
 
-fn emit_pre_dispatch_log(
-    policies: &RoutePolicies,
-    request: Option<&HttpRequest>,
-    status: u16,
-    started: Instant,
-    response_bytes: usize,
-    error_code: &str,
-) {
+fn emit_pre_dispatch_log(policies: &RoutePolicies, request: Option<&HttpRequest>, request_id: &str, status: u16, started: Instant, response_bytes: usize, error_code: &str) {
     if let Some(runtime) = &policies.access_log {
-        let captured = request.map(capture_log_fields);
-        runtime.emit_captured(captured.as_ref(), status, elapsed_ms(started), u64::try_from(response_bytes).unwrap_or(u64::MAX), Some(error_code));
+        let mut captured = request.map(capture_log_fields);
+        if let Some(cap) = &mut captured { request_id.clone_into(&mut cap.request_id); }
+        let fallback = crate::access_log::LogCapture { method: String::new(), path: String::new(), request_id: request_id.to_owned(), trace_id: String::new(), span_id: String::new(), request_body_bytes: 0, subject: None, is_sse: false };
+        let captured = captured.as_ref().or(Some(&fallback));
+        runtime.emit_captured(captured, status, elapsed_ms(started), u64::try_from(response_bytes).unwrap_or(u64::MAX), Some(error_code));
     }
 }
 
@@ -294,7 +290,7 @@ where
             record_http_outcome(status, started);
             emit_pre_dispatch_rejection(state.hooks.as_ref(), Some(&req_id), status, &domain_err);
             let resp_len = error_body_correlated(&domain_err, &req_id, ts_ms).len();
-            emit_pre_dispatch_log(&state.policies, Some(&req_probe), status, started, resp_len, domain_err.code());
+            emit_pre_dispatch_log(&state.policies, Some(&req_probe), &req_id, status, started, resp_len, domain_err.code());
             send_h3_problem(stream, status, &domain_err, &req_id, ts_ms, &state.alt_svc, crate::http_io::ResponseBodyMode::for_method(&req_probe.method)).await;
             return None;
         }
@@ -313,23 +309,19 @@ where
         record_http_outcome(status, started);
         emit_pre_dispatch_rejection(state.hooks.as_ref(), Some(&req_id), status, &error);
         let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
-        emit_pre_dispatch_log(&state.policies, Some(&http_request), status, started, resp_len, error.code());
+        emit_pre_dispatch_log(&state.policies, Some(&http_request), &req_id, status, started, resp_len, error.code());
         send_h3_problem(stream, status, &error, &req_id, ts_ms, &state.alt_svc, crate::http_io::ResponseBodyMode::for_method(&http_request.method)).await;
         return None;
     }
     Some((http_request, req_id, accept_encoding))
 }
 
-fn finish_h3_observability(
-    state: &H3ServeState,
-    request: &HttpRequest,
-    started: Instant,
-    status: u16,
-    resp_len: u64,
-    error_code: Option<&str>,
-    span: Option<ServerSpanCapture>,
-) {
+#[expect(clippy::too_many_arguments, reason = "observability context mirrors caller state")]
+fn finish_h3_observability(state: &H3ServeState, request: &HttpRequest, started: Instant, status: u16, resp_len: u64, error_code: Option<&str>, span: Option<ServerSpanCapture>, request_id: &str) {
     let mut obs_log = state.policies.access_log.as_ref().map(|_| capture_log_fields(request));
+    if let Some(captured) = &mut obs_log {
+        request_id.clone_into(&mut captured.request_id);
+    }
     if let (Some(captured), Some(span_ref)) = (&mut obs_log, &span) {
         captured.span_id = hex_bytes(&span_ref.context().span_id);
         if captured.trace_id.is_empty() {
@@ -384,6 +376,7 @@ pub(crate) async fn dispatch_h3_isolated(
             None,
             tracked_destroy,
             None,
+            req_id,
         );
         let result = match budget_ms {
             Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), dispatch).await {
@@ -407,6 +400,7 @@ pub(crate) async fn dispatch_h3_isolated(
     let policies = state.policies.clone();
     let cancellation = state.cancellation.clone();
     let hooks = state.hooks.clone();
+    let req_id_owned = req_id.to_owned();
     let joined = tokio::spawn(async move {
         dispatch_with_hooks_tracked(
             &mux,
@@ -420,6 +414,7 @@ pub(crate) async fn dispatch_h3_isolated(
             None,
             tracked_destroy,
             None,
+            &req_id_owned,
         )
         .await
     });
@@ -462,7 +457,7 @@ async fn handle_h3_stream<S>(
             record_http_outcome(status, started);
             emit_pre_dispatch_rejection(state.hooks.as_ref(), Some(&req_id), status, &error);
             let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
-            emit_pre_dispatch_log(&state.policies, None, status, started, resp_len, error.code());
+            emit_pre_dispatch_log(&state.policies, None, &req_id, status, started, resp_len, error.code());
             send_h3_problem(&mut stream, status, &error, &req_id, ts_ms, &state.alt_svc, crate::http_io::ResponseBodyMode::for_method(req.method().as_str())).await;
             return;
         }
@@ -477,7 +472,7 @@ async fn handle_h3_stream<S>(
     let outcome = dispatch_h3_isolated(state, &http_request, peer, &req_id).await;
     let (status, resp_len, error_code) = match outcome {
         Ok((status, body, mut response_headers)) => {
-            response_headers.entry(String::from("x-request-id")).or_insert(req_id);
+            response_headers.entry(String::from("x-request-id")).or_insert_with(|| req_id.clone());
             response_headers.entry(String::from("x-timestamp-ms")).or_insert_with(|| ts_ms.to_string());
             let body = maybe_compress_response(Some(&state.policies), status, accept_encoding.as_deref(), &mut response_headers, body);
             h3_security_headers(&mut response_headers, &state.alt_svc);
@@ -492,5 +487,5 @@ async fn handle_h3_stream<S>(
             (status, u64::try_from(resp_body.len()).unwrap_or(u64::MAX), Some(error.code().to_owned()))
         }
     };
-    finish_h3_observability(state, &http_request, started, status, resp_len, error_code.as_deref(), span);
+    finish_h3_observability(state, &http_request, started, status, resp_len, error_code.as_deref(), span, &req_id);
 }

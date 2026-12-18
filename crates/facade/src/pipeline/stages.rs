@@ -167,15 +167,15 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
         now_ms: u64,
         route: Option<(&str, &RoutePolicy)>,
     ) -> Result<(), DomainError> {
-        let pre_key = {
+        if self.pre_rate.is_some() {
             let fallback = match req.client_ip() {
                 Some(ip) => RateLimitDimension::Ip.scoped_key(ip),
                 None => String::from("global"),
             };
-            self.resolved_rate_key(req, fallback)
-        };
-        if let Some(shared) = self.pre_rate.as_mut() {
-            shared.lock().check_and_consume(&pre_key, now_ms)?;
+            let pre_key = self.resolved_rate_key(req, fallback);
+            if let Some(shared) = self.pre_rate.as_mut() {
+                shared.lock().check_and_consume(&pre_key, now_ms)?;
+            }
         }
         let cap = route
             .as_ref()

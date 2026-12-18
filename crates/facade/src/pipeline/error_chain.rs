@@ -73,8 +73,8 @@ fn problem_body(err: &DomainError, status: u16) -> Vec<u8> {
         ("Domain Error", err.message(), err.code())
     };
     let title = escape_json_string(title);
-    let detail = escape_json_string(&HeaderSanitize::sanitize_component(detail));
-    let code = escape_json_string(&HeaderSanitize::sanitize_component(code));
+    let detail = escape_json_string(&HeaderSanitize::sanitize_component_cow(detail));
+    let code = escape_json_string(&HeaderSanitize::sanitize_component_cow(code));
     format!(
         "{{\"type\":\"about:blank\",\"title\":\"{title}\",\"status\":{status},\"detail\":\"{detail}\",\"code\":\"{code}\"}}"
     )

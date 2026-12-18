@@ -71,6 +71,23 @@ impl KubeProbeState {
         }
     }
 
+    /// Static `(status, body)` for a probe path without building an owned
+    /// output — the hot fast-path borrows these constants directly.
+    #[must_use]
+    pub fn fast_probe_parts(&self, path: &str) -> Option<(u16, &'static [u8])> {
+        match path {
+            "/startupz" => Some(if self.started.load(Ordering::Acquire) { (200, b"started".as_slice()) } else { (503, b"starting".as_slice()) }),
+            "/livez" | "/healthz" => Some(if self.live.load(Ordering::Acquire) { (200, b"alive".as_slice()) } else { (503, b"unhealthy".as_slice()) }),
+            "/readyz" => {
+                let ready = self.started.load(Ordering::Acquire)
+                    && self.live.load(Ordering::Acquire)
+                    && !self.draining.load(Ordering::Acquire);
+                Some(if ready { (200, b"ready".as_slice()) } else { (503, b"not_ready".as_slice()) })
+            }
+            _ => None,
+        }
+    }
+
     /// Returns `200 OK` only when started, live, and not draining; otherwise `503 Service Unavailable`.
     #[must_use]
     pub fn ready_response(&self) -> OperationOutput {

@@ -68,7 +68,7 @@ pub(super) fn parse_head_lines(
             return Err(headers_too_large("too many headers"));
         }
         let (key, value) = validate_header_line_borrowed(line)?;
-        insert_request_header(&mut headers, &key, value)?;
+        insert_request_header(&mut headers, key, value)?;
     }
     validate_request_headers(method, version, &headers)?;
     let path = normalize_request_target(method, target)?;
@@ -188,10 +188,10 @@ pub(crate) fn validate_header_line_borrowed(line: &str) -> Result<(Cow<'_, str>,
 
 fn insert_request_header(
     headers: &mut BTreeMap<String, String>,
-    key: &str,
+    key: Cow<'_, str>,
     value: &str,
 ) -> Result<(), DomainError> {
-    match key {
+    match key.as_ref() {
         "host" => {
             if headers.contains_key("host") {
                 return Err(bad_request("duplicate host header"));
@@ -206,7 +206,7 @@ fn insert_request_header(
             {
                 return Err(bad_request("invalid host header"));
             }
-            headers.insert(String::from(key), String::from(value));
+            headers.insert(key.into_owned(), String::from(value));
         }
         "content-length" => {
             if headers.contains_key("content-length") {
@@ -215,26 +215,26 @@ fn insert_request_header(
             if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
                 return Err(bad_request("invalid content-length"));
             }
-            headers.insert(String::from(key), String::from(value));
+            headers.insert(key.into_owned(), String::from(value));
         }
         "content-type" => {
             if headers.contains_key("content-type") {
                 return Err(bad_request("duplicate content-type header"));
             }
-            headers.insert(String::from(key), String::from(value));
+            headers.insert(key.into_owned(), String::from(value));
         }
         "transfer-encoding" => {
             if headers.contains_key("transfer-encoding") {
                 return Err(bad_request("duplicate transfer-encoding header"));
             }
-            headers.insert(String::from(key), String::from(value));
+            headers.insert(key.into_owned(), String::from(value));
         }
         _ => {
-            if let Some(existing) = headers.get_mut(key) {
-                existing.push_str(if key == "cookie" { "; " } else { ", " });
+            if let Some(existing) = headers.get_mut(key.as_ref()) {
+                existing.push_str(if key.as_ref() == "cookie" { "; " } else { ", " });
                 existing.push_str(value);
             } else {
-                headers.insert(String::from(key), String::from(value));
+                headers.insert(key.into_owned(), String::from(value));
             }
         }
     }

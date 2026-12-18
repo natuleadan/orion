@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use orion_contracts::{CallContext, DomainError, ErrorKind, OperationOutput, SchemaDescriptor};
+use orion_contracts::{CallContext, DomainError, ErrorKind, OperationCall, OperationOutput, SchemaDescriptor};
 use orion_resilience::{TripPhase, FailurePolicy, RateLimitDimension, decide};
 use orion_runtime::PipelineStage;
 
@@ -426,8 +426,12 @@ impl Pipeline {
         budget: DispatchBudget,
     ) -> Result<OperationOutput, DomainError> {
         let mut attempt: u32 = 0;
+        // The first attempt moves the single clone; retries re-clone from the
+        // pristine request call (an invoker may retain or mutate its copy).
+        let mut first_call = req.call().clone();
         let outcome = loop {
-            let call = req.call().clone();
+            let empty = || OperationCall { operation: String::new(), payload: Vec::new(), metadata: BTreeMap::new() };
+            let call = if attempt == 0 { std::mem::replace(&mut first_call, empty()) } else { req.call().clone() };
             let responded = match budget.timeout_ms {
                 Some(ms) => match tokio::time::timeout(
                     std::time::Duration::from_millis(ms),
@@ -455,20 +459,13 @@ impl Pipeline {
                     Err(panic_err) => Err(panic_err),
                 },
             };
-            let server_failure =
-                matches!(&responded, Err(error) if error.kind().http_status() >= 500);
-            if !server_failure {
-                break responded;
-            }
+            let server_failure = matches!(&responded, Err(error) if error.kind().http_status() >= 500);
+            if !server_failure { break responded; }
             let has_route_breaker = budget
                 .route_template
                 .as_deref()
                 .is_some_and(|template| self.route_breakers.contains_key(template));
-            let selected = if has_route_breaker {
-                budget.route_template.as_deref().and_then(|template| self.route_breakers.get_mut(template))
-            } else {
-                None
-            };
+            let selected = if has_route_breaker { budget.route_template.as_deref().and_then(|template| self.route_breakers.get_mut(template)) } else { None };
             let state = selected
                 .or(self.breaker.as_mut())
                 .map_or(TripPhase::Closed, |shared| shared.lock().state());

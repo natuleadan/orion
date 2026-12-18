@@ -393,9 +393,7 @@ fn access_log_omits_subject_by_default_and_includes_when_enabled() {
 
     struct Collect(Arc<Mutex<Vec<String>>>);
     impl LogSink for Collect {
-        fn emit(&self, line: &str) {
-            self.0.lock().expect("lock").push(line.to_owned());
-        }
+        fn emit(&self, line: &str) { self.0.lock().expect("lock").push(line.to_owned()); }
     }
 
     let omitted = Arc::new(Mutex::new(Vec::new()));
@@ -444,37 +442,22 @@ fn dispatch_populates_subject_and_builder_order_is_independent() {
     }
     struct FixedAuth;
     impl crate::pipeline::AuthHook for FixedAuth {
-        fn authenticate(
-            &self,
-            _headers: &std::collections::BTreeMap<String, String>,
-        ) -> Result<Option<String>, orion_contracts::DomainError> {
+        fn authenticate(&self, _headers: &std::collections::BTreeMap<String, String>) -> Result<Option<String>, orion_contracts::DomainError> {
             Ok(Some(String::from("svc-99")))
         }
     }
 
     let lines = Arc::new(Mutex::new(Vec::new()));
-    let builder = crate::builder::AppBuilder::new()
-        .with_access_log_subject_mode(super::access_log::AccessLogSubjectMode::Include)
-        .with_access_log(Arc::new(Collect(Arc::clone(&lines))), AccessLogMode::All);
+    let builder = crate::builder::AppBuilder::new().with_access_log_subject_mode(super::access_log::AccessLogSubjectMode::Include).with_access_log(Arc::new(Collect(Arc::clone(&lines))), AccessLogMode::All);
     assert!(builder.access_log.as_ref().is_some_and(super::access_log::AccessLogRuntime::includes_subject));
     let runtime = builder.access_log.expect("access_log configured");
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
     rt.block_on(async {
-        let targets = crate::http_targets::ConnectionTargets {
-            mux: Arc::new(ProtocolMux::new()),
-            invoker: Arc::new(Echo),
-            factory: Arc::new(|| crate::pipeline::Pipeline::new().with_auth(Box::new(FixedAuth))),
-            admission: None,
-            policies: crate::route_policies::RoutePolicies { access_log: Some(runtime), ..crate::route_policies::RoutePolicies::default() },
-            cancellation: CancellationToken::new(),
-            hooks: None,
-            transport_security: crate::http_version::TransportSecurity::Plain,
-            peer_credentials: None,
-        };
+        let targets = crate::http_targets::ConnectionTargets { mux: Arc::new(ProtocolMux::new()), invoker: Arc::new(Echo), factory: Arc::new(|| crate::pipeline::Pipeline::new().with_auth(Box::new(FixedAuth))), admission: None, policies: crate::route_policies::RoutePolicies { access_log: Some(runtime), ..crate::route_policies::RoutePolicies::default() }, cancellation: CancellationToken::new(), hooks: None, transport_security: crate::http_version::TransportSecurity::Plain, peer_credentials: None };
         let (mut client_side, mut server_side) = tokio::io::duplex(4_096);
         let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 12345));
         let req = crate::http_server::HttpRequest { method: String::from("GET"), path: String::from("/ok"), headers: std::collections::BTreeMap::new(), body: Vec::new(), is_http2: false };
-        let _ = crate::http_dispatch::finish_connection(&mut server_side, targets, req, peer, crate::http_io::ConnectionDisposition::Close, crate::http_io::ResponseVersion::Http11).await;
+        let _ = crate::http_dispatch::finish_connection(&mut server_side, targets, crate::request_hooks::request_id_from(&req), req, peer, crate::http_io::ConnectionDisposition::Close, crate::http_io::ResponseVersion::Http11).await;
         drop(server_side);
         let mut sink_buf = Vec::new();
         let _ = tokio::io::AsyncReadExt::read_to_end(&mut client_side, &mut sink_buf).await;
@@ -485,3 +468,33 @@ fn dispatch_populates_subject_and_builder_order_is_independent() {
 }
 
 
+
+#[test]
+fn finish_connection_logs_the_caller_request_id() {
+    let sink = Arc::new(VecSink::default());
+    let lines = Arc::clone(&sink.lines);
+    let runtime = AccessLogRuntime::new(sink, AccessLogMode::All, 1_000);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+    rt.block_on(async {
+        let targets = ConnectionTargets {
+            mux: Arc::new(ProtocolMux::new()),
+            invoker: Arc::new(Echo),
+            factory: Arc::new(Pipeline::new),
+            admission: None,
+            policies: RoutePolicies { access_log: Some(runtime), ..RoutePolicies::default() },
+            cancellation: CancellationToken::new(),
+            hooks: None,
+            transport_security: crate::http_version::TransportSecurity::Plain,
+            peer_credentials: None,
+        };
+        let (mut client_side, mut server_side) = tokio::io::duplex(4_096);
+        let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 12345));
+        let req = crate::http_server::HttpRequest { method: String::from("GET"), path: String::from("/ok"), headers: BTreeMap::new(), body: Vec::new(), is_http2: false };
+        let _ = crate::http_dispatch::finish_connection(&mut server_side, targets, String::from("req-custom-platinum"), req, peer, crate::http_io::ConnectionDisposition::Close, crate::http_io::ResponseVersion::Http11).await;
+        drop(server_side);
+        let mut sink_buf = Vec::new(); let _ = tokio::io::AsyncReadExt::read_to_end(&mut client_side, &mut sink_buf).await;
+    });
+    let logged = lines.lock().expect("lock");
+    assert_eq!(logged.len(), 1, "one access log line: {logged:?}");
+    assert!(logged[0].contains("request_id=req-custom-platinum"), "access log carries the threaded id: {}", logged[0]);
+}

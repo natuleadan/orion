@@ -171,6 +171,7 @@ impl ServerlessApp {
         let peer: SocketAddr = "127.0.0.1:0".parse().expect("loopback peer parses");
         let request_id = request_id_from(&http_request);
         let mut log_capture = policies.access_log.as_ref().map(|_| capture_log_fields(&http_request));
+        if let Some(captured) = &mut log_capture { request_id.clone_into(&mut captured.request_id); }
         let span_capture = policies
             .span_exporter
             .as_ref()
@@ -213,17 +214,10 @@ impl ServerlessApp {
                 span_capture.as_ref(),
             );
         }
-        let outcome = crate::request_hooks::dispatch_with_hooks(
-            &self.mux,
-            self.invoker.as_ref(),
-            self.factory.as_ref(),
-            &http_request,
-            peer,
-            policies,
-            &cancellation,
-            self.hooks.clone(),
-        )
-        .await;
+        let outcome = crate::request_hooks::dispatch_with_hooks_tracked(
+            &self.mux, self.invoker.as_ref(), self.factory.as_ref(), &http_request, peer, policies, &cancellation,
+            self.hooks.clone(), None, Arc::new(std::sync::atomic::AtomicBool::new(false)), None, &request_id,
+        ).await;
         // Mirror the socket path's route-status recording (templates
         // when opted in, unmatched samples otherwise) so configured
         // policies take effect without a listener.

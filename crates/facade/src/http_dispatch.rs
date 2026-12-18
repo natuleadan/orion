@@ -108,7 +108,7 @@ async fn dispatch_isolated(
     if matches!(policies.dispatch_profile, crate::server_config::DispatchProfile::Inline) {
         let dispatch = dispatch_with_hooks_tracked(
             mux.as_ref(), invoker.as_ref(), factory.as_ref(), &request, peer, &policies, &cancellation,
-            hooks, peer_credentials, tracked_destroy, subject_slot,
+            hooks, peer_credentials, tracked_destroy, subject_slot, request_id,
         );
         let outcome = match timeout_ms {
             Some(budget_ms) => tokio::time::timeout(Duration::from_millis(budget_ms), dispatch).await,
@@ -122,10 +122,11 @@ async fn dispatch_isolated(
         complete_shed_permit(shed_permit.take(), &result, started);
         return result;
     }
+    let request_id_owned = request_id.to_owned();
     let joined_fut = tokio::spawn(async move {
         dispatch_with_hooks_tracked(
             mux.as_ref(), invoker.as_ref(), factory.as_ref(), &request, peer, &policies,
-            &cancellation, hooks, peer_credentials, tracked_destroy, subject_slot,
+            &cancellation, hooks, peer_credentials, tracked_destroy, subject_slot, &request_id_owned,
         )
         .await
     });
@@ -242,14 +243,15 @@ async fn dispatch_inner(
         crate::access_log::record_http_outcome(status, started);
         return early;
     }
-    let digest = fnv_digest(&request.method, &request.path, &request.body);
-    let mut id_bytes = [0_u8; 16];
-    id_bytes[..8].copy_from_slice(&digest.to_le_bytes());
-    let correlation = parse_traceparent(request.headers.get("traceparent").map(String::as_str))
-        .map_or_else(
-            || CorrelationId::new(Uuid::from_bytes(id_bytes)),
-            CorrelationId::new,
-        );
+    let correlation = if let Some(trace_id) = parse_traceparent(request.headers.get("traceparent").map(String::as_str)) {
+        CorrelationId::new(trace_id)
+    } else {
+        // Hash only when no traceparent supplies the correlation id.
+        let digest = fnv_digest(&request.method, &request.path, &request.body);
+        let mut id_bytes = [0_u8; 16];
+        id_bytes[..8].copy_from_slice(&digest.to_le_bytes());
+        CorrelationId::new(Uuid::from_bytes(id_bytes))
+    };
     let mut ctx = CallContext::new(
         TenantScope::Global,
         correlation,
@@ -476,11 +478,11 @@ fn format_error_json(err: &DomainError, correlation: Option<(&str, u64)>) -> Vec
         ("Domain Error", err.message(), err.code())
     };
     let title = orion_security::escape_json_string(title);
-    let detail = orion_security::escape_json_string(&HeaderSanitize::sanitize_component(detail));
-    let code = orion_security::escape_json_string(&HeaderSanitize::sanitize_component(code));
+    let detail = orion_security::escape_json_string(&HeaderSanitize::sanitize_component_cow(detail));
+    let code = orion_security::escape_json_string(&HeaderSanitize::sanitize_component_cow(code));
     let corr_part = match correlation {
         Some((request_id, ts_ms)) => {
-            let req_id = orion_security::escape_json_string(&HeaderSanitize::sanitize_component(request_id));
+            let req_id = orion_security::escape_json_string(&HeaderSanitize::sanitize_component_cow(request_id));
             format!(",\"request_id\":\"{req_id}\",\"timestamp_ms\":{ts_ms}")
         }
         None => String::new(),
@@ -493,8 +495,6 @@ fn format_error_json(err: &DomainError, correlation: Option<(&str, u64)>) -> Vec
 pub(crate) fn error_body_correlated(err: &DomainError, request_id: &str, timestamp_ms: u64) -> Vec<u8> {
     format_error_json(err, Some((request_id, timestamp_ms)))
 }
-pub(crate) fn error_body(err: &DomainError) -> Vec<u8> {
-    format_error_json(err, None)
-}
+pub(crate) fn error_body(err: &DomainError) -> Vec<u8> { format_error_json(err, None) }
 pub(crate) fn internal(message: &'static str) -> DomainError { DomainError::new(ErrorKind::Unavailable, "HTTP_SERVER", message) }
 #[cfg(test)] #[path = "http_dispatch_tests.rs"] mod tests;

@@ -58,7 +58,7 @@ pub(crate) async fn dispatch_probe_paths(
 pub(crate) fn fast_get_probe_response(
     request: &HttpRequest,
     policies: &crate::route_policies::RoutePolicies,
-) -> Option<(u16, Vec<u8>, BTreeMap<String, String>)> {
+) -> Option<(u16, &'static [u8], BTreeMap<String, String>)> {
     if request.method != "GET" || request.is_http2 || !request.body.is_empty() {
         return None;
     }
@@ -66,13 +66,10 @@ pub(crate) fn fast_get_probe_response(
         return None;
     }
     let probes = policies.kube_probes.as_ref()?;
-    let out = match request.path.as_str() {
-        "/startupz" => probes.startup_response(),
-        "/livez" | "/healthz" => probes.live_response(),
-        "/readyz" => probes.ready_response(),
-        _ => return None,
-    };
-    Some((out.status, out.payload, out.metadata))
+    let (status, body) = probes.fast_probe_parts(&request.path)?;
+    let mut metadata = BTreeMap::new();
+    metadata.insert(String::from("content-type"), String::from("text/plain"));
+    Some((status, body, metadata))
 }
 
 /// Answers an eligible probe directly on the connection, skipping request
@@ -119,7 +116,7 @@ where
         requested,
     );
     options.header_case = targets.policies.header_case;
-    let written = crate::http_io::write_response_with_version(stream, status, &body, &extra, options).await;
+    let written = crate::http_io::write_response_with_version(stream, status, body, &extra, options).await;
     if let Some(runtime) = &targets.policies.access_log {
         runtime.emit_captured(
             log_capture,

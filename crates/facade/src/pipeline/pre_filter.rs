@@ -154,9 +154,13 @@ impl Pipeline {
         }
         Self::validate_route_body(eff_req, route)?;
         Self::validate_route_query_form(eff_req, route)?;
-        let idem = IdempotencyContext {
-            fingerprint: self.fingerprint(eff_req),
-            key: self.idem_key(eff_req, subject),
+        let idem = if self.idempotency.is_some() {
+            IdempotencyContext {
+                fingerprint: self.fingerprint(eff_req),
+                key: self.idem_key(eff_req, subject),
+            }
+        } else {
+            IdempotencyContext { fingerprint: [0; 32], key: String::new() }
         };
         let (replayed, lease_guard) = self.resilience_stage(eff_req, &idem, now_ms, executed_hooks)?;
         if let Some(replayed) = replayed {

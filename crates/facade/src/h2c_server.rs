@@ -452,7 +452,7 @@ impl H2Service {
             self.hooks.clone(),
             None,
             Arc::clone(&destroy_emitted),
-            None,
+            None, &req_id,
         );
         let outcome = match budget_ms {
             Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), dispatch_fut).await {

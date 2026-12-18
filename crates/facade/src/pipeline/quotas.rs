@@ -33,10 +33,10 @@ impl Pipeline {
 
     /// Resolves the maximum inbound body cap for `path` (route -> pipeline -> 64 KiB).
     pub(crate) fn effective_max_body_bytes(&self, path: &str) -> usize {
-        let route_cap = orion_security::canonicalize_path(path).ok().and_then(|canonical| {
-            self.route_table
-                .as_ref()
-                .and_then(|table| table.policy_for(&canonical))
+        let route_cap = self.route_table.as_ref().and_then(|table| {
+            orion_security::canonicalize_path(path)
+                .ok()
+                .and_then(|canonical| table.policy_for(&canonical))
                 .and_then(|(_, policy)| policy.max_bytes)
         });
         route_cap

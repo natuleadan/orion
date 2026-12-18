@@ -305,12 +305,26 @@ async fn finish_connection_forces_close_for_http10_even_when_keepalive_requested
         let (mut client, mut server) = tokio::io::duplex(4_096);
         let request = HttpRequest { method: String::from("GET"), path: String::from("/"), headers: BTreeMap::new(), body: Vec::new(), is_http2: false };
         let peer: std::net::SocketAddr = "127.0.0.1:4321".parse().expect("peer");
-        let disposition = crate::http_dispatch::finish_connection(&mut server, targets, request, peer, ConnectionDisposition::KeepAlive, ResponseVersion::Http10).await;
+        let disposition = crate::http_dispatch::finish_connection(&mut server, targets, crate::request_hooks::request_id_from(&request), request, peer, ConnectionDisposition::KeepAlive, ResponseVersion::Http10).await;
         assert_eq!(disposition, ConnectionDisposition::Close, "HTTP/1.0 forces close despite keep-alive request");
         let mut out = Vec::new();
         let _ = tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut out)).await;
         let text = String::from_utf8_lossy(&out).into_owned();
         assert!(text.starts_with("HTTP/1.0 200") && text.contains("connection: close"), "1.0 close emitted: {text}");
+}
+
+#[tokio::test]
+async fn finish_connection_honors_the_caller_request_id() {
+        let targets = ConnectionTargets { mux: Arc::new(crate::mux::ProtocolMux::new()), invoker: Arc::new(OkInvoker), factory: Arc::new(Pipeline::new), admission: None, policies: RoutePolicies::default(), cancellation: orion_contracts::CancellationToken::new(), hooks: None, transport_security: TransportSecurity::Plain, peer_credentials: None };
+        let (mut client, mut server) = tokio::io::duplex(4_096);
+        let request = HttpRequest { method: String::from("GET"), path: String::from("/"), headers: BTreeMap::new(), body: Vec::new(), is_http2: false };
+        let peer: std::net::SocketAddr = "127.0.0.1:4321".parse().expect("peer");
+        let _disposition = crate::http_dispatch::finish_connection(&mut server, targets, String::from("req-custom-platinum"), request, peer, ConnectionDisposition::Close, ResponseVersion::Http11).await;
+        drop(server);
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut out)).await;
+        let text = String::from_utf8_lossy(&out).into_owned();
+        assert!(text.contains("x-request-id: req-custom-platinum"), "caller request id reaches the response head: {text}");
 }
 
 #[tokio::test]

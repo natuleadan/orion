@@ -258,11 +258,11 @@ fn format_response_head_for_mode(
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
             .map_or_else(
-                || String::from("application/json"),
-                |(_, value)| HeaderSanitize::sanitize_component(value),
+                || std::borrow::Cow::Borrowed("application/json"),
+                |(_, value)| HeaderSanitize::sanitize_component_cow(value),
             );
         let content_type = if content_type.is_empty() {
-            String::from("application/json")
+            std::borrow::Cow::Borrowed("application/json")
         } else {
             content_type
         };
@@ -279,7 +279,7 @@ fn format_response_head_for_mode(
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
     {
-        let safe = HeaderSanitize::sanitize_component(value);
+        let safe = HeaderSanitize::sanitize_component_cow(value);
         let trimmed = safe.trim();
         if !trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
             let _ = write!(head, "content-length: {trimmed}\r\n");
@@ -304,17 +304,17 @@ fn format_response_head_for_mode(
         {
             continue;
         }
-        let safe_name = HeaderSanitize::sanitize_component(name);
+        let safe_name = HeaderSanitize::sanitize_component_cow(name);
         if safe_name.eq_ignore_ascii_case("set-cookie") {
             for cookie in value.split('\n').filter(|part| !part.is_empty()) {
-                let safe_cookie = HeaderSanitize::sanitize_component(cookie);
+                let safe_cookie = HeaderSanitize::sanitize_component_cow(cookie);
                 if !safe_cookie.is_empty() {
                     let _ = write!(head, "set-cookie: {safe_cookie}\r\n");
                 }
             }
             continue;
         }
-        let safe_value = HeaderSanitize::sanitize_component(value);
+        let safe_value = HeaderSanitize::sanitize_component_cow(value);
         let _ = write!(head, "{safe_name}: {safe_value}\r\n");
     }
     if !extra.keys().any(|name| name.eq_ignore_ascii_case("date")) {
