@@ -66,7 +66,8 @@ pub use metrics::{
     HTTP_REQUESTS_IN_FLIGHT, AccessLogMode, DurationHistogram, DurationHistogramSnapshot,
     HttpErrorCounter, RedMetrics, RedSnapshot, StatusClass, StatusClassSnapshot,
     duration_histogram_snapshot, duration_histograms_by_class, http_errors_total, record_http_error,
-    record_red, record_red_micros, red_snapshot,
+    disable_red_recording, enable_red_recording, record_red, record_red_micros, red_recording_enabled,
+    red_snapshot,
     requests_in_flight, requests_in_flight_enter, requests_in_flight_exit, status_class_snapshot,
 };
 #[cfg(all(feature = "alloc", feature = "std"))]

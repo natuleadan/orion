@@ -72,6 +72,136 @@ pub(crate) fn fast_get_probe_response(
     Some((status, body, metadata))
 }
 
+/// Single-entry cache of one fully rendered fast-probe response.
+///
+/// The entry expires after one second from render time, keeping the
+/// rendered `Date` header within one second of freshness.
+#[cfg(feature = "resilience")]
+struct CachedProbeHead {
+    key: u64,
+    expires: std::time::Instant,
+    bytes: std::sync::Arc<[u8]>,
+}
+
+#[cfg(feature = "resilience")]
+static PROBE_HEAD_CACHE: std::sync::Mutex<Option<CachedProbeHead>> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "resilience")]
+fn probe_cache_key(
+    status: u16,
+    body: &[u8],
+    security: crate::http_version::TransportSecurity,
+    header_case: crate::server_config::HeaderCasePolicy,
+    disposition: ConnectionDisposition,
+) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |value: u64| {
+        hash ^= value;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(u64::from(status));
+    for byte in body {
+        mix(u64::from(*byte));
+    }
+    mix(u64::try_from(body.len()).unwrap_or(u64::MAX));
+    mix(match security {
+        crate::http_version::TransportSecurity::Plain => 1,
+        crate::http_version::TransportSecurity::Tls => 2,
+    });
+    mix(match header_case {
+        crate::server_config::HeaderCasePolicy::Lowercase => 1,
+        crate::server_config::HeaderCasePolicy::Title => 2,
+    });
+    mix(match disposition {
+        ConnectionDisposition::KeepAlive => 1,
+        ConnectionDisposition::Close => 2,
+    });
+    hash
+}
+
+/// Returns the cached fully rendered probe response for this key,
+/// rendering it through the generic head formatter on a miss.
+#[cfg(feature = "resilience")]
+fn cached_probe_response(
+    status: u16,
+    body: &[u8],
+    security: crate::http_version::TransportSecurity,
+    header_case: crate::server_config::HeaderCasePolicy,
+    disposition: ConnectionDisposition,
+) -> std::sync::Arc<[u8]> {
+    let key = probe_cache_key(status, body, security, header_case, disposition);
+    let now = std::time::Instant::now();
+    {
+        let cache = PROBE_HEAD_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = cache.as_ref()
+            && hit.key == key
+            && hit.expires > now
+        {
+            return std::sync::Arc::clone(&hit.bytes);
+        }
+    }
+    let extra = BTreeMap::from([(String::from("content-type"), String::from("text/plain"))]);
+    let head = crate::http_io::format_response_head_styled(
+        status,
+        Some(body.len()),
+        &extra,
+        security,
+        disposition,
+        crate::http_io::ResponseVersion::Http11,
+        header_case,
+        crate::http_io::ResponseBodyMode::Normal,
+    );
+    let mut bytes = head.into_bytes();
+    bytes.extend_from_slice(body);
+    let rendered: std::sync::Arc<[u8]> = std::sync::Arc::from(bytes);
+    let mut cache = PROBE_HEAD_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *cache = Some(CachedProbeHead {
+        key,
+        expires: now + std::time::Duration::from_secs(1),
+        bytes: std::sync::Arc::clone(&rendered),
+    });
+    rendered
+}
+
+/// Writes pre-rendered probe bytes under one shared deadline.
+#[cfg(feature = "resilience")]
+async fn write_pre_rendered_probe<S>(
+    stream: &mut S,
+    bytes: &[u8],
+    timeouts: crate::server_config::ServerTimeouts,
+    disposition: ConnectionDisposition,
+) -> Result<(), orion_contracts::DomainError>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt as _;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeouts.write_chunk_ms.max(1));
+    let phase = std::sync::atomic::AtomicU8::new(0);
+    let operation = async {
+        stream.write_all(bytes).await.map_err(|_err| crate::http_dispatch::internal("write failed"))?;
+        match disposition {
+            ConnectionDisposition::KeepAlive => {
+                phase.store(1, std::sync::atomic::Ordering::Relaxed);
+                stream.flush().await.map_err(|_err| crate::http_dispatch::internal("flush failed"))?;
+            }
+            ConnectionDisposition::Close => {
+                phase.store(2, std::sync::atomic::Ordering::Relaxed);
+                stream.shutdown().await.map_err(|_err| crate::http_dispatch::internal("shutdown failed"))?;
+            }
+        }
+        Ok::<(), orion_contracts::DomainError>(())
+    };
+    tokio::time::timeout_at(deadline, operation).await.map_err(|_elapsed| {
+        crate::http_dispatch::internal(match phase.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => "flush timeout",
+            2 => "shutdown timeout",
+            _ => "write timeout",
+        })
+    })??;
+    Ok(())
+}
+
 /// Answers an eligible probe directly on the connection, skipping request
 /// hooks, sanitization, admission, dispatch isolation, and the invoker.
 ///
@@ -103,20 +233,21 @@ where
     if targets.policies.redirects.response_for(&request.path).is_some() {
         return None;
     }
-    let (status, body, extra) = crate::http_probe::fast_get_probe_response(request, &targets.policies)?;
+    let (status, body, _extra) = crate::http_probe::fast_get_probe_response(request, &targets.policies)?;
     let requested = crate::http_conn::compute_disposition(request, request_count, &targets.cancellation);
     let requested = crate::http_conn::apply_connection_lifetime(
         requested,
         connection_started.elapsed(),
         targets.policies.connection_lifetime,
     );
-    let mut options = crate::http_io::ResponseWriteOptions::http11(
+    let rendered = cached_probe_response(
+        status,
+        body,
         targets.transport_security,
-        targets.policies.timeouts,
+        targets.policies.header_case,
         requested,
     );
-    options.header_case = targets.policies.header_case;
-    let written = crate::http_io::write_response_with_version(stream, status, body, &extra, options).await;
+    let written = write_pre_rendered_probe(stream, &rendered, targets.policies.timeouts, requested).await;
     if let Some(runtime) = &targets.policies.access_log {
         runtime.emit_captured(
             log_capture,
@@ -244,5 +375,64 @@ mod fast_path_tests {
             fast_get_probe_response(&live, &crate::route_policies::RoutePolicies::default()).is_none(),
             "without configured probes the invoker keeps receiving /livez"
         );
+    }
+
+    #[test]
+    fn cached_probe_response_matches_the_generic_renderer() {
+        use crate::http_io::ConnectionDisposition;
+        use crate::http_version::TransportSecurity;
+        use crate::server_config::HeaderCasePolicy;
+
+        let extra = BTreeMap::from([(String::from("content-type"), String::from("text/plain"))]);
+        for (status, body) in [(200_u16, b"alive".as_slice()), (503_u16, b"unhealthy".as_slice())] {
+            let expected_head = crate::http_io::format_response_head_styled(
+                status,
+                Some(body.len()),
+                &extra,
+                TransportSecurity::Plain,
+                ConnectionDisposition::KeepAlive,
+                crate::http_io::ResponseVersion::Http11,
+                HeaderCasePolicy::Lowercase,
+                crate::http_io::ResponseBodyMode::Normal,
+            );
+            let mut expected = expected_head.into_bytes();
+            expected.extend_from_slice(body);
+            let rendered = cached_probe_response(
+                status,
+                body,
+                TransportSecurity::Plain,
+                HeaderCasePolicy::Lowercase,
+                ConnectionDisposition::KeepAlive,
+            );
+            assert_eq!(rendered[..], expected[..], "pre-rendered bytes equal the generic head plus body");
+            let again = cached_probe_response(
+                status,
+                body,
+                TransportSecurity::Plain,
+                HeaderCasePolicy::Lowercase,
+                ConnectionDisposition::KeepAlive,
+            );
+            assert!(std::sync::Arc::ptr_eq(&rendered, &again), "second call hits the cache entry");
+        }
+        for (security, casing, disposition) in [
+            (TransportSecurity::Tls, HeaderCasePolicy::Title, ConnectionDisposition::Close),
+            (TransportSecurity::Tls, HeaderCasePolicy::Lowercase, ConnectionDisposition::KeepAlive),
+        ] {
+            let body = b"alive".as_slice();
+            let expected_head = crate::http_io::format_response_head_styled(
+                200,
+                Some(body.len()),
+                &extra,
+                security,
+                disposition,
+                crate::http_io::ResponseVersion::Http11,
+                casing,
+                crate::http_io::ResponseBodyMode::Normal,
+            );
+            let mut expected = expected_head.into_bytes();
+            expected.extend_from_slice(body);
+            let rendered = cached_probe_response(200, body, security, casing, disposition);
+            assert_eq!(rendered[..], expected[..], "variant {security:?}/{casing:?}/{disposition:?} matches the generic renderer");
+        }
     }
 }

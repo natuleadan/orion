@@ -116,13 +116,14 @@ async fn dispatch_isolated(
             None => Ok(dispatch.await),
         };
         let result: DispatchResult = outcome.unwrap_or_else(|_| {
-            crate::access_log::record_http_outcome(504, started);
+            if policies.red_metrics { crate::access_log::record_http_outcome(504, started); }
             crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 504, "HTTP_REQUEST_TIMEOUT", &destroy_emitted);
             Err(DomainError::new(ErrorKind::Timeout, "HTTP_REQUEST_TIMEOUT", "request timed out"))
         });
         complete_shed_permit(shed_permit.take(), &result, started);
         return result;
     }
+    let record_outcome = policies.red_metrics;
     let request_id_owned = request_id.to_owned();
     let joined_fut = tokio::spawn(async move {
         dispatch_with_hooks_tracked(
@@ -142,18 +143,18 @@ async fn dispatch_isolated(
             output
         }
         Ok(Err(join)) if join.is_panic() => {
-            crate::access_log::record_http_outcome(500, started);
+            if record_outcome { crate::access_log::record_http_outcome(500, started); }
             crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 500, "HTTP_SERVER", &destroy_emitted);
             Err(DomainError::new(ErrorKind::Internal, "HTTP_SERVER", "request handler panicked"))
         }
         Ok(Err(_)) => {
-            crate::access_log::record_http_outcome(503, started);
+            if record_outcome { crate::access_log::record_http_outcome(503, started); }
             crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 503, "HTTP_SERVER", &destroy_emitted);
             Err(internal("request cancelled"))
         }
         Err(_) => {
             abort_handle.abort();
-            crate::access_log::record_http_outcome(504, started);
+            if record_outcome { crate::access_log::record_http_outcome(504, started); }
             crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 504, "HTTP_REQUEST_TIMEOUT", &destroy_emitted);
             Err(DomainError::new(ErrorKind::Timeout, "HTTP_REQUEST_TIMEOUT", "request timed out"))
         }
@@ -241,7 +242,7 @@ async fn dispatch_inner(
             Ok((status, _, _)) => *status,
             Err(error) => error.kind().http_status(),
         };
-        crate::access_log::record_http_outcome(status, started);
+        if policies.red_metrics { crate::access_log::record_http_outcome(status, started); }
         return early;
     }
     let correlation = if let Some(trace_id) = parse_traceparent(request.headers.get("traceparent").map(String::as_str)) {

@@ -132,7 +132,7 @@ impl crate::builder::AppBuilder {
     /// bounded by the declared routes; raw paths are never recorded.
     #[must_use]
     pub fn with_route_status_metrics(mut self) -> Self {
-        self.route_status_metrics = true;
+        self.metrics_opt_ins.status = true;
         self
     }
 
@@ -142,7 +142,21 @@ impl crate::builder::AppBuilder {
     /// cardinality stays bounded by declared routes.
     #[must_use]
     pub fn with_route_duration_metrics(mut self) -> Self {
-        self.route_duration_metrics = true;
+        self.metrics_opt_ins.duration = true;
+        self
+    }
+
+    /// Records RED outcome counters for dispatched requests (opt-in).
+    ///
+    /// Builder-built apps do not record RED outcomes for dispatched
+    /// requests unless a metrics consumer is configured
+    /// (`with_red_metrics`, `with_route_status_metrics`,
+    /// `with_route_duration_metrics` or `with_metrics_registry`); the
+    /// pipeline instances built for this app then record outcomes at
+    /// their exit. Pre-dispatch transport rejections still record.
+    #[must_use]
+    pub fn with_red_metrics(mut self) -> Self {
+        self.metrics_opt_ins.red = true;
         self
     }
 

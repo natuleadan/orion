@@ -122,7 +122,7 @@ async fn roundtrip_route(invoker: Arc<dyn OperationInvoker>, request: &[u8]) -> 
     let mut mux = ProtocolMux::new();
     mux.register_http(Box::new(RouteMetaHttp));
     let policies =
-        RoutePolicies { route_status_metrics: true, ..RoutePolicies::default() };
+        RoutePolicies { metrics_opt_ins: crate::route_policies::MetricsOptIns { status: true, ..Default::default() }, ..RoutePolicies::default() };
     let targets = ConnectionTargets {
         mux: Arc::new(mux),
         invoker,
@@ -155,7 +155,7 @@ fn metrics_registry_and_route_metrics_propagate_from_builder() {
         .build()
         .expect("build app with registry and route metrics");
     assert!(app.metrics_registry.is_some(), "builder registry reaches the built app");
-    assert!(app.route_status_metrics, "builder route metrics flag reaches the built app");
+    assert!(app.metrics_opt_ins.status, "builder route metrics flag reaches the built app");
 
     let bare = AppBuilder::default()
         .with_bind(crate::server_config::BindAddress::Tcp(addr))
@@ -179,7 +179,7 @@ fn metrics_registry_and_route_metrics_propagate_from_builder() {
     );
 
     assert!(bare.metrics_registry.is_none(), "registry stays off unless configured");
-    assert!(!bare.route_status_metrics, "route metrics stay off unless configured");
+    assert!(!bare.metrics_opt_ins.status, "route metrics stay off unless configured");
 }
 
 #[test]
@@ -436,4 +436,65 @@ fn jwt_preset_wires_bearer_auth_in_one_call() {
         .build()
         .expect("build app with jwt preset");
     assert!(app.auth.is_some(), "jwt preset reaches the built app auth router");
+}
+
+#[test]
+fn red_recording_follows_builder_opt_in() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let serve_once = |with_red: bool| async move {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe listener");
+            let addr = probe.local_addr().expect("local addr");
+            drop(probe);
+            let cancel = CancellationToken::new();
+            let mut builder = AppBuilder::default()
+                .with_mode(crate::server_config::StartMode::Serve)
+                .with_bind(crate::server_config::BindAddress::Tcp(addr))
+                .with_invoker(Arc::new(Echo))
+                .with_cancellation(cancel.clone());
+            if with_red {
+                builder = builder.with_red_metrics();
+            }
+            let app = builder.build().expect("build app");
+            let task = tokio::spawn(async move { app.run().await });
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut stream = loop {
+                match tokio::net::TcpStream::connect(addr).await {
+                    Ok(stream) => break stream,
+                    Err(error) => {
+                        assert!(tokio::time::Instant::now() < deadline, "server at {addr} never listened: {error}");
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                }
+            };
+            stream
+                .write_all(b"GET /other HTTP/1.1\r\nHost: api.test\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write request");
+            let mut out = Vec::new();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_end(&mut out)).await;
+            cancel.cancel();
+            let _ = task.await;
+            out
+        };
+        let bare_addr: std::net::SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
+        let bare = AppBuilder::default()
+            .with_mode(crate::server_config::StartMode::Serve)
+            .with_bind(crate::server_config::BindAddress::Tcp(bare_addr))
+            .with_invoker(Arc::new(Echo))
+            .build()
+            .expect("build bare app");
+        assert!(!(bare.factory)().outcome_metrics_enabled(), "bare builder pipelines do not record outcomes");
+        let before = orion_contracts::status_class_snapshot().success;
+        let response = serve_once(true).await;
+        assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"), "opted app serves");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while orion_contracts::status_class_snapshot().success <= before {
+            assert!(tokio::time::Instant::now() < deadline, "opted app records its RED outcome");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
 }

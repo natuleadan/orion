@@ -8,6 +8,29 @@ pub const HTTP_ERRORS_TOTAL: &str = "orion_http_errors_total";
 
 static HTTP_ERRORS: HttpErrorCounter = HttpErrorCounter::new();
 
+static RED_RECORDING_ENABLED: PortableAtomicU64 = PortableAtomicU64::new(1);
+
+/// Enables process-wide RED recording.
+///
+/// Recording is on by default for direct users of this crate. Composition
+/// roots that mount no metrics consumer should disable it (see
+/// [`disable_red_recording`]) so the hot path pays no counter updates;
+/// the last call wins process-wide.
+pub fn enable_red_recording() {
+    RED_RECORDING_ENABLED.store(1);
+}
+
+/// Disables process-wide RED recording; see [`enable_red_recording`].
+pub fn disable_red_recording() {
+    RED_RECORDING_ENABLED.store(0);
+}
+
+/// Returns whether process-wide RED recording is currently enabled.
+#[must_use]
+pub fn red_recording_enabled() -> bool {
+    RED_RECORDING_ENABLED.load() != 0
+}
+
 /// Monotonic counter of translated HTTP errors.
 #[derive(Debug)]
 pub struct HttpErrorCounter {
@@ -42,7 +65,11 @@ impl Default for HttpErrorCounter {
 
 /// Records one translated HTTP error in the process-wide counter.
 pub fn record_http_error() -> u64 {
-    HTTP_ERRORS.record()
+    if red_recording_enabled() {
+        HTTP_ERRORS.record()
+    } else {
+        http_errors_total()
+    }
 }
 
 /// Returns the process-wide HTTP error total.
@@ -344,6 +371,9 @@ pub fn record_red(status: u16, duration_ms: u64) -> StatusClass {
 /// Records one process-wide RED observation preserving microsecond histogram precision.
 #[must_use]
 pub fn record_red_micros(status: u16, duration_us: u64) -> StatusClass {
+    if !red_recording_enabled() {
+        return StatusClass::from_status(status);
+    }
     let class = RED.record(status, duration_us / 1_000);
     STATUS_CLASSES.record(class);
     DURATION_HISTOGRAM.record_us(duration_us);

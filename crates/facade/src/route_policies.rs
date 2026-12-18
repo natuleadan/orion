@@ -60,6 +60,11 @@ pub type NotFoundHandlerFn =
 pub type MethodNotAllowedHandlerFn =
     dyn Fn(&crate::HttpRequest, &str) -> (u16, Vec<u8>, BTreeMap<String, String>) + Send + Sync;
 
+/// Opt-in metrics surfaces recorded at dispatch (status/duration/RED).
+#[derive(Debug, Clone, Copy, Default)] pub(crate) struct MetricsOptIns {
+    pub(crate) status: bool, pub(crate) duration: bool, pub(crate) red: bool,
+}
+
 /// Auth and WebSocket upgrade policies applied before ordinary dispatch.
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
@@ -80,12 +85,10 @@ pub struct RoutePolicies {
     /// Span exporter receiving one automatic server span per dispatched request.
     #[cfg(feature = "resilience")]
     pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
-    /// Whether per-template route status counters are recorded (opt-in).
-    #[cfg(feature = "resilience")]
-    pub(crate) route_status_metrics: bool,
-    /// Whether per-template route duration histograms are recorded (opt-in).
-    #[cfg(feature = "resilience")]
-    pub(crate) route_duration_metrics: bool,
+    /// Opt-in metrics surfaces recorded at dispatch (status/duration/RED).
+    pub(crate) metrics_opt_ins: MetricsOptIns,
+    /// Effective RED gate for dispatch sites: any metrics surface configured.
+    pub(crate) red_metrics: bool,
     /// Whether gzip response compression is negotiated (opt-in).
     pub(crate) response_compression: bool,
     /// Optional runtime switch pausing TCP acceptance across clones.

@@ -57,7 +57,7 @@ pub struct AppBuilder {
     pub(crate) logger: Option<crate::app_logger::AppLogger>,
     #[cfg(feature = "resilience")]
     pub(crate) health_probes: Vec<(String, Arc<dyn orion_contracts::HealthProbe + Send + Sync>)>,
-    pub(crate) metrics_registry: Option<Arc<orion_contracts::metrics_registry::InstrumentCatalog>>, pub(crate) route_status_metrics: bool, pub(crate) route_duration_metrics: bool, pub(crate) slo_window: Option<(u64, u32)>,
+    pub(crate) metrics_registry: Option<Arc<orion_contracts::metrics_registry::InstrumentCatalog>>, pub(crate) metrics_opt_ins: crate::route_policies::MetricsOptIns, pub(crate) slo_window: Option<(u64, u32)>,
     mux: ProtocolMux, pub(crate) extra_http: Vec<Box<dyn crate::mux::HttpProtocolAdapter>>,
     pub(crate) invoker: Option<Arc<dyn OperationInvoker>>, pub(crate) streaming_invoker: Option<crate::route_policies::StreamingInvokerSlot>, factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
     shared_guards: crate::shared::SharedGuards,
@@ -107,7 +107,7 @@ impl Default for AppBuilder {
             logger: None,
             #[cfg(feature = "resilience")]
             health_probes: Vec::new(),
-            metrics_registry: None, route_status_metrics: false, route_duration_metrics: false, accept_control: None, tcp_accept_options: crate::tcp_accept::TcpAcceptOptions::default(), slo_window: None,
+            metrics_registry: None, metrics_opt_ins: crate::route_policies::MetricsOptIns::default(), accept_control: None, tcp_accept_options: crate::tcp_accept::TcpAcceptOptions::default(), slo_window: None,
             mux: ProtocolMux::new(), extra_http: Vec::new(),
             invoker: None, streaming_invoker: None, factory: Arc::new(Pipeline::new),
             shared_guards: crate::shared::SharedGuards::new(),
@@ -323,10 +323,13 @@ impl AppBuilder {
             shared_guards.fill_missing(profile.shared_guards());
         }
         let shared = Arc::new(shared_guards);
+        let outcome_metrics = self.metrics_opt_ins.red || self.metrics_opt_ins.status || self.metrics_opt_ins.duration || self.metrics_registry.is_some();
         let family_factory = crate::transport_quotas::apply_family(unshared_factory, self.transport_family);
         let request_scope = self.request_scope.clone();
-        let factory: Arc<dyn Fn() -> Pipeline + Send + Sync> =
-            Arc::new(move || family_factory().with_shared_bundle(&shared).with_request_scope_opt(request_scope.clone()));
+        let factory: Arc<dyn Fn() -> Pipeline + Send + Sync> = Arc::new(move || {
+            let pipeline = family_factory().with_shared_bundle(&shared).with_request_scope_opt(request_scope.clone());
+            if outcome_metrics { pipeline.with_outcome_metrics() } else { pipeline }
+        });
         let mut mux = self.mux;
         crate::http_adapters::register_extra(&mut mux, self.extra_http);
         Ok(App {
@@ -346,7 +349,7 @@ impl AppBuilder {
             span_exporter: self.span_exporter.clone(),
             logger: self.logger.clone(),
             health_probes: crate::health_probes::RegisteredHealthProbes(Arc::from(self.health_probes)),
-            metrics_registry: self.metrics_registry.clone(), route_status_metrics: self.route_status_metrics, route_duration_metrics: self.route_duration_metrics, response_compression: self.response_compression, compression_level: self.compression_level, accept_control: self.accept_control, tcp_accept_options: self.tcp_accept_options, slo_window: self.slo_window,
+            metrics_registry: self.metrics_registry.clone(), metrics_opt_ins: self.metrics_opt_ins, response_compression: self.response_compression, compression_level: self.compression_level, accept_control: self.accept_control, tcp_accept_options: self.tcp_accept_options, slo_window: self.slo_window,
             cancellation: self.cancellation,
             shutdown_drain_ms: self.shutdown_drain_ms,
             timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,

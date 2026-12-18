@@ -107,6 +107,7 @@ pub struct Pipeline {
     keepalive: HttpKeepAliveBuffer,
     csrf_cookie_mode: Option<orion_security::CsrfCookieMode>, subject_slot: Option<Arc<std::sync::Mutex<Option<String>>>>,
     dynamic_etag: bool,
+    outcome_metrics: bool,
 }
 impl Default for Pipeline {
     fn default() -> Self {
@@ -147,6 +148,7 @@ impl Default for Pipeline {
             keepalive: HttpKeepAliveBuffer::new(),
             csrf_cookie_mode: None, subject_slot: None,
             dynamic_etag: false,
+            outcome_metrics: false,
         }
     }
 }
@@ -185,10 +187,7 @@ impl Pipeline {
     /// Applies a declarative runtime chain: stage presence, order and bypasses.
     #[must_use]
     pub fn with_chain(mut self, chain: &StageChain) -> Self {
-        self.chain_valid = chain.validate().is_ok();
-        self.skip_paths = chain.skip_paths().to_vec();
-        self.chain = Some(chain.clone());
-        self
+        self.chain_valid = chain.validate().is_ok(); self.skip_paths = chain.skip_paths().to_vec(); self.chain = Some(chain.clone()); self
     }
     /// Registers behavior for a custom stage inserted into the chain.
     #[must_use]
@@ -336,10 +335,7 @@ impl Pipeline {
     pub fn with_retry(mut self, retry: RetryPolicy) -> Self { self.retry = Some(retry); self }
     /// Sets the failure policy gating retries when the breaker is open.
     #[must_use]
-    pub fn with_failure_policy(mut self, policy: FailurePolicy) -> Self {
-        self.failure_policy = policy;
-        self
-    }
+    pub fn with_failure_policy(mut self, policy: FailurePolicy) -> Self { self.failure_policy = policy; self }
     /// Sets the default upstream timeout in milliseconds.
     #[must_use]
     pub const fn with_timeout_ms(mut self, timeout_ms: u64) -> Self { self.timeout_ms = Some(timeout_ms); self }
@@ -351,20 +347,10 @@ impl Pipeline {
     }
     /// Enables the named features checked by route `flag_gate`s.
     #[must_use]
-    pub fn with_features(mut self, features: &[&str]) -> Self {
-        self.features
-            .extend(features.iter().map(|flag| String::from(*flag)));
-        self
-    }
+    pub fn with_features(mut self, features: &[&str]) -> Self { self.features.extend(features.iter().map(|flag| String::from(*flag))); self }
     /// Installs a dynamic live feature checker (e.g. bound to [`crate::FlagGateGuard`]) for route gates.
     #[must_use]
-    pub fn with_feature_checker(
-        mut self,
-        checker: FeatureChecker,
-    ) -> Self {
-        self.feature_checker = Some(checker);
-        self
-    }
+    pub fn with_feature_checker(mut self, checker: FeatureChecker) -> Self { self.feature_checker = Some(checker); self }
     /// Binds a live reloadable [`crate::FlagGateGuard`] directly to route `flag_gate` checks.
     #[cfg(feature = "toml-config")]
     #[must_use]
@@ -390,6 +376,19 @@ impl Pipeline {
     /// Enables opt-in CSRF double-submit cookie issuance on safe requests and rotation on mutations.
     #[must_use]
     pub const fn with_csrf_cookie_issuance(mut self, mode: orion_security::CsrfCookieMode) -> Self { self.csrf_cookie_mode = Some(mode); self }
+    /// Records RED outcome counters at the `invoke` exit (opt-in).
+    ///
+    /// Off by default so the hot path pays no counter updates unless a
+    /// metrics consumer wants them; the application builder enables this
+    /// when a metrics surface is configured. Direct `Pipeline` users
+    /// (and custom factories that never call this) previously recorded
+    /// outcomes unconditionally and must now opt in explicitly.
+    #[must_use]
+    pub const fn with_outcome_metrics(mut self) -> Self { self.outcome_metrics = true; self }
+    /// Returns whether RED outcome recording is enabled for this pipeline.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn outcome_metrics_enabled(&self) -> bool { self.outcome_metrics }
     /// Enables weak dynamic `ETag` on 200 GET/HEAD without one; matching `If-None-Match` answers 304.
     #[must_use]
     pub const fn with_dynamic_etag(mut self) -> Self { self.dynamic_etag = true; self }
@@ -427,7 +426,9 @@ impl Pipeline {
             (res, _) => res,
         };
         let status = result.as_ref().map_or_else(|err| err.kind().http_status(), |out| out.status);
-        crate::access_log::record_http_outcome(status, started);
+        if self.outcome_metrics {
+            crate::access_log::record_http_outcome(status, started);
+        }
         result
     }
     async fn invoke_inner(&mut self, req: PipelineRequest<'_>) -> Result<OperationOutput, DomainError> {

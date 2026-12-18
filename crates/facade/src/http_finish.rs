@@ -90,8 +90,8 @@ where
         captured.span_id = crate::access_log::hex_bytes(&span.context().span_id);
         if captured.trace_id.is_empty() { captured.trace_id = crate::access_log::hex_bytes(&span.context().trace_id); }
     }
-    let record_status = targets.policies.route_status_metrics;
-    let record_duration = targets.policies.route_duration_metrics;
+    let record_status = targets.policies.metrics_opt_ins.status;
+    let record_duration = targets.policies.metrics_opt_ins.duration;
     let route_template = if record_status || record_duration { crate::server_span::route_template(&targets.mux, &request.method, &request.path) } else { None };
     let compression_policies = targets.policies.response_compression.then(|| targets.policies.clone());
     let accept_encoding = request.headers.get("accept-encoding").cloned();

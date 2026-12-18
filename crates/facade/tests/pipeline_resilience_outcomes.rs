@@ -198,7 +198,7 @@ fn pipeline_records_dispatched_outcomes_in_red_counters() {
         let ctx = context();
 
         let before = red_snapshot();
-        let mut pipeline = Pipeline::new();
+        let mut pipeline = Pipeline::new().with_outcome_metrics();
         let call = mk_call("orders.create", b"{}");
         pipeline
             .invoke(PipelineRequest::new(&ctx, &call, &Echo, &empty, "POST", "/o"))
@@ -213,7 +213,7 @@ fn pipeline_records_dispatched_outcomes_in_red_counters() {
         );
 
         let failing = FailingInvoker;
-        let mut failing_pipeline = Pipeline::new();
+        let mut failing_pipeline = Pipeline::new().with_outcome_metrics();
         let call2 = mk_call("orders.create", b"{}");
         failing_pipeline
             .invoke(PipelineRequest::new(&ctx, &call2, &failing, &empty, "POST", "/o"))
@@ -230,7 +230,7 @@ fn pipeline_records_dispatched_outcomes_in_red_counters() {
         // 4xx outcomes increment requests and the client-error class,
         // never the server-error counter for that dispatch.
         let classes_before = orion_contracts::status_class_snapshot();
-        let mut not_found_pipeline = Pipeline::new();
+        let mut not_found_pipeline = Pipeline::new().with_outcome_metrics();
         let call3 = mk_call("orders.create", b"{}");
         not_found_pipeline
             .invoke(PipelineRequest::new(&ctx, &call3, &NotFoundFail, &empty, "POST", "/o"))
@@ -248,7 +248,7 @@ fn pipeline_records_dispatched_outcomes_in_red_counters() {
         let counting = CountingEcho { calls: Arc::new(AtomicU32::new(0)) };
         let counting_calls = Arc::clone(&counting.calls);
         let mut idem_pipeline =
-            Pipeline::new().with_idempotency(IdempotencyGuard::new(60_000));
+            Pipeline::new().with_outcome_metrics().with_idempotency(IdempotencyGuard::new(60_000));
         let replay_before = red_snapshot().requests;
         for _ in 0..2 {
             let call4 = mk_call("orders.create", b"{}");

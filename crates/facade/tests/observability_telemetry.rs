@@ -289,6 +289,7 @@ fn http_and_h2c_outcomes_feed_complete_red_errors_and_microseconds() {
             let app = AppBuilder::default()
                 .with_bind(BindAddress::Tcp(candidate))
                 .with_invoker(Arc::new(StatusInvoker))
+                .with_red_metrics()
                 .with_cancellation(token.clone())
                 .build()
                 .expect("build server");

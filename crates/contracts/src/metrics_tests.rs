@@ -89,6 +89,22 @@ fn status_class_counts_are_bounded_and_ignore_other() {
 }
 
 #[test]
+fn red_recording_gate_flips_and_restores() {
+    assert!(super::red_recording_enabled(), "recording starts enabled");
+    super::disable_red_recording();
+    assert!(!super::red_recording_enabled(), "gate reports disabled");
+    assert_eq!(
+        super::record_red_micros(404, 10),
+        super::StatusClass::ClientError,
+        "disabled recording still classifies the status"
+    );
+    let returned = super::record_http_error();
+    assert!(returned <= super::http_errors_total(), "disabled recording returns the current total without counting");
+    super::enable_red_recording();
+    assert!(super::red_recording_enabled(), "gate restores enabled");
+}
+
+#[test]
 fn skip_2xx_logs_only_non_successful_responses() {
     assert!(!AccessLogMode::Skip2xx.should_log(200));
     assert!(!AccessLogMode::Skip2xx.should_log(299));

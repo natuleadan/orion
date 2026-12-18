@@ -312,6 +312,12 @@ pub(crate) fn unix_ms_u64() -> u64 {
 }
 
 /// Records one HTTP outcome in RED microsecond counters and unified error total.
+///
+/// Hot success paths gate their calls on the pipeline/policies RED
+/// opt-ins; transport-level rejection and admin outcomes call this
+/// unconditionally (rare paths, and pre-dispatch rejections have no
+/// pipeline to gate on). The contracts-level recording switch still
+/// applies underneath both.
 pub(crate) fn record_http_outcome(status: u16, started: Instant) {
     let _ = orion_contracts::record_red_micros(status, elapsed_us(started));
     if status >= 400 {

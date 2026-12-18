@@ -372,14 +372,14 @@ where
             let bytes = bounded.bytes_written();
             let err_code = finish_res.as_ref().err().map(|e| e.code().to_owned());
             let final_status = finish_res.as_ref().map_or_else(|e| e.kind().http_status(), |()| status);
-            record_http_outcome(final_status, started);
+            if targets.policies.red_metrics { record_http_outcome(final_status, started); }
             if let Some(runtime) = &targets.policies.access_log {
                 runtime.emit_captured(enriched_log.as_ref(), final_status, elapsed_ms(started), bytes, err_code.as_deref());
             }
             if let Some(span_ref) = span {
                 span_ref.finish(final_status);
             }
-            if let Some(tpl) = targets.policies.route_status_metrics.then(|| route_template(&targets.mux, &request.method, &request.path)).flatten() {
+            if let Some(tpl) = targets.policies.metrics_opt_ins.status.then(|| route_template(&targets.mux, &request.method, &request.path)).flatten() {
                 record_route_status(tpl, static_method(&request.method), final_status);
             }
             Some(if err_code.is_none() { requested } else { ConnectionDisposition::Close })

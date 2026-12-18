@@ -294,7 +294,7 @@ impl H2Service {
                 captured.trace_id = crate::access_log::hex_bytes(&span.context().trace_id);
             }
         }
-        let template = if self.policies.route_status_metrics {
+        let template = if self.policies.metrics_opt_ins.status {
             crate::server_span::route_template(&self.mux, &request.method, &request.path)
         } else {
             None

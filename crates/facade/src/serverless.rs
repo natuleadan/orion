@@ -182,7 +182,7 @@ impl ServerlessApp {
                 captured.trace_id = crate::access_log::hex_bytes(&span.context().trace_id);
             }
         }
-        let template = if policies.route_status_metrics {
+        let template = if policies.metrics_opt_ins.status {
             crate::server_span::route_template(&self.mux, &http_request.method, &http_request.path)
         } else {
             None
@@ -373,7 +373,7 @@ mod tests {
     async fn configured_policies_reach_modelled_dispatch() {
         let mut mux = ProtocolMux::new();
         mux.register_http(Box::new(SrvMeta));
-        let policies = RoutePolicies { route_status_metrics: true, ..RoutePolicies::default() };
+        let policies = RoutePolicies { metrics_opt_ins: crate::route_policies::MetricsOptIns { status: true, ..Default::default() }, ..RoutePolicies::default() };
         let app = ServerlessApp::new(mux, Arc::new(Echo), Arc::new(Pipeline::new))
             .with_policies(policies);
         let response = app

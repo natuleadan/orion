@@ -328,14 +328,14 @@ fn finish_h3_observability(state: &H3ServeState, request: &HttpRequest, started:
             captured.trace_id = hex_bytes(&span_ref.context().trace_id);
         }
     }
-    let template = if state.policies.route_status_metrics {
+    let template = if state.policies.metrics_opt_ins.status {
         route_template(&state.mux, &request.method, &request.path)
     } else {
         None
     };
     let has_template = template.is_some() || state.mux.has_route_template(&request.method, &request.path);
     let obs_method = static_method(&request.method);
-    record_http_outcome(status, started);
+    if state.policies.red_metrics { record_http_outcome(status, started); }
     if let Some(runtime) = &state.policies.access_log {
         runtime.emit_captured(obs_log.as_ref(), status, elapsed_ms(started), resp_len, error_code);
     }
