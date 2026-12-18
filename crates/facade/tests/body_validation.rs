@@ -355,3 +355,63 @@ fn query_and_form_duplicates_reject_after_decode_and_form_needs_ct() {
         assert_eq!(calls.load(Ordering::SeqCst), 1, "handler ran once for the valid call");
     });
 }
+
+#[test]
+fn body_schema_rejects_present_non_json_content_type_with_415() {
+    use orion_contracts::{
+        FieldDescriptor, Presence, PrimitiveKind, ProjectionRole, SchemaDescriptor, SchemaNode,
+        Sensitivity, UnknownFieldsPolicy,
+    };
+
+    static STR: SchemaNode = SchemaNode::Primitive(PrimitiveKind::Str);
+    static FIELDS: &[FieldDescriptor] = &[FieldDescriptor {
+        name: "name",
+        alias: None,
+        schema: &STR,
+        presence: Presence::Required,
+        sensitivity: Sensitivity::Normal,
+        constraints: &[],
+        default_value: None,
+        min_role: ProjectionRole::Public,
+    }];
+    static SCHEMA: SchemaDescriptor = SchemaDescriptor {
+        name: "CreateOrder",
+        unknown_fields: UnknownFieldsPolicy::Reject,
+        fields: FIELDS,
+    };
+
+    run(async {
+        let ctx = context();
+        let invoker = Counting { calls: Arc::new(AtomicU32::new(0)) };
+        let calls = Arc::clone(&invoker.calls);
+        let table = RouteTable::new()
+            .group("orders", RoutePolicy::new().with_body_schema(&SCHEMA))
+            .route("/orders", "orders");
+        let call = mk_call("orders.create", br#"{"name":"amy"}"#);
+        for (label, headers) in [
+            ("text/plain", BTreeMap::from([(String::from("content-type"), String::from("text/plain"))])),
+            ("form", BTreeMap::from([(String::from("Content-Type"), String::from("application/x-www-form-urlencoded"))])),
+        ] {
+            let mut pipeline = Pipeline::new().with_route_table(table.clone());
+            let err = pipeline
+                .invoke(PipelineRequest::new(&ctx, &call, &invoker, &headers, "POST", "/orders"))
+                .await
+                .expect_err("present non-JSON media type rejected");
+            assert_eq!(err.kind().http_status(), 415, "{label} answers 415");
+            assert_eq!(err.code(), "VALIDATION_BODY_MEDIA_TYPE", "{label} media-type code");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "handler never runs on 415");
+        for headers in [
+            BTreeMap::new(),
+            BTreeMap::from([(String::from("content-type"), String::from("application/json; charset=utf-8"))]),
+            BTreeMap::from([(String::from("content-type"), String::from("application/vnd.orders+json"))]),
+        ] {
+            let mut pipeline = Pipeline::new().with_route_table(table.clone());
+            pipeline
+                .invoke(PipelineRequest::new(&ctx, &call, &invoker, &headers, "POST", "/orders"))
+                .await
+                .expect("absent or JSON media type keeps the lenient path");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "handler ran for every accepted media type");
+    });
+}

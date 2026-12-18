@@ -80,6 +80,9 @@ fn write_json_value(value: &JsonValue, out: &mut String, indent: Option<&str>, d
                 return Err(CodecError::NonFiniteNumber);
             }
             let _ = write!(out, "{f}");
+            if !out.rsplit(['[', ',', ':', '{', ' ']).next().is_some_and(|tail| tail.contains(['.', 'e', 'E'])) {
+                out.push_str(".0");
+            }
         }
         JsonValue::String(s) => write_escaped_string(s, out),
         JsonValue::Array(items) => {
@@ -150,4 +153,26 @@ fn write_escaped_string(s: &str, out: &mut String) {
         }
     }
     out.push('"');
+}
+
+#[cfg(test)]
+mod float_render_tests {
+    use alloc::string::String;
+    use alloc::vec;
+
+    use super::to_json_string;
+    use crate::json::{JsonValue, parse_json};
+
+    #[test]
+    fn integral_floats_keep_their_fraction_marker_on_render() {
+        for (value, expected) in [(JsonValue::Float(1.0), "1.0"), (JsonValue::Float(-4.0), "-4.0"), (JsonValue::Float(1.5), "1.5"), (JsonValue::Float(1e20), "100000000000000000000.0")] {
+            let rendered = to_json_string(&value).expect("finite floats render");
+            assert_eq!(rendered, expected, "float render keeps variant marker");
+            let reparsed = parse_json(&rendered).expect("rendered float reparses");
+            assert!(matches!(reparsed, JsonValue::Float(_)), "1.0 round-trips as Float, not Integer: {rendered}");
+        }
+        assert_eq!(to_json_string(&JsonValue::Integer(1)).expect("integer renders"), "1", "integers stay bare");
+        let nested = JsonValue::Object([(String::from("a"), JsonValue::Array(vec![JsonValue::Float(2.0)]))].into_iter().collect());
+        assert_eq!(to_json_string(&nested).expect("nested renders"), "{\"a\":[2.0]}", "nested floats keep marker");
+    }
 }

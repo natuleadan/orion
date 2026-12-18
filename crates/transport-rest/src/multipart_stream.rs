@@ -258,6 +258,8 @@ impl StreamingMultipartParser {
                     }
                 }
                 ParseState::AfterBoundary => {
+                    let padding = self.buf.iter().position(|byte| *byte != b' ' && *byte != b'\t').unwrap_or(self.buf.len());
+                    self.buf.drain(..padding);
                     if self.buf.len() < 2 {
                         self.state = ParseState::AfterBoundary;
                         return Ok(());
@@ -333,19 +335,19 @@ impl StreamingMultipartParser {
         if self.parts.len() >= self.limits.max_parts {
             return Err(RestError::PayloadLimitExceeded);
         }
-        let is_file = filename.is_some();
-        if is_file {
+        let is_upload = filename.is_some();
+        if is_upload {
             self.file_count += 1;
             if self.file_count > self.limits.max_files {
                 return Err(RestError::PayloadLimitExceeded);
             }
         }
-        let part_cap = if is_file {
-            self.limits.max_part_bytes.min(self.limits.max_file_size)
+        let part_cap = if is_upload {
+            self.limits.max_part_bytes.min(self.limits.max_file_bytes)
         } else {
-            self.limits.max_part_bytes.min(self.limits.max_field_size)
+            self.limits.max_part_bytes.min(self.limits.max_field_bytes)
         };
-        let mode = if is_file { BodyStorageMode::Auto } else { BodyStorageMode::Memory };
+        let mode = if is_upload { BodyStorageMode::Auto } else { BodyStorageMode::Memory };
         let spool = UploadSpool::with_threshold(
             mode,
             u64::try_from(part_cap).unwrap_or(u64::MAX),

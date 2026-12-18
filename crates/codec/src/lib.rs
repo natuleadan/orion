@@ -17,6 +17,8 @@ pub mod json_pointer;
 #[cfg(feature = "json")]
 pub mod json_scan;
 #[cfg(feature = "json")]
+pub mod json_numeric;
+#[cfg(feature = "json")]
 pub mod json_write;
 #[cfg(feature = "json5")]
 pub mod json5;
@@ -76,7 +78,7 @@ pub use openapi_params::{
 #[cfg(all(feature = "json", feature = "alloc", target_has_atomic = "ptr"))]
 pub use projection::project_for_context;
 #[cfg(feature = "json")]
-pub use projection::project_for_role;
+pub use projection::{apply_schema_defaults, project_for_role};
 #[cfg(feature = "sse-decode")]
 pub use sse::{SseEvent, SseFrameDecoder, fuzz_parse_sse};
 #[cfg(feature = "toml")]

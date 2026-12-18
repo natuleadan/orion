@@ -235,6 +235,7 @@ async fn handle_admin_connection(
                 &err,
                 TransportSecurity::Plain,
                 body_mode,
+                crate::http_io::ResponseVersion::Http11,
             )
             .await;
             if let Some(span) = &span_capture { span.finish(status); }
@@ -259,6 +260,7 @@ async fn handle_admin_connection(
             &err,
             TransportSecurity::Plain,
             body_mode,
+            crate::http_io::ResponseVersion::Http11,
         )
         .await;
         if let Some(span) = &span_capture { span.finish(status); }

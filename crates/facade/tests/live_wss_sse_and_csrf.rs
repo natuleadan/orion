@@ -101,7 +101,7 @@ fn ready_hooks() -> (Arc<orion_runtime::HookRegistry>, Arc<std::sync::atomic::At
     let flag = Arc::new(AtomicBool::new(false));
     let f2 = Arc::clone(&flag);
     let mut reg = orion_runtime::HookRegistry::new();
-    reg.subscribe("ready", orion_runtime::LifecycleHook::ListenerReady, move |_| {
+    reg.subscribe("ready", orion_runtime::LifecycleEvent::ListenerReady, move |_| {
         f2.store(true, Ordering::Release);
     });
     (Arc::new(reg), flag)
@@ -412,5 +412,59 @@ fn csrf_pipeline_issues_cookie_on_safe_request_and_rotates_on_mutation() {
         let bad_req = PipelineRequest::new(&ctx, &post_call, &invoker, &bad_hdrs, "POST", "/items");
         let err = pipeline.invoke(bad_req).await.expect_err("mismatched CSRF rejects");
         assert_eq!(err.kind(), ErrorKind::Forbidden);
+    });
+}
+
+#[test]
+fn dynamic_etag_answers_304_on_matching_if_none_match() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let mut pipeline = Pipeline::new().with_dynamic_etag();
+        let ctx = CallContext::new(
+            TenantScope::Global,
+            CorrelationId::new(Uuid::from_bytes([2; 16])),
+            CancellationToken::new(),
+            ReadConsistency::Primary,
+            ProjectionRole::Public,
+        );
+        let invoker = OkInvoker;
+        let call = OperationCall {
+            operation: String::from("GET /asset"),
+            payload: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        let empty: BTreeMap<String, String> = BTreeMap::new();
+        let first = PipelineRequest::new(&ctx, &call, &invoker, &empty, "GET", "/asset");
+        let out = pipeline.invoke(first).await.expect("first GET succeeds");
+        let etag = out.metadata.get("etag").expect("weak etag attached").clone();
+        assert!(etag.starts_with("W/\"") && etag.ends_with('"'), "weak validator shape: {etag}");
+        assert!(!out.payload.is_empty(), "first response carries the body");
+
+        let strong_form = etag.trim_start_matches("W/").to_owned();
+        for candidate in [etag.clone(), strong_form, String::from("*"), format!("\"stale\", {etag}")] {
+            let hdrs = BTreeMap::from([(String::from("if-none-match"), candidate.clone())]);
+            let req = PipelineRequest::new(&ctx, &call, &invoker, &hdrs, "GET", "/asset");
+            let hit = pipeline.invoke(req).await.expect("conditional GET succeeds");
+            assert_eq!(hit.status, 304, "matching candidate {candidate} answers 304");
+            assert!(hit.payload.is_empty(), "304 carries no body for {candidate}");
+            assert_eq!(hit.metadata.get("etag"), Some(&etag), "304 keeps the validator");
+        }
+        let miss_hdrs = BTreeMap::from([(String::from("if-none-match"), String::from("\"other\""))]);
+        let miss = PipelineRequest::new(&ctx, &call, &invoker, &miss_hdrs, "GET", "/asset");
+        let miss_out = pipeline.invoke(miss).await.expect("non-matching GET succeeds");
+        assert_eq!(miss_out.status, 200, "non-matching candidate keeps 200");
+        assert!(!miss_out.payload.is_empty(), "non-matching candidate keeps the body");
+
+        let post = PipelineRequest::new(&ctx, &call, &invoker, &empty, "POST", "/asset");
+        let post_out = pipeline.invoke(post).await.expect("POST succeeds");
+        assert!(!post_out.metadata.contains_key("etag"), "no dynamic etag outside GET/HEAD");
+
+        let mut plain = Pipeline::new();
+        let plain_req = PipelineRequest::new(&ctx, &call, &invoker, &empty, "GET", "/asset");
+        let plain_out = plain.invoke(plain_req).await.expect("opt-out pipeline succeeds");
+        assert!(!plain_out.metadata.contains_key("etag"), "etag stays opt-in");
     });
 }

@@ -413,4 +413,52 @@ mod tests {
             assert_eq!(out.status, 200, "both breakers configured still admit once");
         }
     }
+    #[tokio::test]
+    async fn half_open_probe_is_released_when_the_call_times_out() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ScriptedInvoker {
+            calls: std::sync::Arc<AtomicUsize>,
+        }
+        impl OperationInvoker for ScriptedInvoker {
+            fn invoke<'a>(&'a self, _ctx: &'a CallContext, _call: OperationCall) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+                Box::pin(async move {
+                    let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        return Err(DomainError::new(orion_contracts::ErrorKind::Internal, "PROBE_DOWN", "probe downstream down"));
+                    }
+                    if n == 1 {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    Ok(OperationOutput { status: 200, payload: Vec::new(), metadata: BTreeMap::new() })
+                })
+            }
+        }
+        let route_table = crate::route_policies::RouteTable::new().group("g", crate::route_policies::RoutePolicy::new()).route("/probe", "g");
+        let bundle = SharedGuards::new().with_route_breaker("/probe", orion_resilience::TripGate::new(1, 1));
+        let invoker = ScriptedInvoker { calls: std::sync::Arc::new(AtomicUsize::new(0)) };
+        let ctx = context();
+        let call = call();
+        // First call opens the breaker (threshold 1); its pipeline drops after.
+        {
+            let mut pipeline = Pipeline::new().with_route_table(route_table.clone()).with_shared_bundle(&bundle);
+            let first = pipeline.invoke(PipelineRequest::new(&ctx, &call, &invoker, &BTreeMap::new(), "GET", "/probe")).await;
+            assert!(first.is_err(), "first call reaches the failing handler and opens the breaker");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        // Cooldown elapsed: the probe is admitted, then killed by the 10 ms
+        // pipeline timeout while the handler sleeps. Dropping that pipeline
+        // must release the probe slot via the RAII guard.
+        {
+            let mut pipeline = Pipeline::new().with_route_table(route_table.clone()).with_shared_bundle(&bundle).with_timeout_ms(10);
+            let probed = pipeline.invoke(PipelineRequest::new(&ctx, &call, &invoker, &BTreeMap::new(), "GET", "/probe")).await;
+            assert!(probed.is_err(), "probe call times out mid-flight");
+        }
+        // A fresh pipeline over the same shared breaker admits a new probe
+        // instead of rejecting it forever as a concurrent probe.
+        let mut pipeline = Pipeline::new().with_route_table(route_table).with_shared_bundle(&bundle).with_timeout_ms(10);
+        let third = pipeline.invoke(PipelineRequest::new(&ctx, &call, &invoker, &BTreeMap::new(), "GET", "/probe")).await.expect("released probe admits a new call");
+        assert_eq!(third.status, 200, "new probe reaches the handler after the timed-out one was released");
+    }
+
 }

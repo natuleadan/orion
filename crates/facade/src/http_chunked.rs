@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use orion_contracts::{DomainError, ErrorKind};
 
-use crate::http_io::{read_into_buffer, validate_header_line};
+use crate::http_io::{read_into_buffer, validate_header_line_borrowed};
 use crate::http_server::MAX_HEADER_BYTES;
 use crate::http_util::{bad_request, headers_too_large, is_tchar};
 use crate::pipeline::HttpKeepAliveBuffer;
@@ -33,7 +33,7 @@ async fn ensure_crlf_line<S: tokio::io::AsyncRead + Unpin>(
             if pos > max_line {
                 return Err(too_large());
             }
-            if buffer.raw_buf()[..pos].iter().any(|b| *b < 0x20 || *b == 0x7f) {
+            if buffer.raw_buf()[..pos].iter().any(|b| (*b < 0x20 && *b != b'\t') || *b == 0x7f) {
                 return Err(bad_request("invalid chunk line"));
             }
             return Ok(pos);
@@ -175,28 +175,15 @@ pub(crate) async fn decode_chunked_body<S: tokio::io::AsyncRead + Unpin>(
                 let mut trailer_lines = 0_usize;
                 loop {
                     let trailer_len = ensure_crlf_line(stream, buffer, MAX_HEADER_BYTES, LineLimit::HeadersTooLarge).await?;
-                    let trailer = if trailer_len == 0 {
-                        String::new()
-                    } else {
-                        std::str::from_utf8(&buffer.raw_buf()[..trailer_len])
-                            .map_err(|_err| bad_request("invalid trailer header"))?
-                            .to_owned()
-                    };
-                    buffer.drain_raw(trailer_len + 2);
                     if trailer_len == 0 {
+                        buffer.drain_raw(trailer_len + 2);
                         return Ok(out);
                     }
-                    trailer_lines += 1;
-                    if trailer_lines > MAX_TRAILERS {
-                        return Err(headers_too_large("too many trailer headers"));
-                    }
-                    trailer_bytes = trailer_bytes.saturating_add(trailer_len + 2);
-                    if trailer_bytes > MAX_HEADER_BYTES {
-                        return Err(headers_too_large("chunk trailers too large"));
-                    }
-                    let (key, _value) = validate_header_line(&trailer)?;
-                    if matches!(
-                        key.as_str(),
+                    let trailer = std::str::from_utf8(&buffer.raw_buf()[..trailer_len])
+                        .map_err(|_err| bad_request("invalid trailer header"))?;
+                    let (key, _value) = validate_header_line_borrowed(trailer)?;
+                    let forbidden = matches!(
+                        key.as_ref(),
                         "content-length"
                             | "transfer-encoding"
                             | "host"
@@ -216,7 +203,17 @@ pub(crate) async fn decode_chunked_body<S: tokio::io::AsyncRead + Unpin>(
                             | "if-modified-since"
                             | "if-unmodified-since"
                             | "if-range"
-                    ) {
+                    );
+                    buffer.drain_raw(trailer_len + 2);
+                    trailer_lines += 1;
+                    if trailer_lines > MAX_TRAILERS {
+                        return Err(headers_too_large("too many trailer headers"));
+                    }
+                    trailer_bytes = trailer_bytes.saturating_add(trailer_len + 2);
+                    if trailer_bytes > MAX_HEADER_BYTES {
+                        return Err(headers_too_large("chunk trailers too large"));
+                    }
+                    if forbidden {
                         return Err(bad_request("forbidden trailer field"));
                     }
                 }
@@ -299,6 +296,19 @@ mod tests {
                 .expect("chunked body");
             assert_eq!(body, b"hello wor", "payload bytes reassembled verbatim");
             assert!(buffer.raw_buf().is_empty(), "chunked framing fully consumed");
+        });
+    }
+
+    #[test]
+    fn chunked_lines_accept_htab_like_the_rest_of_the_parser() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        runtime.block_on(async {
+            let (mut client, mut server) = tokio::io::duplex(4_096);
+            client.write_all(b"5\t;ext=1\r\nhello\r\n0\r\nx-t:\t1\r\n\r\n").await.expect("write tabbed chunked");
+            drop(client);
+            let mut buffer = HttpKeepAliveBuffer::new();
+            let body = decode_chunked_body(&mut server, &mut buffer, 1_024, Duration::from_secs(2)).await.expect("htab lines decode");
+            assert_eq!(body, b"hello", "payload intact with tabbed framing");
         });
     }
 

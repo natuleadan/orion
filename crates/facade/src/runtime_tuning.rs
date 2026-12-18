@@ -44,6 +44,10 @@ pub struct RuntimeTuning {
     pub enable_io: Option<bool>,
     /// Time driver selection (`None` leaves selection to `enable_all` semantics).
     pub enable_time: Option<bool>,
+    /// Maximum I/O events processed per driver tick (`None` uses the runtime default).
+    pub max_io_events_per_tick: Option<usize>,
+    /// Maximum I/O events processed per busy driver tick (`None` uses the runtime default).
+    pub max_io_events_per_busy_tick: Option<usize>,
 }
 
 /// Tuned runtime created by [`RuntimeTuning::build_runtime`].
@@ -105,6 +109,8 @@ impl RuntimeTuning {
             thread_keep_alive: None,
             enable_io: None,
             enable_time: None,
+            max_io_events_per_tick: None,
+            max_io_events_per_busy_tick: None,
         }
     }
 
@@ -178,6 +184,20 @@ impl RuntimeTuning {
         self
     }
 
+    /// Sets the maximum I/O events processed per driver tick.
+    #[must_use]
+    pub const fn with_max_io_events_per_tick(mut self, capacity: usize) -> Self {
+        self.max_io_events_per_tick = Some(capacity);
+        self
+    }
+
+    /// Sets the maximum I/O events processed per busy driver tick.
+    #[must_use]
+    pub const fn with_max_io_events_per_busy_tick(mut self, capacity: usize) -> Self {
+        self.max_io_events_per_busy_tick = Some(capacity);
+        self
+    }
+
     /// Disables the time driver (see [`Self::build_runtime`] driver selection).
     #[must_use]
     pub const fn without_time_driver(mut self) -> Self {
@@ -209,6 +229,8 @@ impl RuntimeTuning {
             || matches!(self.event_interval, Some(0))
             || matches!(self.global_queue_interval, Some(0))
             || matches!(self.thread_stack_size, Some(0))
+            || matches!(self.max_io_events_per_tick, Some(0))
+            || matches!(self.max_io_events_per_busy_tick, Some(0))
         {
             return Err(invalid("RUNTIME_TUNING_INVALID"));
         }
@@ -244,6 +266,12 @@ impl RuntimeTuning {
         if let Some(keep_alive) = self.thread_keep_alive {
             builder.thread_keep_alive(keep_alive);
         }
+        if let Some(capacity) = self.max_io_events_per_tick {
+            builder.max_io_events_per_tick(capacity);
+        }
+        if let Some(capacity) = self.max_io_events_per_busy_tick {
+            builder.max_io_events_per_busy_tick(capacity);
+        }
         builder
             .build()
             .map(|inner| TunedRuntime { inner })
@@ -267,6 +295,8 @@ mod tests {
         assert!(tuning.thread_keep_alive.is_none(), "keep-alive defaults to the runtime");
         assert!(tuning.enable_io.is_none(), "io selection defaults to enable_all");
         assert!(tuning.enable_time.is_none(), "time selection defaults to enable_all");
+        assert!(tuning.max_io_events_per_tick.is_none(), "io event cap defaults to the runtime");
+        assert!(tuning.max_io_events_per_busy_tick.is_none(), "busy io event cap defaults to the runtime");
         assert_eq!(tuning, RuntimeTuning::new(), "new matches default");
     }
 
@@ -278,6 +308,8 @@ mod tests {
             RuntimeTuning::new().with_event_interval(0),
             RuntimeTuning::new().with_global_queue_interval(0),
             RuntimeTuning::new().with_thread_stack_size(0),
+            RuntimeTuning::new().with_max_io_events_per_tick(0),
+            RuntimeTuning::new().with_max_io_events_per_busy_tick(0),
         ] {
             let err = tuning.build_runtime().expect_err("zero tuning rejected");
             assert_eq!(err.code(), "RUNTIME_TUNING_INVALID", "stable validation code");

@@ -40,7 +40,7 @@ fn wildcard_keeps_exact_path_and_pipeline_rejects_invalid_utf8_with_400() {
         .match_route_checked("GET", "/files/a%20b/c")
         .expect("wildcard valid")
         .expect("wildcard matched");
-    assert_eq!(matched.params.get("rest").map(String::as_str), Some("a%20b/c"), "wildcard stays exact");
+    assert_eq!(matched.params.get("rest").map(String::as_str), Some("a b/c"), "wildcard segments decode like params");
     let mut pipeline = HttpPipeline::new(PipelinePolicy::new());
     let host = [(String::from("host"), String::from("example.test"))];
     let control = HttpRequest::new(HttpMethod::Get, "/users/abc", "", &host, b"", 0);

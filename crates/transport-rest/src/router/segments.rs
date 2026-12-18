@@ -1,5 +1,6 @@
 //! Segment matching and strict path-parameter percent decoding.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use orion_contracts::{Constraint, DecodedStr, MaxBytes, Uuid};
@@ -30,12 +31,15 @@ pub(super) fn split_path(path: &str) -> Vec<&str> {
         .collect()
 }
 
-type SegmentMatch = Option<((u64, usize), BTreeMap<String, String>)>;
+/// Precedence score: per-segment ranks compared lexicographically
+/// (exact 2 > param 1 > wildcard 0), then shorter pattern, then later index.
+pub(super) type RouteScore = (Vec<u8>, Reverse<usize>, usize);
+
+type SegmentMatch = Option<(RouteScore, BTreeMap<String, String>)>;
 
 pub(super) fn match_segments(pattern: &[Segment], req: &[&str]) -> Result<SegmentMatch, RestError> {
     let mut raw_params: Vec<(&str, &str)> = Vec::new();
-    let mut exact_count = 0_u64;
-    let mut param_count = 0_u64;
+    let mut ranks: Vec<u8> = Vec::with_capacity(pattern.len());
 
     for (idx, seg) in pattern.iter().enumerate() {
         match seg {
@@ -43,26 +47,31 @@ pub(super) fn match_segments(pattern: &[Segment], req: &[&str]) -> Result<Segmen
                 if idx > req.len() {
                     return Ok(None);
                 }
-                let rest = req[idx..].join("/");
+                let mut decoded: Vec<String> = Vec::with_capacity(req.len() - idx);
+                for raw in &req[idx..] {
+                    decoded.push(decode_path_component(raw)?);
+                    ranks.push(0);
+                }
+                let rest = decoded.join("/");
                 let mut params = BTreeMap::new();
                 for (param_name, raw) in raw_params {
                     params.insert(String::from(param_name), decode_path_component(raw)?);
                 }
                 params.insert(name.clone(), rest);
-                return Ok(Some(((exact_count * 1_000 + param_count, idx), params)));
+                return Ok(Some(((ranks, Reverse(pattern.len()), idx), params)));
             }
             Segment::Exact(lit) => {
                 if req.get(idx) != Some(&lit.as_str()) {
                     return Ok(None);
                 }
-                exact_count += 1;
+                ranks.push(2);
             }
             Segment::Param(name) => {
                 let Some(val) = req.get(idx) else {
                     return Ok(None);
                 };
                 raw_params.push((name.as_str(), val));
-                param_count += 1;
+                ranks.push(1);
             }
         }
     }
@@ -73,7 +82,7 @@ pub(super) fn match_segments(pattern: &[Segment], req: &[&str]) -> Result<Segmen
     for (param_name, raw) in raw_params {
         params.insert(String::from(param_name), decode_path_component(raw)?);
     }
-    Ok(Some(((exact_count * 1_000_000 + param_count * 1_000, pattern.len()), params)))
+    Ok(Some(((ranks, Reverse(pattern.len()), pattern.len()), params)))
 }
 
 /// Percent-decodes a path capture without translating `+` (reserved in paths).

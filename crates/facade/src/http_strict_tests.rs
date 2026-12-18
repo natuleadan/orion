@@ -8,7 +8,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::{
     ConnectionDisposition, HeaderTimer, ReadOptions, ReadRequestOutcome, RequestSlot,
-    ResponseBodyMode, ResponseWriteOptions, format_response_head_with_mode,
+    ResponseBodyMode, ResponseWriteOptions, format_response_head,
     read_request_buffered_with_limits, write_response_with_version,
 };
 use crate::http_version::TransportSecurity;
@@ -247,24 +247,22 @@ fn head_responses_suppress_body_and_preserve_content_length() {
 #[test]
 fn not_modified_keeps_explicit_content_length() {
     let extra = BTreeMap::from([(String::from("content-length"), String::from("13"))]);
-    let head = format_response_head_with_mode(
+    let head = format_response_head(
         304,
         Some(0),
         &extra,
         TransportSecurity::Plain,
         ConnectionDisposition::KeepAlive,
-        ResponseBodyMode::Normal,
     );
     assert!(head.contains("content-length: 13\r\n"), "explicit 304 length kept: {head}");
     assert!(!head.contains("transfer-encoding"), "no chunked framing: {head}");
     let invalid = BTreeMap::from([(String::from("content-length"), String::from("+13"))]);
-    let head = format_response_head_with_mode(
+    let head = format_response_head(
         304,
         Some(0),
         &invalid,
         TransportSecurity::Plain,
         ConnectionDisposition::KeepAlive,
-        ResponseBodyMode::Normal,
     );
     assert!(!head.contains("content-length"), "signed 304 length dropped: {head}");
 }

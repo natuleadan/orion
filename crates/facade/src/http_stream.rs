@@ -19,13 +19,14 @@ use crate::http_dispatch::{
     correlation_headers, error_body_correlated, parse_traceparent,
 };
 use crate::http_io::{
-    ConnectionDisposition, ResponseBodyMode, WRITE_CHUNK_SIZE, format_response_head_with_mode,
+    ConnectionDisposition, ResponseBodyMode, ResponseVersion, WRITE_CHUNK_SIZE,
+    format_response_head_styled,
 };
 use crate::http_metrics::{InFlightGuard, record_slow_drain_close, record_route_status};
 use crate::http_server::HttpRequest;
 use crate::http_targets::ConnectionTargets;
 use crate::http_version::TransportSecurity;
-use crate::server_config::ServerTimeouts;
+use crate::server_config::{HeaderCasePolicy, ServerTimeouts};
 use crate::server_span::{ServerSpanCapture, route_template, static_method};
 
 
@@ -67,6 +68,8 @@ struct ChunkedSocketSink<'a, S> {
     head_sent: Arc<AtomicBool>,
     finished: bool,
     body_mode: ResponseBodyMode,
+    version: ResponseVersion,
+    header_case: HeaderCasePolicy,
 }
 
 impl<'a, S: AsyncWrite + Unpin + Send> ChunkedSocketSink<'a, S> {
@@ -80,6 +83,8 @@ impl<'a, S: AsyncWrite + Unpin + Send> ChunkedSocketSink<'a, S> {
         ts_ms: u64,
         head_sent: Arc<AtomicBool>,
         body_mode: ResponseBodyMode,
+        version: ResponseVersion,
+        header_case: HeaderCasePolicy,
     ) -> Self {
         Self {
             stream,
@@ -92,6 +97,8 @@ impl<'a, S: AsyncWrite + Unpin + Send> ChunkedSocketSink<'a, S> {
             head_sent,
             finished: false,
             body_mode,
+            version,
+            header_case,
         }
     }
 
@@ -103,12 +110,14 @@ impl<'a, S: AsyncWrite + Unpin + Send> ChunkedSocketSink<'a, S> {
         for (k, v) in correlation_headers(&self.req_id, self.ts_ms) {
             head.metadata.entry(k).or_insert(v);
         }
-        let raw = format_response_head_with_mode(
+        let raw = format_response_head_styled(
             head.status,
             content_len,
             &head.metadata,
             self.security,
             self.disposition,
+            self.version,
+            self.header_case,
             self.body_mode,
         );
         let budget = Duration::from_millis(self.timeouts.write_chunk_ms.max(1));
@@ -143,6 +152,18 @@ impl<S: AsyncWrite + Unpin + Send> ResponseChunkSink for ChunkedSocketSink<'_, S
             }
             let budget = Duration::from_millis(self.timeouts.write_chunk_ms.max(1));
             for piece in chunk.chunks(WRITE_CHUNK_SIZE) {
+                if matches!(self.version, ResponseVersion::Http10) {
+                    // HTTP/1.0 has no chunked framing: close-delimited raw body.
+                    tokio::time::timeout(budget, self.stream.write_all(piece))
+                        .await
+                        .map_err(|_e| DomainError::new(ErrorKind::Timeout, "HTTP_WRITE_TIMEOUT", "write chunk timeout"))?
+                        .map_err(|_e| DomainError::new(ErrorKind::Unavailable, "HTTP_WRITE_FAILED", "write chunk failed"))?;
+                    tokio::time::timeout(budget, self.stream.flush())
+                        .await
+                        .map_err(|_e| DomainError::new(ErrorKind::Timeout, "HTTP_WRITE_TIMEOUT", "flush chunk timeout"))?
+                        .map_err(|_e| DomainError::new(ErrorKind::Unavailable, "HTTP_WRITE_FAILED", "flush chunk failed"))?;
+                    continue;
+                }
                 let mut prefix = [0_u8; 20];
                 let prefix_len = write_chunk_prefix(&mut prefix, piece.len());
                 let prefix_bytes = &prefix[..prefix_len];
@@ -184,7 +205,7 @@ impl<S: AsyncWrite + Unpin + Send> ResponseChunkSink for ChunkedSocketSink<'_, S
             let budget = Duration::from_millis(self.timeouts.write_chunk_ms.max(1));
             let head_only = matches!(self.body_mode, ResponseBodyMode::HeadOnly);
             if self.head_sent.load(Ordering::Acquire) {
-                if !head_only {
+                if !head_only && matches!(self.version, ResponseVersion::Http11) {
                     tokio::time::timeout(budget, self.stream.write_all(b"0\r\n\r\n"))
                         .await
                         .map_err(|_e| DomainError::new(ErrorKind::Timeout, "HTTP_WRITE_TIMEOUT", "write terminator timeout"))?
@@ -229,6 +250,7 @@ async fn handle_streaming_failure<S: AsyncWrite + Unpin>(
     started: Instant,
     targets: &ConnectionTargets,
     body_mode: ResponseBodyMode,
+    version: ResponseVersion,
 ) {
     let status = error.kind().http_status();
     let ts_ms = unix_ms_u64();
@@ -248,12 +270,14 @@ async fn handle_streaming_failure<S: AsyncWrite + Unpin>(
             let body = error_body_correlated(error, req_id, ts_ms);
             let mut headers = correlation_headers(req_id, ts_ms);
             headers.insert(String::from("content-type"), String::from("application/problem+json"));
-            let options = crate::http_io::ResponseWriteOptions::http11(
+            let mut options = crate::http_io::ResponseWriteOptions::http11(
                 targets.transport_security,
                 targets.policies.timeouts,
                 ConnectionDisposition::Close,
             )
             .with_body_mode(body_mode);
+            options.version = version;
+            options.header_case = targets.policies.header_case;
             let _ = crate::http_io::write_response_with_version(stream, status, &body, &headers, options).await;
             if let Some(runtime) = &targets.policies.access_log {
                 runtime.emit_captured(
@@ -277,6 +301,7 @@ pub(crate) async fn try_handle_streaming_http<S>(
     _peer: SocketAddr,
     targets: &ConnectionTargets,
     requested: ConnectionDisposition,
+    version: ResponseVersion,
     req_id: &str,
     log_capture: Option<&LogCapture>,
     started: Instant,
@@ -331,6 +356,8 @@ where
         ts_ms,
         Arc::clone(&head_sent),
         ResponseBodyMode::for_method(&request.method),
+        version,
+        targets.policies.header_case,
     );
     let mut bounded = BoundedChunkSink::new(&mut socket_sink, max_bytes);
     let req_budget = Duration::from_millis(targets.policies.timeouts.request_ms.max(1));
@@ -363,7 +390,7 @@ where
             } else {
                 StreamFailureStage::BeforeHead
             };
-            handle_streaming_failure(stream, &error, stage, req_id, enriched_log.as_ref(), started, targets, ResponseBodyMode::for_method(&request.method)).await;
+            handle_streaming_failure(stream, &error, stage, req_id, enriched_log.as_ref(), started, targets, ResponseBodyMode::for_method(&request.method), version).await;
             if let Some(span_ref) = span {
                 span_ref.finish(error.kind().http_status());
             }
@@ -376,7 +403,7 @@ where
             } else {
                 StreamFailureStage::BeforeHead
             };
-            handle_streaming_failure(stream, &err, stage, req_id, enriched_log.as_ref(), started, targets, ResponseBodyMode::for_method(&request.method)).await;
+            handle_streaming_failure(stream, &err, stage, req_id, enriched_log.as_ref(), started, targets, ResponseBodyMode::for_method(&request.method), version).await;
             if let Some(span_ref) = span {
                 span_ref.finish(504);
             }
@@ -386,114 +413,5 @@ where
 }
 
 #[cfg(test)]
-mod hex_tests {
-    use super::write_chunk_prefix;
-
-    #[test]
-    fn head_only_streaming_suppresses_chunks_and_terminator() {
-        use orion_contracts::{ResponseChunkSink, StreamedOperationHead};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime")
-            .block_on(async {
-                let (mut client, mut server) = tokio::io::duplex(2_048);
-                let head_sent = Arc::new(AtomicBool::new(false));
-                let mut sink = super::ChunkedSocketSink::new(
-                    &mut server,
-                    crate::http_version::TransportSecurity::Plain,
-                    crate::server_config::ServerTimeouts::default(),
-                    crate::http_io::ConnectionDisposition::Close,
-                    "req",
-                    0,
-                    Arc::clone(&head_sent),
-                    crate::http_io::ResponseBodyMode::HeadOnly,
-                );
-                sink.begin(StreamedOperationHead {
-                    status: 200,
-                    metadata: std::collections::BTreeMap::new(),
-                })
-                .await
-                .expect("begin");
-                sink.write_chunk(b"secret-bytes").await.expect("write chunk");
-                sink.finish().await.expect("finish");
-                drop(server);
-                let mut wire = Vec::new();
-                tokio::io::AsyncReadExt::read_to_end(&mut client, &mut wire)
-                    .await
-                    .expect("read wire");
-                let text = String::from_utf8(wire).expect("utf8");
-                assert!(text.starts_with("HTTP/1.1 200"), "status line: {text}");
-                assert!(text.ends_with("\r\n\r\n"), "head only without terminator: {text}");
-                assert!(!text.contains("secret-bytes"), "chunks suppressed: {text}");
-                assert!(!text.contains("chunked"), "no chunked framing on HEAD: {text}");
-                assert!(head_sent.load(Ordering::Acquire), "head marked sent");
-            });
-    }
-
-    #[test]
-    fn chunk_prefix_is_stack_formatted_lower_hex_with_crlf() {
-        let mut out = [0_u8; 20];
-        let n = write_chunk_prefix(&mut out, 0);
-        assert_eq!(&out[..n], b"0\r\n", "zero chunk terminator");
-        let n = write_chunk_prefix(&mut out, 16);
-        assert_eq!(&out[..n], b"10\r\n", "lower-case hex size plus crlf");
-        let n = write_chunk_prefix(&mut out, 0xabcd);
-        assert_eq!(&out[..n], b"abcd\r\n", "multi-digit hex size");
-        let n = write_chunk_prefix(&mut out, 1);
-        assert_eq!(&out[..n], b"1\r\n", "single digit");
-    }
-
-    struct DummyInvoker;
-    impl orion_contracts::OperationInvoker for DummyInvoker {
-        fn invoke<'a>(
-            &'a self,
-            _ctx: &'a orion_contracts::CallContext,
-            _call: orion_contracts::OperationCall,
-        ) -> orion_contracts::BoxFuture<'a, Result<orion_contracts::OperationOutput, orion_contracts::DomainError>> {
-            Box::pin(async { Ok(orion_contracts::OperationOutput { status: 200, payload: Vec::new(), metadata: std::collections::BTreeMap::new() }) })
-        }
-    }
-
-    #[tokio::test]
-    async fn streaming_timeout_after_head_counts_slow_drain_close() {
-        use super::{handle_streaming_failure, StreamFailureStage};
-        use crate::http_metrics::slow_drain_closes;
-        use crate::http_targets::ConnectionTargets;
-        use std::sync::Arc;
-        let (mut client, mut server) = tokio::io::duplex(16);
-        let targets = ConnectionTargets {
-            mux: Arc::new(crate::mux::ProtocolMux::new()),
-            invoker: Arc::new(DummyInvoker),
-            factory: Arc::new(crate::pipeline::Pipeline::new),
-            admission: None,
-            policies: crate::route_policies::RoutePolicies::default(),
-            cancellation: orion_contracts::CancellationToken::new(),
-            hooks: None,
-            transport_security: crate::http_version::TransportSecurity::Plain,
-            peer_credentials: None,
-        };
-        let _ = &mut client;
-        let error = orion_contracts::DomainError::new(
-            orion_contracts::ErrorKind::Timeout,
-            "HTTP_WRITE_TIMEOUT",
-            "write chunk timeout",
-        );
-        let before = slow_drain_closes();
-        handle_streaming_failure(
-            &mut server,
-            &error,
-            StreamFailureStage::AfterHead(64),
-            "req-1",
-            None,
-            std::time::Instant::now(),
-            &targets,
-            crate::http_io::ResponseBodyMode::Normal,
-        )
-        .await;
-        assert!(slow_drain_closes() > before, "slow drain close counter advances");
-    }
-}
+#[path = "http_stream_tests.rs"]
+mod hex_tests;

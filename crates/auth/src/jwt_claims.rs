@@ -99,11 +99,7 @@ pub(crate) fn extract_u64(map: &BTreeMap<String, JsonValue>, key: &str) -> Resul
 }
 
 pub(crate) fn as_u64(value: &JsonValue) -> Result<u64, AccessFailure> {
-    match value {
-        JsonValue::Integer(n) => u64::try_from(*n).map_err(|_e| AccessFailure::InvalidToken),
-        JsonValue::RawNumber(lexeme) => lexeme.parse::<u64>().map_err(|_e| AccessFailure::InvalidToken),
-        _ => Err(AccessFailure::InvalidToken),
-    }
+    value.as_u64().ok_or(AccessFailure::InvalidToken)
 }
 
 #[cfg(test)]

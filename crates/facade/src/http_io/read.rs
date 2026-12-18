@@ -136,7 +136,7 @@ async fn read_head<S: tokio::io::AsyncRead + Unpin>(
 ) -> Result<(String, String, BTreeMap<String, String>, bool), DomainError> {
     let ReadOptions { timeouts, limits, .. } = options;
     let head_budget = Duration::from_millis(timeouts.read_header_ms.max(1));
-    let head_end = read_header_end(stream, buffer, head_budget, timer, limits).await?;
+    let head_end = read_header_end(stream, buffer, head_budget, timeouts.header_progress_window(), timer, limits).await?;
     let head = std::str::from_utf8(&buffer.raw_buf()[..head_end]).map_err(|_err| bad_request("invalid head"))?;
     let parsed = match parse_head_lines(head, limits.max_headers, limits.http_version) {
         Ok(parsed) => parsed,
@@ -158,8 +158,8 @@ async fn read_head<S: tokio::io::AsyncRead + Unpin>(
 async fn finish_body<S>(
     stream: &mut S,
     buffer: &mut HttpKeepAliveBuffer,
-    method: &str,
-    path: &str,
+    method: String,
+    path: String,
     headers: &mut BTreeMap<String, String>,
     max_body: usize,
     timeouts: ServerTimeouts,
@@ -180,10 +180,10 @@ where
         crate::http_chunked::decode_chunked_body(stream, buffer, max_body, body_budget).await?
     };
     let body = crate::http_gunzip::decode_gzip_if_needed(headers, body, max_body)?;
-    let _ = (method, path, limits);
+    let _ = limits;
     Ok(ReadRequestOutcome::Request(HttpRequest {
-        method: method.to_ascii_uppercase(),
-        path: path.to_owned(),
+        method,
+        path,
         headers: std::mem::take(headers),
         body,
         is_http2: false,
@@ -212,12 +212,50 @@ fn body_timeout_error() -> DomainError {
     DomainError::new(ErrorKind::RequestTimeout, "HTTP_READ_BODY_TIMEOUT", "request body read timed out")
 }
 
+/// Progressive head read: the deadline extends by `step` on every
+/// progress-making read, never past `cap` from the first attempt.
+async fn read_header_end_progressive<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    buffer: &mut HttpKeepAliveBuffer,
+    max_header_bytes: usize,
+    initial_budget: Duration,
+    step: Duration,
+    cap: Duration,
+) -> Result<usize, DomainError> {
+    let start = tokio::time::Instant::now();
+    let mut window = initial_budget;
+    let mut scanned = 0_usize;
+    loop {
+        if let Some(pos) = find_header_end(buffer.raw_buf(), &mut scanned) {
+            return if pos > max_header_bytes { Err(headers_too_large("header block too large")) } else { Ok(pos) };
+        }
+        if buffer.raw_buf().len() > max_header_bytes {
+            return Err(headers_too_large("header block too large"));
+        }
+        let remaining_cap = cap.saturating_sub(start.elapsed());
+        if remaining_cap.is_zero() {
+            return Err(header_timeout_error());
+        }
+        match tokio::time::timeout(window.min(remaining_cap), read_into_buffer(stream, buffer)).await {
+            Err(_elapsed) => return Err(header_timeout_error()),
+            Ok(Ok(0)) => return Err(bad_request("incomplete request")),
+            Ok(Ok(_)) => window = step,
+            Ok(Err(error)) => return Err(error),
+        }
+    }
+}
+
 async fn read_header_end_with<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
     buffer: &mut HttpKeepAliveBuffer,
     mut sleep: Option<std::pin::Pin<&mut tokio::time::Sleep>>,
     max_header_bytes: usize,
+    initial_budget: Duration,
+    progress: Option<(Duration, Duration)>,
 ) -> Result<usize, DomainError> {
+    if let Some((step, cap)) = progress {
+        return read_header_end_progressive(stream, buffer, max_header_bytes, initial_budget, step, cap).await;
+    }
     let mut scanned = 0_usize;
     loop {
         if let Some(pos) = find_header_end(buffer.raw_buf(), &mut scanned) {
@@ -247,6 +285,7 @@ pub(crate) async fn read_header_end<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
     buffer: &mut HttpKeepAliveBuffer,
     head_budget: Duration,
+    progress: Option<(Duration, Duration)>,
     timer: Option<&mut HeaderTimer>,
     limits: HttpLimits,
 ) -> Result<usize, DomainError> {
@@ -260,11 +299,11 @@ pub(crate) async fn read_header_end<S: tokio::io::AsyncRead + Unpin>(
     }
     if let Some(timer) = timer {
         let sleep = timer.armed(head_budget);
-        read_header_end_with(stream, buffer, Some(sleep), max_header_bytes).await
+        read_header_end_with(stream, buffer, Some(sleep), max_header_bytes, head_budget, progress).await
     } else {
         let sleep = tokio::time::sleep(head_budget);
         let mut pinned = Box::pin(sleep);
-        read_header_end_with(stream, buffer, Some(pinned.as_mut()), max_header_bytes).await
+        read_header_end_with(stream, buffer, Some(pinned.as_mut()), max_header_bytes, head_budget, progress).await
     }
 }
 
@@ -351,7 +390,7 @@ async fn finish_parsed<S: tokio::io::AsyncRead + Unpin>(
     timer: Option<&mut HeaderTimer>,
 ) -> Result<ReadRequestOutcome, DomainError> {
     let ParsedHead { method, path, mut headers, max_body, .. } = head;
-    finish_body(stream, buffer, &method, &path, &mut headers, max_body, options.timeouts, options.limits, timer).await
+    finish_body(stream, buffer, method, path, &mut headers, max_body, options.timeouts, options.limits, timer).await
 }
 
 /// Parses the next HTTP/1.1 request from a reusable socket buffer.
@@ -372,7 +411,8 @@ where
     let Some(head) = read_request_head(stream, buffer, max_body_for, options, None).await? else {
         return Ok(ReadRequestOutcome::Eof);
     };
-    finish_body(stream, buffer, &head.method, &head.path, &mut { head.headers }, head.max_body, options.timeouts, options.limits, None).await
+    let ParsedHead { method, path, mut headers, max_body, .. } = head;
+    finish_body(stream, buffer, method, path, &mut headers, max_body, options.timeouts, options.limits, None).await
 }
 
 /// Reads with an optional reusable header timer and `100 Continue` support.

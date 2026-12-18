@@ -60,7 +60,7 @@ fn file_body() -> Vec<u8> {
 fn enforces_independent_field_file_and_count_limits() {
     let content_type = "multipart/form-data; boundary=b";
     let limits = MultipartLimits {
-        max_field_size: 4,
+        max_field_bytes: 4,
         ..MultipartLimits::default()
     };
     assert_eq!(
@@ -68,7 +68,7 @@ fn enforces_independent_field_file_and_count_limits() {
         RestError::PayloadLimitExceeded
     );
     let limits = MultipartLimits {
-        max_file_size: 4,
+        max_file_bytes: 4,
         ..MultipartLimits::default()
     };
     assert_eq!(
@@ -84,8 +84,8 @@ fn enforces_independent_field_file_and_count_limits() {
         RestError::PayloadLimitExceeded
     );
     let limits = MultipartLimits {
-        max_field_size: 1,
-        max_file_size: 5,
+        max_field_bytes: 1,
+        max_file_bytes: 5,
         max_files: 1,
         ..MultipartLimits::default()
     };
@@ -340,4 +340,19 @@ fn part_header_quoted_parameters_duplicates_and_empty_names_are_strict() {
         }
     }
     assert_eq!(failed, Some(RestError::PayloadLimitExceeded), "split oversized header still bounded");
+}
+#[test]
+fn anchored_delimiters_skip_preamble_epilogue_and_padding() {
+    let raw = b"preamble junk --b not a line\r\n--b \t \r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue shot --b midline\r\n--bnotacloser\r\nstill field\r\n--b-- \t\r\nepilogue here";
+    let parts = parse_multipart(raw, "multipart/form-data; boundary=b", MultipartLimits::default()).expect("parsed");
+    assert_eq!(parts.len(), 1, "one real part survives anchoring");
+    assert_eq!(parts[0].name, "field");
+    assert_eq!(parts[0].bytes, b"value shot --b midline\r\n--bnotacloser\r\nstill field", "boundary-like content stays inside the part");
+}
+
+#[test]
+fn streaming_parser_accepts_transport_padding_after_delimiters() {
+    let raw = b"--b \t\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nv\r\n--b-- \t\r\n";
+    let parts = streaming_parts(raw);
+    assert_eq!(parts.len(), 1, "padded delimiters close the stream");
 }

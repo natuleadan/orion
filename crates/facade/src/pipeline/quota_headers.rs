@@ -57,6 +57,34 @@ use orion_resilience::CallOutcome;
 
 use super::Pipeline;
 
+/// RAII lease for one admitted half-open breaker probe.
+///
+/// Arming happens when a call wins the single half-open slot; recording the
+/// call outcome disarms it. If the pipeline is dropped first (for example a
+/// timed-out future), `Drop` releases the slot so the breaker cannot wedge
+/// in half-open with a probe nobody will ever record.
+pub(super) struct BreakerProbeGuard {
+    slot: Option<std::sync::Arc<std::sync::Mutex<orion_resilience::TripGate>>>,
+}
+
+impl BreakerProbeGuard {
+    pub(super) fn armed(slot: std::sync::Arc<std::sync::Mutex<orion_resilience::TripGate>>) -> Self {
+        Self { slot: Some(slot) }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.slot = None;
+    }
+}
+
+impl Drop for BreakerProbeGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() && let Ok(mut breaker) = slot.lock() {
+            breaker.release_probe();
+        }
+    }
+}
+
 impl Pipeline {
     pub(super)fn record_breaker_for(
         &mut self,
@@ -78,6 +106,9 @@ impl Pipeline {
                 Err(_) => CallOutcome::ServerFailure,
             };
             breaker.record_outcome(call_outcome, now_ms, self.breaker_observer.as_deref());
+        }
+        if let Some(mut guard) = self.breaker_probe.take() {
+            guard.disarm();
         }
     }
 

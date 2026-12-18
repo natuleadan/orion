@@ -324,12 +324,7 @@ impl OAuthIntrospector for RemoteOAuthIntrospector {
             Some(JsonValue::String(text)) => text.clone(),
             _ => String::new(),
         };
-        let expires_at_ms = match map.get("exp") {
-            Some(JsonValue::Integer(seconds)) => {
-                u64::try_from(*seconds).map_or(now_ms, |s| s.saturating_mul(1000))
-            }
-            _ => now_ms,
-        };
+        let expires_at_ms = map.get("exp").and_then(JsonValue::as_u64).map_or(now_ms, |s| s.saturating_mul(1000));
         Ok(Introspection { active, sub, expires_at_ms })
     }
 }

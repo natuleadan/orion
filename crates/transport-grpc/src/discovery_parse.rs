@@ -1,4 +1,4 @@
-//! Kubernetes `EndpointSlice` and etcd range parsers (split from `discovery_watch`).
+//! Kubernetes `EndpointSlice` and etcd range parsers.
 
 #[cfg(any(
     feature = "k8s-discovery",
@@ -73,10 +73,10 @@ fn extract_slice_port(root: &BTreeMap<String, JsonValue>) -> Option<u16> {
         if matches!(obj.get("protocol"), Some(JsonValue::String(p)) if p.eq_ignore_ascii_case("UDP")) {
             continue;
         }
-        let Some(JsonValue::Integer(raw)) = obj.get("port") else {
+        let Some(raw) = obj.get("port").and_then(JsonValue::as_i64) else {
             continue;
         };
-        let Some(port) = u16::try_from(*raw).ok().filter(|v| *v > 0) else {
+        let Some(port) = u16::try_from(raw).ok().filter(|v| *v > 0) else {
             continue;
         };
         if fallback.is_none() {

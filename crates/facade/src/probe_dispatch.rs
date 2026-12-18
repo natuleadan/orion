@@ -7,7 +7,7 @@ use orion_contracts::{CancellationToken, DomainError};
 #[cfg(feature = "resilience")]
 use crate::access_log::{LogCapture, elapsed_ms};
 #[cfg(feature = "resilience")]
-use crate::http_io::{ConnectionDisposition, write_response_with_disposition};
+use crate::http_io::ConnectionDisposition;
 #[cfg(feature = "resilience")]
 use crate::http_server::HttpRequest;
 #[cfg(feature = "resilience")]
@@ -113,16 +113,13 @@ where
         connection_started.elapsed(),
         targets.policies.connection_lifetime,
     );
-    let written = write_response_with_disposition(
-        stream,
-        status,
-        &body,
-        &extra,
+    let mut options = crate::http_io::ResponseWriteOptions::http11(
         targets.transport_security,
         targets.policies.timeouts,
         requested,
-    )
-    .await;
+    );
+    options.header_case = targets.policies.header_case;
+    let written = crate::http_io::write_response_with_version(stream, status, &body, &extra, options).await;
     if let Some(runtime) = &targets.policies.access_log {
         runtime.emit_captured(
             log_capture,
@@ -178,6 +175,37 @@ mod fast_path_tests {
             kube_probes: Some(Arc::new(KubeProbeState::new())),
             ..crate::route_policies::RoutePolicies::default()
         }
+    }
+
+    #[test]
+    fn fast_probe_write_honors_the_configured_header_casing() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime").block_on(async {
+            let mut policies = policies_with_probes();
+            policies.header_case = crate::server_config::HeaderCasePolicy::Title;
+            let targets = crate::http_targets::ConnectionTargets {
+                mux: Arc::new(crate::mux::ProtocolMux::new()),
+                invoker: Arc::new(crate::harness_stub::StubInvoker::new(orion_contracts::OperationOutput { status: 200, payload: Vec::new(), metadata: BTreeMap::new() })),
+                factory: Arc::new(crate::pipeline::Pipeline::new),
+                admission: None,
+                policies,
+                cancellation: orion_contracts::CancellationToken::new(),
+                hooks: None,
+                transport_security: crate::http_version::TransportSecurity::Plain,
+                peer_credentials: None,
+            };
+            // invoker slot only needs a value; the fast path never calls it.
+            let req = request("GET", "/livez", b"", &[]);
+            let (client, mut server) = tokio::io::duplex(4_096);
+            let mut client = client;
+            let outcome = try_handle_fast_probe(&mut server, &req, &targets, 1, None, std::time::Instant::now(), std::time::Instant::now()).await;
+            assert!(outcome.is_some(), "fast probe handled");
+            drop(server);
+            let mut bytes = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut client, &mut bytes).await.expect("drain probe response");
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains("Content-Type:"), "title casing reaches the probe fast path: {text}");
+            assert!(!text.contains("content-type:"), "lowercase leaks nowhere: {text}");
+        });
     }
 
     #[test]

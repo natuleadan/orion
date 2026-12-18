@@ -469,3 +469,4 @@ fn mcp_adapter_serves_resources_prompts_and_per_tool_closures() {
         .expect("list_orders");
     assert!(String::from_utf8(ro.body).expect("utf8").contains('7'));
 }
+

@@ -388,19 +388,32 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
         let has_route = route_template.is_some_and(|template| self.route_breakers.contains_key(template));
         let key = if has_route { route_template } else { None };
         let retry_after_ms = self.selected_breaker_retry_after_ms(key, now_ms);
+        let probe_was_in_flight = self.selected_probe_in_flight(key);
         match self.check_breaker_for(key, now_ms, failure_policy) {
-            Ok(()) => Ok(None),
+            Ok(()) => { if !probe_was_in_flight { self.arm_probe_guard(key); } Ok(None) }
             Err(error) if error.code() == "RES_CIRCUIT_OPEN" => Ok(Some(crate::pipeline::quota_headers::circuit_open_output(&error, retry_after_ms))),
             Err(error) => Err(error),
         }
     }
+    fn selected_probe_in_flight(&mut self, route_template: Option<&str>) -> bool {
+        let selected = route_template.and_then(|template| self.route_breakers.get_mut(template));
+        let shared = selected.or(self.breaker.as_mut());
+        shared.is_some_and(|breaker| breaker.lock().probe_in_flight())
+    }
+    fn arm_probe_guard(&mut self, route_template: Option<&str>) {
+        let slot = {
+            let selected = route_template.and_then(|template| self.route_breakers.get_mut(template));
+            match selected.or(self.breaker.as_mut()) {
+                Some(crate::shared::Shared::Shared(slot)) if slot.lock().is_ok_and(|breaker| breaker.probe_in_flight()) => Some(std::sync::Arc::clone(slot)),
+                _ => None,
+            }
+        };
+        if let Some(slot) = slot { self.breaker_probe = Some(crate::pipeline::quota_headers::BreakerProbeGuard::armed(slot)); }
+    }
     fn selected_breaker_retry_after_ms(&mut self, route_template: Option<&str>, now_ms: u64) -> u64 {
         let selected = route_template.and_then(|template| self.route_breakers.get_mut(template));
         let shared = selected.or(self.breaker.as_mut());
-        shared.map_or(0, |breaker| {
-            let breaker = breaker.lock();
-            breaker.opened_at_ms().saturating_add(breaker.cooldown_ms()).saturating_sub(now_ms)
-        })
+        shared.map_or(0, |breaker| { let breaker = breaker.lock(); breaker.opened_at_ms().saturating_add(breaker.cooldown_ms()).saturating_sub(now_ms) })
     }
     pub(super)fn check_breaker_for(&mut self, route_template: Option<&str>, now_ms: u64, failure_policy: FailurePolicy) -> Result<(), DomainError> {
         let selected = route_template.and_then(|template| self.route_breakers.get_mut(template));
@@ -411,13 +424,8 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
                 match breaker.allow(now_ms, self.breaker_observer.as_deref()) {
                     Ok(()) => Ok(()),
                     Err(error) => {
-                        // FailOpen proceeds to the handler despite the open
-                        // circuit; FailClosed fast-fails with the rejection.
-                        if decide(breaker.state(), failure_policy).is_ok() {
-                            Ok(())
-                        } else {
-                            Err(DomainError::from(error))
-                        }
+                        // FailOpen proceeds despite the open circuit; FailClosed fast-fails.
+                        if decide(breaker.state(), failure_policy).is_ok() { Ok(()) } else { Err(DomainError::from(error)) }
                     }
                 }
             }

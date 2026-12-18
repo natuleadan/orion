@@ -85,7 +85,7 @@ pub struct Pipeline {
     named_guards: BTreeMap<String, Arc<dyn RouteGuard>>,
     exception_filters: Vec<Arc<dyn crate::interceptor::ErrorRecoverer>>,
     idempotency: Option<Shared<IdempotencyGuard>>,
-    breaker: Option<Shared<TripGate>>, route_breakers: std::collections::BTreeMap<String, Shared<TripGate>>, bulkhead: Option<Shared<Bulkhead>>,
+    breaker: Option<Shared<TripGate>>, route_breakers: std::collections::BTreeMap<String, Shared<TripGate>>, bulkhead: Option<Shared<Bulkhead>>, breaker_probe: Option<quota_headers::BreakerProbeGuard>,
     breaker_observer: Option<Arc<dyn orion_resilience::BreakerObserver>>,
     shedder: Option<LoadShedder>,
     bruteforce: Option<Shared<BruteForceProtector>>,
@@ -105,6 +105,7 @@ pub struct Pipeline {
     stages: Vec<PipelineStage>,
     keepalive: HttpKeepAliveBuffer,
     csrf_cookie_mode: Option<orion_security::CsrfCookieMode>, subject_slot: Option<Arc<std::sync::Mutex<Option<String>>>>,
+    dynamic_etag: bool,
 }
 impl Default for Pipeline {
     fn default() -> Self {
@@ -123,7 +124,7 @@ impl Default for Pipeline {
             named_guards: BTreeMap::new(),
             exception_filters: Vec::new(),
             idempotency: None,
-            breaker: None,
+            breaker: None, breaker_probe: None,
             route_breakers: std::collections::BTreeMap::new(), breaker_observer: None,
             bulkhead: None,
             shedder: None,
@@ -144,6 +145,7 @@ impl Default for Pipeline {
             stages: Vec::new(),
             keepalive: HttpKeepAliveBuffer::new(),
             csrf_cookie_mode: None, subject_slot: None,
+            dynamic_etag: false,
         }
     }
 }
@@ -272,10 +274,10 @@ impl Pipeline {
     pub fn with_idempotency(mut self, guard: IdempotencyGuard) -> Self { self.idempotency = Some(Shared::Shared(Arc::new(std::sync::Mutex::new(guard)))); self }
     /// Sets the circuit breaker for stage 6.
     #[must_use]
-    pub fn with_breaker(mut self, breaker: TripGate) -> Self { self.breaker = Some(Shared::Owned(breaker)); self }
+    pub fn with_breaker(mut self, breaker: TripGate) -> Self { self.breaker = Some(Shared::Shared(std::sync::Arc::new(std::sync::Mutex::new(breaker)))); self }
     /// Installs an opt-in circuit breaker keyed by route prefix instead of the global breaker.
     #[must_use]
-    pub fn with_route_breaker(mut self, template: impl Into<String>, breaker: TripGate) -> Self { self.route_breakers.insert(template.into(), Shared::Owned(breaker)); self }
+    pub fn with_route_breaker(mut self, template: impl Into<String>, breaker: TripGate) -> Self { self.route_breakers.insert(template.into(), Shared::Shared(std::sync::Arc::new(std::sync::Mutex::new(breaker)))); self }
     /// Attaches a [`BreakerObserver`](orion_resilience::BreakerObserver) to observe breaker transitions.
     #[must_use]
     pub fn with_breaker_observer(mut self, observer: Arc<dyn orion_resilience::BreakerObserver>) -> Self { self.breaker_observer = Some(observer); self }
@@ -342,10 +344,7 @@ impl Pipeline {
     }
     /// Sets the default upstream timeout in milliseconds.
     #[must_use]
-    pub const fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.timeout_ms = Some(timeout_ms);
-        self
-    }
+    pub const fn with_timeout_ms(mut self, timeout_ms: u64) -> Self { self.timeout_ms = Some(timeout_ms); self }
     /// Sets the route table resolving per-route policies.
     #[must_use]
     pub fn with_route_table(mut self, table: RouteTable) -> Self {
@@ -392,10 +391,10 @@ impl Pipeline {
     pub fn with_keepalive(mut self, buffer: HttpKeepAliveBuffer) -> Self { self.keepalive = buffer; self }
     /// Enables opt-in CSRF double-submit cookie issuance on safe requests and rotation on mutations.
     #[must_use]
-    pub const fn with_csrf_cookie_issuance(mut self, mode: orion_security::CsrfCookieMode) -> Self {
-        self.csrf_cookie_mode = Some(mode);
-        self
-    }
+    pub const fn with_csrf_cookie_issuance(mut self, mode: orion_security::CsrfCookieMode) -> Self { self.csrf_cookie_mode = Some(mode); self }
+    /// Enables weak dynamic `ETag` on 200 GET/HEAD without one; matching `If-None-Match` answers 304.
+    #[must_use]
+    pub const fn with_dynamic_etag(mut self) -> Self { self.dynamic_etag = true; self }
     /// Attaches request-scoped providers resolved once per call correlation.
     #[must_use]
     pub fn with_request_scope(mut self, registry: Arc<crate::scoped_providers::ScopedProviderRegistry>) -> Self { self.request_scope = Some(registry); self }

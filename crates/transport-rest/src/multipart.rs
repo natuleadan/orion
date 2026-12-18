@@ -13,9 +13,9 @@ pub struct MultipartLimits {
  /// Maximum total body bytes.
     pub max_total_bytes: usize,
  /// Maximum bytes in one field without a filename.
-    pub max_field_size: usize,
+    pub max_field_bytes: usize,
  /// Maximum bytes in one file part with a filename.
-    pub max_file_size: usize,
+    pub max_file_bytes: usize,
  /// Maximum number of file parts in one body.
     pub max_files: usize,
 }
@@ -26,8 +26,8 @@ impl Default for MultipartLimits {
             max_parts: 16,
             max_part_bytes: 1_048_576,
             max_total_bytes: 8 * 1_048_576,
-            max_field_size: 65_536,
-            max_file_size: 1_048_576,
+            max_field_bytes: 65_536,
+            max_file_bytes: 1_048_576,
             max_files: 8,
         }
     }
@@ -310,16 +310,55 @@ pub fn parse_multipart(
         return Err(RestError::BadRequest("invalid multipart boundary"));
     }
     let delimiter = format!("--{boundary}");
-    let closing = format!("{delimiter}--");
-    let segments = split_bytes(body, delimiter.as_bytes());
+    let anchored = format!("\r\n{delimiter}");
+    // Anchored delimiter lines only: at body start or after CRLF, followed by
+    // optional transport padding and then CRLF (next part) or `--` (closing).
+    // Preamble before the first marker and epilogue after closing are skipped,
+    // and boundary-like bytes inside part content never split a part.
+    let mut markers: Vec<usize> = Vec::new();
+    let mut search = 0_usize;
+    while let Some(pos) = find_subslice(&body[search..], anchored.as_bytes()) {
+        let start_at = search + pos + 2;
+        search = start_at + delimiter.len();
+        let mut after = start_at + delimiter.len();
+        while after < body.len() && (body[after] == b' ' || body[after] == b'\t') {
+            after += 1;
+        }
+        if after >= body.len() || body[after..].starts_with(b"--") || body[after..].starts_with(b"\r\n") {
+            markers.push(start_at);
+        }
+    }
+    if body.starts_with(delimiter.as_bytes()) {
+        let mut after = delimiter.len();
+        while after < body.len() && (body[after] == b' ' || body[after] == b'\t') {
+            after += 1;
+        }
+        if after >= body.len() || body[after..].starts_with(b"--") || body[after..].starts_with(b"\r\n") {
+            markers.insert(0, 0);
+        }
+    }
     let mut parts = Vec::new();
     let mut files = 0_usize;
-    for segment in segments {
-        if segment.starts_with(closing.as_bytes()) || segment.is_empty() {
+    let mut saw_closing = false;
+    for (index, &marker) in markers.iter().enumerate() {
+        let mut cursor = marker + delimiter.len();
+        while cursor < body.len() && (body[cursor] == b' ' || body[cursor] == b'\t') {
+            cursor += 1;
+        }
+        if body[cursor..].starts_with(b"--") {
+            saw_closing = true;
+            break;
+        }
+        if !body[cursor..].starts_with(b"\r\n") {
             continue;
         }
-        let segment = strip_crlf(segment);
-        if segment.is_empty() || segment.starts_with(b"--") {
+        let segment_start = cursor + 2;
+        let segment_end = markers.get(index + 1).map_or(body.len(), |next| next.saturating_sub(2));
+        if segment_end < segment_start {
+            continue;
+        }
+        let segment = &body[segment_start..segment_end];
+        if segment.is_empty() {
             continue;
         }
         let split = find_subslice(segment, b"\r\n\r\n")
@@ -327,18 +366,17 @@ pub fn parse_multipart(
         if split > MAX_PART_HEADER_BYTES {
             return Err(RestError::PayloadLimitExceeded);
         }
-
         let raw_value = &segment[split + 4..];
         let value = raw_value.strip_suffix(b"\r\n").unwrap_or(raw_value);
         let (name, filename, part_type) = parse_part_header_block(&segment[..split])?;
-        let is_file = filename.is_some();
+        let is_upload = filename.is_some();
         let over_limit = value.len() > limits.max_part_bytes
-            || (is_file && value.len() > limits.max_file_size)
-            || (!is_file && value.len() > limits.max_field_size);
+            || (is_upload && value.len() > limits.max_file_bytes)
+            || (!is_upload && value.len() > limits.max_field_bytes);
         if over_limit {
             return Err(RestError::PayloadLimitExceeded);
         }
-        if is_file {
+        if is_upload {
             files += 1;
             if files > limits.max_files {
                 return Err(RestError::PayloadLimitExceeded);
@@ -353,6 +391,9 @@ pub fn parse_multipart(
             content_type: part_type,
             bytes: value.to_vec(),
         });
+    }
+    if !saw_closing {
+        return Err(RestError::BadRequest("multipart closing delimiter missing"));
     }
     Ok(parts)
 }
@@ -385,33 +426,7 @@ pub(crate) fn boundary_from(content_type: &str) -> Result<&str, RestError> {
     Err(RestError::BadRequest("missing multipart boundary"))
 }
 
-fn split_bytes<'a>(body: &'a [u8], delimiter: &[u8]) -> Vec<&'a [u8]> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut search = 0;
-    while let Some(pos) = find_subslice(&body[search..], delimiter) {
-        let index = search + pos;
-        if index > start {
-            out.push(&body[start..index]);
-        }
-        start = index + delimiter.len();
-        search = start;
-    }
-    if start < body.len() {
-        out.push(&body[start..]);
-    }
-    out
-}
 
-fn strip_crlf(mut value: &[u8]) -> &[u8] {
-    if value.starts_with(b"--") && let Some(pos) = find_subslice(value, b"\r\n") {
-        value = &value[pos + 2..];
-    }
-    while value.starts_with(b"\r\n") {
-        value = &value[2..];
-    }
-    value
-}
 
 pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {

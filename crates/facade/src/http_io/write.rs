@@ -12,7 +12,7 @@ use tokio::io::AsyncWriteExt;
 use crate::http_dispatch::internal;
 use crate::http_server::reason_phrase;
 
-use crate::http_date::cached_http_date;
+use crate::http_date::with_cached_http_date;
 use crate::http_version::TransportSecurity;
 use crate::server_config::{HeaderCasePolicy, ServerTimeouts};
 
@@ -146,26 +146,6 @@ pub(crate) fn format_response_head(
     )
 }
 
-/// Formats an HTTP/1.1 response head with an explicit body mode.
-pub(crate) fn format_response_head_with_mode(
-    status: u16,
-    content_len: Option<usize>,
-    extra: &BTreeMap<String, String>,
-    security: TransportSecurity,
-    disposition: ConnectionDisposition,
-    body_mode: ResponseBodyMode,
-) -> String {
-    format_response_head_for_mode(
-        status,
-        content_len,
-        extra,
-        security,
-        disposition,
-        ResponseVersion::Http11,
-        body_mode,
-    )
-}
-
 /// Formats a response head with explicit version and header-casing policy.
 #[expect(clippy::too_many_arguments, reason = "head writer mirrors framing, casing and body mode")]
 pub(crate) fn format_response_head_styled(
@@ -291,7 +271,7 @@ fn format_response_head_for_mode(
             Some(len) => {
                 let _ = write!(head, "content-length: {len}\r\n");
             }
-            None if !head_only => head.push_str("transfer-encoding: chunked\r\n"),
+            None if !head_only && version == "HTTP/1.1" => head.push_str("transfer-encoding: chunked\r\n"),
             None => {}
         }
     } else if status == 304
@@ -339,7 +319,7 @@ fn format_response_head_for_mode(
     }
     if !extra.keys().any(|name| name.eq_ignore_ascii_case("date")) {
         head.push_str("date: ");
-        head.push_str(&cached_http_date());
+        with_cached_http_date(|date| head.push_str(date));
         head.push_str("\r\n");
     }
     head.push_str("\r\n");

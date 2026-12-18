@@ -89,13 +89,36 @@ impl Body for OwnedBody {
     }
 }
 
+/// Consecutive empty DATA frames tolerated before the sequence is cut as a protocol error.
+const MAX_CONSECUTIVE_EMPTY_DATA: usize = 10;
+
+fn empty_data_flooded(run: usize) -> bool { run > MAX_CONSECUTIVE_EMPTY_DATA }
+/// Consecutive-empty-DATA tracker: any non-empty frame resets the run.
+struct EmptyDataRun(usize);
+
+impl EmptyDataRun {
+    fn new() -> Self { Self(0) }
+    /// Notes one frame; returns `true` when the run exceeds the cap.
+    fn note(&mut self, frame_len: usize) -> bool {
+        if frame_len == 0 { self.0 += 1; empty_data_flooded(self.0) } else { self.0 = 0; false }
+    }
+}
+
 async fn collect_body_capped(body: Incoming, max_bytes: usize, read_body_ms: u64) -> Result<Vec<u8>, DomainError> {
     let mut pinned = Box::pin(body);
     let mut out = Vec::new();
+    let mut empty_run = EmptyDataRun::new();
     let collecting = std::future::poll_fn(|cx| loop {
         match pinned.as_mut().poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Ok(data) = frame.into_data() {
+                    if empty_run.note(data.len()) {
+                        return Poll::Ready(Err(DomainError::new(
+                            orion_contracts::ErrorKind::BadRequest,
+                            "H2C_EMPTY_DATA_FLOOD",
+                            "consecutive empty DATA frames exceed protocol cap",
+                        )));
+                    }
                     out.extend_from_slice(&data);
                     if out.len() > max_bytes {
                         return Poll::Ready(Err(DomainError::new(
@@ -147,7 +170,9 @@ fn problem_response(
     request_id: &str,
     ts_ms: u64,
     security: TransportSecurity,
+    body_mode: crate::http_io::ResponseBodyMode,
 ) -> hyper::Response<OwnedBody> {
+    let is_head = matches!(body_mode, crate::http_io::ResponseBodyMode::HeadOnly);
     let status = hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     let empty = BTreeMap::new();
     let mut builder = apply_h2c_security_headers(
@@ -162,7 +187,13 @@ fn problem_response(
             builder = builder.header(name, val);
         }
     }
-    match builder.body(OwnedBody::new(error_body_correlated(error, request_id, ts_ms))) {
+    let problem_body = error_body_correlated(error, request_id, ts_ms);
+    let builder = if is_head {
+        builder.header(hyper::header::CONTENT_LENGTH, problem_body.len())
+    } else {
+        builder
+    };
+    match builder.body(OwnedBody::new(if is_head { Vec::new() } else { problem_body })) {
         Ok(response) => response,
         Err(_err) => match hyper::Response::builder()
             .status(status)
@@ -343,14 +374,14 @@ impl H2Service {
                 crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(req_id), status, &error);
                 let resp_len = error_body_correlated(&error, req_id, ts_ms).len();
                 self.emit_pre_dispatch_access_log(Some(req_id_probe), status, started, resp_len, error.code());
-                return Err(Box::new(problem_response(status, &error, req_id, ts_ms, self.transport_security)));
+                return Err(Box::new(problem_response(status, &error, req_id, ts_ms, self.transport_security, crate::http_io::ResponseBodyMode::for_method(&req_id_probe.method))));
             }
         };
         match crate::http_gunzip::decode_gzip_if_needed(headers, body, max_bytes) {
             Ok(body) => Ok(body),
             Err(error) => {
                 let status = error.kind().http_status();
-                Err(Box::new(problem_response(status, &error, req_id, ts_ms, self.transport_security)))
+                Err(Box::new(problem_response(status, &error, req_id, ts_ms, self.transport_security, crate::http_io::ResponseBodyMode::for_method(&req_id_probe.method))))
             }
         }
     }
@@ -368,7 +399,7 @@ impl H2Service {
                 crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(&req_id), status, &error);
                 let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
                 self.emit_pre_dispatch_access_log(None, status, started, resp_len, error.code());
-                return problem_response(status, &error, &req_id, ts_ms, self.transport_security);
+                return problem_response(status, &error, &req_id, ts_ms, self.transport_security, crate::http_io::ResponseBodyMode::for_method(request.method().as_str()));
             }
             None => None,
         };
@@ -401,7 +432,7 @@ impl H2Service {
             crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(&req_id), status, &error);
             let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
             self.emit_pre_dispatch_access_log(Some(&http_request), status, started, resp_len, error.code());
-            return problem_response(status, &error, &req_id, ts_ms, self.transport_security);
+            return problem_response(status, &error, &req_id, ts_ms, self.transport_security, crate::http_io::ResponseBodyMode::for_method(&http_request.method));
         }
         let mut shed_permit = match self.admit_shed(&http_request, &req_id, ts_ms, started) {
             Ok(permit) => permit,
@@ -442,7 +473,7 @@ impl H2Service {
         };
         crate::load_shedder::complete_permit(shed_permit.take(), crate::load_shedder::outcome_status(&outcome), u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         let (response, status, response_bytes, error_code) =
-            self.finish_h2c_response(outcome, accept_encoding.as_deref(), &req_id, ts_ms);
+            self.finish_h2c_response(outcome, accept_encoding.as_deref(), &req_id, ts_ms, crate::http_io::ResponseBodyMode::for_method(&http_request.method));
         self.finish_observability(&observability, started, status, response_bytes, error_code.as_deref());
         response
     }
@@ -462,7 +493,7 @@ impl H2Service {
                 crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(req_id), status, &error);
                 let resp_len = error_body_correlated(&error, req_id, ts_ms).len();
                 self.emit_pre_dispatch_access_log(Some(http_request), status, started, resp_len, error.code());
-                Err(Box::new(problem_response(status, &error, req_id, ts_ms, self.transport_security)))
+                Err(Box::new(problem_response(status, &error, req_id, ts_ms, self.transport_security, crate::http_io::ResponseBodyMode::for_method(&http_request.method))))
             }
         }
     }

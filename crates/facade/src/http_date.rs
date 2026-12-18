@@ -1,7 +1,7 @@
 //! HTTP-date formatting, parsing and per-second response header cache.
 
 #[cfg(any(feature = "resilience", test))]
-use std::sync::{Mutex, OnceLock};
+use std::cell::RefCell;
 #[cfg(any(feature = "resilience", test))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -205,17 +205,30 @@ pub(crate) fn format_http_date(epoch_secs: u64) -> String {
     )
 }
 
-/// Returns the current RFC 7231 date, cached for one wall-clock second.
 #[cfg(any(feature = "resilience", test))]
-pub(crate) fn cached_http_date() -> String {
-    static CACHE: OnceLock<Mutex<(u64, String)>> = OnceLock::new();
+thread_local! {
+    static DATE_CACHE: RefCell<(u64, String)> = const { RefCell::new((u64::MAX, String::new())) };
+}
+
+/// Runs `visit` with the current RFC 7231 date, cached per thread for one
+/// wall-clock second. No lock is taken and nothing is cloned on a cache hit.
+#[cfg(any(feature = "resilience", test))]
+pub(crate) fn with_cached_http_date<R>(visit: impl FnOnce(&str) -> R) -> R {
     let epoch_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
-    let cache = CACHE.get_or_init(|| Mutex::new((u64::MAX, String::new())));
-    let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.0 != epoch_secs {
-        *guard = (epoch_secs, format_http_date(epoch_secs));
-    }
-    guard.1.clone()
+    DATE_CACHE.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        if guard.0 != epoch_secs {
+            *guard = (epoch_secs, format_http_date(epoch_secs));
+        }
+        visit(&guard.1)
+    })
+}
+
+/// Returns the current RFC 7231 date, cached per thread for one wall-clock second.
+#[cfg(any(feature = "resilience", test))]
+#[cfg_attr(not(test), expect(dead_code, reason = "retained accessor over the callback cache; exercised by tests"))]
+pub(crate) fn cached_http_date() -> String {
+    with_cached_http_date(str::to_owned)
 }
 
 #[cfg(test)]
@@ -246,5 +259,13 @@ mod tests {
         assert_eq!(parse_http_date("Sun Nov  6 08:49:37 1994"), Some(784_111_777), "asctime single digit day");
         assert_eq!(parse_http_date("Wed Nov 16 08:49:37 1994"), Some(784_975_777), "asctime two digit day");
         assert_eq!(parse_http_date("not a date"), None, "garbage rejected");
+    }
+
+    #[test]
+    fn cached_date_callback_matches_the_cloned_accessor() {
+        let via_callback = super::with_cached_http_date(str::to_owned);
+        assert_eq!(via_callback, super::cached_http_date(), "callback and clone agree within the second");
+        assert!(via_callback.ends_with(" GMT"), "imf-fixdate shape: {via_callback}");
+        assert_eq!(via_callback.len(), 29, "fixed-width imf-fixdate");
     }
 }

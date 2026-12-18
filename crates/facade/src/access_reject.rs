@@ -60,6 +60,7 @@ pub(crate) async fn reject_observed_with_security<S>(
         err,
         security,
         ResponseBodyMode::Normal,
+        ResponseVersion::Http11,
     )
     .await;
 }
@@ -112,6 +113,7 @@ pub(crate) async fn reject_observed_with_security_mode<S>(
     err: &DomainError,
     security: TransportSecurity,
     body_mode: ResponseBodyMode,
+    version: ResponseVersion,
 ) where
     S: tokio::io::AsyncWrite + Unpin,
 {
@@ -129,12 +131,40 @@ pub(crate) async fn reject_observed_with_security_mode<S>(
     }
     let mut headers = crate::http_dispatch::correlation_headers(&request_id, ts);
     headers.insert(String::from("content-type"), String::from("application/problem+json"));
-    let options = ResponseWriteOptions::http11(
+    let mut options = ResponseWriteOptions::http11(
         security,
         crate::server_config::ServerTimeouts::default(),
         ConnectionDisposition::Close,
     )
     .with_body_mode(body_mode);
+    options.version = version;
     let _ = write_response_with_version(stream, status, &body, &headers, options).await;
 }
 
+#[cfg(test)]
+mod tests {
+    use super::reject_observed_with_security_mode;
+    use crate::http_io::{ResponseBodyMode, ResponseVersion};
+    use crate::http_version::TransportSecurity;
+    use orion_contracts::{DomainError, ErrorKind};
+
+    #[tokio::test]
+    async fn predispatch_rejection_honors_http10_version() {
+        let mut stream: Vec<u8> = Vec::new();
+        let err = DomainError::new(ErrorKind::Unavailable, "ADMISSION_FULL", "admission full");
+        reject_observed_with_security_mode(
+            &mut stream,
+            None,
+            None,
+            std::time::Instant::now(),
+            503,
+            &err,
+            TransportSecurity::Plain,
+            ResponseBodyMode::Normal,
+            ResponseVersion::Http10,
+        )
+        .await;
+        let text = String::from_utf8(stream).expect("utf8 wire");
+        assert!(text.starts_with("HTTP/1.0 503"), "rejection keeps the 1.0 version: {text}");
+    }
+}

@@ -1,5 +1,6 @@
 //! Request-head parsing, strict HTTP/1 validation and interim-continue helpers.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use orion_contracts::DomainError;
@@ -66,8 +67,8 @@ pub(super) fn parse_head_lines(
         if max_headers.is_some_and(|limit| count > limit) {
             return Err(headers_too_large("too many headers"));
         }
-        let (key, value) = validate_header_line(line)?;
-        insert_request_header(&mut headers, &key, &value)?;
+        let (key, value) = validate_header_line_borrowed(line)?;
+        insert_request_header(&mut headers, &key, value)?;
     }
     validate_request_headers(method, version, &headers)?;
     let path = normalize_request_target(method, target)?;
@@ -163,7 +164,12 @@ fn strip_http_scheme(target: &str) -> Option<&str> {
 /// # Errors
 ///
 /// Returns [`DomainError`] (`BadRequest`) on an invalid name token or value byte.
-pub(crate) fn validate_header_line(line: &str) -> Result<(String, String), DomainError> {
+/// Validates one header line without allocating unless the name needs lower-casing.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] (`BadRequest`) on an invalid name token or value byte.
+pub(crate) fn validate_header_line_borrowed(line: &str) -> Result<(Cow<'_, str>, &str), DomainError> {
     let (name, value) = line.split_once(':').ok_or_else(|| bad_request("invalid header"))?;
     if name.is_empty() || !name.bytes().all(is_tchar) {
         return Err(bad_request("invalid header name"));
@@ -172,7 +178,12 @@ pub(crate) fn validate_header_line(line: &str) -> Result<(String, String), Domai
         return Err(bad_request("invalid header value"));
     }
     let trimmed = value.trim_matches(|ch| ch == ' ' || ch == '\t');
-    Ok((name.to_ascii_lowercase(), trimmed.to_owned()))
+    let key = if name.bytes().all(|byte| !byte.is_ascii_uppercase()) {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(name.to_ascii_lowercase())
+    };
+    Ok((key, trimmed))
 }
 
 fn insert_request_header(

@@ -219,6 +219,7 @@ fn header_timer_reuses_one_sleep_slot_across_reads() {
             &mut server,
             &mut buffer,
             std::time::Duration::from_millis(20),
+            None,
             Some(&mut timer),
             crate::server_config::HttpLimits::new(),
         )
@@ -235,6 +236,7 @@ fn header_timer_reuses_one_sleep_slot_across_reads() {
             &mut server2,
             &mut buffer2,
             std::time::Duration::from_millis(20),
+            None,
             Some(&mut timer),
             crate::server_config::HttpLimits::new(),
         )
@@ -342,5 +344,39 @@ fn connection_timer_is_reused_for_first_byte_and_fixed_body() {
         assert_eq!(first_ptr, second_ptr, "same Sleep allocation reused for the body read");
         assert_eq!(timer.allocations, 1, "only one Sleep is allocated across first-byte and body phases");
         assert_eq!(timer.armed_calls, 2, "both the first-byte and the body phase arm the timer");
+    });
+}
+
+#[test]
+fn progressive_header_read_extends_on_progress_but_keeps_the_total_cap() {
+    use tokio::io::AsyncWriteExt as _;
+    run(async {
+        let mut timer = HeaderTimer::new();
+        let limits = crate::server_config::HttpLimits::new();
+        // Drip-feed: two halves 60ms apart. Initial window 25ms, step 200ms, cap 400ms => completes.
+        let (mut client, mut server) = tokio::io::duplex(1_024);
+        let writer = tokio::spawn(async move {
+            let _ = client.write_all(b"GET / HTTP/1.1\r\nHost: x").await;
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            let _ = client.write_all(b"\r\n\r\n").await;
+        });
+        let mut buffer = crate::pipeline::HttpKeepAliveBuffer::new();
+        let window = Some((std::time::Duration::from_millis(200), std::time::Duration::from_millis(400)));
+        let end = read_header_end(&mut server, &mut buffer, std::time::Duration::from_millis(25), window, Some(&mut timer), limits).await.expect("progress extends the deadline");
+        assert_eq!(end, 27, "full head buffered");
+        writer.await.expect("writer done");
+        // Silent peer still times out at the initial window, and a slow drip past the cap is cut.
+        let (mut client2, mut server2) = tokio::io::duplex(1_024);
+        let drip = tokio::spawn(async move {
+            for _ in 0..20 {
+                if client2.write_all(b"x").await.is_err() { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            }
+        });
+        let mut buffer2 = crate::pipeline::HttpKeepAliveBuffer::new();
+        let cap = Some((std::time::Duration::from_millis(200), std::time::Duration::from_millis(120)));
+        let err = read_header_end(&mut server2, &mut buffer2, std::time::Duration::from_millis(25), cap, Some(&mut timer), limits).await.expect_err("total cap cuts the drip");
+        assert_eq!(err.code(), "HTTP_READ_HEADER_TIMEOUT", "cap expiry is a header timeout");
+        drip.abort();
     });
 }

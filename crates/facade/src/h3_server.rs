@@ -27,8 +27,27 @@ use crate::request_hooks::{
 use crate::route_policies::RoutePolicies;
 use crate::server_span::{ServerSpanCapture, route_template, static_method};
 
+#[cfg(test)]
+impl H3ServeState {
+    pub(crate) fn test_state(policies: RoutePolicies, invoker: Arc<dyn OperationInvoker>) -> Self {
+        Self {
+            mux: Arc::new(crate::mux::ProtocolMux::new()),
+            invoker,
+            factory: Arc::new(crate::pipeline::Pipeline::new),
+            admission: None,
+            policies,
+            cancellation: orion_contracts::CancellationToken::new(),
+            hooks: None,
+            alt_svc: String::new(),
+            qpack: QpackGuard::default(),
+            active_streams: Arc::new(AtomicUsize::new(0)),
+            stream_done: Arc::new(Notify::new()),
+        }
+    }
+}
+
 #[derive(Clone)]
-struct H3ServeState {
+pub(crate) struct H3ServeState {
     mux: Arc<ProtocolMux>,
     invoker: Arc<dyn OperationInvoker>,
     factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
@@ -100,21 +119,10 @@ pub(crate) async fn serve_h3_with_drain_ms(
         let _ = registry.emit_server_ready_once();
     }
     let state = H3ServeState {
-        mux,
-        invoker,
-        factory,
-        admission,
-        policies: policies.clone(),
-        cancellation: cancellation.clone(),
-        hooks: hooks.clone(),
-        alt_svc: AltSvcConfig {
-            port: bound_port,
-            max_age_secs: 86_400,
-        }
-        .header_value(),
-        qpack: QpackGuard::default(),
-        active_streams: Arc::new(AtomicUsize::new(0)),
-        stream_done: Arc::new(Notify::new()),
+        mux, invoker, factory, admission,
+        policies: policies.clone(), cancellation: cancellation.clone(), hooks: hooks.clone(),
+        alt_svc: AltSvcConfig { port: bound_port, max_age_secs: 86_400 }.header_value(),
+        qpack: QpackGuard::default(), active_streams: Arc::new(AtomicUsize::new(0)), stream_done: Arc::new(Notify::new()),
     };
     loop {
         tokio::select! {
@@ -141,13 +149,7 @@ pub(crate) async fn serve_h3_with_drain_ms(
                 if let Some(ref registry) = hooks {
                     let _ = registry.emit_before_shutdown_once_with_signal("cancellation");
                 }
-                http_drain::drain(
-                    &state.mux,
-                    #[cfg(feature = "wss")]
-                    policies.wss.as_deref(),
-                    shutdown_drain_ms,
-                )
-                .await;
+                http_drain::drain(&state.mux, #[cfg(feature = "wss")] policies.wss.as_deref(), shutdown_drain_ms).await;
                 wait_active_streams(&state.active_streams, &state.stream_done, shutdown_drain_ms).await;
                 server.close();
                 return Ok(());
@@ -161,24 +163,14 @@ async fn wait_active_streams(active: &AtomicUsize, notify: &Notify, drain_ms: u6
     let _ = tokio::time::timeout(Duration::from_millis(drain_ms.max(1)), async {
         loop {
             let notified = notify.notified();
-            if active.load(Ordering::Acquire) == 0 {
-                return;
-            }
+            if active.load(Ordering::Acquire) == 0 { return; }
             notified.await;
         }
-    })
-    .await;
+    }).await;
 }
 
-async fn handle_h3_connection(
-    state: H3ServeState,
-    peer: SocketAddr,
-    incoming: orion_transport_h3::quic::IncomingConnection,
-    _conn_guard: Option<crate::admission::ConnectionGuard>,
-) {
-    let Ok(mut h3_conn) = QuicServer::upgrade_incoming(incoming).await else {
-        return;
-    };
+async fn handle_h3_connection(state: H3ServeState, peer: SocketAddr, incoming: orion_transport_h3::quic::IncomingConnection, _conn_guard: Option<crate::admission::ConnectionGuard>) {
+    let Ok(mut h3_conn) = QuicServer::upgrade_incoming(incoming).await else { return };
     loop {
         tokio::select! {
             next = h3_conn.accept() => {
@@ -186,23 +178,15 @@ async fn handle_h3_connection(
                     Ok(Some(resolver)) => {
                         let stream_state = state.clone();
                         tokio::spawn(async move {
-                            let Ok((req, stream)) = resolver.resolve_request().await else {
-                                return;
-                            };
-                            let _active = ActiveStreamGuard::acquire(
-                                &stream_state.active_streams,
-                                &stream_state.stream_done,
-                            );
+                            let Ok((req, stream)) = resolver.resolve_request().await else { return };
+                            let _active = ActiveStreamGuard::acquire(&stream_state.active_streams, &stream_state.stream_done);
                             handle_h3_stream(&stream_state, peer, req, stream).await;
                         });
                     }
                     Ok(None) | Err(_) => break,
                 }
             }
-            () = wait_cancelled(&state.cancellation) => {
-                let _ = h3_conn.shutdown(0).await;
-                break;
-            }
+            () = wait_cancelled(&state.cancellation) => { let _ = h3_conn.shutdown(0).await; break; }
         }
     }
 }
@@ -215,10 +199,7 @@ fn h3_security_headers(existing: &mut BTreeMap<String, String>, alt_svc: &str) {
     for (name, value) in defaults.render_headers() {
         let lower = name.to_ascii_lowercase();
         if !existing.keys().any(|k| k.eq_ignore_ascii_case(&lower)) {
-            existing.insert(
-                lower,
-                orion_security::HeaderSanitize::sanitize_component(&value),
-            );
+            existing.insert(lower, orion_security::HeaderSanitize::sanitize_component(&value));
         }
     }
     if !existing.keys().any(|k| k.eq_ignore_ascii_case("alt-svc")) {
@@ -236,14 +217,22 @@ fn emit_pre_dispatch_log(
 ) {
     if let Some(runtime) = &policies.access_log {
         let captured = request.map(capture_log_fields);
-        runtime.emit_captured(
-            captured.as_ref(),
-            status,
-            elapsed_ms(started),
-            u64::try_from(response_bytes).unwrap_or(u64::MAX),
-            Some(error_code),
-        );
+        runtime.emit_captured(captured.as_ref(), status, elapsed_ms(started), u64::try_from(response_bytes).unwrap_or(u64::MAX), Some(error_code));
     }
+}
+
+/// HEAD suppression for HTTP/3: empty wire body with the original length.
+///
+/// The computed length wins; a declared `content-length` only fills in
+/// when an upstream stage already stripped the body.
+pub(crate) fn head_suppressed_body<'a>(body: &'a [u8], headers: &mut BTreeMap<String, String>, body_mode: crate::http_io::ResponseBodyMode) -> &'a [u8] {
+    if !matches!(body_mode, crate::http_io::ResponseBodyMode::HeadOnly) {
+        return body;
+    }
+    let computed = body.len();
+    let len = if computed > 0 { computed.to_string() } else { headers.get("content-length").cloned().unwrap_or_else(|| computed.to_string()) };
+    headers.insert(String::from("content-length"), len);
+    &[]
 }
 
 async fn send_h3_problem<S>(
@@ -253,17 +242,15 @@ async fn send_h3_problem<S>(
     req_id: &str,
     ts_ms: u64,
     alt_svc: &str,
+    body_mode: crate::http_io::ResponseBodyMode,
 ) where
     S: orion_transport_h3::wire::H3SendStream,
 {
-    let mut headers = BTreeMap::from([
-        (String::from("content-type"), String::from("application/problem+json")),
-        (String::from("x-request-id"), String::from(req_id)),
-        (String::from("x-timestamp-ms"), ts_ms.to_string()),
-    ]);
+    let mut headers = BTreeMap::from([(String::from("content-type"), String::from("application/problem+json")), (String::from("x-request-id"), String::from(req_id)), (String::from("x-timestamp-ms"), ts_ms.to_string())]);
     h3_security_headers(&mut headers, alt_svc);
     let body = error_body_correlated(error, req_id, ts_ms);
-    let _ = send_h3_response(stream, status, &headers, &body).await;
+    let wire_body: &[u8] = head_suppressed_body(&body, &mut headers, body_mode);
+    let _ = send_h3_response(stream, status, &headers, wire_body).await;
 }
 
 async fn read_validated_h3_request<S>(
@@ -299,25 +286,16 @@ where
         Ok(parsed) => parsed,
         Err(err) => {
             let (status, domain_err) = match err {
-                H3StreamError::HeaderTooLarge => (
-                    431,
-                    DomainError::new(ErrorKind::InvalidInput, "H3_HEADER_TOO_LARGE", "HTTP/3 header section exceeds QPACK cap"),
-                ),
-                H3StreamError::BodyTooLarge => (
-                    413,
-                    DomainError::new(ErrorKind::PayloadTooLarge, "H3_BODY_TOO_LARGE", "HTTP/3 request body too large"),
-                ),
-                H3StreamError::BodyTimeout => (
-                    408,
-                    DomainError::new(ErrorKind::RequestTimeout, "H3_BODY_TIMEOUT", "HTTP/3 request body reading timed out"),
-                ),
+                H3StreamError::HeaderTooLarge => (431, DomainError::new(ErrorKind::InvalidInput, "H3_HEADER_TOO_LARGE", "HTTP/3 header section exceeds QPACK cap")),
+                H3StreamError::BodyTooLarge => (413, DomainError::new(ErrorKind::PayloadTooLarge, "H3_BODY_TOO_LARGE", "HTTP/3 request body too large")),
+                H3StreamError::BodyTimeout => (408, DomainError::new(ErrorKind::RequestTimeout, "H3_BODY_TIMEOUT", "HTTP/3 request body reading timed out")),
                 _ => return None,
             };
             record_http_outcome(status, started);
             emit_pre_dispatch_rejection(state.hooks.as_ref(), Some(&req_id), status, &domain_err);
             let resp_len = error_body_correlated(&domain_err, &req_id, ts_ms).len();
             emit_pre_dispatch_log(&state.policies, Some(&req_probe), status, started, resp_len, domain_err.code());
-            send_h3_problem(stream, status, &domain_err, &req_id, ts_ms, &state.alt_svc).await;
+            send_h3_problem(stream, status, &domain_err, &req_id, ts_ms, &state.alt_svc, crate::http_io::ResponseBodyMode::for_method(&req_probe.method)).await;
             return None;
         }
     };
@@ -336,7 +314,7 @@ where
         emit_pre_dispatch_rejection(state.hooks.as_ref(), Some(&req_id), status, &error);
         let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
         emit_pre_dispatch_log(&state.policies, Some(&http_request), status, started, resp_len, error.code());
-        send_h3_problem(stream, status, &error, &req_id, ts_ms, &state.alt_svc).await;
+        send_h3_problem(stream, status, &error, &req_id, ts_ms, &state.alt_svc, crate::http_io::ResponseBodyMode::for_method(&http_request.method)).await;
         return None;
     }
     Some((http_request, req_id, accept_encoding))
@@ -379,7 +357,7 @@ fn finish_h3_observability(
     }
 }
 
-async fn dispatch_h3_isolated(
+pub(crate) async fn dispatch_h3_isolated(
     state: &H3ServeState,
     http_request: &HttpRequest,
     peer: SocketAddr,
@@ -391,6 +369,35 @@ async fn dispatch_h3_isolated(
         Err(error) => return Err(error),
     };
     let budget_ms = crate::http_dispatch::transport_request_budget_ms(&state.policies, http_request);
+    if matches!(state.policies.dispatch_profile, crate::server_config::DispatchProfile::Inline) {
+        let destroy_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tracked_destroy = Arc::clone(&destroy_emitted);
+        let dispatch = dispatch_with_hooks_tracked(
+            &state.mux,
+            state.invoker.as_ref(),
+            state.factory.as_ref(),
+            http_request,
+            peer,
+            &state.policies,
+            &state.cancellation,
+            state.hooks.clone(),
+            None,
+            tracked_destroy,
+            None,
+        );
+        let result = match budget_ms {
+            Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), dispatch).await {
+                Ok(result) => result,
+                Err(_elapsed) => {
+                    emit_panicked_dispatch_once(state.hooks.as_ref(), req_id, 504, "H3_REQUEST_TIMEOUT", &destroy_emitted);
+                    Err(DomainError::new(ErrorKind::Timeout, "H3_REQUEST_TIMEOUT", "request timed out"))
+                }
+            },
+            None => dispatch.await,
+        };
+        crate::load_shedder::complete_permit(shed_permit.take(), crate::load_shedder::outcome_status(&result), u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        return result;
+    }
     let destroy_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tracked_destroy = Arc::clone(&destroy_emitted);
     let mux = Arc::clone(&state.mux);
@@ -456,7 +463,7 @@ async fn handle_h3_stream<S>(
             emit_pre_dispatch_rejection(state.hooks.as_ref(), Some(&req_id), status, &error);
             let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
             emit_pre_dispatch_log(&state.policies, None, status, started, resp_len, error.code());
-            send_h3_problem(&mut stream, status, &error, &req_id, ts_ms, &state.alt_svc).await;
+            send_h3_problem(&mut stream, status, &error, &req_id, ts_ms, &state.alt_svc, crate::http_io::ResponseBodyMode::for_method(req.method().as_str())).await;
             return;
         }
         None => None,
@@ -466,31 +473,22 @@ async fn handle_h3_stream<S>(
     else {
         return;
     };
-    let span = state
-        .policies
-        .span_exporter
-        .as_ref()
-        .map(|runtime| ServerSpanCapture::capture(&http_request, &state.mux, runtime.clone()));
+    let span = state.policies.span_exporter.as_ref().map(|runtime| ServerSpanCapture::capture(&http_request, &state.mux, runtime.clone()));
     let outcome = dispatch_h3_isolated(state, &http_request, peer, &req_id).await;
     let (status, resp_len, error_code) = match outcome {
         Ok((status, body, mut response_headers)) => {
             response_headers.entry(String::from("x-request-id")).or_insert(req_id);
             response_headers.entry(String::from("x-timestamp-ms")).or_insert_with(|| ts_ms.to_string());
-            let body = maybe_compress_response(
-                Some(&state.policies),
-                status,
-                accept_encoding.as_deref(),
-                &mut response_headers,
-                body,
-            );
+            let body = maybe_compress_response(Some(&state.policies), status, accept_encoding.as_deref(), &mut response_headers, body);
             h3_security_headers(&mut response_headers, &state.alt_svc);
-            let _ = send_h3_response(&mut stream, status, &response_headers, &body).await;
+            let wire_body: &[u8] = head_suppressed_body(&body, &mut response_headers, crate::http_io::ResponseBodyMode::for_method(&http_request.method));
+            let _ = send_h3_response(&mut stream, status, &response_headers, wire_body).await;
             (status, u64::try_from(body.len()).unwrap_or(u64::MAX), None)
         }
         Err(error) => {
             let status = error.kind().http_status();
             let resp_body = error_body_correlated(&error, &req_id, ts_ms);
-            send_h3_problem(&mut stream, status, &error, &req_id, ts_ms, &state.alt_svc).await;
+            send_h3_problem(&mut stream, status, &error, &req_id, ts_ms, &state.alt_svc, crate::http_io::ResponseBodyMode::for_method(&http_request.method)).await;
             (status, u64::try_from(resp_body.len()).unwrap_or(u64::MAX), Some(error.code().to_owned()))
         }
     };

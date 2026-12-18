@@ -376,6 +376,7 @@ fn server_timeouts_and_admin_parity_enforced_over_real_tcp() {
         request_ms: 70,
         idle_keepalive_ms: 1_000,
         shutdown_drain_ms: 100,
+        ..ServerTimeouts::default()
     };
     let app = AppBuilder::new()
         .with_mode(StartMode::Serve)

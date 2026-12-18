@@ -101,6 +101,22 @@ impl Pipeline {
             metadata,
         }))
     }
+    /// Adds a weak validator over the payload when opted in, answering 304 on a match.
+    pub(super) fn apply_dynamic_etag(&self, req: &PipelineRequest<'_>, output: &mut OperationOutput) {
+        if !self.dynamic_etag || output.status != 200 || output.metadata.keys().any(|name| name.eq_ignore_ascii_case("etag")) {
+            return;
+        }
+        if !req.method().eq_ignore_ascii_case("GET") && !req.method().eq_ignore_ascii_case("HEAD") {
+            return;
+        }
+        let etag = weak_etag_for(&output.payload);
+        let matched = req.headers().iter().find(|(name, _)| name.eq_ignore_ascii_case("if-none-match")).is_some_and(|(_, value)| if_none_match_matches(value, &etag));
+        output.metadata.insert(String::from("etag"), etag);
+        if matched {
+            output.status = 304;
+            output.payload.clear();
+        }
+    }
     /// Attaches route CORS/CSP headers and optional CSRF cookie issuance/rotation.
     pub(super) fn attach_response_policies(
         &self,
@@ -162,4 +178,28 @@ impl Pipeline {
             output.metadata.entry(String::from("x-csrf-token")).or_insert(token);
         }
     }
+}
+
+fn weak_etag_for(payload: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = orion_crypto::sha256(payload);
+    let mut out = String::with_capacity(67);
+    out.push_str("W/\"");
+    for byte in digest {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out.push('"');
+    out
+}
+
+fn opaque_tag(value: &str) -> &str {
+    let trimmed = value.trim();
+    let weak = trimmed.strip_prefix("W/").or_else(|| trimmed.strip_prefix("w/")).unwrap_or(trimmed);
+    weak.trim_matches('"')
+}
+
+fn if_none_match_matches(header: &str, etag: &str) -> bool {
+    let target = opaque_tag(etag);
+    header.split(',').any(|candidate| candidate.trim() == "*" || opaque_tag(candidate) == target)
 }

@@ -25,7 +25,8 @@ use crate::pipeline::HttpKeepAliveBuffer;
 pub(crate) const MAX_KEEPALIVE_REQUESTS: usize = 1_000;
 
 fn header_requests_close(headers: &BTreeMap<String, String>) -> bool {
-    headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("connection") && value.split(',').any(|token| token.trim().eq_ignore_ascii_case("close")))
+    // Header names are lower-cased during parsing, so the direct lookup is exact.
+    headers.get("connection").is_some_and(|value| value.split(',').any(|token| token.trim().eq_ignore_ascii_case("close")))
 }
 
 /// Computes whether the persistent socket may remain open after this exchange.
@@ -167,6 +168,7 @@ where
                 &err,
                 targets.transport_security,
                 ResponseBodyMode::for_method(&request.method),
+                ResponseVersion::Http11,
             )
             .await;
             LiveProtocol::Handled
@@ -279,14 +281,10 @@ async fn try_handle_live_sse<S: tokio::io::AsyncWrite + Unpin>(
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "admission context mirrors caller state")]
 async fn admit_and_sanitize<S>(
-    stream: &mut S,
-    request: &mut HttpRequest,
-    req_id: &str,
-    log_capture: Option<&LogCapture>,
-    started: std::time::Instant,
-    peer: SocketAddr,
-    targets: &ConnectionTargets,
+    stream: &mut S, request: &mut HttpRequest, req_id: &str, log_capture: Option<&LogCapture>,
+    started: std::time::Instant, peer: SocketAddr, targets: &ConnectionTargets, version: ResponseVersion,
 ) -> Result<Option<crate::admission::RequestGuard>, ()>
 where
     S: tokio::io::AsyncWrite + Unpin,
@@ -314,6 +312,7 @@ where
                 &err,
                 targets.transport_security,
                 ResponseBodyMode::for_method(&request.method),
+                version,
             )
             .await;
             return Err(());
@@ -337,6 +336,7 @@ where
             &error,
             targets.transport_security,
             ResponseBodyMode::for_method(&request.method),
+            version,
         )
         .await;
         drop(guard);
@@ -428,7 +428,7 @@ where
         return disposition;
     }
 
-    let Ok(request_guard) = admit_and_sanitize(stream, &mut request, &req_id, log_capture.as_ref(), started, peer, targets).await else {
+    let Ok(request_guard) = admit_and_sanitize(stream, &mut request, &req_id, log_capture.as_ref(), started, peer, targets, state.keepalive_buffer.last_http10()).await else {
         return ConnectionDisposition::Close;
     };
 
@@ -451,7 +451,7 @@ where
         targets.policies.connection_lifetime,
     );
     if let Some(actual) = crate::http_stream::try_handle_streaming_http(
-        stream, &request, peer, targets, requested, &req_id, log_capture.as_ref(), started,
+        stream, &request, peer, targets, requested, response_version, &req_id, log_capture.as_ref(), started,
     ).await {
         drop(request_guard);
         return actual;

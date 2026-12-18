@@ -467,3 +467,29 @@ fn builder_propagates_connection_lifetime_to_app() {
         .expect("app builds");
     assert_eq!(app.connection_lifetime, lifetime, "builder value stored in the app");
 }
+
+#[test]
+fn h3_dispatch_profile_inline_runs_on_the_calling_task() {
+    run(async {
+        for (profile, expect_same_task) in [(DispatchProfile::Inline, true), (DispatchProfile::Isolated, false)] {
+            let probe = TaskIdProbe { seen: Arc::new(std::sync::Mutex::new(None)) };
+            let seen = Arc::clone(&probe.seen);
+            let policies = RoutePolicies { dispatch_profile: profile, ..RoutePolicies::default() };
+            let state = crate::h3_server::H3ServeState::test_state(policies, Arc::new(probe));
+            let request = HttpRequest {
+                method: String::from("GET"),
+                path: String::from("/probe"),
+                headers: BTreeMap::from([(String::from("host"), String::from("h"))]),
+                body: Vec::new(),
+                is_http2: true,
+            };
+            let peer: std::net::SocketAddr = "127.0.0.1:4321".parse().expect("peer");
+            let caller = tokio::spawn(async move { crate::h3_server::dispatch_h3_isolated(&state, &request, peer, "req").await });
+            let caller_id = caller.id();
+            let outcome = caller.await.expect("caller task");
+            assert!(outcome.is_ok(), "h3 dispatch succeeds: {outcome:?}");
+            let seen_id = seen.lock().expect("probe lock").take().expect("invoker ran");
+            assert_eq!(seen_id == caller_id, expect_same_task, "profile {profile:?} honors task affinity");
+        }
+    });
+}

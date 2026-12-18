@@ -53,6 +53,11 @@ pub(super) fn dispatch_budget(
     }
 }
 
+fn is_json_media_type(content_type: &str) -> bool {
+    let media = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    media == "application/json" || media == "text/json" || media.ends_with("+json")
+}
+
 impl Pipeline {
     /// Validates the JSON body against the route body schema, when declared.
     ///
@@ -70,20 +75,15 @@ impl Pipeline {
         let Some(schema) = policy.body_schema else {
             return Ok(());
         };
-        let text = core::str::from_utf8(&req.call().payload).map_err(|_err| {
-            DomainError::new(
-                ErrorKind::InvalidInput,
-                "VALIDATION_BODY_JSON",
-                "request body is not utf-8",
-            )
-        })?;
-        let json = orion_codec::parse_json(text).map_err(|_err| {
-            DomainError::new(
-                ErrorKind::InvalidInput,
-                "VALIDATION_BODY_JSON",
-                "request body is not valid JSON",
-            )
-        })?;
+        // A present non-JSON Content-Type is a media-type mismatch (415);
+        // an absent one keeps the lenient parse path below.
+        if let Some(content_type) = req.headers().iter().find(|(name, _)| name.eq_ignore_ascii_case("content-type")).map(|(_, value)| value.as_str())
+            && !is_json_media_type(content_type)
+        {
+            return Err(DomainError::new(ErrorKind::UnsupportedMediaType, "VALIDATION_BODY_MEDIA_TYPE", "request body Content-Type is not JSON"));
+        }
+        let text = core::str::from_utf8(&req.call().payload).map_err(|_err| DomainError::new(ErrorKind::InvalidInput, "VALIDATION_BODY_JSON", "request body is not utf-8"))?;
+        let json = orion_codec::parse_json(text).map_err(|_err| DomainError::new(ErrorKind::InvalidInput, "VALIDATION_BODY_JSON", "request body is not valid JSON"))?;
         orion_codec::validate::validate_json(&json, schema)
     }
 
@@ -256,7 +256,7 @@ impl Pipeline {
     ) -> Result<OperationOutput, DomainError> {
         let tail = (|| -> Result<OperationOutput, DomainError> {
             let mut output = Self::project_route_output(req, route, output)?;
-            self.attach_response_policies(req, route, &mut output)?;
+            self.attach_response_policies(req, route, &mut output)?; self.apply_dynamic_etag(req, &mut output);
             self.check_uniform_egress(output.payload.len())?;
             self.check_parity()?;
             Ok(output)

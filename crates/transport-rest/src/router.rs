@@ -230,16 +230,16 @@ impl<H> Router<H> {
     pub fn match_route_checked<'a>(&'a self, method: &str, path: &str) -> Result<Option<RouteMatch<'a, H>>, RestError> {
         let upper = method.to_ascii_uppercase();
         let req_segs = split_path(path);
-        let mut best: Option<((u64, usize), RouteMatch<'a, H>)> = None;
+        let mut best: Option<(segments::RouteScore, RouteMatch<'a, H>)> = None;
 
         for entry in &self.routes {
             if entry.method != upper {
                 continue;
             }
             if let Some((score, params)) = match_segments(&entry.segments, &req_segs)? {
-                let replace = match best {
+                let replace = match &best {
                     None => true,
-                    Some((best_score, _)) => score > best_score,
+                    Some((best_score, _)) => &score > best_score,
                 };
                 if replace {
                     best = Some((
@@ -274,7 +274,7 @@ impl<H> Router<H> {
         {
             return RouteResolution::TrailingSlashRedirect { location };
         }
-        if upper != "OPTIONS" && self.match_route_checked(&upper, path).ok().flatten().is_some() {
+        if self.match_route_checked(&upper, path).ok().flatten().is_some() {
             return RouteResolution::Matched;
         }
         if upper == "HEAD" && self.match_route_checked("GET", path).ok().flatten().is_some() {
@@ -293,7 +293,7 @@ impl<H> Router<H> {
         let req = split_path(path);
         let mut methods = BTreeSet::new();
         for entry in &self.routes {
-            if entry.method != "OPTIONS" && match_segments(&entry.segments, &req).ok().flatten().is_some() {
+            if match_segments(&entry.segments, &req).ok().flatten().is_some() {
                 methods.insert(entry.method.as_str());
             }
         }
@@ -423,4 +423,35 @@ mod tests {
         assert_eq!(options_router.trailing_slash_target("OPTIONS", "/opts/"), None, "even an opt-in OPTIONS route never redirects");
         assert_ne!(options_router.resolve("OPTIONS", "/opts/"), super::RouteResolution::TrailingSlashRedirect { location: String::from("/opts") }, "resolve never redirects OPTIONS");
     }
+    #[test]
+    fn precedence_is_per_segment_not_aggregate() {
+        let mut router = super::Router::new();
+        router.add_route("GET", "/:x/b/c", "param-first");
+        router.add_route("GET", "/a/:y/:z", "exact-first");
+        let matched = router.match_route("GET", "/a/b/c").expect("a route matches");
+        assert_eq!(*matched.handler, "exact-first", "exact first segment beats two later exacts");
+        assert_eq!(matched.params.get("y").map(String::as_str), Some("b"), "winner params captured");
+    }
+
+    #[test]
+    fn options_only_route_resolves_matched_and_advertises_options() {
+        let mut router = super::Router::new();
+        router.add_route("OPTIONS", "/opts", "opts-handler");
+        assert_eq!(router.resolve("OPTIONS", "/opts"), super::RouteResolution::Matched, "own OPTIONS route matches");
+        assert_eq!(
+            router.resolve("POST", "/opts"),
+            super::RouteResolution::MethodNotAllowed { allow: String::from("OPTIONS") },
+            "only-OPTIONS path advertises OPTIONS in Allow"
+        );
+    }
+
+    #[test]
+    fn wildcard_captures_are_percent_decoded_strictly() {
+        let mut router = super::Router::new();
+        router.add_route("GET", "/files/*rest", "files");
+        let matched = router.match_route("GET", "/files/a%20b/c%3Fd").expect("wildcard matches");
+        assert_eq!(matched.params.get("rest").map(String::as_str), Some("a b/c?d"), "wildcard segments decoded");
+        assert!(router.match_route_checked("GET", "/files/%ZZ").is_err(), "invalid escape in wildcard rejects");
+    }
+
 }

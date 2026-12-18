@@ -166,7 +166,7 @@ pub(crate) async fn handle_connection<S>(mut stream: S, peer: SocketAddr, target
         Some(Ok(guard)) => Some(guard),
         Some(Err(err)) => {
             drop(crate::http_metrics::ConnectionCountGuard::new());
-            crate::access_log::reject_observed_with_security_mode(&mut stream, targets.policies.access_log.as_ref(), None, started, 503, &err, targets.transport_security, crate::http_io::ResponseBodyMode::Normal).await;
+            crate::access_log::reject_observed_with_security_mode(&mut stream, targets.policies.access_log.as_ref(), None, started, 503, &err, targets.transport_security, crate::http_io::ResponseBodyMode::Normal, crate::http_io::ResponseVersion::Http11).await;
             return;
         }
         None => None,

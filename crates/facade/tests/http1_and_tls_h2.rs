@@ -286,6 +286,7 @@ fn http1_keep_alive_serves_multiple_requests_and_decodes_chunked_body_over_singl
             request_ms: 1_500,
             idle_keepalive_ms: 140,
             shutdown_drain_ms: 200,
+            ..ServerTimeouts::default()
         };
         let app = AppBuilder::new()
             .with_mode(StartMode::Serve)

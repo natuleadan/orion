@@ -4,6 +4,7 @@ use hyper::header::{HeaderName, HeaderValue};
 
 use super::{H2Service, OwnedBody, apply_h2c_security_headers, problem_response};
 use crate::http_dispatch::{correlation_headers, error_body_correlated};
+use crate::http_io::ResponseBodyMode;
 
 impl H2Service {
     pub(super) fn finish_h2c_response(
@@ -12,14 +13,17 @@ impl H2Service {
         accept_encoding: Option<&str>,
         req_id: &str,
         ts_ms: u64,
+        body_mode: ResponseBodyMode,
     ) -> (hyper::Response<OwnedBody>, u16, u64, Option<String>) {
+        let is_head = matches!(body_mode, ResponseBodyMode::HeadOnly);
         match outcome {
             Ok((status, body, mut response_headers)) => {
                 for (k, v) in correlation_headers(req_id, ts_ms) {
                     response_headers.entry(k).or_insert(v);
                 }
-                let forbids_body = crate::http_io::status_forbids_body(status);
-                let body = if forbids_body {
+                let status_forbids = crate::http_io::status_forbids_body(status);
+                let forbids_body = status_forbids || is_head;
+                let body = if status_forbids {
                     Vec::new()
                 } else {
                     crate::http_server::maybe_compress_response(
@@ -31,6 +35,7 @@ impl H2Service {
                     )
                 };
                 let bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
+                let body = if is_head { Vec::new() } else { body };
                 let status_code = hyper::StatusCode::from_u16(status)
                     .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
                 let mut builder = apply_h2c_security_headers(
@@ -39,15 +44,13 @@ impl H2Service {
                     self.transport_security,
                 );
                 for (name, value) in &response_headers {
-                    if forbids_body
-                        && (name.eq_ignore_ascii_case("content-type")
-                            || name.eq_ignore_ascii_case("content-length")
-                            || name.eq_ignore_ascii_case("transfer-encoding"))
+                    if status_forbids
+                        && (name.eq_ignore_ascii_case("content-type") || name.eq_ignore_ascii_case("transfer-encoding"))
                     {
                         continue;
                     }
                     if name.eq_ignore_ascii_case("content-length")
-                        && (!body.is_empty() || value.trim().parse::<usize>().is_err())
+                        && (forbids_body || !body.is_empty() || value.trim().parse::<usize>().is_err())
                     {
                         continue;
                     }
@@ -65,6 +68,15 @@ impl H2Service {
                         builder = builder.header(name, value);
                     }
                 }
+                // The computed length wins; a declared one only fills in when an
+                // upstream stage already stripped the HEAD body.
+                let declared_len = response_headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("content-length")).and_then(|(_, value)| value.trim().parse::<u64>().ok());
+                let head_len = if bytes > 0 { bytes } else { declared_len.unwrap_or(bytes) };
+                let builder = if is_head && !status_forbids {
+                    builder.header(hyper::header::CONTENT_LENGTH, head_len)
+                } else {
+                    builder
+                };
                 (
                     match builder.body(OwnedBody::new(body)) {
                         Ok(response) => response,
@@ -85,8 +97,132 @@ impl H2Service {
                 let status = error.kind().http_status();
                 let resp_body = error_body_correlated(&error, req_id, ts_ms);
                 let bytes = u64::try_from(resp_body.len()).unwrap_or(u64::MAX);
-                (problem_response(status, &error, req_id, ts_ms, self.transport_security), status, bytes, Some(error.code().to_owned()))
+                (problem_response(status, &error, req_id, ts_ms, self.transport_security, body_mode), status, bytes, Some(error.code().to_owned()))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+
+    use hyper::body::Body;
+    use orion_contracts::{BoxFuture, CallContext, DomainError, ErrorKind, OperationCall, OperationInvoker, OperationOutput};
+
+    use super::{H2Service, OwnedBody, problem_response};
+    use crate::http_dispatch::error_body_correlated;
+    use crate::http_targets::ConnectionTargets;
+    use crate::mux::ProtocolMux;
+    use crate::pipeline::Pipeline;
+    use crate::route_policies::RoutePolicies;
+
+    #[derive(Debug)]
+    struct DummyInvoker;
+    impl OperationInvoker for DummyInvoker {
+        fn invoke<'a>(&'a self, _ctx: &'a CallContext, _call: OperationCall) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+            Box::pin(async { Ok(OperationOutput { status: 200, payload: Vec::new(), metadata: BTreeMap::new() }) })
+        }
+    }
+
+    fn service() -> H2Service {
+        let targets = ConnectionTargets {
+            mux: Arc::new(ProtocolMux::new()),
+            invoker: Arc::new(DummyInvoker),
+            factory: Arc::new(Pipeline::new),
+            admission: None,
+            policies: RoutePolicies::default(),
+            cancellation: orion_contracts::CancellationToken::new(),
+            hooks: None,
+            transport_security: crate::http_version::TransportSecurity::Plain,
+            peer_credentials: None,
+        };
+        H2Service::new("127.0.0.1:443".parse().expect("peer"), targets)
+    }
+
+    fn collect_body(body: OwnedBody) -> Vec<u8> {
+        let mut body = Box::pin(body);
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut out = Vec::new();
+        while let Poll::Ready(Some(Ok(frame))) = body.as_mut().poll_frame(&mut cx) {
+            if let Ok(data) = frame.into_data() {
+                out.extend_from_slice(&data);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn finish_head_suppresses_body_but_keeps_content_length() {
+        let svc = service();
+        let outcome: crate::http_dispatch::DispatchResult = Ok((200, b"hello world".to_vec(), BTreeMap::new()));
+        let (response, status, bytes, _) = svc.finish_h2c_response(outcome, None, "req", 0, crate::http_io::ResponseBodyMode::HeadOnly);
+        assert_eq!(status, 200);
+        assert_eq!(bytes, 11, "logged bytes stay the GET length");
+        assert_eq!(
+            response.headers().get(hyper::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+            Some("11"),
+            "HEAD keeps the original content-length"
+        );
+        assert!(collect_body(response.into_body()).is_empty(), "HEAD emits no DATA");
+    }
+
+    #[test]
+    fn empty_data_run_cuts_after_ten_consecutive_and_resets_on_data() {
+        let mut run = super::super::EmptyDataRun::new();
+        for _ in 0..super::super::MAX_CONSECUTIVE_EMPTY_DATA {
+            assert!(!run.note(0), "at-cap empties still tolerated");
+        }
+        assert!(!run.note(3), "non-empty frame resets the run");
+        for _ in 0..super::super::MAX_CONSECUTIVE_EMPTY_DATA {
+            assert!(!run.note(0), "second at-cap run tolerated after reset");
+        }
+        assert!(run.note(0), "eleventh consecutive empty frame cuts the sequence");
+    }
+
+    #[cfg(feature = "http3")]
+    #[test]
+    fn h3_head_suppression_keeps_computed_or_declared_length() {
+        use std::collections::BTreeMap;
+        // Success path: computed length wins over a stale declared one.
+        let mut headers = BTreeMap::from([(String::from("content-length"), String::from("999"))]);
+        let wire = crate::h3_server::head_suppressed_body(b"hello", &mut headers, crate::http_io::ResponseBodyMode::HeadOnly);
+        assert!(wire.is_empty(), "HEAD wire body empty");
+        assert_eq!(headers.get("content-length").map(String::as_str), Some("5"), "computed length wins");
+        // Error path / upstream-stripped: declared length survives an empty body.
+        let mut headers = BTreeMap::from([(String::from("content-length"), String::from("13"))]);
+        let wire = crate::h3_server::head_suppressed_body(b"", &mut headers, crate::http_io::ResponseBodyMode::HeadOnly);
+        assert!(wire.is_empty(), "stripped HEAD wire body empty");
+        assert_eq!(headers.get("content-length").map(String::as_str), Some("13"), "declared length kept when body already stripped");
+        // Non-HEAD untouched.
+        let mut headers = BTreeMap::new();
+        assert_eq!(crate::h3_server::head_suppressed_body(b"data", &mut headers, crate::http_io::ResponseBodyMode::Normal), b"data", "GET body intact");
+        assert!(!headers.contains_key("content-length"), "GET gains no synthetic length");
+    }
+
+    #[test]
+    fn finish_get_keeps_the_body() {
+        let svc = service();
+        let outcome: crate::http_dispatch::DispatchResult = Ok((200, b"hello world".to_vec(), BTreeMap::new()));
+        let (response, _, _, _) = svc.finish_h2c_response(outcome, None, "req", 0, crate::http_io::ResponseBodyMode::Normal);
+        assert_eq!(collect_body(response.into_body()), b"hello world".to_vec(), "GET body intact");
+    }
+
+    #[test]
+    fn head_problem_response_is_empty_with_content_length() {
+        let err = DomainError::new(ErrorKind::Internal, "PROBLEM_X", "boom");
+        let expected = error_body_correlated(&err, "req", 0);
+        let response = problem_response(500, &err, "req", 0, crate::http_version::TransportSecurity::Plain, crate::http_io::ResponseBodyMode::HeadOnly);
+        assert_eq!(
+            response.headers().get(hyper::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+            Some(expected.len().to_string().as_str()),
+            "HEAD problem keeps the would-be length"
+        );
+        assert!(collect_body(response.into_body()).is_empty(), "HEAD problem emits no DATA");
+        let response = problem_response(500, &err, "req", 0, crate::http_version::TransportSecurity::Plain, crate::http_io::ResponseBodyMode::Normal);
+        assert_eq!(collect_body(response.into_body()), expected, "non-HEAD problem keeps its body");
     }
 }

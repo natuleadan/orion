@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 
 use orion_contracts::{ProjectionRole, SchemaDescriptor, SchemaNode, VariantDescriptor};
 
-use crate::json::JsonValue;
+use crate::json::{JsonValue, parse_json};
 
 /// Projects `value` for `role` according to `schema`.
 ///
@@ -89,6 +89,68 @@ pub fn project_for_role(
             JsonValue::Array(items.iter().map(|item| project_for_role(item, schema, role)).collect())
         }
         other => other.clone(),
+    }
+}
+
+/// Fills declared `default_value`s for absent fields, additively.
+///
+/// Present values always win (matched by canonical name or alias);
+/// an unparsable default is skipped rather than failing the fill.
+/// Nested object and sequence-of-object fields recurse. Fields the
+/// schema does not declare pass through untouched: this helper never
+/// drops data (that is [`project_for_role`]'s job).
+///
+/// # Examples
+///
+/// ```
+/// use orion_codec::JsonValue;
+/// use orion_codec::projection::apply_schema_defaults;
+/// use orion_contracts::{
+///     FieldDescriptor, Presence, PrimitiveKind, ProjectionRole, SchemaDescriptor, SchemaNode,
+///     Sensitivity, UnknownFieldsPolicy,
+/// };
+///
+/// static INT: SchemaNode = SchemaNode::Primitive(PrimitiveKind::I64);
+/// static FIELDS: &[FieldDescriptor] = &[FieldDescriptor {
+///     name: "count",
+///     alias: None,
+///     schema: &INT,
+///     presence: Presence::Optional,
+///     sensitivity: Sensitivity::Normal,
+///     constraints: &[],
+///     default_value: Some("0"),
+///     min_role: ProjectionRole::Public,
+/// }];
+/// static DTO: SchemaDescriptor =
+///     SchemaDescriptor { name: "Counter", unknown_fields: UnknownFieldsPolicy::Ignore, fields: FIELDS };
+///
+/// let filled = apply_schema_defaults(&JsonValue::Object(Default::default()), &DTO);
+/// assert_eq!(orion_codec::to_json_string(&filled).expect("render"), "{\"count\":0}");
+/// ```
+#[must_use]
+pub fn apply_schema_defaults(value: &JsonValue, schema: &SchemaDescriptor) -> JsonValue {
+    let JsonValue::Object(map) = value else {
+        return value.clone();
+    };
+    let mut out = map.clone();
+    for field in schema.fields {
+        let present = out.contains_key(field.name) || field.alias.is_some_and(|alias| out.contains_key(alias));
+        if !present && let Some(raw) = field.default_value && let Ok(parsed) = parse_json(raw) {
+            out.insert(String::from(field.name), parsed);
+        }
+        let present_key = if out.contains_key(field.name) { Some(field.name) } else { field.alias.filter(|alias| out.contains_key(*alias)) };
+        if let Some(key) = present_key && let Some(current) = out.get_mut(key) {
+            *current = apply_defaults_for_node(current, field.schema);
+        }
+    }
+    JsonValue::Object(out)
+}
+
+fn apply_defaults_for_node(value: &JsonValue, node: &SchemaNode) -> JsonValue {
+    match (value, node) {
+        (JsonValue::Object(_), SchemaNode::Object(sub)) => apply_schema_defaults(value, sub),
+        (JsonValue::Array(items), SchemaNode::Sequence(inner)) => JsonValue::Array(items.iter().map(|item| apply_defaults_for_node(item, inner)).collect()),
+        _ => value.clone(),
     }
 }
 
@@ -232,5 +294,47 @@ fn project_enum(
             JsonValue::Object(out)
         }
         None => JsonValue::Object(BTreeMap::new()),
+    }
+}
+
+#[cfg(test)]
+mod defaults_tests {
+    use alloc::string::String;
+
+    use orion_contracts::{
+        FieldDescriptor, Presence, PrimitiveKind, ProjectionRole, SchemaDescriptor, SchemaNode,
+        Sensitivity, UnknownFieldsPolicy,
+    };
+
+    use super::apply_schema_defaults;
+    use crate::json::{JsonValue, parse_json};
+
+    static STR: SchemaNode = SchemaNode::Primitive(PrimitiveKind::Str);
+    static INT: SchemaNode = SchemaNode::Primitive(PrimitiveKind::I64);
+    static INNER_FIELDS: &[FieldDescriptor] = &[
+        FieldDescriptor { name: "retries", alias: None, schema: &INT, presence: Presence::Optional, sensitivity: Sensitivity::Normal, constraints: &[], default_value: Some("3"), min_role: ProjectionRole::Public },
+        FieldDescriptor { name: "broken", alias: None, schema: &INT, presence: Presence::Optional, sensitivity: Sensitivity::Normal, constraints: &[], default_value: Some("not json"), min_role: ProjectionRole::Public },
+    ];
+    static INNER: SchemaDescriptor = SchemaDescriptor { name: "Inner", unknown_fields: UnknownFieldsPolicy::Ignore, fields: INNER_FIELDS };
+    static INNER_NODE: SchemaNode = SchemaNode::Object(&INNER);
+    static FIELDS: &[FieldDescriptor] = &[
+        FieldDescriptor { name: "label", alias: Some("old_label"), schema: &STR, presence: Presence::Optional, sensitivity: Sensitivity::Normal, constraints: &[], default_value: Some("\"fallback\""), min_role: ProjectionRole::Public },
+        FieldDescriptor { name: "inner", alias: None, schema: &INNER_NODE, presence: Presence::Optional, sensitivity: Sensitivity::Normal, constraints: &[], default_value: None, min_role: ProjectionRole::Public },
+    ];
+    static DTO: SchemaDescriptor = SchemaDescriptor { name: "Outer", unknown_fields: UnknownFieldsPolicy::Ignore, fields: FIELDS };
+
+    fn render(value: &JsonValue) -> String {
+        crate::json_write::to_json_string(value).expect("render")
+    }
+
+    #[test]
+    fn defaults_fill_missing_only_and_recurse() {
+        let value = parse_json("{\"inner\":{},\"extra\":true}").expect("json");
+        let filled = apply_schema_defaults(&value, &DTO);
+        assert_eq!(render(&filled), "{\"extra\":true,\"inner\":{\"retries\":3},\"label\":\"fallback\"}", "missing defaults fill, bad default skipped, unknown passes through");
+        let present = parse_json("{\"old_label\":\"kept\",\"inner\":{\"retries\":9}}").expect("json");
+        let filled = apply_schema_defaults(&present, &DTO);
+        assert_eq!(render(&filled), "{\"inner\":{\"retries\":9},\"old_label\":\"kept\"}", "present values (canonical or alias) always win");
+        assert_eq!(apply_schema_defaults(&JsonValue::Null, &DTO), JsonValue::Null, "non-object roots pass through");
     }
 }
