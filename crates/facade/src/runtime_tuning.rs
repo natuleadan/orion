@@ -1,5 +1,7 @@
 //! Code-first tuning for the async runtime hosting an Orion application.
 
+use std::time::Duration;
+
 use orion_contracts::{DomainError, ErrorKind};
 
 use crate::runtime_metrics::RuntimeMetricsSnapshot;
@@ -34,6 +36,14 @@ pub struct RuntimeTuning {
     pub event_interval: Option<u32>,
     /// Global-queue interval in ticks (`None` lets the runtime auto-tune).
     pub global_queue_interval: Option<u32>,
+    /// Worker thread stack size in bytes (`None` uses the runtime default).
+    pub thread_stack_size: Option<usize>,
+    /// Idle blocking-pool thread lifetime before exit (`None` uses the runtime default).
+    pub thread_keep_alive: Option<Duration>,
+    /// I/O driver selection (`None` leaves selection to `enable_all` semantics).
+    pub enable_io: Option<bool>,
+    /// Time driver selection (`None` leaves selection to `enable_all` semantics).
+    pub enable_time: Option<bool>,
 }
 
 /// Tuned runtime created by [`RuntimeTuning::build_runtime`].
@@ -91,6 +101,10 @@ impl RuntimeTuning {
             thread_name: None,
             event_interval: None,
             global_queue_interval: None,
+            thread_stack_size: None,
+            thread_keep_alive: None,
+            enable_io: None,
+            enable_time: None,
         }
     }
 
@@ -129,7 +143,51 @@ impl RuntimeTuning {
         self
     }
 
-    /// Builds a multi-threaded [`TunedRuntime`] with all drivers enabled.
+    /// Sets the worker thread stack size in bytes.
+    #[must_use]
+    pub const fn with_thread_stack_size(mut self, bytes: usize) -> Self {
+        self.thread_stack_size = Some(bytes);
+        self
+    }
+
+    /// Sets how long idle blocking-pool threads stay alive before exiting.
+    #[must_use]
+    pub const fn with_thread_keep_alive(mut self, keep_alive: Duration) -> Self {
+        self.thread_keep_alive = Some(keep_alive);
+        self
+    }
+
+    /// Enables only the I/O driver (see [`Self::build_runtime`] driver selection).
+    #[must_use]
+    pub const fn with_io_driver(mut self) -> Self {
+        self.enable_io = Some(true);
+        self
+    }
+
+    /// Disables the I/O driver (see [`Self::build_runtime`] driver selection).
+    #[must_use]
+    pub const fn without_io_driver(mut self) -> Self {
+        self.enable_io = Some(false);
+        self
+    }
+
+    /// Enables only the time driver (see [`Self::build_runtime`] driver selection).
+    #[must_use]
+    pub const fn with_time_driver(mut self) -> Self {
+        self.enable_time = Some(true);
+        self
+    }
+
+    /// Disables the time driver (see [`Self::build_runtime`] driver selection).
+    #[must_use]
+    pub const fn without_time_driver(mut self) -> Self {
+        self.enable_time = Some(false);
+        self
+    }
+
+    /// Builds a multi-threaded [`TunedRuntime`], enabling every driver unless
+    /// I/O or time selection was made explicit (then only the enabled
+    /// drivers are enabled).
     ///
     /// # Examples
     ///
@@ -150,11 +208,21 @@ impl RuntimeTuning {
             || matches!(self.max_blocking_threads, Some(0))
             || matches!(self.event_interval, Some(0))
             || matches!(self.global_queue_interval, Some(0))
+            || matches!(self.thread_stack_size, Some(0))
         {
             return Err(invalid("RUNTIME_TUNING_INVALID"));
         }
         let mut builder = tokio::runtime::Builder::new_multi_thread();
-        builder.enable_all();
+        if self.enable_io.is_none() && self.enable_time.is_none() {
+            builder.enable_all();
+        } else {
+            if self.enable_io == Some(true) {
+                builder.enable_io();
+            }
+            if self.enable_time == Some(true) {
+                builder.enable_time();
+            }
+        }
         if let Some(workers) = self.worker_threads {
             builder.worker_threads(workers);
         }
@@ -169,6 +237,12 @@ impl RuntimeTuning {
         }
         if let Some(interval) = self.global_queue_interval {
             builder.global_queue_interval(interval);
+        }
+        if let Some(stack_size) = self.thread_stack_size {
+            builder.thread_stack_size(stack_size);
+        }
+        if let Some(keep_alive) = self.thread_keep_alive {
+            builder.thread_keep_alive(keep_alive);
         }
         builder
             .build()
@@ -189,6 +263,10 @@ mod tests {
         assert!(tuning.thread_name.is_none(), "name defaults to the runtime");
         assert!(tuning.event_interval.is_none(), "event interval defaults to the runtime");
         assert!(tuning.global_queue_interval.is_none(), "global interval defaults to the runtime");
+        assert!(tuning.thread_stack_size.is_none(), "stack size defaults to the runtime");
+        assert!(tuning.thread_keep_alive.is_none(), "keep-alive defaults to the runtime");
+        assert!(tuning.enable_io.is_none(), "io selection defaults to enable_all");
+        assert!(tuning.enable_time.is_none(), "time selection defaults to enable_all");
         assert_eq!(tuning, RuntimeTuning::new(), "new matches default");
     }
 
@@ -199,6 +277,7 @@ mod tests {
             RuntimeTuning::new().with_max_blocking_threads(0),
             RuntimeTuning::new().with_event_interval(0),
             RuntimeTuning::new().with_global_queue_interval(0),
+            RuntimeTuning::new().with_thread_stack_size(0),
         ] {
             let err = tuning.build_runtime().expect_err("zero tuning rejected");
             assert_eq!(err.code(), "RUNTIME_TUNING_INVALID", "stable validation code");
@@ -225,4 +304,62 @@ mod tests {
         assert_eq!(name.as_deref(), Some("orion-tuning-test"), "configured thread name reaches the worker");
         runtime.shutdown_timeout(std::time::Duration::from_millis(50));
     }
+    #[test]
+    fn driver_toggles_reach_the_runtime() {
+        let toggles = RuntimeTuning::new()
+            .with_io_driver()
+            .without_time_driver()
+            .with_thread_stack_size(1 << 20)
+            .with_thread_keep_alive(std::time::Duration::from_secs(1));
+        assert_eq!(toggles.enable_io, Some(true), "io toggle recorded");
+        assert_eq!(toggles.enable_time, Some(false), "time toggle recorded");
+        assert_eq!(toggles.thread_stack_size, Some(1 << 20), "stack size recorded");
+        assert_eq!(toggles.thread_keep_alive, Some(std::time::Duration::from_secs(1)), "keep-alive recorded");
+        let bare = RuntimeTuning::new()
+            .without_io_driver()
+            .without_time_driver()
+            .build_runtime()
+            .expect("driverless runtime builds");
+        assert_eq!(bare.block_on(async { 7 }), 7, "driverless runtime still runs plain work");
+        bare.shutdown_timeout(std::time::Duration::from_millis(50));
+
+        let io_only = RuntimeTuning::new()
+            .with_worker_threads(1)
+            .with_io_driver()
+            .build_runtime()
+            .expect("io-only runtime builds");
+        assert_eq!(io_only.block_on(async { 40 + 2 }), 42, "io-only runtime runs work");
+        // Sleeping needs the time driver: with it disabled the call must fail
+        // loudly inside the runtime instead of silently succeeding. Run it on
+        // a side thread with a deadline so a regression cannot hang the suite.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let slept = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    io_only.block_on(async {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    });
+                }));
+                let _ = tx.send(slept.is_err());
+            });
+            match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(true) => {}
+                Ok(false) => panic!("sleep succeeded without the time driver: toggle was ignored"),
+                Err(error) => panic!("sleep without the time driver hung or vanished: {error}"),
+            }
+        });
+        io_only.shutdown_timeout(std::time::Duration::from_millis(50));
+
+        let time_only = RuntimeTuning::new()
+            .with_worker_threads(1)
+            .with_time_driver()
+            .with_thread_stack_size(1 << 20)
+            .build_runtime()
+            .expect("time-only runtime builds");
+        time_only.block_on(async {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        });
+        time_only.shutdown_timeout(std::time::Duration::from_millis(50));
+    }
+
 }
