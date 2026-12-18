@@ -14,7 +14,7 @@ use orion_contracts::{
     OperationInvoker, PeerCredentials, ProjectionRole, ReadConsistency, TenantScope, Uuid,
 };
 use orion_security::{HeaderSanitize, ProxyTrust};
-use crate::header_sanitize::sanitize_inbound_headers;
+use crate::header_sanitize::sanitize_inbound_map;
 use crate::http_server::HttpRequest;
 #[path = "http_finish.rs"]
 mod finish_impl;
@@ -57,9 +57,12 @@ pub(crate) fn parse_traceparent(header: Option<&str>) -> Option<Uuid> {
 pub(crate) fn sanitize_inbound(request: &mut HttpRequest, peer: SocketAddr, policies: &RoutePolicies) -> Result<(), DomainError> {
     let proxies = effective_proxies(policies);
     let trust = if is_trusted_proxy(peer.ip(), &proxies) { ProxyTrust::Trusted } else { ProxyTrust::Untrusted };
-    let mut raw: Vec<(String, String)> = std::mem::take(&mut request.headers).into_iter().collect();
-    sanitize_inbound_headers(&mut raw, trust)?;
-    request.headers = raw.into_iter().collect();
+    if let Err(error) = sanitize_inbound_map(&mut request.headers, trust) {
+        // Match the previous take-and-abandon flow: a rejected request
+        // carries no headers into downstream logging.
+        request.headers.clear();
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -87,13 +90,11 @@ pub(crate) fn transport_request_budget_ms(policies: &RoutePolicies, request: &Ht
 }
 
 /// Completes the load-shedding permit after the exchange outcome is known.
-fn complete_shed_permit(permit: Option<crate::load_shedder::LoadShedPermit>, result: &DispatchResult, started: std::time::Instant) {
-    crate::load_shedder::complete_permit(permit, crate::load_shedder::outcome_status(result), u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-}
+fn complete_shed_permit(permit: Option<crate::load_shedder::LoadShedPermit>, result: &DispatchResult, started: std::time::Instant) { crate::load_shedder::complete_permit(permit, crate::load_shedder::outcome_status(result), u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)); }
 
 async fn dispatch_isolated(
     targets: ConnectionTargets,
-    request: HttpRequest,
+    mut request: HttpRequest,
     peer: SocketAddr,
     request_id: &str,
     subject_slot: Option<Arc<std::sync::Mutex<Option<String>>>>,
@@ -107,7 +108,7 @@ async fn dispatch_isolated(
     let tracked_destroy = Arc::clone(&destroy_emitted);
     if matches!(policies.dispatch_profile, crate::server_config::DispatchProfile::Inline) {
         let dispatch = dispatch_with_hooks_tracked(
-            mux.as_ref(), invoker.as_ref(), factory.as_ref(), &request, peer, &policies, &cancellation,
+            mux.as_ref(), invoker.as_ref(), factory.as_ref(), &mut request, peer, &policies, &cancellation,
             hooks, peer_credentials, tracked_destroy, subject_slot, request_id,
         );
         let outcome = match timeout_ms {
@@ -125,7 +126,7 @@ async fn dispatch_isolated(
     let request_id_owned = request_id.to_owned();
     let joined_fut = tokio::spawn(async move {
         dispatch_with_hooks_tracked(
-            mux.as_ref(), invoker.as_ref(), factory.as_ref(), &request, peer, &policies,
+            mux.as_ref(), invoker.as_ref(), factory.as_ref(), &mut request, peer, &policies,
             &cancellation, hooks, peer_credentials, tracked_destroy, subject_slot, &request_id_owned,
         )
         .await
@@ -192,7 +193,7 @@ pub(crate) async fn dispatch(
     mux: &ProtocolMux,
     invoker: &dyn OperationInvoker,
     factory: &(dyn Fn() -> Pipeline + Send + Sync),
-    request: &HttpRequest,
+    request: &mut HttpRequest,
     peer: SocketAddr,
     policies: &RoutePolicies,
     cancellation: &CancellationToken,
@@ -204,7 +205,7 @@ pub(crate) async fn dispatch_with_peer(
     mux: &ProtocolMux,
     invoker: &dyn OperationInvoker,
     factory: &(dyn Fn() -> Pipeline + Send + Sync),
-    request: &HttpRequest,
+    request: &mut HttpRequest,
     peer: SocketAddr,
     policies: &RoutePolicies,
     cancellation: &CancellationToken,
@@ -228,7 +229,7 @@ async fn dispatch_inner(
     mux: &ProtocolMux,
     invoker: &dyn OperationInvoker,
     factory: &(dyn Fn() -> Pipeline + Send + Sync),
-    request: &HttpRequest,
+    request: &mut HttpRequest,
     peer: SocketAddr,
     policies: &RoutePolicies,
     cancellation: &CancellationToken,
@@ -264,7 +265,7 @@ async fn dispatch_inner(
     }
     let call = OperationCall {
         operation: format!("{} {}", request.method, request.path),
-        payload: request.body.clone(),
+        payload: std::mem::take(&mut request.body),
         metadata: crate::extractors::populate_call_metadata(&request.path, &request.headers),
     };
     let proxies = effective_proxies(policies);
@@ -463,12 +464,7 @@ fn pipeline_view<'a>(
 }
 
 pub(crate) type DispatchResult = Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError>;
-pub(crate) fn correlation_headers(request_id: &str, timestamp_ms: u64) -> BTreeMap<String, String> {
-    let mut headers = BTreeMap::new();
-    headers.insert(String::from("x-request-id"), HeaderSanitize::sanitize_component(request_id));
-    headers.insert(String::from("x-request-timestamp"), timestamp_ms.to_string());
-    headers
-}
+pub(crate) fn correlation_headers(request_id: &str, timestamp_ms: u64) -> BTreeMap<String, String> { BTreeMap::from([(String::from("x-request-id"), HeaderSanitize::sanitize_component(request_id)), (String::from("x-request-timestamp"), timestamp_ms.to_string())]) }
 
 fn format_error_json(err: &DomainError, correlation: Option<(&str, u64)>) -> Vec<u8> {
     let status = err.kind().http_status();

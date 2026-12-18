@@ -135,23 +135,50 @@ pub fn strip_untrusted_headers(headers: &mut Vec<(String, String)>, trust: Proxy
     headers.retain(|(name, _)| !is_untrusted_identity_header(name));
 }
 
+/// Strips untrusted identity/forwarding headers from a map in place, without
+/// materializing a temporary pair vector.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::BTreeMap;
+///
+/// use orion_security::{ProxyTrust, strip_untrusted_headers_map};
+///
+/// let mut headers = BTreeMap::from([
+///     ("X-User-Id".to_owned(), "mallory".to_owned()),
+///     ("host".to_owned(), "example.test".to_owned()),
+/// ]);
+/// strip_untrusted_headers_map(&mut headers, ProxyTrust::Untrusted);
+/// assert_eq!(headers.len(), 1);
+/// assert!(headers.contains_key("host"));
+/// ```
+pub fn strip_untrusted_headers_map(
+    headers: &mut alloc::collections::BTreeMap<String, String>,
+    trust: ProxyTrust,
+) {
+    if trust == ProxyTrust::Trusted {
+        return;
+    }
+    headers.retain(|name, _| !is_untrusted_identity_header(name));
+}
+
 fn is_untrusted_identity_header(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "x-user-id"
-            | "x-org-id"
-            | "x-user-role"
-            | "x-tenant-id"
-            | "x-forwarded-for"
-            | "x-forwarded-host"
-            | "x-forwarded-proto"
-            | "x-forwarded-port"
-            | "x-original-url"
-            | "x-rewrite-url"
-            | "x-real-ip"
-            | "forwarded"
-    )
+    const UNTRUSTED: [&str; 12] = [
+        "x-user-id",
+        "x-org-id",
+        "x-user-role",
+        "x-tenant-id",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-forwarded-port",
+        "x-original-url",
+        "x-rewrite-url",
+        "x-real-ip",
+        "forwarded",
+    ];
+    UNTRUSTED.iter().any(|spoof| name.eq_ignore_ascii_case(spoof))
 }
 
 /// HTTP security headers policy applied to protected API responses.
@@ -335,5 +362,28 @@ mod tests {
         assert!(no_csp[0].contains("CSP"));
         let both = docs_security_warnings(&[], Some("  "));
         assert_eq!(both.len(), 2, "blank CSP counts as missing");
+    }
+
+    #[test]
+    fn map_strip_matches_vector_strip() {
+        let mut map = alloc::collections::BTreeMap::from([
+            (String::from("X-Forwarded-For"), String::from("198.51.100.1")),
+            (String::from("x-real-ip"), String::from("198.51.100.2")),
+            (String::from("host"), String::from("example.test")),
+        ]);
+        strip_untrusted_headers_map(&mut map, ProxyTrust::Untrusted);
+        assert_eq!(map.len(), 1, "spoofable identity headers removed from the map");
+        assert_eq!(map.get("host").map(String::as_str), Some("example.test"));
+        let mut trusted = map.clone();
+        trusted.insert(String::from("forwarded"), String::from("for=1.2.3.4"));
+        strip_untrusted_headers_map(&mut trusted, ProxyTrust::Trusted);
+        assert_eq!(trusted.len(), 2, "trusted proxies keep forwarding headers");
+        let mut lookalike = alloc::collections::BTreeMap::from([
+            (String::from("X-USER-ID"), String::from("mallory")),
+            (String::from("x-\u{dc}ser-id"), String::from("kept")),
+        ]);
+        strip_untrusted_headers_map(&mut lookalike, ProxyTrust::Untrusted);
+        assert_eq!(lookalike.len(), 1, "ASCII case folds, non-ASCII lookalike kept");
+        assert!(lookalike.contains_key("x-\u{dc}ser-id"), "non-ASCII name is not a spoof match");
     }
 }

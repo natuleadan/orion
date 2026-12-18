@@ -445,7 +445,7 @@ impl H2Service {
             &self.mux,
             self.invoker.as_ref(),
             self.factory.as_ref(),
-            &http_request,
+            &mut http_request,
             self.peer,
             &self.policies,
             &self.cancellation,

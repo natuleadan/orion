@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use super::effective_client_ip;
+use super::{effective_client_ip, sanitize_inbound};
 use crate::HttpRequest;
 use crate::mux::{HttpAdapterResponse, HttpProtocolAdapter, MatchPriority, ProtocolMux};
 use orion_contracts::{
@@ -333,5 +333,45 @@ async fn dispatch_early_custom_405_covers_templated_routes_and_head() {
         .expect("outcome")
         .expect("head reply");
     assert_eq!(head_resp.0, 200, "head fallback preserved, custom 405 not triggered");
+}
+
+#[test]
+fn sanitize_rejection_leaves_no_headers_behind() {
+    let peer: SocketAddr = "192.0.2.1:4321".parse().expect("peer");
+    let policies = RoutePolicies::default();
+    let mut request = HttpRequest {
+        method: String::from("GET"),
+        path: String::from("/orders"),
+        headers: BTreeMap::from([
+            (String::from("host"), String::from("api.example.test")),
+            (String::from("x-forwarded-for"), String::from("198.51.100.9")),
+            (String::from("x-note"), String::from("bad\u{202e}value")),
+        ]),
+        body: Vec::new(),
+        is_http2: false,
+    };
+    let error = sanitize_inbound(&mut request, peer, &policies).expect_err("bidi value rejected");
+    assert_eq!(error.code(), "SEC_BIDI_FORBIDDEN", "bidi code preserved");
+    assert!(request.headers.is_empty(), "rejected request carries no headers downstream");
+}
+
+#[test]
+fn sanitize_success_strips_spoofable_headers_only() {
+    let peer: SocketAddr = "192.0.2.1:4321".parse().expect("peer");
+    let policies = RoutePolicies::default();
+    let mut request = HttpRequest {
+        method: String::from("GET"),
+        path: String::from("/orders"),
+        headers: BTreeMap::from([
+            (String::from("host"), String::from("api.example.test")),
+            (String::from("x-forwarded-for"), String::from("198.51.100.9")),
+            (String::from("x-request-id"), String::from("req-1")),
+        ]),
+        body: Vec::new(),
+        is_http2: false,
+    };
+    sanitize_inbound(&mut request, peer, &policies).expect("clean request");
+    assert_eq!(request.headers.len(), 2, "only the spoofable header is stripped");
+    assert!(request.headers.contains_key("x-request-id"), "correlation header survives");
 }
 

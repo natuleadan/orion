@@ -24,7 +24,7 @@ pub mod webhook;
 pub use error::SecurityError;
 pub use headers::{
     AllowedHosts, ProxyTrust, SecurityHeadersPolicy, contains_bidi_control, has_crlf_or_nul,
-    reject_bidi, reject_crlf, strip_untrusted_headers,
+    reject_bidi, reject_crlf, strip_untrusted_headers, strip_untrusted_headers_map,
 };
 pub use canonical::canonicalize_path;
 #[cfg(feature = "alloc")]

@@ -349,3 +349,144 @@ async fn real_socket_open_and_close_advance_connection_counters() {
         assert!(crate::http_metrics::connections_opened() > opened_before, "opened counter advanced over a real socket");
         assert!(crate::http_metrics::connections_closed() > closed_before, "closed counter advanced over a real socket");
 }
+
+/// Writer whose bytes are accepted after a delay but whose flush never
+/// completes: the small-response budget must cover write and flush together.
+struct DelayedWriteStuckFlush {
+    delay: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl tokio::io::AsyncWrite for DelayedWriteStuckFlush {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        match self.delay.as_mut().poll(cx) {
+            std::task::Poll::Ready(()) => std::task::Poll::Ready(Ok(buf.len())),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+    fn poll_flush(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn small_response_budget_covers_write_and_terminal_step_together() {
+    for disposition in [ConnectionDisposition::KeepAlive, ConnectionDisposition::Close] {
+        let timeouts = ServerTimeouts { write_chunk_ms: 300, ..ServerTimeouts::default() };
+        let options = ResponseWriteOptions::http11(TransportSecurity::Plain, timeouts, disposition);
+        let mut writer = DelayedWriteStuckFlush { delay: Box::pin(tokio::time::sleep(Duration::from_millis(150))) };
+        let started = std::time::Instant::now();
+        let result = write_response_with_version(&mut writer, 200, b"hello", &BTreeMap::new(), options).await;
+        let elapsed = started.elapsed();
+        let error = result.expect_err("stuck terminal step must fail");
+        let want = match disposition {
+            ConnectionDisposition::KeepAlive => "flush timeout",
+            ConnectionDisposition::Close => "shutdown timeout",
+        };
+        assert_eq!(error.message(), want, "phase message preserved for {disposition:?}");
+        assert!(elapsed >= Duration::from_millis(250), "budget honored before failing: {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(420), "one budget covers write plus terminal step: {elapsed:?}");
+    }
+}
+
+struct EchoPayloadInvoker;
+
+impl orion_contracts::OperationInvoker for EchoPayloadInvoker {
+    fn invoke<'a>(
+        &'a self,
+        _ctx: &'a orion_contracts::CallContext,
+        call: orion_contracts::OperationCall,
+    ) -> orion_contracts::BoxFuture<'a, Result<orion_contracts::OperationOutput, DomainError>> {
+        Box::pin(async move { Ok(orion_contracts::OperationOutput { status: 200, payload: call.payload, metadata: BTreeMap::new() }) })
+    }
+}
+
+#[tokio::test]
+async fn per_route_body_caps_stay_per_route_on_one_connection() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral");
+    let addr = listener.local_addr().expect("local addr");
+    let table = crate::route_policies::RouteTable::new()
+        .group("tight", crate::route_policies::RoutePolicy::new().with_max_bytes(4))
+        .group("roomy", crate::route_policies::RoutePolicy::new().with_max_bytes(1_000))
+        .route("/tight", "tight")
+        .route("/roomy", "roomy");
+    let factory = Arc::new(move || Pipeline::new().with_route_table(table.clone()));
+    let targets = ConnectionTargets { mux: Arc::new(crate::mux::ProtocolMux::new()), invoker: Arc::new(EchoPayloadInvoker), factory, admission: None, policies: RoutePolicies::default(), cancellation: orion_contracts::CancellationToken::new(), hooks: None, transport_security: TransportSecurity::Plain, peer_credentials: None };
+    let server_task = tokio::spawn(async move {
+        let (stream, peer) = listener.accept().await.expect("accept client");
+        crate::http_dispatch::handle_connection(stream, peer, targets, crate::HttpTransportVersion::Http1).await;
+    });
+    let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect client");
+    client.write_all(b"POST /tight HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n1234").await.expect("write first");
+    let mut raw = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !raw.ends_with(b"\r\n\r\n") {
+        client.read_exact(&mut byte).await.expect("read head");
+        raw.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&raw).into_owned();
+    assert!(head.starts_with("HTTP/1.1 200"), "tight cap admits its 4 bytes: {head}");
+    let len: usize = head
+        .lines()
+        .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|value| value.trim().parse().expect("length")))
+        .expect("content-length");
+    let mut body = vec![0_u8; len];
+    client.read_exact(&mut body).await.expect("read body");
+    assert_eq!(body, b"1234", "first payload reaches the invoker byte for byte");
+    let mut second = Vec::from(&b"POST /roomy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 500\r\n\r\n"[..]);
+    second.extend_from_slice(&vec![b'x'; 500]);
+    client.write_all(&second).await.expect("write second");
+    let mut out = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut out)).await;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    assert!(read.is_ok(), "socket closes after second response");
+    assert!(text.starts_with("HTTP/1.1 200"), "roomy cap admits 500 bytes on the same connection: {text}");
+    assert!(text.contains(&"x".repeat(500)), "second payload reaches the invoker byte for byte");
+    server_task.await.expect("server task joins");
+}
+
+#[tokio::test]
+async fn toggling_factory_cap_is_reresolved_per_request_on_one_connection() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral");
+    let addr = listener.local_addr().expect("local addr");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory = Arc::new(move || {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Pipeline::new().with_max_body_bytes(4)
+        } else {
+            Pipeline::new().with_max_body_bytes(1_000)
+        }
+    });
+    let targets = ConnectionTargets { mux: Arc::new(crate::mux::ProtocolMux::new()), invoker: Arc::new(EchoPayloadInvoker), factory, admission: None, policies: RoutePolicies::default(), cancellation: orion_contracts::CancellationToken::new(), hooks: None, transport_security: TransportSecurity::Plain, peer_credentials: None };
+    let server_task = tokio::spawn(async move {
+        let (stream, peer) = listener.accept().await.expect("accept client");
+        crate::http_dispatch::handle_connection(stream, peer, targets, crate::HttpTransportVersion::Http1).await;
+    });
+    let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect client");
+    client.write_all(b"POST /toggle HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n1234").await.expect("write first");
+    let mut raw = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !raw.ends_with(b"\r\n\r\n") {
+        client.read_exact(&mut byte).await.expect("read head");
+        raw.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&raw).into_owned();
+    assert!(head.starts_with("HTTP/1.1 200"), "tight first cap admits 4 bytes: {head}");
+    let len: usize = head.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|value| value.trim().parse().expect("length"))).expect("content-length");
+    let mut body = vec![0_u8; len];
+    client.read_exact(&mut body).await.expect("read body");
+    assert_eq!(body, b"1234", "first payload echoed");
+    let mut second = Vec::from(&b"POST /toggle HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 500\r\n\r\n"[..]);
+    second.extend_from_slice(&vec![b'x'; 500]);
+    client.write_all(&second).await.expect("write second");
+    let mut out = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut out)).await;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    assert!(read.is_ok(), "socket closes after second response");
+    assert!(text.starts_with("HTTP/1.1 200"), "toggled roomy cap admits 500 bytes on the same connection: {text}");
+    assert!(text.contains(&"x".repeat(500)), "second payload echoed byte for byte");
+    server_task.await.expect("server task joins");
+}

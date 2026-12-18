@@ -364,11 +364,12 @@ pub(crate) async fn dispatch_h3_isolated(
     if matches!(state.policies.dispatch_profile, crate::server_config::DispatchProfile::Inline) {
         let destroy_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let tracked_destroy = Arc::clone(&destroy_emitted);
+        let mut owned_request = http_request.clone();
         let dispatch = dispatch_with_hooks_tracked(
             &state.mux,
             state.invoker.as_ref(),
             state.factory.as_ref(),
-            http_request,
+            &mut owned_request,
             peer,
             &state.policies,
             &state.cancellation,
@@ -396,7 +397,7 @@ pub(crate) async fn dispatch_h3_isolated(
     let mux = Arc::clone(&state.mux);
     let invoker = Arc::clone(&state.invoker);
     let factory = Arc::clone(&state.factory);
-    let req_clone = http_request.clone();
+    let mut req_clone = http_request.clone();
     let policies = state.policies.clone();
     let cancellation = state.cancellation.clone();
     let hooks = state.hooks.clone();
@@ -406,7 +407,7 @@ pub(crate) async fn dispatch_h3_isolated(
             &mux,
             invoker.as_ref(),
             factory.as_ref(),
-            &req_clone,
+            &mut req_clone,
             peer,
             &policies,
             &cancellation,

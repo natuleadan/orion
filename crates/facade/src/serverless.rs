@@ -215,7 +215,7 @@ impl ServerlessApp {
             );
         }
         let outcome = crate::request_hooks::dispatch_with_hooks_tracked(
-            &self.mux, self.invoker.as_ref(), self.factory.as_ref(), &http_request, peer, policies, &cancellation,
+            &self.mux, self.invoker.as_ref(), self.factory.as_ref(), &mut http_request, peer, policies, &cancellation,
             self.hooks.clone(), None, Arc::new(std::sync::atomic::AtomicBool::new(false)), None, &request_id,
         ).await;
         // Mirror the socket path's route-status recording (templates

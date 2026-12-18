@@ -2,7 +2,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use crate::error::SecurityError;
 use crate::headers::has_crlf_or_nul;
@@ -190,12 +189,19 @@ pub fn issue_csrf_cookie(token: &str) -> Result<String, SecurityError> {
 /// ```
 #[must_use]
 pub fn is_exempt_path(path: &str, pattern: &str) -> bool {
-    let actual: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-    let declared: Vec<&str> = pattern.split('/').filter(|part| !part.is_empty()).collect();
-    actual.len() == declared.len()
-        && actual.iter().zip(declared.iter()).all(|(value, rule)| {
-            rule.strip_prefix(':').is_some_and(|_| !value.is_empty()) || value == rule
-        })
+    let mut actual = path.split('/').filter(|part| !part.is_empty());
+    let mut declared = pattern.split('/').filter(|part| !part.is_empty());
+    loop {
+        match (actual.next(), declared.next()) {
+            (None, None) => return true,
+            (Some(value), Some(rule)) => {
+                if !(rule.strip_prefix(':').is_some_and(|_| !value.is_empty()) || value == rule) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -247,6 +253,11 @@ mod tests {
         assert!(is_exempt_path("/users/42", "/users/:id"));
         assert!(!is_exempt_path("/admin/42", "/users/:id"));
         assert!(!is_exempt_path("/users", "/users/:id"));
+        assert!(!is_exempt_path("/users/42/posts", "/users/:id"), "extra segment rejects");
+        assert!(!is_exempt_path("/users/42", "/users/:id/posts"), "missing segment rejects");
+        assert!(is_exempt_path("//users//42/", "/users/:id/"), "empty segments are ignored");
+        assert!(is_exempt_path("/", "/"), "root matches root");
+        assert!(!is_exempt_path("/", "/users"), "root does not match a segment");
     }
 
     #[test]

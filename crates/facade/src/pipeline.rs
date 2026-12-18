@@ -33,6 +33,7 @@ mod keepalive;
 pub use keepalive::{HttpKeepAliveBuffer, KeepAliveView};
 mod response_policies;
 mod identity;
+mod minimal;
 pub use identity::AuthIdentity;
 /// Authentication hook used by stage 3.
 pub trait AuthHook: Send + Sync {
@@ -332,10 +333,7 @@ impl Pipeline {
     }
     /// Sets the retry policy for failed handler invocations.
     #[must_use]
-    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
-        self.retry = Some(retry);
-        self
-    }
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self { self.retry = Some(retry); self }
     /// Sets the failure policy gating retries when the breaker is open.
     #[must_use]
     pub fn with_failure_policy(mut self, policy: FailurePolicy) -> Self {
@@ -438,6 +436,7 @@ impl Pipeline {
         self.ensure_valid_chain()?;
         let now_ms = now_millis();
         if req.ctx().cancellation().is_cancelled() { return Err(cancelled()); }
+        if let Some(minimal) = self.invoke_minimal(&req, now_ms).await { return minimal; }
         let mut executed_hooks = BTreeSet::new();
         let (_canonical, skip, route, preflight) = match self.resolve_request(&req) {
             Ok(resolved) => resolved,

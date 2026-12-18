@@ -76,7 +76,7 @@ use std::collections::BTreeMap;
         mux.register_http(Box::new(Probe {
             observed: Arc::clone(&observed),
         }));
-        let request = HttpRequest {
+        let mut request = HttpRequest {
             method: String::from("GET"),
             path: String::from("/probe"),
             headers: BTreeMap::new(),
@@ -93,7 +93,7 @@ use std::collections::BTreeMap;
                 &mux,
                 &Stub,
                 &Pipeline::new,
-                &request,
+                &mut request,
                 addr,
                 &RoutePolicies::default(),
                 &CancellationToken::new(),
@@ -216,7 +216,7 @@ fn traceparent_flows_into_correlation_id() {
         String::from("traceparent"),
         String::from("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba9027b-01"),
     );
-    let request = HttpRequest {
+    let mut request = HttpRequest {
         method: String::from("GET"),
         path: String::from("/t"),
         headers,
@@ -228,7 +228,7 @@ fn traceparent_flows_into_correlation_id() {
         .build()
         .expect("runtime");
     runtime.block_on(async {
-        dispatch(&mux, &invoker, &Pipeline::new, &request, addr, &policies, &cancellation)
+        dispatch(&mux, &invoker, &Pipeline::new, &mut request, addr, &policies, &cancellation)
             .await
             .expect("dispatch");
     });

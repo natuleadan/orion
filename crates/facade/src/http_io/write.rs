@@ -405,6 +405,7 @@ pub(crate) async fn write_response_with_version<S: tokio::io::AsyncWrite + Unpin
         let mut slices: &mut [IoSlice<'_>] = &mut owned_slices;
         let total = head.len() + effective_body.len();
         let mut written = 0_usize;
+        let deadline = tokio::time::Instant::now() + write_budget;
         let write_all = async {
             while written < total {
                 let n = stream.write_vectored(slices).await.map_err(|_err| internal("write failed"))?;
@@ -416,18 +417,22 @@ pub(crate) async fn write_response_with_version<S: tokio::io::AsyncWrite + Unpin
             }
             Ok::<(), DomainError>(())
         };
-        tokio::time::timeout(write_budget, write_all).await.map_err(|_elapsed| internal("write timeout"))??;
-    } else {
-        tokio::time::timeout(write_budget, stream.write_all(head.as_bytes()))
+        tokio::time::timeout_at(deadline, write_all).await.map_err(|_elapsed| internal("write timeout"))??;
+        match disposition {
+            ConnectionDisposition::KeepAlive => tokio::time::timeout_at(deadline, stream.flush()).await.map_err(|_elapsed| internal("flush timeout"))?.map_err(|_err| internal("flush failed"))?,
+            ConnectionDisposition::Close => tokio::time::timeout_at(deadline, stream.shutdown()).await.map_err(|_elapsed| internal("shutdown timeout"))?.map_err(|_err| internal("shutdown failed"))?,
+        }
+        return Ok(());
+    }
+    tokio::time::timeout(write_budget, stream.write_all(head.as_bytes()))
+        .await
+        .map_err(|_elapsed| internal("write timeout"))?
+        .map_err(|_err| internal("write failed"))?;
+    for chunk in effective_body.chunks(WRITE_CHUNK_SIZE) {
+        tokio::time::timeout(write_budget, stream.write_all(chunk))
             .await
             .map_err(|_elapsed| internal("write timeout"))?
             .map_err(|_err| internal("write failed"))?;
-        for chunk in effective_body.chunks(WRITE_CHUNK_SIZE) {
-            tokio::time::timeout(write_budget, stream.write_all(chunk))
-                .await
-                .map_err(|_elapsed| internal("write timeout"))?
-                .map_err(|_err| internal("write failed"))?;
-        }
     }
     match disposition {
         ConnectionDisposition::KeepAlive => {

@@ -73,6 +73,9 @@ pub(crate) fn method_aware_dispatch(
     let Some(rest_method) = rest_method(&request.method) else {
         return Ok(None);
     };
+    if mux.routes_metadata().is_empty() {
+        return Ok(None);
+    }
     let mut app = MethodAwarePipeline::new(
         PipelinePolicy::new().with_posture(RedirectPolicy::None, CachePolicy::Public),
     );
@@ -130,4 +133,104 @@ pub(crate) fn method_aware_dispatch(
         _ => {}
     }
     Ok(None)
+}
+
+#[cfg(all(test, feature = "rest"))]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use orion_contracts::{
+        BoxFuture, CallContext, DomainError, OperationCall, OperationInvoker, OperationOutput,
+    };
+
+    use super::method_aware_dispatch;
+    use crate::http_server::HttpRequest;
+    use crate::mux::{HttpAdapterResponse, HttpProtocolAdapter, MatchPriority, ProtocolMux};
+
+    struct MetadataAdapter;
+
+    impl HttpProtocolAdapter for MetadataAdapter {
+        fn name(&self) -> &'static str {
+            "metadata-test"
+        }
+        fn matches_http(&self, method: &str, path: &str, _upgrade: Option<&str>) -> MatchPriority {
+            if method == "GET" && path == "/thing" {
+                MatchPriority::Dedicated
+            } else {
+                MatchPriority::NoMatch
+            }
+        }
+        fn routes_metadata(&self) -> &'static [(&'static str, &'static str)] {
+            &[("GET", "/thing")]
+        }
+        fn handle_http(
+            &self,
+            _method: &str,
+            _path: &str,
+            _body: &[u8],
+            _headers: &BTreeMap<String, String>,
+            _invoker: Option<&dyn OperationInvoker>,
+        ) -> Option<Result<HttpAdapterResponse, DomainError>> {
+            Some(Ok(HttpAdapterResponse {
+                status: 200,
+                body: b"hello-thing".to_vec(),
+                headers: BTreeMap::new(),
+            }))
+        }
+    }
+
+    struct NullInvoker;
+
+    impl OperationInvoker for NullInvoker {
+        fn invoke<'a>(
+            &'a self,
+            _ctx: &'a CallContext,
+            _call: OperationCall,
+        ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+            Box::pin(async {
+                Ok(OperationOutput { status: 200, payload: Vec::new(), metadata: BTreeMap::new() })
+            })
+        }
+    }
+
+    fn request(method: &str) -> HttpRequest {
+        HttpRequest {
+            method: String::from(method),
+            path: String::from("/thing"),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            is_http2: false,
+        }
+    }
+
+    #[test]
+    fn declared_routes_still_resolve_head_fallback_and_405() {
+        let mut mux = ProtocolMux::new();
+        mux.register_http(Box::new(MetadataAdapter));
+        let invoker = NullInvoker;
+        let head = request("HEAD");
+        let reply = method_aware_dispatch(&mux, &head, &invoker)
+            .expect("head dispatch")
+            .expect("head fallback reply");
+        assert_eq!(reply.0, 200, "HEAD falls back to the GET route");
+        assert!(reply.1.is_empty(), "HEAD body suppressed");
+        assert_eq!(
+            reply.2.get("content-length").map(String::as_str),
+            Some("11"),
+            "representation length preserved"
+        );
+        let post = request("POST");
+        let reply = method_aware_dispatch(&mux, &post, &invoker)
+            .expect("post dispatch")
+            .expect("method-not-allowed reply");
+        assert_eq!(reply.0, 405, "POST on a GET-only route is 405");
+    }
+
+    #[test]
+    fn empty_mux_short_circuits_to_none() {
+        let mux = ProtocolMux::new();
+        let invoker = NullInvoker;
+        let req = request("GET");
+        assert!(method_aware_dispatch(&mux, &req, &invoker).expect("dispatch").is_none());
+    }
 }
