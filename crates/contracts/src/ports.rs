@@ -62,6 +62,13 @@ pub trait OperationInvoker: Send + Sync {
  fn trailing_slash_target(&self, _method: &str, _target: &str) -> Option<String> {
     None
  }
+
+ /// Returns whether any route matches `(method, target)`;
+ /// invokers without route knowledge report `true` so
+ /// unmatched-route skipping stays inert for them.
+ fn route_matches(&self, _method: &str, _target: &str) -> bool {
+    true
+ }
 }
 
 /// Transaction unit-of-work port supporting safe downcast without `unsafe`.
@@ -420,16 +427,11 @@ pub trait RateLimitStore: Send + Sync {
     ) -> BoxFuture<'a, Result<u64, DomainError>>;
 }
 
-/// Distributed idempotency store port.
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-pub trait IdempotencyStore: Send + Sync {
- /// Attempts to claim an idempotency lease key for `ttl_ms`.
-    fn try_claim<'a>(
-        &'a self,
-        key: &'a str,
-        ttl_ms: u64,
-    ) -> BoxFuture<'a, Result<bool, DomainError>>;
-}
+#[path = "ports_idempotency.rs"]
+mod idempotency_port;
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub use idempotency_port::{IdempotencyStore, StoredIdempotencyReplay};
 
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 #[path = "ports_queue.rs"]

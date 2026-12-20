@@ -41,6 +41,7 @@ pub use kv_port::KvConnectionPort;
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub use pubsub::PubSubPort;
 pub mod protocol;
+pub mod status_codes;
 pub mod schema;
 pub mod types;
 pub mod validation;
@@ -55,7 +56,7 @@ pub use context::{CallContext, CancellationToken};
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
 pub use context::PortableAtomicU64;
 pub use error::{DomainError, ErrorKind, ErrorText, DomainErrorExt, error_codes};
-pub use limits::{ByteQuota, MaxBytes, Offset64, PageRequest};
+pub use limits::{ByteQuota, KeysetCursor, MAX_OFFSET, MaxBytes, Offset64, PageRequest};
 pub use log_level::LogLevel;
 pub use pagination::{CursorEnvelope, PageEnvelope};
 #[cfg(feature = "alloc")]
@@ -64,6 +65,7 @@ pub use principal::AuthPrincipal;
 pub use metrics::{
     HTTP_ENDPOINT_STATUS_TOTAL, HTTP_ERRORS_TOTAL, HTTP_REQUEST_DURATION_SECONDS,
     HTTP_REQUESTS_IN_FLIGHT, AccessLogMode, DurationHistogram, DurationHistogramSnapshot,
+    ResponseTimeHeaderMode,
     HttpErrorCounter, RedMetrics, RedSnapshot, StatusClass, StatusClassSnapshot,
     duration_histogram_snapshot, duration_histograms_by_class, http_errors_total, record_http_error,
     disable_red_recording, enable_red_recording, record_red, record_red_micros, red_recording_enabled,
@@ -92,7 +94,7 @@ pub use ports::BoxFuture;
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub use ports::{
     AssetStore, AsyncTimerPort, BoundedChunkSink, CacheStore, DistributedLockPort, ErrorTranslator, HealthProbe, HealthVerdict,
-    IdempotencyStore, EmailMessage, EmailPort, DistributedQueuePort, JobQueuePort, QueueMessage, OperationCall, OperationInvoker,
+    IdempotencyStore, StoredIdempotencyReplay, EmailMessage, EmailPort, DistributedQueuePort, JobQueuePort, QueueMessage, OperationCall, OperationInvoker,
     OperationOutput,
     OutboundGrpcPort, OutboundHttpPort, OutboundSsePort, OutboundWssPort,
     RateLimitStore, ResponseChunkSink, StreamedOperationHead, StreamingOperationInvoker, TaskSpawnerPort, UnitOfWork,

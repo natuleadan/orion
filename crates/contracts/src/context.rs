@@ -306,7 +306,7 @@ impl Default for CancellationToken {
 ///
 /// Never holds a consumable `UnitOfWork` or relies on thread-local state.
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CallContext {
     tenant: TenantScope,
     correlation_id: CorrelationId,
@@ -317,6 +317,10 @@ pub struct CallContext {
     authenticated_roles: Option<alloc::sync::Arc<[alloc::string::String]>>,
     principal: Option<alloc::sync::Arc<crate::principal::AuthPrincipal>>,
     peer_credentials: Option<crate::protocol::PeerCredentials>,
+    locals: Option<alloc::sync::Arc<alloc::collections::BTreeMap<alloc::string::String, alloc::string::String>>>,
+    typed_extensions: Option<alloc::sync::Arc<alloc::collections::BTreeMap<core::any::TypeId, alloc::sync::Arc<dyn core::any::Any + Send + Sync>>>>,
+    deadline_at_ms: Option<u64>,
+    extension_state: Option<alloc::sync::Arc<dyn core::any::Any + Send + Sync>>,
 }
 
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
@@ -339,6 +343,10 @@ impl CallContext {
             authenticated_roles: None,
             principal: None,
             peer_credentials: None,
+            locals: None,
+            typed_extensions: None,
+            deadline_at_ms: None,
+            extension_state: None,
         }
     }
 
@@ -444,6 +452,14 @@ impl CallContext {
         self.peer_credentials
     }
 
+    /// Replaces the cancellation token carried by this context. Cancelling
+    /// a clone of the installed token signals only this context.
+    #[must_use]
+    pub fn with_cancellation(mut self, token: CancellationToken) -> Self {
+        self.cancellation = token;
+        self
+    }
+
     /// Attaches verified transport peer credentials to this context.
     #[must_use]
     pub const fn with_peer_credentials(mut self, creds: crate::protocol::PeerCredentials) -> Self {
@@ -475,3 +491,7 @@ mod tests {
         assert!(child_b.is_cancelled());
     }
 }
+
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+#[path = "context_locals.rs"]
+mod locals_impl;

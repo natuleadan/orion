@@ -31,6 +31,10 @@ pub enum LogLevel {
     Warn,
     /// Failed operation requiring operator attention.
     Error,
+    /// Terminal failure; the process is expected to stop after logging.
+    Fatal,
+    /// Unrecoverable condition logged immediately before panicking.
+    Panic,
 }
 
 impl LogLevel {
@@ -43,6 +47,8 @@ impl LogLevel {
             Self::Info => "info",
             Self::Warn => "warn",
             Self::Error => "error",
+            Self::Fatal => "fatal",
+            Self::Panic => "panic",
         }
     }
 }
@@ -67,6 +73,10 @@ impl FromStr for LogLevel {
             Ok(Self::Warn)
         } else if raw.eq_ignore_ascii_case("error") {
             Ok(Self::Error)
+        } else if raw.eq_ignore_ascii_case("fatal") {
+            Ok(Self::Fatal)
+        } else if raw.eq_ignore_ascii_case("panic") {
+            Ok(Self::Panic)
         } else {
             Err(DomainError::new(
                 ErrorKind::InvalidInput,
@@ -105,6 +115,9 @@ mod tests {
         assert!(LogLevel::Warn < LogLevel::Error, "warn < error");
         assert_eq!("WARNING".parse::<LogLevel>().expect("warning alias"), LogLevel::Warn);
         assert_eq!("ERROR".parse::<LogLevel>().expect("uppercase error"), LogLevel::Error);
+        assert_eq!("fatal".parse::<LogLevel>().expect("fatal"), LogLevel::Fatal);
+        assert_eq!("panic".parse::<LogLevel>().expect("panic"), LogLevel::Panic);
+        assert!(LogLevel::Error < LogLevel::Fatal && LogLevel::Fatal < LogLevel::Panic);
         let mut buf = Buf([0; 16], 0);
         write!(&mut buf, "{}", LogLevel::Info).expect("display formats info");
         assert_eq!(&buf.0[..buf.1], b"info", "display matches label");

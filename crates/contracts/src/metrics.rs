@@ -421,6 +421,19 @@ pub fn red_snapshot() -> RedSnapshot {
     RED.snapshot()
 }
 
+/// Which total response-time header finish sites emit, when opted in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ResponseTimeHeaderMode {
+    /// No response-time header (default, unchanged).
+    #[default]
+    Off,
+    /// `X-Response-Time: <integer ms>`.
+    XResponseTime,
+    /// `Server-Timing: total;dur=<ms with one decimal>`.
+    ServerTiming,
+}
+
 /// Access-log policy for successful responses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]

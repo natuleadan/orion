@@ -76,12 +76,35 @@ impl Offset64 {
     }
 }
 
+/// Keyset pagination position: rows strictly after
+/// `(created_at, id)` in ascending lexicographic order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct KeysetCursor {
+    /// Row creation timestamp (unix seconds or milliseconds, matching
+    /// the `created_at` column's stored scale).
+    pub created_at: u64,
+    /// Row identifier, the deterministic tiebreaker.
+    pub id: u64,
+}
+
+impl KeysetCursor {
+    /// Creates a keyset position from its two components.
+    #[must_use]
+    pub const fn new(created_at: u64, id: u64) -> Self {
+        Self { created_at, id }
+    }
+}
+
 /// Fixed-width `u64` pagination request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PageRequest {
     offset: u64,
     limit: u64,
 }
+
+/// Maximum accepted pagination offset across tiers.
+pub const MAX_OFFSET: u64 = 100_000;
 
 impl PageRequest {
  /// Default maximum page size enforced when validating unbounded requests.
