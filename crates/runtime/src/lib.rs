@@ -1,4 +1,4 @@
-//! Core runtime lifecycle, 15 hooks, DI scopes, plugins, bounded channels, and cron scheduling.
+//! Core runtime lifecycle, 19 hooks, DI scopes, plugins, bounded channels, and cron scheduling.
 
 #[cfg(feature = "cache")]
 pub mod bloom;

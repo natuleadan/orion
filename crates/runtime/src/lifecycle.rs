@@ -1,4 +1,4 @@
-//! 7 pipeline stages, 15 lifecycle hooks, DI scopes, `OrionPlugin`, and topological rollback.
+//! 7 pipeline stages, 19 lifecycle hooks, DI scopes, `OrionPlugin`, and topological rollback.
 
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,6 +83,8 @@ pub enum LifecycleHook {
     OnModuleUnload,
  /// Registration: a route was registered, carrying its pattern.
     RouteDeclared,
+ /// Registration: a named route was registered, carrying its name.
+    RouteNamed,
  /// Registration: a route group was opened, carrying its prefix.
     GroupDeclared,
  /// Registration: an invoker was mounted under a prefix.

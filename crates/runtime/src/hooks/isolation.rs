@@ -4,7 +4,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use orion_contracts::MonotonicClockPort;
 
-use crate::lifecycle::LifecycleHook;
+use crate::lifecycle::LifecycleEvent;
 
 use super::{HookRegistry, SHUTDOWN_HOOKS};
 
@@ -22,7 +22,7 @@ pub enum HookFault {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookFailure {
     /// Hook being dispatched when the fault occurred.
-    pub hook: LifecycleHook,
+    pub hook: LifecycleEvent,
     /// Fault class observed.
     pub fault: HookFault,
 }
@@ -30,14 +30,14 @@ pub struct HookFailure {
 /// Observers that ran and faults that were contained during isolated dispatch.
 #[derive(Debug, Clone, Default)]
 pub struct IsolationReport {
-    fired: Vec<(&'static str, LifecycleHook)>,
+    fired: Vec<(&'static str, LifecycleEvent)>,
     failures: Vec<HookFailure>,
 }
 
 impl IsolationReport {
     /// Returns the identifiers of observers that completed.
     #[must_use]
-    pub fn fired(&self) -> &[(&'static str, LifecycleHook)] {
+    pub fn fired(&self) -> &[(&'static str, LifecycleEvent)] {
         &self.fired
     }
 
@@ -79,7 +79,7 @@ impl HookRegistry {
     #[must_use]
     pub fn emit_isolated(
         &self,
-        hook: &LifecycleHook,
+        hook: &LifecycleEvent,
         timeout_ms: u64,
         clock: &dyn MonotonicClockPort,
     ) -> IsolationReport {
@@ -134,21 +134,54 @@ impl HookRegistry {
     /// Emits the full shutdown sequence, isolating every hook independently.
     ///
     /// A timeout or panic in one hook never prevents later hooks, including
-    /// [`LifecycleHook::AfterShutdown`], from being dispatched.
+    /// [`LifecycleEvent::ShutdownComplete`], from being dispatched.
     #[must_use]
     pub fn shutdown_isolated(
         &self,
         timeout_ms: u64,
         clock: &dyn MonotonicClockPort,
     ) -> IsolationReport {
+        self.shutdown_isolated_inner(timeout_ms, clock, None)
+    }
+
+    /// Emits the full shutdown sequence like [`Self::shutdown_isolated`],
+    /// attaching `error_code` (when present) to the `ShutdownComplete`
+    /// event so observers can see the terminal failure code exactly
+    /// once.
+    #[must_use]
+    pub fn shutdown_isolated_with_error(
+        &self,
+        timeout_ms: u64,
+        clock: &dyn MonotonicClockPort,
+        error_code: Option<&str>,
+    ) -> IsolationReport {
+        self.shutdown_isolated_inner(timeout_ms, clock, error_code)
+    }
+
+    fn shutdown_isolated_inner(
+        &self,
+        timeout_ms: u64,
+        clock: &dyn MonotonicClockPort,
+        error_code: Option<&str>,
+    ) -> IsolationReport {
         let mut report = IsolationReport::default();
         for hook in SHUTDOWN_HOOKS {
-            if hook == LifecycleHook::BeforeShutdown
-                && self.before_shutdown_emitted.swap(true, core::sync::atomic::Ordering::Relaxed)
+            if hook == LifecycleEvent::PreShutdown
+                && self.pre_shutdown_emitted.swap(true, core::sync::atomic::Ordering::Relaxed)
             {
                 continue;
             }
-            let part = self.emit_isolated(&hook, timeout_ms, clock);
+            let code_once = error_code.filter(|_| {
+                !(hook == LifecycleEvent::ShutdownComplete && self.shutdown_complete_error_emitted.swap(true, core::sync::atomic::Ordering::Relaxed))
+            });
+            let part = if hook == LifecycleEvent::ShutdownComplete
+                && let Some(code) = code_once
+            {
+                let event = super::HookEvent::new(hook).with_error_code(code);
+                self.emit_event_isolated(&event, timeout_ms, clock)
+            } else {
+                self.emit_isolated(&hook, timeout_ms, clock)
+            };
             report.fired.extend(part.fired);
             report.failures.extend(part.failures);
         }
@@ -180,34 +213,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn early_faults_leave_other_destructors_and_after_shutdown_intact() {
+    fn shutdown_error_code_attaches_once_to_shutdown_complete() {
+        let clock = Arc::new(AtomicClock::new(0));
+        let codes: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut registry = HookRegistry::new();
+        let seen = Arc::clone(&codes);
+        registry.subscribe_event("after", LifecycleEvent::ShutdownComplete, move |event: &crate::hooks::HookEvent| {
+            seen.lock().expect("lock").push(event.error_code().map(String::from));
+        });
+        let registry = Arc::new(registry);
+        let _ = registry.shutdown_isolated_with_error(10, clock.as_ref(), Some("APP_BOOM"));
+        let _ = registry.shutdown_isolated_with_error(10, clock.as_ref(), Some("APP_BOOM_AGAIN"));
+        let codes = codes.lock().expect("lock").clone();
+        assert_eq!(codes, vec![Some(String::from("APP_BOOM")), None], "error code attaches exactly once");
+    }
+
+    #[test]
+    fn early_faults_leave_other_destructors_and_shutdown_complete_intact() {
         let clock = Arc::new(AtomicClock::new(0));
         let late_clock = Arc::clone(&clock);
         let seen: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
         let mut registry = HookRegistry::new();
 
         let seen_slow = Arc::clone(&seen);
-        registry.subscribe("slow-ready", LifecycleHook::BeforeShutdown, move |_| {
+        registry.subscribe("slow-ready", LifecycleEvent::PreShutdown, move |_| {
             late_clock.advance_ms(50);
             seen_slow.lock().expect("observer lock").push("slow-ready");
         });
         let seen_skipped = Arc::clone(&seen);
-        registry.subscribe("skipped-ready", LifecycleHook::BeforeShutdown, move |_| {
+        registry.subscribe("skipped-ready", LifecycleEvent::PreShutdown, move |_| {
             seen_skipped.lock().expect("observer lock").push("skipped-ready");
         });
         let seen_destroy = Arc::clone(&seen);
-        registry.subscribe("destroy-ok", LifecycleHook::OnModuleDestroy, move |_| {
+        registry.subscribe("destroy-ok", LifecycleEvent::ModuleTeardown, move |_| {
             seen_destroy.lock().expect("observer lock").push("destroy-ok");
         });
-        registry.subscribe("destroy-panic", LifecycleHook::OnModuleDestroy, |_| {
+        registry.subscribe("destroy-panic", LifecycleEvent::ModuleTeardown, |_| {
             panic!("isolated destructor failure");
         });
         let seen_app = Arc::clone(&seen);
-        registry.subscribe("app", LifecycleHook::OnAppShutdown, move |_| {
+        registry.subscribe("app", LifecycleEvent::ApplicationStopped, move |_| {
             seen_app.lock().expect("observer lock").push("app");
         });
         let seen_after = Arc::clone(&seen);
-        registry.subscribe("after", LifecycleHook::AfterShutdown, move |_| {
+        registry.subscribe("after", LifecycleEvent::ShutdownComplete, move |_| {
             seen_after.lock().expect("observer lock").push("after");
         });
 
@@ -219,17 +268,17 @@ mod tests {
         assert!(ran.contains(&"app"), "app shutdown still runs");
         assert!(ran.contains(&"after"), "after shutdown always runs");
         assert!(report.failures().contains(&HookFailure {
-            hook: LifecycleHook::BeforeShutdown,
+            hook: LifecycleEvent::PreShutdown,
             fault: HookFault::Timeout,
         }), "timeout must be recorded");
         assert!(report.failures().contains(&HookFailure {
-            hook: LifecycleHook::OnModuleDestroy,
+            hook: LifecycleEvent::ModuleTeardown,
             fault: HookFault::Panic,
         }), "panic must be recorded and contained");
         let after_count = report
             .fired()
             .iter()
-            .filter(|(_, hook)| *hook == LifecycleHook::AfterShutdown)
+            .filter(|(_, hook)| *hook == LifecycleEvent::ShutdownComplete)
             .count();
         assert_eq!(after_count, 1, "after hook fires once");
     }
@@ -244,7 +293,7 @@ mod tests {
             "pre-ready sequence is the startup prefix"
         );
         assert!(
-            !PRE_READY_STARTUP_HOOKS.contains(&LifecycleHook::ListenerReady),
+            !PRE_READY_STARTUP_HOOKS.contains(&LifecycleEvent::ListenerReady),
             "pre-ready sequence excludes server-ready"
         );
     }
@@ -258,26 +307,26 @@ mod tests {
     }
 
     #[test]
-    fn server_ready_and_before_shutdown_emit_once_across_entry_points() {
+    fn listener_ready_and_pre_shutdown_emit_once_across_entry_points() {
         let mut registry = HookRegistry::new();
         let ready_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let seen_ready = Arc::clone(&ready_count);
-        registry.subscribe("ready", LifecycleHook::ListenerReady, move |_| {
+        registry.subscribe("ready", LifecycleEvent::ListenerReady, move |_| {
             seen_ready.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         });
         let before_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let seen_before = Arc::clone(&before_count);
-        registry.subscribe("before", LifecycleHook::BeforeShutdown, move |_| {
+        registry.subscribe("before", LifecycleEvent::PreShutdown, move |_| {
             seen_before.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         });
 
-        assert!(registry.emit_server_ready_once(), "first ready emission fires");
-        assert!(!registry.emit_server_ready_once(), "second ready emission is suppressed");
+        assert!(registry.emit_listener_ready_once(), "first ready emission fires");
+        assert!(!registry.emit_listener_ready_once(), "second ready emission is suppressed");
         registry.startup();
         assert_eq!(ready_count.load(std::sync::atomic::Ordering::Relaxed), 1, "startup does not re-emit ready");
 
-        assert!(registry.emit_before_shutdown_once(), "first before-shutdown emission fires");
-        assert!(!registry.emit_before_shutdown_once(), "second before-shutdown emission is suppressed");
+        assert!(registry.emit_pre_shutdown_once(), "first before-shutdown emission fires");
+        assert!(!registry.emit_pre_shutdown_once(), "second before-shutdown emission is suppressed");
         registry.shutdown();
         assert_eq!(
             before_count.load(std::sync::atomic::Ordering::Relaxed),
@@ -289,21 +338,21 @@ mod tests {
     #[test]
     fn once_emissions_contain_observer_panics_and_record_them() {
         let mut registry = HookRegistry::new();
-        registry.subscribe("ready-panic", LifecycleHook::ListenerReady, |_| {
+        registry.subscribe("ready-panic", LifecycleEvent::ListenerReady, |_| {
             panic!("ready observer failed");
         });
-        registry.subscribe("before-panic", LifecycleHook::BeforeShutdown, |_| {
+        registry.subscribe("before-panic", LifecycleEvent::PreShutdown, |_| {
             panic!("before-shutdown observer failed");
         });
-        assert!(registry.emit_server_ready_once(), "ready emission claimed despite panic");
-        assert!(registry.emit_before_shutdown_once(), "before-shutdown emission claimed despite panic");
+        assert!(registry.emit_listener_ready_once(), "ready emission claimed despite panic");
+        assert!(registry.emit_pre_shutdown_once(), "before-shutdown emission claimed despite panic");
         let report = registry.last_shutdown_report().expect("faults recorded");
         assert!(report.failures().contains(&HookFailure {
-            hook: LifecycleHook::ListenerReady,
+            hook: LifecycleEvent::ListenerReady,
             fault: HookFault::Panic,
         }), "ready panic contained and recorded");
         assert!(report.failures().contains(&HookFailure {
-            hook: LifecycleHook::BeforeShutdown,
+            hook: LifecycleEvent::PreShutdown,
             fault: HookFault::Panic,
         }), "before-shutdown panic contained and recorded");
     }
@@ -313,12 +362,12 @@ mod tests {
         let mut registry = HookRegistry::new();
         registry.set_shutdown_timeout_ms(25);
         assert_eq!(registry.shutdown_timeout_ms(), 25, "configured timeout reads back");
-        registry.subscribe("destroy-panic", LifecycleHook::OnModuleDestroy, |_| {
+        registry.subscribe("destroy-panic", LifecycleEvent::ModuleTeardown, |_| {
             panic!("destroy observer failed");
         });
         let report = registry.shutdown_isolated(registry.shutdown_timeout_ms(), &SystemClock::new());
         assert!(report.failures().contains(&HookFailure {
-            hook: LifecycleHook::OnModuleDestroy,
+            hook: LifecycleEvent::ModuleTeardown,
             fault: HookFault::Panic,
         }), "panic is contained in the returned report");
         let stored = registry.last_shutdown_report().expect("report stored");

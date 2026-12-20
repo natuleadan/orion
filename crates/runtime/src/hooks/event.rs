@@ -1,17 +1,18 @@
 //! Structured payload carrier for lifecycle hook notifications.
 
-use crate::lifecycle::LifecycleHook;
+use crate::lifecycle::LifecycleEvent;
 
 /// Structured event payload delivered to rich lifecycle hook observers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookEvent {
-    hook: LifecycleHook,
+    hook: LifecycleEvent,
     module: Option<String>,
     request_id: Option<String>,
     status_code: Option<u16>,
     error_code: Option<String>,
     signal: Option<String>,
     route_template: Option<String>,
+    route_name: Option<String>,
     group_path: Option<String>,
     bound_addr: Option<String>,
 }
@@ -19,7 +20,7 @@ pub struct HookEvent {
 impl HookEvent {
     /// Creates an event wrapping `hook` with no optional metadata yet.
     #[must_use]
-    pub const fn new(hook: LifecycleHook) -> Self {
+    pub const fn new(hook: LifecycleEvent) -> Self {
         Self {
             hook,
             module: None,
@@ -28,6 +29,7 @@ impl HookEvent {
             error_code: None,
             signal: None,
             route_template: None,
+            route_name: None,
             group_path: None,
             bound_addr: None,
         }
@@ -76,6 +78,13 @@ impl HookEvent {
         self
     }
 
+    /// Attaches the declared name of a named route.
+    #[must_use]
+    pub fn with_route_name(mut self, name: impl Into<String>) -> Self {
+        self.route_name = Some(name.into());
+        self
+    }
+
     /// Attaches the opened group prefix.
     #[must_use]
     pub fn with_group_path(mut self, prefix: impl Into<String>) -> Self {
@@ -92,7 +101,7 @@ impl HookEvent {
 
     /// Returns the lifecycle hook discriminant and enum data.
     #[must_use]
-    pub const fn hook(&self) -> &LifecycleHook {
+    pub const fn hook(&self) -> &LifecycleEvent {
         &self.hook
     }
 
@@ -124,6 +133,12 @@ impl HookEvent {
     #[must_use]
     pub fn signal(&self) -> Option<&str> {
         self.signal.as_deref()
+    }
+
+    /// Returns the declared route name, when attached.
+    #[must_use]
+    pub fn route_name(&self) -> Option<&str> {
+        self.route_name.as_deref()
     }
 
     /// Returns the registered route pattern, when attached.
