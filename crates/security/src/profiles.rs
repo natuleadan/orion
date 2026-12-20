@@ -10,7 +10,7 @@ use core::str::FromStr;
 use crate::error::SecurityError;
 use crate::ssrf::SsrfPolicy;
 
-const MAX_CIDRS: usize = 8;
+const MAX_CIDRS: usize = 64;
 
 fn mapped(ip: IpAddr) -> [u8; 16] {
     match ip {
@@ -305,7 +305,7 @@ mod tests {
             Err(SecurityError::InvalidCidr)
         );
         assert_eq!(
-            TrustedCidrs::try_from(["1.0.0.0/8"; 9].as_slice()),
+            TrustedCidrs::try_from(["1.0.0.0/8"; 65].as_slice()),
             Err(SecurityError::TooManyCidrs)
         );
     }

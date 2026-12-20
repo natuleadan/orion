@@ -5,6 +5,7 @@ use alloc::string::String;
 
 use crate::error::SecurityError;
 use crate::headers::has_crlf_or_nul;
+use crate::csrf_signing::CsrfContext;
 use crate::policies::{AuthTransport, CsrfGuard};
 
 /// Body encoding that determines whether the JSON check applies.
@@ -52,48 +53,46 @@ impl<'a> CsrfRoute<'a> {
     }
 }
 
-/// Verifies CSRF for a cookie-authenticated state-changing request.
+/// Verifies CSRF for a request described by a [`CsrfContext`].
 ///
-/// Routes matching `route.pattern` through [`is_exempt_path`] are skipped;
-/// all other cookie-authenticated mutations reuse `CsrfGuard::verify`
-/// and its constant-time comparison.
+/// Safe methods and header-token transports need no double-submit. For
+/// cookie-transported mutations the ambient origin signals are checked
+/// first (see `csrf_signing`), then the token itself: signed with expiry
+/// when the context carries a signing key, legacy double-submit
+/// otherwise. There is no path-pattern self-exemption; per-route opt-out
+/// is the caller's `CsrfEnforcement::Disabled` equivalent, applied by
+/// the caller before invoking this function.
 ///
 /// # Errors
 ///
-/// Returns [`SecurityError::CsrfRejected`] when the transport requires CSRF,
-/// the JSON content type is missing, or the double-submit tokens disagree.
+/// Returns [`SecurityError::CsrfRejected`] when the transport requires
+/// CSRF, an origin signal is hostile or malformed, the tokens disagree
+/// or are expired, or the JSON content type is missing.
 ///
 /// # Examples
 ///
 /// ```
-/// use orion_security::{AuthTransport, CsrfBody, CsrfRoute, verify_csrf_request};
+/// use orion_security::{AuthTransport, CsrfBody, CsrfContext, verify_csrf_request};
 ///
-/// let result = verify_csrf_request(
-///     "POST",
-///     AuthTransport::Cookie,
-///     Some("0123456789abcdef"),
-///     Some("0123456789abcdef"),
-///     CsrfBody::Other,
-///     None,
-///     CsrfRoute::new("/orders", "/orders/:id"),
-/// );
-/// assert!(result.is_ok());
+/// let ctx = CsrfContext::new("POST", AuthTransport::Cookie)
+///     .with_cookie_token(Some("0123456789abcdef"))
+///     .with_header_token(Some("0123456789abcdef"))
+///     .with_host("api.example.com")
+///     .with_scheme(Some("https"))
+///     .with_origin(Some("https://api.example.com"));
+/// assert!(verify_csrf_request(&ctx).is_ok());
 /// ```
-pub fn verify_csrf_request(
-    method: &str,
-    transport: AuthTransport,
-    cookie_token: Option<&str>,
-    header_token: Option<&str>,
-    body: CsrfBody,
-    content_type: Option<&str>,
-    route: CsrfRoute<'_>,
-) -> Result<(), SecurityError> {
-    if is_exempt_path(route.path, route.pattern) {
-        return Ok(());
+pub fn verify_csrf_request(ctx: &CsrfContext<'_>) -> Result<(), SecurityError> {
+    let requires = !matches!(ctx.transport, AuthTransport::HeaderToken)
+        && !matches!(ctx.method, "GET" | "HEAD" | "OPTIONS");
+    if requires {
+        crate::csrf_signing::check_origin_layer(ctx)?;
+        crate::csrf_signing::check_token_layer(ctx)?;
+    } else {
+        CsrfGuard::new(16).verify(ctx.method, ctx.transport, ctx.cookie_token, ctx.header_token)?;
     }
-    CsrfGuard::new(16).verify(method, transport, cookie_token, header_token)?;
-    if body == CsrfBody::Json {
-        let is_json = content_type.is_some_and(|value| {
+    if ctx.body == CsrfBody::Json {
+        let is_json = ctx.content_type.is_some_and(|value| {
             value
                 .split(';')
                 .next()
@@ -141,40 +140,52 @@ pub fn issue_csrf_cookie_with_mode(
     token: &str,
     mode: CsrfCookieMode,
 ) -> Result<String, SecurityError> {
-    if has_crlf_or_nul(token) {
-        return Err(SecurityError::CrlfInjection);
-    }
-    if token.len() < 16 {
-        return Err(SecurityError::CsrfRejected);
-    }
-    Ok(match mode {
-        CsrfCookieMode::Secure => format!("csrf_token={token}; Path=/; SameSite=Strict; Secure"),
-        CsrfCookieMode::Plain => format!("csrf_token={token}; Path=/; SameSite=Strict"),
-    })
+    issue_csrf_cookie_with_max_age(token, mode, None)
 }
 
-/// Builds a `Set-Cookie` value for a double-submit CSRF token.
+/// Builds a `Set-Cookie` value for a double-submit CSRF token, optionally
+/// bounded by `Max-Age` (the signed-token lifetime when signing is on).
+///
+/// Tokens containing `;`, `=`, spaces, or controls are rejected so a
+/// public token cannot inject cookie attributes.
 ///
 /// # Errors
 ///
-/// Returns [`SecurityError::CrlfInjection`] when `token` contains control bytes.
+/// Returns [`SecurityError::CrlfInjection`] when `token` contains CR, LF,
+/// or NUL, or [`SecurityError::CsrfRejected`] when it is shorter than 16
+/// bytes or carries attribute-breaking characters.
 ///
 /// # Examples
 ///
 /// ```
-/// use orion_security::issue_csrf_cookie;
+/// use orion_security::{issue_csrf_cookie_with_max_age, CsrfCookieMode};
 ///
-/// if let Ok(cookie) = issue_csrf_cookie("0123456789abcdef") {
-///     assert!(cookie.contains("SameSite=Strict"));
-/// }
+/// let cookie = issue_csrf_cookie_with_max_age("0123456789abcdef", CsrfCookieMode::Secure, Some(1800))
+///     .expect("hex token issues");
+/// assert!(cookie.contains("SameSite=Strict"));
+/// assert!(cookie.contains("Max-Age=1800"));
 /// ```
-pub fn issue_csrf_cookie(token: &str) -> Result<String, SecurityError> {
+pub fn issue_csrf_cookie_with_max_age(
+    token: &str,
+    mode: CsrfCookieMode,
+    max_age_secs: Option<u64>,
+) -> Result<String, SecurityError> {
     if has_crlf_or_nul(token) {
         return Err(SecurityError::CrlfInjection);
     }
-    Ok(format!(
-        "csrf_token={token}; Path=/; HttpOnly; Secure; SameSite=Strict"
-    ))
+    if token.len() < 16
+        || token.bytes().any(|b| b == b';' || b == b'=' || b <= 0x20 || b == 0x7f)
+    {
+        return Err(SecurityError::CsrfRejected);
+    }
+    let base = match mode {
+        CsrfCookieMode::Secure => format!("csrf_token={token}; Path=/; SameSite=Strict; Secure"),
+        CsrfCookieMode::Plain => format!("csrf_token={token}; Path=/; SameSite=Strict"),
+    };
+    Ok(match max_age_secs {
+        Some(secs) => format!("{base}; Max-Age={secs}"),
+        None => base,
+    })
 }
 
 /// Matches a concrete path against a route pattern containing `:param` segments.
@@ -212,38 +223,28 @@ mod tests {
 
     #[test]
     fn json_body_requires_json_content_type() {
+        let words = |content_type: Option<&'static str>| {
+            crate::csrf_signing::CsrfContext::new("POST", AuthTransport::Cookie)
+                .with_cookie_token(Some(TOKEN))
+                .with_header_token(Some(TOKEN))
+                .with_body(CsrfBody::Json)
+                .with_content_type(content_type)
+        };
         assert_eq!(
-            verify_csrf_request(
-                "POST",
-                AuthTransport::Cookie,
-                Some(TOKEN),
-                Some(TOKEN),
-                CsrfBody::Json,
-                Some("text/plain"),
-                CsrfRoute::new("/orders", "/orders/:id"),
-            ),
+            verify_csrf_request(&words(Some("text/plain"))),
             Err(SecurityError::CsrfRejected)
         );
-        assert!(verify_csrf_request(
-            "POST",
-            AuthTransport::Cookie,
-            Some(TOKEN),
-            Some(TOKEN),
-            CsrfBody::Json,
-            Some("application/json; charset=utf-8"),
-            CsrfRoute::new("/orders", "/orders/:id"),
-        )
-        .is_ok());
+        assert!(verify_csrf_request(&words(Some("application/json; charset=utf-8"))).is_ok());
     }
 
     #[test]
     fn cookie_issuance_is_bounded_and_safe() {
-        let cookie = issue_csrf_cookie(TOKEN).expect("cookie");
-        assert!(cookie.contains("HttpOnly"));
+        let cookie = issue_csrf_cookie_with_mode(TOKEN, CsrfCookieMode::Secure).expect("cookie");
+        assert!(!cookie.contains("HttpOnly"), "unified emitter stays script-readable for double-submit mirroring");
         assert!(cookie.contains("Secure"));
         assert!(cookie.contains("SameSite=Strict"));
         assert_eq!(
-            issue_csrf_cookie("a\r\nb"),
+            issue_csrf_cookie_with_mode("a\r\nb", CsrfCookieMode::Secure),
             Err(SecurityError::CrlfInjection)
         );
     }
@@ -261,42 +262,10 @@ mod tests {
     }
 
     #[test]
-    fn route_pattern_exemption_skips_csrf() {
-        assert!(verify_csrf_request(
-            "POST",
-            AuthTransport::Cookie,
-            None,
-            None,
-            CsrfBody::Other,
-            None,
-            CsrfRoute::new("/users/42", "/users/:id"),
-        )
-        .is_ok());
-        assert_eq!(
-            verify_csrf_request(
-                "POST",
-                AuthTransport::Cookie,
-                None,
-                None,
-                CsrfBody::Other,
-                None,
-                CsrfRoute::new("/users", "/users/:id"),
-            ),
-            Err(SecurityError::CsrfRejected)
-        );
-    }
-
-    #[test]
-    fn header_transport_bypasses_csrf() {
-        assert!(verify_csrf_request(
-            "DELETE",
-            AuthTransport::HeaderToken,
-            None,
-            None,
-            CsrfBody::Other,
-            None,
-            CsrfRoute::new("/orders/1", "/orders/:id"),
-        )
-        .is_ok());
+    fn route_pattern_no_longer_exempts_csrf() {
+        let ctx = crate::csrf_signing::CsrfContext::new("POST", AuthTransport::Cookie)
+            .with_cookie_token(None)
+            .with_header_token(None);
+        assert_eq!(verify_csrf_request(&ctx), Err(SecurityError::CsrfRejected));
     }
 }

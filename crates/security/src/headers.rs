@@ -1,75 +1,162 @@
 //! Host allowlisting, proxy header stripping, Bidi/CRLF guards, and HTTP security headers.
 
-use alloc::string::String;
+use alloc::format;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::error::SecurityError;
 use crate::policies::{PermissionsPolicy, ReferrerPolicy};
 
+/// Parses and normalizes a `Host` authority value.
+///
+/// Returns the normalized host (lowercase, one trailing dot removed,
+/// IPv6 without brackets, IPv4 canonical) and the explicit port when
+/// present. Rejects userinfo, bare IPv6, zones, empty or oversized
+/// labels, leading/trailing hyphens or dots, ports above 65535, controls,
+/// spaces, and non-ASCII bytes (send punycode for IDN).
+///
+/// # Errors
+///
+/// Returns [`SecurityError::UntrustedHost`] when the authority is malformed.
+///
+/// # Examples
+///
+/// ```
+/// use orion_security::parse_host_authority;
+///
+/// assert_eq!(parse_host_authority("API.Example.COM:8443").map(|(h, p)| (h, p)), Ok((String::from("api.example.com"), Some(8443))));
+/// assert!(parse_host_authority("bad_host").is_err());
+/// ```
+pub fn parse_host_authority(value: &str) -> Result<(String, Option<u16>), SecurityError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f || b > 0x7e)
+        || trimmed.contains('@')
+    {
+        return Err(SecurityError::UntrustedHost);
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            return Err(SecurityError::UntrustedHost);
+        };
+        let port = if after.is_empty() {
+            None
+        } else if let Some(raw) = after.strip_prefix(':') {
+            Some(parse_port(raw)?)
+        } else {
+            return Err(SecurityError::UntrustedHost);
+        };
+        let addr: core::net::Ipv6Addr = inside
+            .parse()
+            .map_err(|_e| SecurityError::UntrustedHost)?;
+        return Ok((addr.to_string(), port));
+    }
+    if trimmed.contains('[') || trimmed.contains(']') {
+        return Err(SecurityError::UntrustedHost);
+    }
+    let (host_part, port) = match trimmed.rsplit_once(':') {
+        Some((host, raw_port)) => {
+            if host.contains(':') {
+                return Err(SecurityError::UntrustedHost);
+            }
+            (host, Some(parse_port(raw_port)?))
+        }
+        None => (trimmed, None),
+    };
+    if host_part.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        let addr: core::net::Ipv4Addr = host_part
+            .parse()
+            .map_err(|_e| SecurityError::UntrustedHost)?;
+        return Ok((addr.to_string(), port));
+    }
+    let host = host_part;
+    if host.is_empty() || host.ends_with('.') || host.len() > 253 {
+        return Err(SecurityError::UntrustedHost);
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(SecurityError::UntrustedHost);
+        }
+    }
+    Ok((host.to_ascii_lowercase(), port))
+}
+
+fn parse_port(raw: &str) -> Result<u16, SecurityError> {
+    if raw.is_empty() || raw.len() > 5 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SecurityError::UntrustedHost);
+    }
+    raw.parse::<u16>().map_err(|_err| SecurityError::UntrustedHost)
+}
+
 /// Host header allowlist supporting exact hosts and `*.domain` wildcard suffixes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AllowedHosts {
-    patterns: Vec<String>,
+    exact: Vec<String>,
+    suffixes: Vec<String>,
+    allow_all: bool,
 }
 
 impl AllowedHosts {
- /// Creates an [`AllowedHosts`] allowlist from lowercase host patterns.
+    /// Creates an [`AllowedHosts`] allowlist from host patterns.
+    ///
+    /// Patterns are normalized with [`parse_host_authority`] (a pattern
+    /// port is accepted and discarded for matching). Entries that fail
+    /// to parse are dropped; prefer [`AllowedHosts::try_new`] to reject
+    /// them explicitly.
     pub fn new(patterns: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        let normalized = patterns
-            .into_iter()
-            .map(|p| p.into().to_ascii_lowercase())
-            .filter(|p| !p.is_empty())
-            .collect();
-        Self {
-            patterns: normalized,
-        }
+        Self::try_new(patterns).unwrap_or_default()
     }
 
- /// Validates an incoming `Host` header (stripping optional `:port` and checking CRLF).
- ///
- /// # Errors
- ///
- /// Returns [`SecurityError::CrlfInjection`] or [`SecurityError::UntrustedHost`].
+    /// Creates an [`AllowedHosts`] allowlist, rejecting malformed patterns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecurityError::UntrustedHost`] when any pattern is not a
+    /// valid authority or `*.domain` wildcard suffix.
+    pub fn try_new(patterns: impl IntoIterator<Item = impl Into<String>>) -> Result<Self, SecurityError> {
+        let mut hosts = Self::default();
+        for pattern in patterns {
+            let pattern = pattern.into();
+            let trimmed = pattern.trim();
+            if trimmed == "*" {
+                hosts.allow_all = true;
+            } else if let Some(suffix) = trimmed.strip_prefix("*.") {
+                let (host, _port) = parse_host_authority(suffix)?;
+                hosts.suffixes.push(format!(".{host}"));
+            } else {
+                let (host, _port) = parse_host_authority(trimmed)?;
+                hosts.exact.push(host);
+            }
+        }
+        Ok(hosts)
+    }
+
+    /// Validates an incoming `Host` header against the allowlist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecurityError::CrlfInjection`] or [`SecurityError::UntrustedHost`].
     pub fn validate(&self, host_header: &str) -> Result<(), SecurityError> {
         if has_crlf_or_nul(host_header) {
             return Err(SecurityError::CrlfInjection);
         }
-        let trimmed = host_header.trim();
-        if trimmed.contains('@') || trimmed.contains(',') || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
-            return Err(SecurityError::UntrustedHost);
-        }
-        let host = strip_port(trimmed).to_ascii_lowercase();
-        if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
-            return Err(SecurityError::UntrustedHost);
-        }
-        let allowed = self.patterns.iter().any(|pat| {
-            if let Some(suffix) = pat.strip_prefix("*.") {
-                host.len() > suffix.len()
-                    && host.ends_with(suffix)
-                    && host.as_bytes().get(host.len() - suffix.len() - 1) == Some(&b'.')
-            } else {
-                host == *pat
-            }
-        });
+        let (host, _port) = parse_host_authority(host_header)?;
+        let allowed = self.allow_all
+            || self.exact.iter().any(|pat| pat == &host)
+            || self
+                .suffixes
+                .iter()
+                .any(|suffix| host.len() > suffix.len() && host.ends_with(suffix.as_str()));
         if allowed {
             Ok(())
         } else {
             Err(SecurityError::UntrustedHost)
         }
-    }
-}
-
-fn strip_port(host: &str) -> &str {
-    let trimmed = host.trim();
-    if trimmed.starts_with('[') {
-        if let Some(end) = trimmed.find(']') {
-            return &trimmed[..=end];
-        }
-        return trimmed;
-    }
-    match trimmed.rsplit_once(':') {
-        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
-        _ => trimmed,
     }
 }
 
@@ -164,7 +251,7 @@ pub fn strip_untrusted_headers_map(
 }
 
 fn is_untrusted_identity_header(name: &str) -> bool {
-    const UNTRUSTED: [&str; 12] = [
+    const UNTRUSTED: [&str; 13] = [
         "x-user-id",
         "x-org-id",
         "x-user-role",
@@ -177,12 +264,28 @@ fn is_untrusted_identity_header(name: &str) -> bool {
         "x-rewrite-url",
         "x-real-ip",
         "forwarded",
+        "early-data",
     ];
     UNTRUSTED.iter().any(|spoof| name.eq_ignore_ascii_case(spoof))
 }
 
+/// Transport posture selecting the HSTS supplement in
+/// [`SecurityHeadersPolicy::render_headers_for_transport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TransportPosture {
+    /// Cleartext transport: no HSTS supplement.
+    Plain,
+    /// TLS transport: supplement a missing HSTS max-age.
+    Tls,
+}
+
 /// HTTP security headers policy applied to protected API responses.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat policy struct: each toggle maps to one emitted header token consumers set independently"
+)]
 pub struct SecurityHeadersPolicy {
  /// Emit `X-Content-Type-Options: nosniff`.
     pub nosniff: bool,
@@ -202,6 +305,11 @@ pub struct SecurityHeadersPolicy {
     pub hsts_max_age_secs: Option<u64>,
  /// Append `; preload` to HSTS (requires careful domain opt-in).
     pub hsts_preload: bool,
+ /// Emit `; includeSubDomains` in HSTS (default `true`, the historical
+ /// emission; turning it off only makes sense with `hsts_preload` off).
+    pub hsts_include_subdomains: bool,
+ /// Emit `Origin-Agent-Cluster: ?1` (default `false`).
+    pub origin_agent_cluster: bool,
  /// Comma-joined `Access-Control-Expose-Headers`.
     pub expose_headers: Vec<String>,
  /// Named `Reporting-Endpoints` (`endpoint="url"`, joined with `, `).
@@ -224,6 +332,8 @@ impl Default for SecurityHeadersPolicy {
             csp_report_only: false,
             hsts_max_age_secs: Some(31_536_000),
             hsts_preload: false,
+            hsts_include_subdomains: true,
+            origin_agent_cluster: false,
             expose_headers: Vec::new(),
             reporting_endpoints: Vec::new(),
             referrer_policy: Some(ReferrerPolicy::StrictOriginWhenCrossOrigin),
@@ -260,11 +370,17 @@ impl SecurityHeadersPolicy {
             out.push((String::from(name), csp.clone()));
         }
         if let Some(max_age) = self.hsts_max_age_secs {
-            let mut val = alloc::format!("max-age={max_age}; includeSubDomains");
+            let mut val = alloc::format!("max-age={max_age}");
+            if self.hsts_include_subdomains {
+                val.push_str("; includeSubDomains");
+            }
             if self.hsts_preload {
                 val.push_str("; preload");
             }
             out.push((String::from("Strict-Transport-Security"), val));
+        }
+        if self.origin_agent_cluster {
+            out.push((String::from("Origin-Agent-Cluster"), String::from("?1")));
         }
         if !self.expose_headers.is_empty() {
             out.push((
@@ -293,6 +409,20 @@ impl SecurityHeadersPolicy {
         out
     }
 
+    /// Renders headers for a transport posture: on TLS, a policy with
+    /// no HSTS max-age gains the one-year default; an explicitly
+    /// configured `Some(age)` is always preserved as-is.
+    #[must_use]
+    pub fn render_headers_for_transport(&self, posture: TransportPosture) -> alloc::vec::Vec<(String, String)> {
+        if posture == TransportPosture::Tls && self.hsts_max_age_secs.is_none() {
+            let mut supplemented = self.clone();
+            supplemented.hsts_max_age_secs = Some(31_536_000);
+            supplemented.render_headers()
+        } else {
+            self.render_headers()
+        }
+    }
+
   /// Validates the policy and returns boot-time warnings.
   ///
   /// `no_std` crates cannot log: the composition root must surface these at
@@ -317,6 +447,9 @@ impl SecurityHeadersPolicy {
                 "hsts_preload is irreversible once browsers pin the domain: \
                  confirm full-HTTPS coverage and includeSubDomains before enabling",
             );
+            if !self.hsts_include_subdomains {
+                warnings.push("hsts_preload without includeSubDomains is ineligible for preload lists");
+            }
             if self
                 .hsts_max_age_secs
                 .is_none_or(|max_age| max_age < 31_536_000)
@@ -346,44 +479,5 @@ pub fn docs_security_warnings(allowed_origins: &[String], csp: Option<&str>) -> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn docs_ui_warns_when_cors_or_csp_is_missing() {
-        let csp = "default-src 'self'";
-        let configured = docs_security_warnings(&alloc::vec![String::from("https://docs.example.test")], Some(csp));
-        assert!(configured.is_empty(), "configured docs UI stays silent");
-        let no_origins = docs_security_warnings(&[], Some(csp));
-        assert_eq!(no_origins.len(), 1, "missing CORS warns once");
-        assert!(no_origins[0].contains("CORS"));
-        let no_csp = docs_security_warnings(&alloc::vec![String::from("https://docs.example.test")], None);
-        assert_eq!(no_csp.len(), 1, "missing CSP warns once");
-        assert!(no_csp[0].contains("CSP"));
-        let both = docs_security_warnings(&[], Some("  "));
-        assert_eq!(both.len(), 2, "blank CSP counts as missing");
-    }
-
-    #[test]
-    fn map_strip_matches_vector_strip() {
-        let mut map = alloc::collections::BTreeMap::from([
-            (String::from("X-Forwarded-For"), String::from("198.51.100.1")),
-            (String::from("x-real-ip"), String::from("198.51.100.2")),
-            (String::from("host"), String::from("example.test")),
-        ]);
-        strip_untrusted_headers_map(&mut map, ProxyTrust::Untrusted);
-        assert_eq!(map.len(), 1, "spoofable identity headers removed from the map");
-        assert_eq!(map.get("host").map(String::as_str), Some("example.test"));
-        let mut trusted = map.clone();
-        trusted.insert(String::from("forwarded"), String::from("for=1.2.3.4"));
-        strip_untrusted_headers_map(&mut trusted, ProxyTrust::Trusted);
-        assert_eq!(trusted.len(), 2, "trusted proxies keep forwarding headers");
-        let mut lookalike = alloc::collections::BTreeMap::from([
-            (String::from("X-USER-ID"), String::from("mallory")),
-            (String::from("x-\u{dc}ser-id"), String::from("kept")),
-        ]);
-        strip_untrusted_headers_map(&mut lookalike, ProxyTrust::Untrusted);
-        assert_eq!(lookalike.len(), 1, "ASCII case folds, non-ASCII lookalike kept");
-        assert!(lookalike.contains_key("x-\u{dc}ser-id"), "non-ASCII name is not a spoof match");
-    }
-}
+#[path = "headers_tests.rs"]
+mod tests;

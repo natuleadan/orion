@@ -66,14 +66,17 @@ pub enum SameSitePolicy {
     Lax,
     /// `SameSite=None` (requires [`CookieTransport::Secure`]).
     None,
+    /// The `SameSite` attribute is omitted from the emitted cookie.
+    Omitted,
 }
 
 impl SameSitePolicy {
-    const fn as_str(self) -> &'static str {
+    const fn as_str(self) -> Option<&'static str> {
         match self {
-            Self::Strict => "Strict",
-            Self::Lax => "Lax",
-            Self::None => "None",
+            Self::Strict => Some("Strict"),
+            Self::Lax => Some("Lax"),
+            Self::None => Some("None"),
+            Self::Omitted => None,
         }
     }
 }
@@ -185,6 +188,38 @@ impl SessionCookieBuilder {
         self.format_header(id.as_str(), self.max_age_secs)
     }
 
+    /// Renders the `Set-Cookie` header with `Max-Age` derived from the
+    /// record deadline: the earlier of idle and absolute expiry minus
+    /// `now_secs` (saturating at zero). Rotating with the refreshed record
+    /// therefore never extends the cookie past the absolute deadline.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_auth::session_store::SessionRecord;
+    /// use orion_auth::{SessionCookieBuilder, SessionId};
+    ///
+    /// let builder = SessionCookieBuilder::new("__Host-session");
+    /// let record = SessionRecord { subject: String::from("user-1"), abs_expires_at: 1_000, idle_expires_at: 5_000 };
+    /// let header = builder.build_with_record(&SessionId::new("abc123").expect("id"), &record, 400).expect("header");
+    /// assert!(header.contains("Max-Age=600"), "{header}");
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccessFailure::InvalidInput`] on unsafe characters or
+    /// [`AccessFailure::InvalidCookiePolicy`] on insecure cookie policy combinations.
+    pub fn build_with_record(
+        &self,
+        id: &SessionId,
+        record: &crate::session_store::SessionRecord,
+        now_secs: u64,
+    ) -> Result<String, AccessFailure> {
+        let deadline = record.idle_expires_at.min(record.abs_expires_at);
+        let max_age = deadline.saturating_sub(now_secs);
+        self.format_header(id.as_str(), Some(max_age))
+    }
+
     /// Renders a clearing `Set-Cookie` header (`Max-Age=0`) under the same validated policy.
     ///
     /// # Errors
@@ -236,7 +271,9 @@ impl SessionCookieBuilder {
         if self.transport == CookieTransport::Secure {
             out.push_str("; Secure");
         }
-        let _ = write!(out, "; SameSite={}", self.same_site.as_str());
+        if let Some(value) = self.same_site.as_str() {
+            let _ = write!(out, "; SameSite={value}");
+        }
         Ok(out)
     }
 }
@@ -317,5 +354,43 @@ mod tests {
                 "rejected rfc6265 separator in {bad_name:?}"
             );
         }
+    }
+
+    #[test]
+    fn build_with_record_caps_max_age_at_the_earlier_deadline() {
+        use crate::session_store::SessionRecord;
+        let builder = SessionCookieBuilder::new("__Host-session");
+        let id = SessionId::new("abc123").expect("id");
+        let record = SessionRecord {
+            subject: String::from("user-1"),
+            abs_expires_at: 1_000,
+            idle_expires_at: 5_000,
+        };
+        let header = builder.build_with_record(&id, &record, 400).expect("header");
+        assert!(header.contains("Max-Age=600"), "absolute deadline caps: {header}");
+        // Idle earlier than absolute: idle wins.
+        let idle_soon = SessionRecord { idle_expires_at: 700, ..record.clone() };
+        let header = builder.build_with_record(&id, &idle_soon, 400).expect("header");
+        assert!(header.contains("Max-Age=300"), "idle deadline caps: {header}");
+        // Expired record saturates to zero instead of wrapping.
+        let header = builder.build_with_record(&id, &record, 9_999).expect("header");
+        assert!(header.contains("Max-Age=0"), "expired saturates: {header}");
+    }
+
+    #[test]
+    fn same_site_omitted_leaves_out_the_attribute() {
+        let id = SessionId::new("ses_123").expect("id");
+        let disabled = SessionCookieBuilder::new("sid")
+            .with_transport(CookieTransport::InsecureDev)
+            .with_same_site(SameSitePolicy::Omitted)
+            .build(&id)
+            .expect("header");
+        assert!(!disabled.contains("SameSite"), "omitted leaves out the attribute: {disabled}");
+        let lax = SessionCookieBuilder::new("sid")
+            .with_transport(CookieTransport::InsecureDev)
+            .with_same_site(SameSitePolicy::Lax)
+            .build(&id)
+            .expect("header");
+        assert!(lax.contains("SameSite=Lax"), "lax still emitted: {lax}");
     }
 }

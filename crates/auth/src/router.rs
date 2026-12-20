@@ -22,24 +22,9 @@ pub const MAX_TICKET_LIFETIME_SECS: u64 = 300;
 /// Digests a credential secret for storage and lookup; secrets stay unretained.
 pub(crate) fn secret_digest(secret: &str) -> [u8; 32] { sha256(secret.as_bytes()) }
 
-/// AEAD cookie envelope configuration with a plaintext allowlist.
-#[derive(Debug, Clone)]
-pub struct CookieAead {
-    key_id: u32,
-    key: orion_crypto::SecretBytes<32>,
-    except: Vec<String>,
-}
-
-impl CookieAead {
-    /// Creates an envelope config; `except` names stay raw JWT (e.g. `csrf_token`).
-    pub fn new(key_id: u32, key: [u8; 32], except: &[&str]) -> Self {
-        Self {
-            key_id,
-            key: orion_crypto::SecretBytes::new(key),
-            except: except.iter().map(|name| String::from(*name)).collect(),
-        }
-    }
-}
+#[path = "cookie_aead.rs"]
+mod cookie_aead_impl;
+pub use cookie_aead_impl::{CookieAead, OpenedCookie};
 
 /// Credential extraction source in priority order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +71,8 @@ pub struct AuthRouter {
     pub(crate) api_keys: BTreeMap<[u8; 32], KeyRecord>,
     issuer: Option<TokenIssuer>,
     pub(crate) tokens_valid_after: BTreeMap<String, u64>,
-    basic_users: BTreeMap<String, [u8; 32]>,
+    pub(crate) basic_users: BTreeMap<String, [u8; 32]>,
+    pub(crate) basic_realm: String,
     one_time: Option<InMemoryRevocationList>,
     cookie_aead: Option<CookieAead>,
     expected_peer: Option<PeerCredentials>,
@@ -95,19 +81,8 @@ pub struct AuthRouter {
     pub(crate) asymmetric: Option<alloc::sync::Arc<dyn crate::asymmetric_jwt::AsymmetricBearerVerifier>>,
 }
 
-impl core::fmt::Debug for AuthRouter {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("AuthRouter")
-            .field("schemes", &self.order.len())
-            .field("internal_tokens", &self.internal_tokens.len())
-            .field("api_keys", &self.api_keys.len())
-            .field("basic_users", &self.basic_users.len())
-            .field("issuer_configured", &self.issuer.is_some())
-            .field("encrypted_cookies", &self.cookie_aead.is_some())
-            .field("peer_bound", &self.expected_peer.is_some())
-            .finish_non_exhaustive()
-    }
-}
+#[path = "router_debug.rs"]
+mod debug_impl;
 
 impl AuthRouter {
  /// Creates an [`AuthRouter`] with an explicit scheme priority list.
@@ -119,6 +94,7 @@ impl AuthRouter {
             issuer: None,
             tokens_valid_after: BTreeMap::new(),
             basic_users: BTreeMap::new(),
+            basic_realm: String::from("Restricted"),
             one_time: None,
             cookie_aead: None,
             expected_peer: None,
@@ -126,43 +102,6 @@ impl AuthRouter {
             #[cfg(target_has_atomic = "ptr")]
             asymmetric: None,
         }
-    }
-
-    /// Registers Basic credentials; only password digests are retained.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use orion_auth::{CredentialSource, AuthRouter};
-    ///
-    /// let router = AuthRouter::new(vec![CredentialSource::Basic])
-    ///     .with_basic_user("user", "pass");
-    /// assert!(router.authenticate_basic(Some("Basic dXNlcjpwYXNz")).is_ok());
-    /// ```
-    #[must_use]
-    pub fn with_basic_user(mut self, user: &str, password: &str) -> Self {
-        self.basic_users
-            .insert(String::from(user), secret_digest(password));
-        self
-    }
-
-    /// Authenticates an RFC 7617 Basic header in constant time.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AccessFailure::Unauthorized`] if the header is absent or invalid.
-    pub fn authenticate_basic(&self, header: Option<&str>) -> Result<AuthPrincipal, AccessFailure> {
-        let header = header.ok_or(AccessFailure::Unauthorized)?;
-        let (user, _password) = crate::basic::parse_basic_header(header)?;
-        let stored = self.basic_users.get(&user).ok_or(AccessFailure::Unauthorized)?;
-        crate::basic::authenticate_basic_credentials_hashed(Some(header), &user, stored)?;
-        Ok(AuthPrincipal {
-            subject_id: user,
-            tenant_id: None,
-            roles: Vec::new(),
-            source: CredentialSource::Basic,
-            requires_csrf: true,
-        })
     }
 
  /// Registers a non-empty `X-Internal-Token` secret.
@@ -273,11 +212,49 @@ impl AuthRouter {
  #[must_use]
     pub fn seal_cookie(&self, name: &str, jwt: &str, nonce: &[u8; 24]) -> Option<String> {
         let aead = self.cookie_aead.as_ref()?;
-        let cipher = orion_crypto::AeadCipher::new(aead.key_id, aead.key.clone());
-        let envelope = cipher.seal_v1(nonce, name.as_bytes(), jwt.as_bytes()).ok()?;
+        let envelope = aead.cipher().seal_v1(nonce, name.as_bytes(), jwt.as_bytes()).ok()?;
         let mut out = String::from("v1.");
         out.push_str(&b64url_encode(&envelope));
         Some(out)
+    }
+
+    /// Seals `jwt` for `name` with a fresh nonce drawn from `entropy`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_auth::{AuthRouter, CredentialSource};
+    /// use orion_contracts::EntropySource;
+    ///
+    /// struct Fixed;
+    /// impl EntropySource for Fixed {
+    ///     fn fill_bytes(&mut self, dest: &mut [u8]) {
+    ///         dest.fill(7);
+    ///     }
+    /// }
+    ///
+    /// let router = AuthRouter::new(vec![CredentialSource::Cookie])
+    ///     .with_encrypted_cookies(1, [9u8; 32], &[]);
+    /// let sealed = router.seal_cookie_with_entropy("session", "token", &mut Fixed);
+    /// assert!(sealed.is_some_and(|value| value.starts_with("v1.")));
+    /// ```
+    #[must_use]
+    pub fn seal_cookie_with_entropy(
+        &self,
+        name: &str,
+        jwt: &str,
+        entropy: &mut dyn orion_contracts::EntropySource,
+    ) -> Option<String> {
+        let mut nonce = [0u8; 24];
+        entropy.fill_bytes(&mut nonce);
+        self.seal_cookie(name, jwt, &nonce)
+    }
+
+    /// Installs a pre-built [`CookieAead`] envelope config (rotation-aware).
+    #[must_use]
+    pub fn with_cookie_aead(mut self, aead: CookieAead) -> Self {
+        self.cookie_aead = Some(aead);
+        self
     }
 
  /// Authenticates a single-use `magic_link` JWT, consuming it atomically.
@@ -468,28 +445,47 @@ impl AuthRouter {
     /// first verifiable pair (`name=value` split on `;`, `except` names raw,
     /// others as `v1.` AEAD envelopes bound to the cookie name).
     fn open_cookie(&self, header: &str) -> Option<String> {
+        self.open_cookie_detailed(header).map(|opened| opened.value)
+    }
+
+    /// Opens a cookie header, reporting whether a rotated envelope
+    /// should be re-sealed under the active key.
+    pub fn open_cookie_detailed(&self, header: &str) -> Option<OpenedCookie> {
         let Some(ref aead) = self.cookie_aead else {
-            return Some(String::from(header));
+            return Some(OpenedCookie {
+                value: String::from(header),
+                needs_reencrypt: false,
+            });
         };
+        let cipher = aead.cipher();
+        let mut except_candidate: Option<String> = None;
         for pair in header.split(';') {
             let Some((name, value)) = pair.trim().split_once('=') else {
                 continue;
             };
-            if aead.except.iter().any(|allowed| allowed == name) {
-                if !value.is_empty() {
-                    return Some(String::from(value));
+            if aead.except.iter().any(|allowed| allowed == name.trim()) {
+                if except_candidate.is_none() && !value.trim().is_empty() {
+                    except_candidate = Some(String::from(value.trim()));
                 }
-            } else if let Some(sealed) = value.strip_prefix("v1.")
+                continue;
+            }
+            if let Some(sealed) = value.trim().strip_prefix("v1.")
                 && let Ok(envelope) = b64url_decode(sealed)
-                && let Ok(plain) = orion_crypto::AeadCipher::new(aead.key_id, aead.key.clone())
-                    .open(name.as_bytes(), &envelope)
+                && let Ok(plain) = cipher.open(name.trim().as_bytes(), &envelope)
                 && let Ok(jwt) = String::from_utf8(plain)
                 && !jwt.is_empty()
             {
-                return Some(jwt);
+                let needs_reencrypt = cipher.needs_reencrypt(&envelope).unwrap_or(false);
+                return Some(OpenedCookie {
+                    value: jwt,
+                    needs_reencrypt,
+                });
             }
         }
-        None
+        except_candidate.map(|value| OpenedCookie {
+            value,
+            needs_reencrypt: false,
+        })
     }
 }
 

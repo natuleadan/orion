@@ -11,8 +11,11 @@ pub mod canonical;
 pub mod csp_nonce;
 #[cfg(feature = "alloc")]
 pub mod csrf_rules;
+#[cfg(feature = "alloc")]
+pub mod csrf_signing;
 pub mod error;
 pub mod headers;
+pub mod header_names;
 pub mod log;
 pub mod outbound;
 pub mod policies;
@@ -23,7 +26,8 @@ pub mod webhook;
 
 pub use error::SecurityError;
 pub use headers::{
-    AllowedHosts, ProxyTrust, SecurityHeadersPolicy, contains_bidi_control, has_crlf_or_nul,
+    AllowedHosts, ProxyTrust, SecurityHeadersPolicy, TransportPosture, contains_bidi_control, has_crlf_or_nul,
+    parse_host_authority,
     reject_bidi, reject_crlf, strip_untrusted_headers, strip_untrusted_headers_map,
 };
 pub use canonical::canonicalize_path;
@@ -31,8 +35,12 @@ pub use canonical::canonicalize_path;
 pub use csp_nonce::{nonce_from_entropy, render_with_nonce};
 #[cfg(feature = "alloc")]
 pub use csrf_rules::{
-    CsrfBody, CsrfCookieMode, CsrfRoute, generate_csrf_token, is_exempt_path, issue_csrf_cookie,
-    issue_csrf_cookie_with_mode, verify_csrf_request,
+    CsrfBody, CsrfCookieMode, CsrfRoute, generate_csrf_token, is_exempt_path,
+    issue_csrf_cookie_with_max_age, issue_csrf_cookie_with_mode, verify_csrf_request,
+};
+#[cfg(feature = "alloc")]
+pub use csrf_signing::{
+    CSRF_TOKEN_TTL_SECS, CsrfContext, mint_signed_csrf_token, verify_signed_csrf_token,
 };
 pub use log::{
     LogValue, escape_json_string, escape_log_value, format_structured_log,

@@ -6,9 +6,9 @@ use std::path::Path;
 
 use orion_contracts::test_util::Xoshiro256StarStar;
 use orion_security::{
-    AllowedHosts, AuthTransport, CsrfBody, CsrfRoute, CorsOutcome, CorsPolicy, CredentialsMode,
+    AllowedHosts, AuthTransport, CsrfBody, CorsOutcome, CorsPolicy, CredentialsMode,
     ProxyTrust, SecurityError, SecurityHeadersPolicy, SsrfPolicy, TrustedCidrs, VlanSsrfPolicy,
-    fuzz_parse_ssrf, fuzz_parse_webhook, is_exempt_path, issue_csrf_cookie, nonce_from_entropy,
+    fuzz_parse_ssrf, fuzz_parse_webhook, is_exempt_path, issue_csrf_cookie_with_mode, CsrfCookieMode, nonce_from_entropy,
     reject_bidi, reject_crlf, strip_untrusted_headers, verify_csrf_request,
     verify_webhook_signature,
 };
@@ -304,55 +304,29 @@ fn cors_rejects_preflight_without_origin_and_control_bytes() {
 }
 
 #[test]
-fn csrf_json_check_cookie_and_route_exemption() {
+fn csrf_json_check_cookie_and_no_self_exemption() {
     let token = "0123456789abcdef";
-    assert!(verify_csrf_request(
-        "POST",
-        AuthTransport::Cookie,
-        Some(token),
-        Some(token),
-        CsrfBody::Json,
-        Some("application/json"),
-        CsrfRoute::new("/orders", "/orders/:id"),
-    )
-    .is_ok());
+    let ctx = |content_type: Option<&'static str>, with_tokens: bool| {
+        let base = orion_security::CsrfContext::new("POST", AuthTransport::Cookie)
+            .with_body(CsrfBody::Json)
+            .with_content_type(content_type);
+        if with_tokens {
+            base.with_cookie_token(Some(token)).with_header_token(Some(token))
+        } else {
+            base
+        }
+    };
+    assert!(verify_csrf_request(&ctx(Some("application/json"), true)).is_ok());
     assert_eq!(
-        verify_csrf_request(
-            "POST",
-            AuthTransport::Cookie,
-            Some(token),
-            Some(token),
-            CsrfBody::Json,
-            Some("text/plain"),
-            CsrfRoute::new("/orders", "/orders/:id"),
-        ),
+        verify_csrf_request(&ctx(Some("text/plain"), true)),
         Err(SecurityError::CsrfRejected)
     );
-    let cookie = issue_csrf_cookie(token).expect("cookie");
+    let cookie = issue_csrf_cookie_with_mode(token, CsrfCookieMode::Secure).expect("cookie");
     assert!(cookie.contains("SameSite=Strict"));
     assert!(is_exempt_path("/users/42", "/users/:id"));
-    assert!(verify_csrf_request(
-        "POST",
-        AuthTransport::Cookie,
-        None,
-        None,
-        CsrfBody::Other,
-        None,
-        CsrfRoute::new("/users/42", "/users/:id"),
-    )
-    .is_ok());
-    assert_eq!(
-        verify_csrf_request(
-            "POST",
-            AuthTransport::Cookie,
-            None,
-            None,
-            CsrfBody::Other,
-            None,
-            CsrfRoute::new("/users", "/users/:id"),
-        ),
-        Err(SecurityError::CsrfRejected)
-    );
+    // No self-exemption: a matching route pattern does not skip verification.
+    let bare = orion_security::CsrfContext::new("POST", AuthTransport::Cookie);
+    assert_eq!(verify_csrf_request(&bare), Err(SecurityError::CsrfRejected));
 }
 
 #[test]
@@ -455,4 +429,51 @@ fn csp_profiles_separate_api_from_docs() {
     assert!(docs.contains("unsafe-inline"), "docs renderer needs inline styles");
     assert!(docs.contains("img-src 'self' data:"), "docs allows inline images");
     assert_eq!(CspProfile::default(), CspProfile::Api);
+}
+
+#[test]
+fn host_parser_adversarial_cases() {
+    use orion_security::parse_host_authority;
+    for bad in [
+        "example.com:99999",
+        "example.com:http",
+        "example.com:",
+        "::1",
+        "[::1",
+        "[::1]extra",
+        "a_b.example.com",
+        "-bad.example.com",
+        "bad-.example.com",
+        "a..b.example.com",
+        ".example.com",
+        "example.com..",
+        "exam ple.com",
+        "fe80::1%eth0",
+    ] {
+        assert!(parse_host_authority(bad).is_err(), "must reject: {bad}");
+    }
+    let long_label = format!("{}.example.com", "a".repeat(64));
+    assert!(parse_host_authority(&long_label).is_err());
+    let long_total = format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(63));
+    assert!(parse_host_authority(&long_total).is_err());
+
+    assert_eq!(
+        parse_host_authority("EXAMPLE.com:8080"),
+        Ok((String::from("example.com"), Some(8080)))
+    );
+    assert_eq!(
+        parse_host_authority("[::1]:443"),
+        Ok((String::from("::1"), Some(443)))
+    );
+    assert_eq!(
+        parse_host_authority("192.168.0.1:80"),
+        Ok((String::from("192.168.0.1"), Some(80)))
+    );
+
+    let hosts = AllowedHosts::try_new(["api.example.com:8443", "*.example.org"]).expect("valid patterns");
+    assert!(hosts.validate("api.example.com:9999").is_ok(), "pattern port discarded");
+    assert!(hosts.validate("deep.sub.example.org").is_ok());
+    assert!(hosts.validate("example.org").is_err(), "wildcard excludes apex");
+    assert!(AllowedHosts::try_new(["bad_host"]).is_err());
+    assert!(AllowedHosts::try_new(["*"]).expect("wildcard-all").validate("anything.example").is_ok());
 }
