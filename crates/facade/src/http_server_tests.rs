@@ -109,20 +109,21 @@ use std::collections::BTreeMap;
 #[test]
 fn trusted_proxy_cidrs_gate_forwarded_headers() {
     use crate::http_dispatch::effective_client_ip;
-use crate::route_policies::is_trusted_proxy;
+    use crate::proxy_trust::{is_trusted_proxy, parse_trusted_cidrs};
     use std::net::{IpAddr, Ipv4Addr};
 
-    let lan = ["10.0.0.0/8".to_owned()];
+    let lan_list = ["10.0.0.0/8".to_owned()];
+    let lan = parse_trusted_cidrs(&lan_list);
     assert!(is_trusted_proxy(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)), &lan));
     assert!(!is_trusted_proxy(IpAddr::V4(Ipv4Addr::new(11, 0, 0, 1)), &lan));
     assert!(!is_trusted_proxy(
         IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        &Vec::new()
+        &parse_trusted_cidrs(&Vec::<String>::new())
     ));
     let bad = vec![String::from("not-a-cidr")];
     assert!(!is_trusted_proxy(
         IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        &bad
+        &parse_trusted_cidrs(&bad)
     ));
 
     let peer: std::net::SocketAddr = "10.0.0.5:5678".parse().expect("peer");
@@ -140,7 +141,7 @@ use crate::route_policies::is_trusted_proxy;
         "8.8.8.8",
         "rightmost untrusted hop wins when trusted"
     );
-    let untrusted: Vec<String> = Vec::new();
+    let untrusted = parse_trusted_cidrs(&Vec::<String>::new());
     assert_eq!(
         effective_client_ip(peer, &request, &untrusted),
         "10.0.0.5",
@@ -427,7 +428,7 @@ fn trusted_proxy_still_rejects_crlf_and_duplicate_headers_merge() {
             invoker: Arc::new(crate::access_log_tests::Echo),
             factory: Arc::new(Pipeline::new),
             admission: None,
-            policies: RoutePolicies { trusted_proxies: vec![String::from("10.0.0.0/8")], ..RoutePolicies::default() },
+            policies: RoutePolicies { trusted_proxies: vec![String::from("10.0.0.0/8")], trusted_cidrs: crate::proxy_trust::parse_trusted_cidrs(&[String::from("10.0.0.0/8")]), ..RoutePolicies::default() },
             cancellation: CancellationToken::new(),
             hooks: None,
             transport_security: crate::http_version::TransportSecurity::Plain,

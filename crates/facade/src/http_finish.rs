@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use super::{correlation_headers, dispatch_isolated, error_body_correlated};
-use crate::access_log::{capture_log_fields, elapsed_ms};
+use crate::access_log::elapsed_ms;
 use crate::http_io::{ConnectionDisposition, ResponseBodyMode, ResponseVersion, ResponseWriteOptions};
 use crate::http_server::HttpRequest;
 use crate::http_targets::ConnectionTargets;
@@ -65,6 +65,7 @@ fn record_route_outcome(metrics: RouteMetrics, status: u16, recorded: u16, start
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "finish carries targets, log capture and head scratch across dispatch")]
 pub(crate) async fn finish_connection<S>(
     stream: &mut S,
     targets: ConnectionTargets,
@@ -73,6 +74,8 @@ pub(crate) async fn finish_connection<S>(
     peer: SocketAddr,
     requested: ConnectionDisposition,
     response_version: ResponseVersion,
+    mut log_capture: Option<crate::access_log::LogCapture>,
+    head_scratch: &mut String,
 ) -> ConnectionDisposition
 where
     S: tokio::io::AsyncWrite + Unpin,
@@ -83,7 +86,6 @@ where
     let started = std::time::Instant::now();
     let _in_flight = crate::http_metrics::InFlightGuard::new();
     let access_log = targets.policies.access_log.clone();
-    let mut log_capture = access_log.as_ref().map(|_| capture_log_fields(&request));
     if let Some(captured) = &mut log_capture { request_id.clone_into(&mut captured.request_id); }
     let span_capture = targets.policies.span_exporter.as_ref().map(|runtime| ServerSpanCapture::capture(&request, &targets.mux, runtime.clone()));
     if let (Some(captured), Some(span)) = (&mut log_capture, &span_capture) {
@@ -148,7 +150,7 @@ where
             }
             let body = crate::http_server::maybe_compress_response(compression_policies.as_ref(), status, accept_encoding.as_deref(), &mut extra, body);
             let options = ResponseWriteOptions { disposition: actual, ..write_options };
-            if crate::http_io::write_response_with_version(stream, status, &body, &extra, options).await.is_err() {
+            if crate::http_io::write_response_with_version_scratch(stream, status, &body, &extra, options, head_scratch).await.is_err() {
                 actual = ConnectionDisposition::Close;
                 write_failed = true;
             }
@@ -163,7 +165,7 @@ where
                 actual = ConnectionDisposition::Close;
             }
             let options = ResponseWriteOptions { disposition: actual, ..write_options };
-            if crate::http_io::write_response_with_version(stream, err.kind().http_status(), &body, &headers, options).await.is_err() {
+            if crate::http_io::write_response_with_version_scratch(stream, err.kind().http_status(), &body, &headers, options, head_scratch).await.is_err() {
                 actual = ConnectionDisposition::Close;
                 write_failed = true;
             }

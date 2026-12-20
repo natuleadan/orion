@@ -2,6 +2,16 @@
 
 use alloc::string::{String, ToString};
 
+fn push_escaped_char(out: &mut String, character: char) {
+    match character {
+        '\r' => out.push_str("\\r"),
+        '\n' => out.push_str("\\n"),
+        '\0' => out.push_str("\\0"),
+        '\u{1b}' => out.push_str("\\e"),
+        _ => out.push(character),
+    }
+}
+
 /// Escapes carriage returns, line feeds, NUL and ANSI escape bytes.
 ///
 /// The returned value is safe to embed in structured or line-oriented logs.
@@ -9,13 +19,7 @@ use alloc::string::{String, ToString};
 pub fn escape_log_value(input: &str) -> String {
     let mut escaped = String::with_capacity(input.len());
     for character in input.chars() {
-        match character {
-            '\r' => escaped.push_str("\\r"),
-            '\n' => escaped.push_str("\\n"),
-            '\0' => escaped.push_str("\\0"),
-            '\u{1b}' => escaped.push_str("\\e"),
-            _ => escaped.push(character),
-        }
+        push_escaped_char(&mut escaped, character);
     }
     escaped
 }
@@ -68,8 +72,42 @@ pub const PII_MIN_DIGITS: usize = 8;
 /// hyphenated numbers, and IP literals are preserved.
 #[must_use]
 pub fn redact_pii(input: &str) -> String {
-    let bytes = input.as_bytes();
     let mut redacted = String::with_capacity(input.len());
+    redact_pii_into(input, &mut redacted, RedactionMode::Plain);
+    redacted
+}
+
+/// How [`redact_pii_into`] copies the characters it does not redact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedactionMode {
+    /// Copy verbatim (plain redaction).
+    Plain,
+    /// Escape control characters while copying (fused redact-then-escape).
+    Escaped,
+}
+
+/// Appends `input` with PII spans replaced and control characters escaped
+/// in the same pass, without an intermediate allocation.
+///
+/// This is exactly `escape_log_value(&redact_pii(input))` appended to `out`:
+/// the redaction constants carry no escapable characters, so escaping each
+/// copied character as it is emitted yields the same bytes.
+///
+/// # Examples
+///
+/// ```
+/// use orion_security::log::write_redacted_escaped;
+///
+/// let mut line = String::from("note=");
+/// write_redacted_escaped(&mut line, "mail user@example.com\nnext");
+/// assert_eq!(line, "note=mail [REDACTED]\\nnext");
+/// ```
+pub fn write_redacted_escaped(out: &mut String, input: &str) {
+    redact_pii_into(input, out, RedactionMode::Escaped);
+}
+
+fn redact_pii_into(input: &str, redacted: &mut String, mode: RedactionMode) {
+    let bytes = input.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index].is_ascii_digit() {
@@ -109,10 +147,13 @@ pub fn redact_pii(input: &str) -> String {
         let Some(character) = input[index..].chars().next() else {
             break;
         };
-        redacted.push(character);
+        if mode == RedactionMode::Escaped {
+            push_escaped_char(redacted, character);
+        } else {
+            redacted.push(character);
+        }
         index += character.len_utf8();
     }
-    redacted
 }
 
 fn digit_end(bytes: &[u8], start: usize) -> usize {
@@ -249,7 +290,19 @@ pub fn redact_query_secrets(target: &str) -> String {
     out
 }
 
-fn is_sensitive_name(key: &str) -> bool {
+/// Returns `true` when a log field name always masks its value, whatever
+/// its shape (see the sensitive-name masking in [`format_redacted_log`]).
+///
+/// # Examples
+///
+/// ```
+/// use orion_security::log::is_sensitive_log_name;
+///
+/// assert!(is_sensitive_log_name("session_token"));
+/// assert!(!is_sensitive_log_name("status"));
+/// ```
+#[must_use]
+pub fn is_sensitive_log_name(key: &str) -> bool {
     let lowered = key.to_ascii_lowercase();
     SENSITIVE_NAME_FRAGMENTS.iter().any(|fragment| lowered.contains(fragment))
 }
@@ -268,7 +321,7 @@ pub fn format_redacted_log(fields: &[(&str, &str)]) -> String {
         }
         line.push_str(key);
         line.push('=');
-        if is_sensitive_name(key) {
+        if is_sensitive_log_name(key) {
             line.push_str("***");
         } else {
             line.push_str(&escape_log_value(&redact_pii(value)));
@@ -305,7 +358,7 @@ pub fn format_typed_log(fields: &[(&str, LogValue)]) -> String {
         line.push_str(key);
         line.push('=');
         match value {
-            LogValue::Text(text) if is_sensitive_name(key) => line.push_str("***"),
+            LogValue::Text(text) if is_sensitive_log_name(key) => line.push_str("***"),
             LogValue::Text(text) => line.push_str(&escape_log_value(&redact_pii(text))),
             LogValue::Redacted => line.push_str("***"),
             LogValue::Number(number) => line.push_str(&number.to_string()),
@@ -331,7 +384,7 @@ pub fn format_typed_log_json(fields: &[(&str, LogValue)]) -> String {
         line.push_str(&escape_json_string(key));
         line.push_str("\":");
         match value {
-            LogValue::Text(text) if is_sensitive_name(key) => line.push_str("\"***\""),
+            LogValue::Text(text) if is_sensitive_log_name(key) => line.push_str("\"***\""),
             LogValue::Text(text) => {
                 line.push('"');
                 line.push_str(&escape_json_string(&redact_pii(text)));
@@ -353,97 +406,5 @@ pub fn format_structured_log(fields: &[(&str, &str)]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn redact_pii_covers_email_bearer_and_digits() {
-        let redacted = redact_pii("mail user@example.com Bearer abc123 call 5551234567");
-        assert!(!redacted.contains("user@example.com"), "email removed");
-        assert!(!redacted.contains("abc123"), "token removed");
-        assert!(!redacted.contains("5551234567"), "digits removed");
-        assert_eq!(redacted.matches(PII_REDACTION).count(), 3, "three spans");
-    }
-
-    #[test]
-    fn typed_log_json_renders_typed_values_with_redaction() {
-        let line = format_typed_log_json(&[
-            ("message", LogValue::Text(String::from("he said \"hi\""))),
-            ("count", LogValue::Number(-42)),
-            ("ok", LogValue::Bool(true)),
-            ("password", LogValue::Text(String::from("hunter2"))),
-            ("token", LogValue::Redacted),
-            ("mail", LogValue::Text(String::from("user@example.com"))),
-        ]);
-        assert!(line.starts_with('{') && line.ends_with('}'), "object shape: {line}");
-        assert!(line.contains("\"message\":\"he said \\\"hi\\\"\""), "escaped text: {line}");
-        assert!(line.contains("\"count\":-42"), "bare number: {line}");
-        assert!(line.contains("\"ok\":true"), "bare bool: {line}");
-        assert!(line.contains("\"password\":\"***\""), "sensitive masked: {line}");
-        assert!(line.contains("\"token\":\"***\""), "redacted variant: {line}");
-        assert!(!line.contains("example.com"), "pii redacted: {line}");
-        assert!(!line.contains('\n'), "single line: {line}");
-    }
-
-    #[test]
-    fn json_string_escaping_covers_quotes_backslash_and_controls() {
-        let escaped = escape_json_string("a\"b\\c\n\u{1}");
-        assert_eq!(escaped, "a\\\"b\\\\c\\n\\u0001", "json escaped");
-    }
-
-    #[test]
-    fn structured_logs_are_pii_free_by_default() {
-        let line = format_structured_log(&[("email", "a@b.co"), ("note", "Bearer xyz")]);
-        assert!(!line.contains("a@b.co"), "email absent");
-        assert!(!line.contains("xyz"), "token absent");
-        assert_eq!(
-            line,
-            "email=[REDACTED] note=Bearer [REDACTED]",
-            "redacted line"
-        );
-        assert_eq!(
-            format_redacted_log(&[("email", "a@b.co")]),
-            format_structured_log(&[("email", "a@b.co")]),
-            "both builders agree"
-        );
-    }
-
-    #[test]
-    fn sensitive_field_names_mask_values_without_pii_shape() {
-        let line = format_redacted_log(&[
-            ("session_token", "abc"),
-            ("user_password", "hunter2"),
-            ("note", "hello"),
-        ]);
-        assert!(line.contains("session_token=***"), "token masked by name: {line}");
-        assert!(line.contains("user_password=***"), "password masked by name: {line}");
-        assert!(line.contains("note=hello"), "ordinary field untouched: {line}");
-        assert!(!line.contains("hunter2") && !line.contains("abc"), "secrets absent: {line}");
-
-        let typed = format_typed_log(&[
-            ("attempts", LogValue::Number(3)),
-            ("ok", LogValue::Bool(true)),
-            ("api_key", LogValue::Text(String::from("zzz"))),
-            ("hint", LogValue::Redacted),
-            ("msg", LogValue::Text(String::from("hi"))),
-        ]);
-        assert!(typed.contains("attempts=3"), "number rendered: {typed}");
-        assert!(typed.contains("ok=true"), "bool rendered: {typed}");
-        assert!(typed.contains("api_key=***"), "typed text masked by name: {typed}");
-        assert!(typed.contains("hint=***"), "redacted variant masked: {typed}");
-        assert!(typed.contains("msg=hi"), "typed text rendered: {typed}");
-    }
-
-    #[test]
-    fn redact_query_secrets_masks_sensitive_params_and_preserves_safe_ones() {
-        assert_eq!(redact_query_secrets("/orders"), "/orders");
-        assert_eq!(
-            redact_query_secrets("/cb?token=tok1&page=2&API_KEY=k9#done"),
-            "/cb?token=[REDACTED]&page=2&API_KEY=[REDACTED]#done"
-        );
-        assert_eq!(
-            redact_query_secrets("/reset?pwd=abc&secret=xyz&flag"),
-            "/reset?pwd=[REDACTED]&secret=[REDACTED]&flag"
-        );
-    }
-}
+#[path = "log_tests.rs"]
+mod tests;

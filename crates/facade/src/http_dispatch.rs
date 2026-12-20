@@ -24,19 +24,20 @@ use crate::http_util::fnv_digest;
 use crate::mux::{DetectedProtocol, ProtocolMux, sniff_preface};
 use crate::pipeline::{Pipeline, PipelineRequest};
 use crate::request_hooks::dispatch_with_hooks_tracked;
-use crate::route_policies::{RoutePolicies, effective_proxies, is_trusted_proxy};
+use crate::proxy_trust::{is_trusted_proxy, trusted_cidrs};
+use crate::route_policies::RoutePolicies;
 
 /// Resolves the client IP right-to-left, skipping only trusted proxies.
 pub(crate) fn effective_client_ip(
     peer: SocketAddr,
     request: &HttpRequest,
-    proxies: &[String],
+    cidrs: &orion_security::TrustedCidrs,
 ) -> String {
-    if !is_trusted_proxy(peer.ip(), proxies) { return peer.ip().to_string(); }
+    if !is_trusted_proxy(peer.ip(), cidrs) { return peer.ip().to_string(); }
     if let Some(forwarded) = request.headers.get("x-forwarded-for") {
         for hop in forwarded.rsplit(',').map(str::trim).filter(|h| !h.is_empty()) {
             let Ok(ip) = hop.parse::<IpAddr>() else { return peer.ip().to_string(); };
-            if !is_trusted_proxy(ip, proxies) { return ip.to_string(); }
+            if !is_trusted_proxy(ip, cidrs) { return ip.to_string(); }
         }
     }
     peer.ip().to_string()
@@ -55,8 +56,8 @@ pub(crate) fn parse_traceparent(header: Option<&str>) -> Option<Uuid> {
 /// proxies keep their headers so `X-Forwarded-For` survives for client-IP
 /// resolution downstream.
 pub(crate) fn sanitize_inbound(request: &mut HttpRequest, peer: SocketAddr, policies: &RoutePolicies) -> Result<(), DomainError> {
-    let proxies = effective_proxies(policies);
-    let trust = if is_trusted_proxy(peer.ip(), &proxies) { ProxyTrust::Trusted } else { ProxyTrust::Untrusted };
+    let cidrs = trusted_cidrs(policies);
+    let trust = if is_trusted_proxy(peer.ip(), &cidrs) { ProxyTrust::Trusted } else { ProxyTrust::Untrusted };
     if let Err(error) = sanitize_inbound_map(&mut request.headers, trust) {
         // Match the previous take-and-abandon flow: a rejected request
         // carries no headers into downstream logging.
@@ -104,8 +105,8 @@ async fn dispatch_isolated(
     let timeout_ms = transport_request_budget_ms(&policies, &request);
     let mut shed_permit = crate::load_shedder::admit_policies(&policies, crate::access_log::unix_ms_u64(), &request.path, &request.headers, peer)?;
     let hooks_ref = hooks.clone();
-    let destroy_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let tracked_destroy = Arc::clone(&destroy_emitted);
+    let destroy_emitted = hooks.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let tracked_destroy = destroy_emitted.clone();
     if matches!(policies.dispatch_profile, crate::server_config::DispatchProfile::Inline) {
         let dispatch = dispatch_with_hooks_tracked(
             mux.as_ref(), invoker.as_ref(), factory.as_ref(), &mut request, peer, &policies, &cancellation,
@@ -117,7 +118,7 @@ async fn dispatch_isolated(
         };
         let result: DispatchResult = outcome.unwrap_or_else(|_| {
             if policies.red_metrics { crate::access_log::record_http_outcome(504, started); }
-            crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 504, "HTTP_REQUEST_TIMEOUT", &destroy_emitted);
+            crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 504, "HTTP_REQUEST_TIMEOUT", destroy_emitted.as_deref());
             Err(DomainError::new(ErrorKind::Timeout, "HTTP_REQUEST_TIMEOUT", "request timed out"))
         });
         complete_shed_permit(shed_permit.take(), &result, started);
@@ -144,18 +145,18 @@ async fn dispatch_isolated(
         }
         Ok(Err(join)) if join.is_panic() => {
             if record_outcome { crate::access_log::record_http_outcome(500, started); }
-            crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 500, "HTTP_SERVER", &destroy_emitted);
+            crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 500, "HTTP_SERVER", destroy_emitted.as_deref());
             Err(DomainError::new(ErrorKind::Internal, "HTTP_SERVER", "request handler panicked"))
         }
         Ok(Err(_)) => {
             if record_outcome { crate::access_log::record_http_outcome(503, started); }
-            crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 503, "HTTP_SERVER", &destroy_emitted);
+            crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 503, "HTTP_SERVER", destroy_emitted.as_deref());
             Err(internal("request cancelled"))
         }
         Err(_) => {
             abort_handle.abort();
             if record_outcome { crate::access_log::record_http_outcome(504, started); }
-            crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 504, "HTTP_REQUEST_TIMEOUT", &destroy_emitted);
+            crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 504, "HTTP_REQUEST_TIMEOUT", destroy_emitted.as_deref());
             Err(DomainError::new(ErrorKind::Timeout, "HTTP_REQUEST_TIMEOUT", "request timed out"))
         }
     }
@@ -186,7 +187,9 @@ pub(crate) async fn handle_connection_guarded<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
-    crate::http_conn::handle_connection_loop(stream, peer, targets, version, conn_guard).await;
+    // Per-connection pin (not per request): loop future measured 17728 B vs
+    // the 16384 B inline threshold after the access-log/head-scratch growth.
+    Box::pin(crate::http_conn::handle_connection_loop(stream, peer, targets, version, conn_guard)).await;
 }
 
 #[cfg(test)]
@@ -269,9 +272,9 @@ async fn dispatch_inner(
         payload: std::mem::take(&mut request.body),
         metadata: crate::extractors::populate_call_metadata(&request.path, &request.headers),
     };
-    let proxies = effective_proxies(policies);
-    let ip = effective_client_ip(peer, request, &proxies);
-    let view = pipeline_view(&ctx, &call, invoker, request, &ip);
+    let cidrs = trusted_cidrs(policies);
+    let ip = effective_client_ip(peer, request, &cidrs);
+    let view = pipeline_view(&ctx, call, invoker, request, &ip);
     let mut pipeline = factory();
     let max_resp = pipeline.effective_max_response_bytes();
     let output = pipeline.invoke(view).await?;
@@ -449,13 +452,13 @@ fn facade_pattern_matches(pattern: &str, path: &str) -> bool {
 
 fn pipeline_view<'a>(
     ctx: &'a CallContext,
-    call: &'a OperationCall,
+    call: OperationCall,
     invoker: &'a dyn OperationInvoker,
     request: &'a HttpRequest,
     ip: &'a str,
 ) -> PipelineRequest<'a> {
     let host = request.headers.get("host").map(String::as_str);
-    let view = PipelineRequest::new(ctx, call, invoker, &request.headers, &request.method, &request.path)
+    let view = PipelineRequest::new_owned(ctx, call, invoker, &request.headers, &request.method, &request.path)
         .with_query(request.path.split_once('?').map_or("", |(_, q)| q))
         .with_client_ip(ip);
     match host {

@@ -23,6 +23,7 @@ mod stages;
 mod quotas;
 pub(crate) mod quota_headers;
 mod error_chain;
+mod dispatch_budget;
 mod invoke;
 mod pre_filter;
 pub(crate) mod panic_guard;
@@ -431,13 +432,13 @@ impl Pipeline {
         }
         result
     }
-    async fn invoke_inner(&mut self, req: PipelineRequest<'_>) -> Result<OperationOutput, DomainError> {
+    async fn invoke_inner(&mut self, mut req: PipelineRequest<'_>) -> Result<OperationOutput, DomainError> {
         let _scope_guard = self.request_scope.as_ref().map(|registry| registry.scope_guard(req.ctx()));
         self.stages.clear();
         self.ensure_valid_chain()?;
         let now_ms = now_millis();
         if req.ctx().cancellation().is_cancelled() { return Err(cancelled()); }
-        if let Some(minimal) = self.invoke_minimal(&req, now_ms).await { return minimal; }
+        if let Some(minimal) = self.invoke_minimal(&mut req, now_ms).await { return minimal; }
         let mut executed_hooks = BTreeSet::new();
         let (_canonical, skip, route, preflight) = match self.resolve_request(&req) {
             Ok(resolved) => resolved,
@@ -465,11 +466,11 @@ impl Pipeline {
                 }) => (subject_owned, effective_ctx, idem, lease_guard),
                 Err(err) => return self.recover_pre_handler(&req, rv, now_ms, err).await,
             };
-        let eff_req = req.with_ctx(&effective_ctx);
+        let mut eff_req = req.with_ctx_owned(&effective_ctx);
         let subject = subject_owned.as_deref();
-        let budget = invoke::dispatch_budget(rv, self.failure_policy, self.timeout_ms);
+        let budget = dispatch_budget::dispatch_budget(rv, self.failure_policy, self.timeout_ms);
         let outcome = self
-            .run_intercepted_handler(&eff_req, subject, now_ms, budget)
+            .run_intercepted_handler(&mut eff_req, subject, now_ms, budget)
             .await;
         // Filters see only the translated (redacted) error.
         let mut outcome = self.translate(outcome);

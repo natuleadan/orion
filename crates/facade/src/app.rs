@@ -78,7 +78,7 @@ pub struct App {
     pub(crate) reload: Option<crate::app_reload::ReloadConfig>,
     /// Trusted proxy CIDRs allowed to set `X-Forwarded-For` (from operational config).
     pub(crate) trusted_proxies: Vec<String>,
-    pub(crate) live_trusted_proxies: Option<Arc<std::sync::RwLock<Vec<String>>>>,
+    pub(crate) live_trusted_proxies: Option<crate::proxy_trust::LiveTrustedProxies>,
     pub(crate) kube_probes: Option<Arc<crate::probe_state::KubeProbeState>>,
     pub(crate) load_shedder: Option<Arc<crate::load_shedder::PressureShedderGate>>,
     #[cfg(feature = "rest")]
@@ -273,8 +273,12 @@ impl App {
             health_probes: self.health_probes.clone(),
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             trusted_proxies: self.trusted_proxies.clone(),
+            #[cfg(all(feature = "resilience", feature = "toml-config"))]
+            trusted_cidrs: crate::proxy_trust::parse_trusted_cidrs(&self.trusted_proxies),
             #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
             trusted_proxies: Vec::new(),
+            #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
+            trusted_cidrs: orion_security::TrustedCidrs::default(),
             live_trusted_proxies: self.live_trusted_proxies.clone(),
             timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,
             timeout_exempt_paths: self.timeout_exempt_paths.clone(),
@@ -315,8 +319,12 @@ impl App {
             health_probes: self.health_probes.clone(),
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             trusted_proxies: self.trusted_proxies.clone(),
+            #[cfg(all(feature = "resilience", feature = "toml-config"))]
+            trusted_cidrs: crate::proxy_trust::parse_trusted_cidrs(&self.trusted_proxies),
             #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
             trusted_proxies: Vec::new(),
+            #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
+            trusted_cidrs: orion_security::TrustedCidrs::default(),
             live_trusted_proxies: self.live_trusted_proxies.clone(),
             timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,
             timeout_exempt_paths: self.timeout_exempt_paths.clone(),

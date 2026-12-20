@@ -440,7 +440,7 @@ impl H2Service {
         };
         let observability = self.begin_observability(&http_request);
         let budget_ms = crate::http_dispatch::transport_request_budget_ms(&self.policies, &http_request);
-        let destroy_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let destroy_emitted = self.hooks.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let dispatch_fut = crate::request_hooks::dispatch_with_hooks_tracked(
             &self.mux,
             self.invoker.as_ref(),
@@ -451,7 +451,7 @@ impl H2Service {
             &self.cancellation,
             self.hooks.clone(),
             None,
-            Arc::clone(&destroy_emitted),
+            destroy_emitted.clone(),
             None, &req_id,
         );
         let outcome = match budget_ms {
@@ -464,7 +464,7 @@ impl H2Service {
                         &req_id,
                         504,
                         "H2C_REQUEST_TIMEOUT",
-                        &destroy_emitted,
+                        destroy_emitted.as_deref(),
                     );
                     Err(DomainError::new(orion_contracts::ErrorKind::Timeout, "H2C_REQUEST_TIMEOUT", "request timed out"))
                 }

@@ -300,6 +300,75 @@ pub(crate) async fn roundtrip_span(
 }
 
 #[test]
+fn access_log_line_is_byte_exact_except_clock_fields() {
+    let sink = VecSink::default();
+    let lines = Arc::clone(&sink.lines);
+    let runtime = AccessLogRuntime::new(Arc::new(sink), AccessLogMode::All, 1_000)
+        .with_subject_mode(crate::access_log::AccessLogSubjectMode::Include)
+        .with_slow_thresholds(Some(1), None);
+    let captured = crate::access_log::LogCapture {
+        method: String::from("GET"),
+        path: String::from("/users/a@example.com"),
+        request_id: String::from("req-9"),
+        trace_id: String::from("trace-1"),
+        span_id: String::from("span-1"),
+        request_body_bytes: 3,
+        subject: Some(String::from("svc-99")),
+        is_sse: false,
+    };
+    runtime.maybe_emit(&captured, 404, 5, 9, Some("SCHEMA_REJECTED"));
+    let lines = lines.lock().expect("lines lock");
+    assert_eq!(lines.len(), 1, "one line: {lines:?}");
+    let (stamp, rest) = lines[0].split_once(' ').expect("timestamp first");
+    assert!(stamp.starts_with("timestamp_ms="), "clock field present: {stamp}");
+    assert_eq!(
+        rest,
+        "method=GET path=/users/[REDACTED] status=404 level=warn duration_ms=5 request_body_bytes=3 response_body_bytes=9 request_id=req-9 trace_id=trace-1 span_id=span-1 error_code=SCHEMA_REJECTED slow=true subject=svc-99",
+        "full line byte-exact with the clock field excluded",
+    );
+}
+
+#[test]
+fn access_log_injects_span_ids_when_traceparent_absent() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    runtime.block_on(async {
+        let exporter = Arc::new(VecExporter { spans: Arc::new(Mutex::new(Vec::new())) });
+        let captured_spans = Arc::clone(&exporter.spans);
+        let sink = VecSink::default();
+        let log_lines = Arc::clone(&sink.lines);
+        let access_log = AccessLogRuntime::new(Arc::new(sink), AccessLogMode::All, 1_000);
+        let response = roundtrip_span(
+            exporter,
+            access_log,
+            orion_contracts::SampleRate::new(orion_contracts::SampleRate::MAX).expect("max rate"),
+            b"GET /health HTTP/1.1\r\nHost: api.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "echo response: {response}");
+        let spans = captured_spans.lock().expect("spans lock");
+        assert_eq!(spans.len(), 1, "one span exported: {spans:?}");
+        let hex = |bytes: &[u8]| bytes.iter().fold(String::new(), |mut acc, byte| { let _ = write!(acc, "{byte:02x}"); acc });
+        let (trace_hex, span_hex) = (hex(&spans[0].context.trace_id), hex(&spans[0].context.span_id));
+        drop(spans);
+        let lines = log_lines.lock().expect("lines lock");
+        assert_eq!(lines.len(), 1, "one access line: {lines:?}");
+        // The redacting formatter masks digit runs of 8+ as PII, so a hex id
+        // whose leading run is all digits renders partially redacted; accept
+        // exact values or the redacted form, but never an empty field.
+        let field = |name: &str| {
+            lines[0]
+                .split(' ')
+                .find_map(|part| part.strip_prefix(name))
+                .unwrap_or_else(|| panic!("field {name} present in: {}", lines[0]))
+        };
+        let trace_field = field("trace_id=");
+        assert!(!trace_field.is_empty() && (trace_field == trace_hex || trace_field.contains("[REDACTED]")), "generated trace injected when the capture was empty: {trace_field}");
+        let span_field = field("span_id=");
+        assert!(!span_field.is_empty() && (span_field == span_hex || span_field.contains("[REDACTED]")), "span id injected: {span_field}");
+    });
+}
+
+#[test]
 fn dispatched_request_exports_one_linked_server_span() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -429,72 +498,3 @@ fn access_log_omits_subject_by_default_and_includes_when_enabled() {
     assert!(inc_lines[0].contains("subject=user-42"), "subject included opt-in: {}", inc_lines[0]);
 }
 
-#[test]
-fn dispatch_populates_subject_and_builder_order_is_independent() {
-    use orion_contracts::{AccessLogMode, LogSink};
-    use std::sync::{Arc, Mutex};
-
-    struct Collect(Arc<Mutex<Vec<String>>>);
-    impl LogSink for Collect {
-        fn emit(&self, line: &str) {
-            self.0.lock().expect("lock").push(line.to_owned());
-        }
-    }
-    struct FixedAuth;
-    impl crate::pipeline::AuthHook for FixedAuth {
-        fn authenticate(&self, _headers: &std::collections::BTreeMap<String, String>) -> Result<Option<String>, orion_contracts::DomainError> {
-            Ok(Some(String::from("svc-99")))
-        }
-    }
-
-    let lines = Arc::new(Mutex::new(Vec::new()));
-    let builder = crate::builder::AppBuilder::new().with_access_log_subject_mode(super::access_log::AccessLogSubjectMode::Include).with_access_log(Arc::new(Collect(Arc::clone(&lines))), AccessLogMode::All);
-    assert!(builder.access_log.as_ref().is_some_and(super::access_log::AccessLogRuntime::includes_subject));
-    let runtime = builder.access_log.expect("access_log configured");
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
-    rt.block_on(async {
-        let targets = crate::http_targets::ConnectionTargets { mux: Arc::new(ProtocolMux::new()), invoker: Arc::new(Echo), factory: Arc::new(|| crate::pipeline::Pipeline::new().with_auth(Box::new(FixedAuth))), admission: None, policies: crate::route_policies::RoutePolicies { access_log: Some(runtime), ..crate::route_policies::RoutePolicies::default() }, cancellation: CancellationToken::new(), hooks: None, transport_security: crate::http_version::TransportSecurity::Plain, peer_credentials: None };
-        let (mut client_side, mut server_side) = tokio::io::duplex(4_096);
-        let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 12345));
-        let req = crate::http_server::HttpRequest { method: String::from("GET"), path: String::from("/ok"), headers: std::collections::BTreeMap::new(), body: Vec::new(), is_http2: false };
-        let _ = crate::http_dispatch::finish_connection(&mut server_side, targets, crate::request_hooks::request_id_from(&req), req, peer, crate::http_io::ConnectionDisposition::Close, crate::http_io::ResponseVersion::Http11).await;
-        drop(server_side);
-        let mut sink_buf = Vec::new();
-        let _ = tokio::io::AsyncReadExt::read_to_end(&mut client_side, &mut sink_buf).await;
-    });
-    let logged = lines.lock().expect("lock");
-    assert_eq!(logged.len(), 1);
-    assert!(logged[0].contains("subject=svc-99"), "real dispatch emitted subject: {}", logged[0]);
-}
-
-
-
-#[test]
-fn finish_connection_logs_the_caller_request_id() {
-    let sink = Arc::new(VecSink::default());
-    let lines = Arc::clone(&sink.lines);
-    let runtime = AccessLogRuntime::new(sink, AccessLogMode::All, 1_000);
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
-    rt.block_on(async {
-        let targets = ConnectionTargets {
-            mux: Arc::new(ProtocolMux::new()),
-            invoker: Arc::new(Echo),
-            factory: Arc::new(Pipeline::new),
-            admission: None,
-            policies: RoutePolicies { access_log: Some(runtime), ..RoutePolicies::default() },
-            cancellation: CancellationToken::new(),
-            hooks: None,
-            transport_security: crate::http_version::TransportSecurity::Plain,
-            peer_credentials: None,
-        };
-        let (mut client_side, mut server_side) = tokio::io::duplex(4_096);
-        let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 12345));
-        let req = crate::http_server::HttpRequest { method: String::from("GET"), path: String::from("/ok"), headers: BTreeMap::new(), body: Vec::new(), is_http2: false };
-        let _ = crate::http_dispatch::finish_connection(&mut server_side, targets, String::from("req-custom-platinum"), req, peer, crate::http_io::ConnectionDisposition::Close, crate::http_io::ResponseVersion::Http11).await;
-        drop(server_side);
-        let mut sink_buf = Vec::new(); let _ = tokio::io::AsyncReadExt::read_to_end(&mut client_side, &mut sink_buf).await;
-    });
-    let logged = lines.lock().expect("lock");
-    assert_eq!(logged.len(), 1, "one access log line: {logged:?}");
-    assert!(logged[0].contains("request_id=req-custom-platinum"), "access log carries the threaded id: {}", logged[0]);
-}

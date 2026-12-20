@@ -18,7 +18,6 @@ use std::time::Instant;
 
 use orion_contracts::{AccessLogMode, LogSink};
 use crate::http_server::HttpRequest;
-use orion_security::log::LogValue;
 
 
 /// Controls whether the authenticated subject is emitted in access-log lines.
@@ -140,6 +139,7 @@ impl AccessLogRuntime {
         response_body_bytes: u64,
         error_code: Option<&str>,
     ) {
+        use std::fmt::Write as _;
         if !self.mode.should_log(status) || self.sample_permille == 0 {
             return;
         }
@@ -158,30 +158,56 @@ impl AccessLogRuntime {
         let slow = slow_threshold.is_some_and(|threshold| duration_ms >= threshold);
         let base_level = level_for_status(status, self.redirect_level);
         let level = if slow && base_level == "info" { "warn" } else { base_level };
-        let mut fields = vec![
-            ("timestamp_ms", LogValue::Number(unix_ms_now())),
-            ("method", LogValue::Text(captured.method.clone())),
-            ("path", LogValue::Text(captured.path.clone())),
-            ("status", LogValue::Number(i64::from(status))),
-            ("level", LogValue::Text(String::from(level))),
-            ("duration_ms", LogValue::Number(i64::try_from(duration_ms).unwrap_or(i64::MAX))),
-            ("request_body_bytes", LogValue::Number(i64::try_from(captured.request_body_bytes).unwrap_or(i64::MAX))),
-            ("response_body_bytes", LogValue::Number(i64::try_from(response_body_bytes).unwrap_or(i64::MAX))),
-            ("request_id", LogValue::Text(captured.request_id.clone())),
-            ("trace_id", LogValue::Text(captured.trace_id.clone())),
-            ("span_id", LogValue::Text(captured.span_id.clone())),
-            ("error_code", LogValue::Text(String::from(error_code.unwrap_or("")))),
-        ];
+        // One-pass borrowed render: identical bytes to building typed fields
+        // and formatting them (timestamp/duration excepted only by the clock),
+        // without cloning captured fields or allocating per field.
+        let mut line = String::with_capacity(256);
+        macro_rules! sep {
+            () => {
+                if !line.is_empty() {
+                    line.push(' ');
+                }
+            };
+        }
+        macro_rules! text_field {
+            ($key:expr, $value:expr) => {{
+                sep!();
+                line.push_str($key);
+                line.push('=');
+                if orion_security::log::is_sensitive_log_name($key) {
+                    line.push_str("***");
+                } else {
+                    orion_security::log::write_redacted_escaped(&mut line, $value);
+                }
+            }};
+        }
+        macro_rules! number_field {
+            ($key:expr, $value:expr) => {{
+                sep!();
+                line.push_str($key);
+                line.push('=');
+                let _ = write!(line, "{}", $value);
+            }};
+        }
+        number_field!("timestamp_ms", unix_ms_now());
+        text_field!("method", &captured.method);
+        text_field!("path", &captured.path);
+        number_field!("status", i64::from(status));
+        text_field!("level", level);
+        number_field!("duration_ms", i64::try_from(duration_ms).unwrap_or(i64::MAX));
+        number_field!("request_body_bytes", i64::try_from(captured.request_body_bytes).unwrap_or(i64::MAX));
+        number_field!("response_body_bytes", i64::try_from(response_body_bytes).unwrap_or(i64::MAX));
+        text_field!("request_id", &captured.request_id);
+        text_field!("trace_id", &captured.trace_id);
+        text_field!("span_id", &captured.span_id);
+        text_field!("error_code", error_code.unwrap_or(""));
         if slow {
-            fields.push(("slow", LogValue::Bool(true)));
+            sep!();
+            line.push_str("slow=true");
         }
         if matches!(self.subject_mode, AccessLogSubjectMode::Include) {
-            fields.push((
-                "subject",
-                LogValue::Text(captured.subject.clone().unwrap_or_default()),
-            ));
+            text_field!("subject", captured.subject.as_deref().unwrap_or(""));
         }
-        let line = orion_security::log::format_typed_log(&fields);
         self.sink.emit(&line);
     }
 
@@ -284,8 +310,18 @@ pub(crate) fn capture_log_fields(request: &HttpRequest) -> LogCapture {
         is_sse: request
             .headers
             .get("accept")
-            .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream")),
+            .is_some_and(|value| contains_ignore_ascii_case(value, "text/event-stream")),
     }
+}
+
+/// Case-insensitive substring search without allocating a lowered copy.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 /// Milliseconds elapsed since `started`, saturating at the type bound.

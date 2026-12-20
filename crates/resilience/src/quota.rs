@@ -6,11 +6,14 @@ use alloc::vec::Vec;
 
 use crate::error::ResilienceError;
 
+#[path = "quota_aligned.rs"]
+mod aligned;
 #[path = "quota_sliding.rs"]
 mod sliding;
 #[path = "reconnect.rs"]
 mod reconnect;
 
+pub use aligned::AlignedPeriodLimiter;
 pub use reconnect::ReconnectStateMachine;
 pub use sliding::SlidingWindowLimiter;
 
@@ -256,8 +259,12 @@ impl RateLimiter {
     ///
     /// Returns [`ResilienceError::RateLimited`] when the effective cap is exhausted.
     pub fn check_post_auth(&mut self, key: &str, now_ms: u64) -> Result<u32, ResilienceError> {
+        self.sweep_expired(now_ms);
         let limit = self.effective_limit(key);
-        let entry = self.buckets.entry(String::from(key)).or_insert((now_ms, 0));
+        let entry = match self.buckets.get_mut(key) {
+            Some(entry) => entry,
+            None => self.buckets.entry(String::from(key)).or_insert((now_ms, 0)),
+        };
         if now_ms.saturating_sub(entry.0) >= self.window_ms { *entry = (now_ms, 0); }
         if entry.1 >= limit { return Err(ResilienceError::RateLimited); }
         entry.1 += 1;
@@ -270,28 +277,64 @@ impl RateLimiter {
  ///
  /// Returns [`ResilienceError::RateLimited`] when the window quota is exhausted.
     pub fn check_and_consume(&mut self, key: &str, now_ms: u64) -> Result<u32, ResilienceError> {
-        let entry = self
-            .buckets
-            .entry(String::from(key))
-            .or_insert((now_ms, 0));
+        self.sweep_expired(now_ms);
+        let limit = self.effective_limit(key);
+        let entry = match self.buckets.get_mut(key) {
+            Some(entry) => entry,
+            None => self.buckets.entry(String::from(key)).or_insert((now_ms, 0)),
+        };
         if now_ms.saturating_sub(entry.0) >= self.window_ms {
             *entry = (now_ms, 0);
         }
-        if entry.1 >= self.limit {
+        if entry.1 >= limit {
             return Err(ResilienceError::RateLimited);
         }
         entry.1 += 1;
-        Ok(self.limit - entry.1)
+        Ok(limit - entry.1)
+    }
+
+    /// Lazily drops expired buckets once the map grows past 4096 keys, so
+    /// rotating keys cannot grow state without bound. Runs at most on
+    /// accesses past the threshold, never per request below it.
+    fn sweep_expired(&mut self, now_ms: u64) {
+        if self.buckets.len() > 4096 {
+            let window_ms = self.window_ms;
+            self.buckets
+                .retain(|_, (start, _)| start.saturating_add(window_ms) > now_ms);
+        }
+    }
+
+    /// Returns the window start of the live bucket for `key`, if any.
+    #[must_use]
+    pub fn current_window_start(&self, key: &str) -> Option<u64> {
+        self.buckets.get(key).map(|(start, _)| *start)
+    }
+
+    /// Releases one permit only when `key`'s live bucket is still the
+    /// admitted window (a late refund never eats a later window).
+    pub fn release_in_window(&mut self, key: &str, window_start: u64) {
+        if let Some(entry) = self.buckets.get_mut(key)
+            && entry.0 == window_start
+        {
+            entry.1 = entry.1.saturating_sub(1);
+        }
+    }
+
+    /// Returns how many keys currently carry bucket state.
+    #[must_use]
+    pub fn tracked(&self) -> usize {
+        self.buckets.len()
     }
 
     /// Returns remaining permits for `key` at `now_ms` without consuming.
     #[must_use]
     pub fn remaining(&self, key: &str, now_ms: u64) -> u32 {
+        let limit = self.effective_limit(key);
         match self.buckets.get(key) {
             Some((start, used)) if now_ms.saturating_sub(*start) < self.window_ms => {
-                self.limit.saturating_sub(*used)
+                limit.saturating_sub(*used)
             }
-            _ => self.limit,
+            _ => limit,
         }
     }
 
@@ -308,77 +351,6 @@ impl RateLimiter {
     pub fn release(&mut self, key: &str) { if let Some(entry) = self.buckets.get_mut(key) { entry.1 = entry.1.saturating_sub(1); } }
 
     /// Drops the whole bucket for `key` (cancel on persistent failures).
-    pub fn reset(&mut self, key: &str) { let _ = self.buckets.remove(key); }
-}
-
-/// Wall-clock-aligned fixed-window limiter (windows are `floor(now / period)`).
-///
-/// Unlike [`RateLimiter`], whose window anchors at each key's first call,
-/// windows here roll over on epoch boundaries, so a daily quota resets at
-/// midnight rather than one period after the first hit. Every attempt
-/// increments the counter (including rejected ones), matching the counted
-/// semantics of aligned period limiters: hammering an exhausted quota does
-/// not extend the window, it only keeps the count saturated until rollover.
-#[derive(Debug, Clone)]
-pub struct AlignedPeriodLimiter {
-    limit: u32,
-    period_ms: u64,
-    buckets: BTreeMap<String, (u64, u32)>,
-}
-
-impl AlignedPeriodLimiter {
-    /// Creates an aligned limiter allowing `limit` attempts per `period_ms`
-    /// (a zero period is clamped to 1 ms so window math stays total).
-    #[must_use]
-    pub fn new(limit: u32, period_ms: u64) -> Self {
-        Self { limit, period_ms: if period_ms == 0 { 1 } else { period_ms }, buckets: BTreeMap::new() }
-    }
-
-    /// Returns the per-window attempt limit.
-    #[must_use]
-    pub const fn limit(&self) -> u32 { self.limit }
-
-    /// Returns the aligned window length in milliseconds.
-    #[must_use]
-    pub const fn period_ms(&self) -> u64 { self.period_ms }
-
-    /// Returns the epoch-aligned window index containing `now_ms`.
-    #[must_use]
-    pub const fn window_index(&self, now_ms: u64) -> u64 { now_ms / self.period_ms }
-
-    /// Counts one attempt for `key` at `now_ms`, succeeding within the quota.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ResilienceError::RateLimited`] when the aligned window
-    /// quota is already exhausted (the attempt is still counted).
-    pub fn check_and_consume(&mut self, key: &str, now_ms: u64) -> Result<u32, ResilienceError> {
-        let window = self.window_index(now_ms);
-        let entry = self.buckets.entry(String::from(key)).or_insert((window, 0));
-        if entry.0 != window {
-            *entry = (window, 0);
-        }
-        entry.1 = entry.1.saturating_add(1);
-        if entry.1 > self.limit {
-            return Err(ResilienceError::RateLimited);
-        }
-        Ok(self.limit - entry.1)
-    }
-
-    /// Returns remaining attempts for `key` in the window containing `now_ms`.
-    #[must_use]
-    pub fn remaining(&self, key: &str, now_ms: u64) -> u32 {
-        match self.buckets.get(key) {
-            Some((window, used)) if *window == self.window_index(now_ms) => self.limit.saturating_sub(*used),
-            _ => self.limit,
-        }
-    }
-
-    /// Returns milliseconds until the aligned window containing `now_ms` rolls over.
-    #[must_use]
-    pub fn window_resets_in_ms(&self, now_ms: u64) -> u64 { self.period_ms - (now_ms % self.period_ms) }
-
-    /// Drops the whole bucket for `key`.
     pub fn reset(&mut self, key: &str) { let _ = self.buckets.remove(key); }
 }
 
@@ -495,5 +467,34 @@ mod tests {
         assert_eq!(limiter.check_post_auth("identity:user", 0), Ok(0));
         assert_eq!(limiter.check_post_auth("apikey:vip", 0), Ok(8));
         assert_eq!(limiter.check_post_auth("apikey:vip", 0), Ok(7));
+    }
+
+    #[test]
+    fn release_in_window_ignores_stale_windows() {
+        let mut limiter = RateLimiter::new(1, 100);
+        assert_eq!(limiter.check_and_consume("k", 0), Ok(0));
+        let first_window = limiter.current_window_start("k").expect("window");
+        // Window rolls over on next consume at t=150.
+        assert_eq!(limiter.check_and_consume("k", 150), Ok(0));
+        assert_eq!(limiter.check_and_consume("k", 150), Err(crate::error::ResilienceError::RateLimited));
+        // Late refund for the first window must not eat the new window.
+        limiter.release_in_window("k", first_window);
+        assert_eq!(limiter.remaining("k", 150), 0, "new window still exhausted");
+        // Refund of the live window frees exactly one permit.
+        let live = limiter.current_window_start("k").expect("live window");
+        limiter.release_in_window("k", live);
+        assert_eq!(limiter.remaining("k", 150), 1);
+    }
+
+    #[test]
+    fn expired_buckets_are_swept_above_the_threshold() {
+        let mut limiter = RateLimiter::new(10, 100);
+        for i in 0..5_000 {
+            let _ = limiter.check_and_consume(&alloc::format!("k{i}"), 0);
+        }
+        assert!(limiter.tracked() > 4096);
+        // One access past the threshold at a later time sweeps expired buckets.
+        let _ = limiter.check_and_consume("fresh", 200);
+        assert!(limiter.tracked() < 100, "expired buckets swept, tracked={}", limiter.tracked());
     }
 }

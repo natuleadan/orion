@@ -5,7 +5,10 @@ use crate::http_server::HttpRequest;
 mod head;
 pub(crate) mod read;
 mod timer;
-mod write;
+pub(crate) mod write;
+mod write_case;
+mod write_small;
+mod write_sweep;
 
 pub(crate) use head::validate_header_line_borrowed;
 pub(crate) use read::{
@@ -20,7 +23,7 @@ pub(crate) use write::{
     ResponseBodyMode, ResponseVersion, ResponseWriteOptions, WRITE_CHUNK_SIZE,
     format_response_head_styled,
     write_response_with_timeouts,
-    write_response_with_version,
+    write_response_with_version, write_response_with_version_scratch,
 };
 #[cfg(feature = "h2c")]
 #[cfg(test)]

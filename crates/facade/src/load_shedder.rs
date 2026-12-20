@@ -1,4 +1,4 @@
-//! Adaptive load-shedding gate consulted before dispatch (opt-in).
+//! Pressure load-shedding gate consulted before dispatch (opt-in).
 
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +20,7 @@ pub enum ShedPriority {
     High,
 }
 
-/// Thread-safe adaptive shedder with an injectable CPU sampler.
+/// Thread-safe pressure shedder with a pluggable CPU sampler.
 pub struct PressureShedderGate {
     inner: Mutex<PressureShedder>,
     base_threshold_milli: u32,
@@ -143,10 +143,8 @@ pub(crate) fn admit_policies(
     // The priority header is self-declared by clients, so it is honored only
     // when the direct peer is a configured trusted proxy; direct clients are
     // always admitted on the normal lane.
-    let trusted_peer = crate::route_policies::is_trusted_proxy(
-        peer.ip(),
-        &crate::route_policies::effective_proxies(policies),
-    );
+    let cidrs = crate::proxy_trust::trusted_cidrs(policies);
+    let trusted_peer = crate::proxy_trust::is_trusted_proxy(peer.ip(), &cidrs);
     let priority = if trusted_peer
         && headers
             .get("x-orion-priority")

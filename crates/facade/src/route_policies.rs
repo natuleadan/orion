@@ -79,6 +79,8 @@ pub struct RoutePolicies {
     pub(crate) https_policy: HttpsPolicy,
     /// Trusted proxy CIDRs allowed to set `X-Forwarded-For` (empty = none trusted).
     pub(crate) trusted_proxies: Vec<String>,
+    /// Pre-parsed form of `trusted_proxies` (empty when parsing failed or unset).
+    pub(crate) trusted_cidrs: TrustedCidrs,
     /// Access-log runtime emitted after dispatched responses.
     #[cfg(feature = "resilience")]
     pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>,
@@ -101,7 +103,7 @@ pub struct RoutePolicies {
     #[cfg(feature = "resilience")]
     pub(crate) health_probes: RegisteredHealthProbes,
     /// Optional live-reloaded trusted proxy CIDR override shared with `FlagGateGuard`.
-    pub(crate) live_trusted_proxies: Option<std::sync::Arc<std::sync::RwLock<Vec<String>>>>,
+    pub(crate) live_trusted_proxies: Option<crate::proxy_trust::LiveTrustedProxies>,
     /// Configured phase timeouts enforced by socket read/write and request execution.
     pub(crate) timeouts: crate::server_config::ServerTimeouts,
     /// Wire read limits for the HTTP/1 head (opt-in; defaults match current bounds).
@@ -142,21 +144,7 @@ pub struct RoutePolicies {
         Option<HandlerSlot<MethodNotAllowedHandlerFn>>,
 }
 
-/// Returns `true` when `peer` falls inside the configured trusted proxy CIDRs.
-pub(crate) fn is_trusted_proxy(peer: std::net::IpAddr, proxies: &[String]) -> bool {
-    if proxies.is_empty() { return false; }
-    let refs: Vec<&str> = proxies.iter().map(String::as_str).collect();
-    TrustedCidrs::try_from(refs.as_slice()).is_ok_and(|cidrs| cidrs.allows(peer))
-}
 
-pub(crate) fn effective_proxies(policies: &RoutePolicies) -> Vec<String> {
-    if let Some(live) = &policies.live_trusted_proxies
-        && let Ok(guard) = live.read()
-    {
-        return guard.clone();
-    }
-    policies.trusted_proxies.clone()
-}
 
 impl RoutePolicies {
     /// Creates policies with no auth, WebSocket gateway, or redirects.

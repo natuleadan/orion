@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::IoSlice;
 use std::time::Duration;
 
 use orion_contracts::DomainError;
@@ -17,6 +16,9 @@ use crate::http_version::TransportSecurity;
 use crate::server_config::{HeaderCasePolicy, ServerTimeouts};
 
 use super::ConnectionDisposition;
+use super::write_case::title_case_header;
+use super::write_small::write_small_response;
+use super::write_sweep::{HeadFields, sweep_extra};
 
 /// Whether a response head is rendered as `HTTP/1.1` or `HTTP/1.0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -158,21 +160,53 @@ pub(crate) fn format_response_head_styled(
     header_case: HeaderCasePolicy,
     body_mode: ResponseBodyMode,
 ) -> String {
-    let head = format_response_head_for_mode(
-        status,
-        content_len,
-        extra,
-        security,
-        disposition,
-        version,
-        body_mode,
-    );
+    let mut out = String::new();
+    format_response_head_styled_into(&mut out, status, content_len, extra, security, disposition, version, header_case, body_mode);
+    out
+}
+
+/// Renders a styled head into a caller-owned scratch buffer, cleared at
+/// entry so a retained buffer never bleeds bytes between responses.
+#[expect(clippy::too_many_arguments, reason = "head writer mirrors framing, casing and body mode")]
+pub(crate) fn format_response_head_styled_into(
+    out: &mut String,
+    status: u16,
+    content_len: Option<usize>,
+    extra: &BTreeMap<String, String>,
+    security: TransportSecurity,
+    disposition: ConnectionDisposition,
+    version: ResponseVersion,
+    header_case: HeaderCasePolicy,
+    body_mode: ResponseBodyMode,
+) {
+    out.clear();
+    let defaults = default_security_headers(security);
+    let fields = sweep_extra(extra, defaults);
+    format_response_head_styled_with_fields(out, status, content_len, extra, &fields, security, disposition, version, header_case, body_mode);
+}
+
+/// Formats a styled head from pre-swept `extra` fields into `out`.
+#[expect(clippy::too_many_arguments, reason = "head writer mirrors framing, casing and body mode")]
+fn format_response_head_styled_with_fields(
+    out: &mut String,
+    status: u16,
+    content_len: Option<usize>,
+    extra: &BTreeMap<String, String>,
+    fields: &HeadFields<'_>,
+    security: TransportSecurity,
+    disposition: ConnectionDisposition,
+    version: ResponseVersion,
+    header_case: HeaderCasePolicy,
+    body_mode: ResponseBodyMode,
+) {
     if matches!(header_case, HeaderCasePolicy::Lowercase) {
-        return head;
+        format_response_head_into(out, status, content_len, extra, fields, security, disposition, version, body_mode);
+        return;
     }
+    let mut head = String::with_capacity(256);
+    format_response_head_into(&mut head, status, content_len, extra, fields, security, disposition, version, body_mode);
     // Rebuild preserving the exact trailing CRLFCRLF: only header names change case.
     let (body, tail) = head.split_once("\r\n\r\n").map_or((head.as_str(), ""), |(b, t)| (b, t));
-    let mut out = String::with_capacity(head.len() + 32);
     let mut first = true;
     for line in body.split("\r\n") {
         if !first {
@@ -191,24 +225,6 @@ pub(crate) fn format_response_head_styled(
     }
     out.push_str("\r\n\r\n");
     out.push_str(tail);
-    out
-}
-
-fn title_case_header(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    let mut upper_next = true;
-    for ch in name.chars() {
-        if ch == '-' {
-            out.push(ch);
-            upper_next = true;
-        } else if upper_next {
-            out.extend(ch.to_uppercase());
-            upper_next = false;
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 /// Formats a response head with the requested version; `HTTP/1.0` forces `connection: close`.
@@ -232,6 +248,7 @@ pub(crate) fn format_response_head_for(
     )
 }
 
+#[cfg(test)]
 fn format_response_head_for_mode(
     status: u16,
     content_len: Option<usize>,
@@ -241,6 +258,26 @@ fn format_response_head_for_mode(
     version: ResponseVersion,
     body_mode: ResponseBodyMode,
 ) -> String {
+    let defaults = default_security_headers(security);
+    let fields = sweep_extra(extra, defaults);
+    let mut head = String::with_capacity(256);
+    format_response_head_into(&mut head, status, content_len, extra, &fields, security, disposition, version, body_mode);
+    head
+}
+
+/// Renders a lowercase response head into `out` from pre-swept `extra` fields.
+#[expect(clippy::too_many_arguments, reason = "head writer mirrors framing, casing and body mode")]
+fn format_response_head_into(
+    out: &mut String,
+    status: u16,
+    content_len: Option<usize>,
+    extra: &BTreeMap<String, String>,
+    fields: &HeadFields<'_>,
+    security: TransportSecurity,
+    disposition: ConnectionDisposition,
+    version: ResponseVersion,
+    body_mode: ResponseBodyMode,
+) {
     let reason = reason_phrase(status);
     let version = match version {
         ResponseVersion::Http11 => "HTTP/1.1",
@@ -250,51 +287,50 @@ fn format_response_head_for_mode(
         ("HTTP/1.1", ConnectionDisposition::KeepAlive) => "keep-alive",
         _ => "close",
     };
-    let mut head = String::with_capacity(256);
     let head_only = matches!(body_mode, ResponseBodyMode::HeadOnly);
-    let _ = write!(head, "{version} {status} {reason}\r\n");
+    let _ = write!(out, "{version} {status} {reason}\r\n");
     if !status_forbids_body(status) {
-        let content_type = extra
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-            .map_or_else(
-                || std::borrow::Cow::Borrowed("application/json"),
-                |(_, value)| HeaderSanitize::sanitize_component_cow(value),
-            );
+        let content_type = match fields.content_type {
+            Some(value) => HeaderSanitize::sanitize_component_cow(value),
+            None => std::borrow::Cow::Borrowed("application/json"),
+        };
         let content_type = if content_type.is_empty() {
             std::borrow::Cow::Borrowed("application/json")
         } else {
             content_type
         };
-        let _ = write!(head, "content-type: {content_type}\r\n");
+        let _ = write!(out, "content-type: {content_type}\r\n");
         match content_len {
             Some(len) => {
-                let _ = write!(head, "content-length: {len}\r\n");
+                let _ = write!(out, "content-length: {len}\r\n");
             }
-            None if !head_only && version == "HTTP/1.1" => head.push_str("transfer-encoding: chunked\r\n"),
+            None if !head_only && version == "HTTP/1.1" => out.push_str("transfer-encoding: chunked\r\n"),
             None => {}
         }
     } else if status == 304
-        && let Some((_, value)) = extra
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        && let Some(value) = fields.len304
     {
         let safe = HeaderSanitize::sanitize_component_cow(value);
         let trimmed = safe.trim();
         if !trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
-            let _ = write!(head, "content-length: {trimmed}\r\n");
+            let _ = write!(out, "content-length: {trimmed}\r\n");
         }
     }
-    let _ = write!(head, "connection: {conn_val}\r\n");
+    let _ = write!(out, "connection: {conn_val}\r\n");
     let defaults = default_security_headers(security);
-    for (sec_name, sec_value) in defaults {
-        if extra.keys().any(|name| name.eq_ignore_ascii_case(sec_name)) {
+    for (index, (sec_name, sec_value)) in defaults.iter().enumerate() {
+        let already_present = if fields.defaults_overflow {
+            extra.keys().any(|name| name.eq_ignore_ascii_case(sec_name))
+        } else {
+            fields.defaults_mask & (1_u64 << index) != 0
+        };
+        if already_present {
             continue;
         }
-        head.push_str(sec_name);
-        head.push_str(": ");
-        head.push_str(sec_value);
-        head.push_str("\r\n");
+        out.push_str(sec_name);
+        out.push_str(": ");
+        out.push_str(sec_value);
+        out.push_str("\r\n");
     }
     for (name, value) in extra {
         if name.eq_ignore_ascii_case("content-type")
@@ -309,21 +345,20 @@ fn format_response_head_for_mode(
             for cookie in value.split('\n').filter(|part| !part.is_empty()) {
                 let safe_cookie = HeaderSanitize::sanitize_component_cow(cookie);
                 if !safe_cookie.is_empty() {
-                    let _ = write!(head, "set-cookie: {safe_cookie}\r\n");
+                    let _ = write!(out, "set-cookie: {safe_cookie}\r\n");
                 }
             }
             continue;
         }
         let safe_value = HeaderSanitize::sanitize_component_cow(value);
-        let _ = write!(head, "{safe_name}: {safe_value}\r\n");
+        let _ = write!(out, "{safe_name}: {safe_value}\r\n");
     }
-    if !extra.keys().any(|name| name.eq_ignore_ascii_case("date")) {
-        head.push_str("date: ");
-        with_cached_http_date(|date| head.push_str(date));
-        head.push_str("\r\n");
+    if !fields.date_present {
+        out.push_str("date: ");
+        with_cached_http_date(|date| out.push_str(date));
+        out.push_str("\r\n");
     }
-    head.push_str("\r\n");
-    head
+    out.push_str("\r\n");
 }
 
 /// Writes an HTTP/1.1 response enforcing `timeouts.write_chunk_ms` per chunk and socket disposition.
@@ -344,50 +379,6 @@ pub(crate) async fn write_response_with_disposition<S: tokio::io::AsyncWrite + U
     write_response_with_version(stream, status, body, extra, options).await
 }
 
-async fn write_small_response<S: tokio::io::AsyncWrite + Unpin>(
-    stream: &mut S,
-    head: &str,
-    effective_body: &[u8],
-    disposition: ConnectionDisposition,
-    write_budget: Duration,
-) -> Result<(), DomainError> {
-    let mut owned_slices = [IoSlice::new(head.as_bytes()), IoSlice::new(effective_body)];
-    let mut slices: &mut [IoSlice<'_>] = &mut owned_slices;
-    let total = head.len() + effective_body.len();
-    let mut written = 0_usize;
-    let deadline = tokio::time::Instant::now() + write_budget;
-    let phase = std::sync::atomic::AtomicU8::new(0);
-    let write_all = async {
-        while written < total {
-            let n = stream.write_vectored(slices).await.map_err(|_err| internal("write failed"))?;
-            if n == 0 || n > total - written {
-                return Err(internal("write failed"));
-            }
-            written += n;
-            IoSlice::advance_slices(&mut slices, n);
-        }
-        match disposition {
-            ConnectionDisposition::KeepAlive => {
-                phase.store(1, std::sync::atomic::Ordering::Relaxed);
-                stream.flush().await.map_err(|_err| internal("flush failed"))?;
-            }
-            ConnectionDisposition::Close => {
-                phase.store(2, std::sync::atomic::Ordering::Relaxed);
-                stream.shutdown().await.map_err(|_err| internal("shutdown failed"))?;
-            }
-        }
-        Ok::<(), DomainError>(())
-    };
-    tokio::time::timeout_at(deadline, write_all).await.map_err(|_elapsed| {
-        internal(match phase.load(std::sync::atomic::Ordering::Relaxed) {
-            1 => "flush timeout",
-            2 => "shutdown timeout",
-            _ => "write timeout",
-        })
-    })??;
-    Ok(())
-}
-
 /// Writes a response head with the requested version and casing (an `HTTP/1.0`
 /// response always closes the connection).
 ///
@@ -401,6 +392,21 @@ pub(crate) async fn write_response_with_version<S: tokio::io::AsyncWrite + Unpin
     extra: &BTreeMap<String, String>,
     options: ResponseWriteOptions,
 ) -> Result<(), DomainError> {
+    let mut scratch = String::new();
+    write_response_with_version_scratch(stream, status, body, extra, options, &mut scratch).await
+}
+
+/// Writes a response head with the requested version and casing into
+/// `scratch` (cleared per render), sharing one `extra` sweep between the
+/// explicit-length resolution and the head rendering.
+pub(crate) async fn write_response_with_version_scratch<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: u16,
+    body: &[u8],
+    extra: &BTreeMap<String, String>,
+    options: ResponseWriteOptions,
+    scratch: &mut String,
+) -> Result<(), DomainError> {
     let ResponseWriteOptions { security, timeouts, disposition, version, header_case, body_mode } = options;
     let disposition = match version {
         ResponseVersion::Http11 => disposition,
@@ -409,17 +415,9 @@ pub(crate) async fn write_response_with_version<S: tokio::io::AsyncWrite + Unpin
     let forbidden = status_forbids_body(status);
     let head_only = matches!(body_mode, ResponseBodyMode::HeadOnly);
     let effective_body = if forbidden || head_only { &[][..] } else { body };
-    let explicit_len = extra
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, val)| {
-            let trimmed = val.trim();
-            if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
-                None
-            } else {
-                trimmed.parse::<usize>().ok()
-            }
-        });
+    let defaults = default_security_headers(security);
+    let fields = sweep_extra(extra, defaults);
+    let explicit_len = fields.explicit_len;
     let content_len = if forbidden {
         explicit_len.unwrap_or(0)
     } else if head_only {
@@ -433,21 +431,13 @@ pub(crate) async fn write_response_with_version<S: tokio::io::AsyncWrite + Unpin
     } else {
         effective_body.len()
     };
-    let head = format_response_head_styled(
-        status,
-        Some(content_len),
-        extra,
-        security,
-        disposition,
-        version,
-        header_case,
-        body_mode,
-    );
+    scratch.clear();
+    format_response_head_styled_with_fields(scratch, status, Some(content_len), extra, &fields, security, disposition, version, header_case, body_mode);
     let write_budget = Duration::from_millis(timeouts.write_chunk_ms.max(1));
-    if head.len() + effective_body.len() <= WRITE_CHUNK_SIZE {
-        return write_small_response(stream, &head, effective_body, disposition, write_budget).await;
+    if scratch.len() + effective_body.len() <= WRITE_CHUNK_SIZE {
+        return write_small_response(stream, scratch.as_str(), effective_body, disposition, write_budget).await;
     }
-    tokio::time::timeout(write_budget, stream.write_all(head.as_bytes()))
+    tokio::time::timeout(write_budget, stream.write_all(scratch.as_bytes()))
         .await
         .map_err(|_elapsed| internal("write timeout"))?
         .map_err(|_err| internal("write failed"))?;

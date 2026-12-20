@@ -360,7 +360,7 @@ pub(crate) fn apply_connection_lifetime(
 
 /// Per-connection loop state reused across sequential requests.
 struct ConnectionLoopState {
-    keepalive_buffer: HttpKeepAliveBuffer, header_timer: HeaderTimer,
+    keepalive_buffer: HttpKeepAliveBuffer, header_timer: HeaderTimer, head_scratch: String,
     connection_started: std::time::Instant,
 }
 
@@ -455,7 +455,7 @@ where
         drop(request_guard);
         return actual;
     }
-    let actual = finish_connection(stream, targets.clone(), req_id, request, peer, requested, response_version).await;
+    let actual = finish_connection(stream, targets.clone(), req_id, request, peer, requested, response_version, log_capture, &mut state.head_scratch).await;
     drop(request_guard);
     actual
 }
@@ -473,7 +473,7 @@ pub(crate) async fn handle_connection_loop<S>(
     let _count_guard = crate::http_metrics::ConnectionCountGuard::new();
     let socket_guard = conn_guard;
     let mut state = ConnectionLoopState {
-        keepalive_buffer: HttpKeepAliveBuffer::new(), header_timer: HeaderTimer::new(),
+        keepalive_buffer: HttpKeepAliveBuffer::new(), header_timer: HeaderTimer::new(), head_scratch: String::new(),
         connection_started: std::time::Instant::now(),
     };
     for request_count in 0..MAX_KEEPALIVE_REQUESTS {

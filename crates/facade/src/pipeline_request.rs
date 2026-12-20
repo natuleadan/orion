@@ -4,11 +4,27 @@ use std::collections::BTreeMap;
 
 use orion_contracts::{CallContext, OperationCall, OperationInvoker};
 
+/// Where the operation call lives for a request view.
+#[derive(Clone)]
+enum CallSource<'a> {
+    /// Borrowed from the caller's frame.
+    Borrowed(&'a OperationCall),
+    /// Owned by the view; `None` once the pipeline has taken it for invocation.
+    Owned(Option<OperationCall>),
+}
+
+/// Empty call returned after the owned call has been taken for invocation.
+static EMPTY_CALL: OperationCall = OperationCall {
+    operation: String::new(),
+    payload: Vec::new(),
+    metadata: BTreeMap::new(),
+};
+
 /// Immutable request view supplied to [`crate::Pipeline::invoke`].
 #[derive(Clone)]
 pub struct PipelineRequest<'a> {
     ctx: &'a CallContext,
-    call: &'a OperationCall,
+    call: CallSource<'a>,
     invoker: &'a dyn OperationInvoker,
     headers: &'a BTreeMap<String, String>,
     method: &'a str,
@@ -21,7 +37,7 @@ pub struct PipelineRequest<'a> {
 impl std::fmt::Debug for PipelineRequest<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PipelineRequest")
-            .field("operation", &self.call.operation)
+            .field("operation", &self.call().operation)
             .field("method", &self.method)
             .field("path", &self.path)
             .field("header_count", &self.headers.len())
@@ -41,7 +57,30 @@ impl<'a> PipelineRequest<'a> {
     ) -> Self {
         Self {
             ctx,
-            call,
+            call: CallSource::Borrowed(call),
+            invoker,
+            headers,
+            method,
+            path,
+            query: "",
+            host: None,
+            client_ip: None,
+        }
+    }
+
+    /// Creates a request view owning `call`, so the pipeline can move it
+    /// into the invoker on the first attempt without cloning.
+    pub(crate) fn new_owned(
+        ctx: &'a CallContext,
+        call: OperationCall,
+        invoker: &'a dyn OperationInvoker,
+        headers: &'a BTreeMap<String, String>,
+        method: &'a str,
+        path: &'a str,
+    ) -> Self {
+        Self {
+            ctx,
+            call: CallSource::Owned(Some(call)),
             invoker,
             headers,
             method,
@@ -95,8 +134,26 @@ impl<'a> PipelineRequest<'a> {
     }
 
     /// Returns the operation call.
-    pub const fn call(&self) -> &'a OperationCall {
-        self.call
+    pub const fn call(&self) -> &OperationCall {
+        match &self.call {
+            CallSource::Borrowed(call) => call,
+            CallSource::Owned(Some(call)) => call,
+            CallSource::Owned(None) => &EMPTY_CALL,
+        }
+    }
+
+    /// Returns `true` when this view still owns its call ready to be taken.
+    pub(crate) const fn has_owned_call(&self) -> bool {
+        matches!(&self.call, CallSource::Owned(Some(_)))
+    }
+
+    /// Takes the owned call for invocation, leaving later `call()` reads on
+    /// the empty sentinel. Returns `None` for borrowed views.
+    pub(crate) fn take_call(&mut self) -> Option<OperationCall> {
+        match &mut self.call {
+            CallSource::Owned(slot) => slot.take(),
+            CallSource::Borrowed(_) => None,
+        }
     }
 
     /// Returns the registered operation invoker.
@@ -121,6 +178,25 @@ impl<'a> PipelineRequest<'a> {
 
     /// Clones this request view with an updated effective [`CallContext`].
     pub(crate) const fn with_ctx<'b>(&'b self, ctx: &'b CallContext) -> PipelineRequest<'b> {
+        PipelineRequest {
+            ctx,
+            call: CallSource::Borrowed(self.call()),
+            invoker: self.invoker,
+            headers: self.headers,
+            method: self.method,
+            path: self.path,
+            query: self.query,
+            host: self.host,
+            client_ip: self.client_ip,
+        }
+    }
+
+    /// Consumes this request view with an updated effective [`CallContext`],
+    /// moving an owned call (when present) into the new view.
+    pub(crate) fn with_ctx_owned<'c>(self, ctx: &'c CallContext) -> PipelineRequest<'c>
+    where
+        'a: 'c,
+    {
         PipelineRequest {
             ctx,
             call: self.call,

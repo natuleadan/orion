@@ -66,7 +66,7 @@ pub(crate) fn bind_live_config(
     gate: &Arc<crate::config_reload::FlagGateGuard>,
     admission: Option<crate::admission::ConnectionAdmission>,
     limiter: Option<Arc<std::sync::Mutex<orion_resilience::RateLimiter>>>,
-    trusted: Option<Arc<std::sync::RwLock<Vec<String>>>>,
+    trusted: Option<crate::proxy_trust::LiveTrustedProxies>,
     logger: Option<crate::app_logger::AppLogger>,
 ) {
     gate.subscribe(move |cfg| {
@@ -81,7 +81,7 @@ pub(crate) fn bind_live_config(
         if let Some(ref slot) = trusted
             && let Ok(mut guard) = slot.write()
         {
-            *guard = cfg.trusted_proxies().to_vec();
+            *guard = (cfg.trusted_proxies().to_vec(), crate::proxy_trust::parse_trusted_cidrs(cfg.trusted_proxies()));
         }
         if let Some(ref app_log) = logger
             && let Ok(level) = cfg.log_level().parse::<orion_contracts::LogLevel>()

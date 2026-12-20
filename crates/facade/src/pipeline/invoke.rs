@@ -4,54 +4,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use orion_contracts::{CallContext, DomainError, ErrorKind, OperationCall, OperationOutput, SchemaDescriptor};
-use orion_resilience::{TripPhase, FailurePolicy, RateLimitDimension, decide};
+use orion_resilience::{TripPhase, RateLimitDimension, decide};
 use orion_runtime::PipelineStage;
 
 use crate::route_policies::RoutePolicy;
 
+use super::dispatch_budget::{DispatchBudget, TimeoutOutcomeKind};
 use super::{Pipeline, PipelineRequest};
-
-/// Feature-neutral timeout classification resolved from a route policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TimeoutOutcomeKind {
-    Client408,
-    Upstream504,
-}
-
-/// Dispatch budget bundled so `run_intercepted_handler` stays concise.
-#[derive(Debug, Clone)]
-pub(super) struct DispatchBudget {
-    pub(super) timeout_ms: Option<u64>,
-    pub(super) failure_policy: FailurePolicy,
-    pub(super) timeout_kind: TimeoutOutcomeKind,
-    pub(super) route_template: Option<String>,
-}
-
-pub(super) fn dispatch_budget(
-    route: Option<(&str, &RoutePolicy)>,
-    default_failure_policy: FailurePolicy,
-    default_timeout_ms: Option<u64>,
-) -> DispatchBudget {
-    #[cfg(feature = "rest")]
-    let timeout_kind = match route.map(|(_, policy)| policy.timeout_status) {
-        Some(orion_transport_rest::error::TimeoutStatus::RequestTimeout) => {
-            TimeoutOutcomeKind::Client408
-        }
-        _ => TimeoutOutcomeKind::Upstream504,
-    };
-    #[cfg(not(feature = "rest"))]
-    let timeout_kind = TimeoutOutcomeKind::Upstream504;
-    DispatchBudget {
-        timeout_ms: match route.and_then(|(_, policy)| policy.timeout_ms) {
-            Some(0) => None,
-            Some(ms) => Some(ms),
-            None => default_timeout_ms,
-        },
-        failure_policy: route.and_then(|(_, policy)| policy.failure_policy).unwrap_or(default_failure_policy),
-        timeout_kind,
-        route_template: route.map(|(pattern, _policy)| String::from(pattern)),
-    }
-}
 
 fn is_json_media_type(content_type: &str) -> bool {
     let media = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
@@ -308,7 +267,7 @@ impl Pipeline {
     /// before `after` phases run.
     pub(super) async fn run_intercepted_handler(
         &mut self,
-        req: &PipelineRequest<'_>,
+        req: &mut PipelineRequest<'_>,
         subject: Option<&str>,
         now_ms: u64,
         budget: DispatchBudget,
@@ -356,6 +315,9 @@ impl Pipeline {
         .await;
         let mut charged = false;
         let mut quota_refund_due = false;
+        // Snapshot before the handler may take the owned call: the uniform
+        // release below must not re-read a call that is already gone.
+        let call_payload_len = req.call().payload.len();
         let mut outcome = if let Some(failure) = before.failure {
             Err(failure)
         } else if let Some(output) = before.short_circuit {
@@ -392,7 +354,7 @@ impl Pipeline {
             }
         };
         if charged {
-            self.release_uniform_ingress(req.call().payload.len());
+            self.release_uniform_ingress(call_payload_len);
         }
         if quota_refund_due { self.release_quotas(req, subject); }
         crate::interceptor::run_after_chain(
@@ -419,19 +381,35 @@ impl Pipeline {
     /// per-attempt backoff comes from [`orion_resilience::RetryPolicy::delay_for_attempt`].
     pub(super) async fn invoke_with_resilience(
         &mut self,
-        req: &PipelineRequest<'_>,
+        req: &mut PipelineRequest<'_>,
         ctx: &CallContext,
         subject: Option<&str>,
         now_ms: u64,
         budget: DispatchBudget,
     ) -> Result<OperationOutput, DomainError> {
         let mut attempt: u32 = 0;
-        // The first attempt moves the single clone; retries re-clone from the
-        // pristine request call (an invoker may retain or mutate its copy).
-        let mut first_call = req.call().clone();
+        // The owned call moves into the first attempt only when nothing can
+        // re-read it afterwards: retries need the pristine copy (an invoker
+        // may retain or mutate its copy), and interceptors read it in their
+        // after-chain. Every other path clones exactly like before.
+        let can_take_owned = self.retry.is_none()
+            && self.interceptors.is_empty()
+            && self.route_interceptors.is_empty()
+            && req.has_owned_call();
+        let mut first_call = if can_take_owned {
+            OperationCall { operation: String::new(), payload: Vec::new(), metadata: BTreeMap::new() }
+        } else {
+            req.call().clone()
+        };
         let outcome = loop {
             let empty = || OperationCall { operation: String::new(), payload: Vec::new(), metadata: BTreeMap::new() };
-            let call = if attempt == 0 { std::mem::replace(&mut first_call, empty()) } else { req.call().clone() };
+            let call = if attempt == 0 && can_take_owned {
+                req.take_call().unwrap_or_else(|| req.call().clone())
+            } else if attempt == 0 {
+                std::mem::replace(&mut first_call, empty())
+            } else {
+                req.call().clone()
+            };
             let responded = match budget.timeout_ms {
                 Some(ms) => match tokio::time::timeout(
                     std::time::Duration::from_millis(ms),

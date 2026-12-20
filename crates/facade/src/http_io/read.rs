@@ -37,11 +37,14 @@ impl ReadOptions {
 /// (`resize` + `read` + `truncate`), so no intermediate chunk is copied.
 /// A zero-length spare window falls back to a single-byte probe so EOF is
 /// still observable.
+/// Retained per-connection read window; each socket read lands in spare
+/// capacity up to this size, so a typical head arrives in one read.
+const READ_WINDOW: usize = 8 * 1024;
+
 pub(crate) async fn read_into_buffer<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
     buffer: &mut HttpKeepAliveBuffer,
 ) -> Result<usize, DomainError> {
-    const READ_WINDOW: usize = 2_048;
     let base = ensure_read_window(buffer);
     let spare = buffer.raw_capacity().clamp(1, READ_WINDOW);
     buffer.raw_resize(base + spare);
@@ -62,8 +65,8 @@ fn ensure_read_window(buffer: &mut HttpKeepAliveBuffer) -> usize {
         buffer.compact_prefix();
     }
     let base = buffer.raw_buf().len();
-    if buffer.raw_capacity() < 2_048 {
-        buffer.raw_reserve_extra(2_048);
+    if buffer.raw_capacity() < READ_WINDOW {
+        buffer.raw_reserve_extra(READ_WINDOW);
     }
     base
 }
@@ -372,7 +375,7 @@ where
     S: tokio::io::AsyncRead + Unpin,
     F: FnOnce(&str) -> usize,
 {
-    buffer.reserve_raw_capacity(2_048);
+    buffer.reserve_raw_capacity(READ_WINDOW);
     if !wait_first_byte_or_eof(stream, buffer, options.timeouts, options.slot, timer.as_deref_mut()).await? {
         return Ok(None);
     }

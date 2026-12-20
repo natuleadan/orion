@@ -62,7 +62,7 @@ pub(crate) struct AdminRuntimeConfig {
     pub(crate) admission: Option<ConnectionAdmission>,
     pub(crate) access_log: Option<AccessLogRuntime>,
     pub(crate) trusted_proxies: Vec<String>,
-    pub(crate) live_trusted_proxies: Option<Arc<std::sync::RwLock<Vec<String>>>>,
+    pub(crate) live_trusted_proxies: Option<crate::proxy_trust::LiveTrustedProxies>,
     pub(crate) timeouts: Option<ServerTimeouts>,
     /// Optional runtime switch pausing TCP acceptance across clones.
     pub(crate) accept_control: Option<std::sync::Arc<crate::tcp_accept::AcceptControl>>,
@@ -245,6 +245,7 @@ async fn handle_admin_connection(
     };
     let admin_policies = RoutePolicies {
         trusted_proxies: runtime.trusted_proxies.clone(),
+        trusted_cidrs: crate::proxy_trust::parse_trusted_cidrs(&runtime.trusted_proxies),
         live_trusted_proxies: runtime.live_trusted_proxies.clone(),
         timeouts,
         ..RoutePolicies::default()

@@ -362,8 +362,8 @@ pub(crate) async fn dispatch_h3_isolated(
     };
     let budget_ms = crate::http_dispatch::transport_request_budget_ms(&state.policies, http_request);
     if matches!(state.policies.dispatch_profile, crate::server_config::DispatchProfile::Inline) {
-        let destroy_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let tracked_destroy = Arc::clone(&destroy_emitted);
+        let destroy_emitted = state.hooks.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let tracked_destroy = destroy_emitted.clone();
         let mut owned_request = http_request.clone();
         let dispatch = dispatch_with_hooks_tracked(
             &state.mux,
@@ -383,7 +383,7 @@ pub(crate) async fn dispatch_h3_isolated(
             Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), dispatch).await {
                 Ok(result) => result,
                 Err(_elapsed) => {
-                    emit_panicked_dispatch_once(state.hooks.as_ref(), req_id, 504, "H3_REQUEST_TIMEOUT", &destroy_emitted);
+                    emit_panicked_dispatch_once(state.hooks.as_ref(), req_id, 504, "H3_REQUEST_TIMEOUT", destroy_emitted.as_deref());
                     Err(DomainError::new(ErrorKind::Timeout, "H3_REQUEST_TIMEOUT", "request timed out"))
                 }
             },
@@ -392,8 +392,8 @@ pub(crate) async fn dispatch_h3_isolated(
         crate::load_shedder::complete_permit(shed_permit.take(), crate::load_shedder::outcome_status(&result), u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         return result;
     }
-    let destroy_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let tracked_destroy = Arc::clone(&destroy_emitted);
+    let destroy_emitted = state.hooks.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let tracked_destroy = destroy_emitted.clone();
     let mux = Arc::clone(&state.mux);
     let invoker = Arc::clone(&state.invoker);
     let factory = Arc::clone(&state.factory);
@@ -429,11 +429,11 @@ pub(crate) async fn dispatch_h3_isolated(
             result
         }
         Ok(Err(_panicked)) => {
-            emit_panicked_dispatch_once(state.hooks.as_ref(), req_id, 500, "H3_HANDLER_PANIC", &destroy_emitted);
+            emit_panicked_dispatch_once(state.hooks.as_ref(), req_id, 500, "H3_HANDLER_PANIC", destroy_emitted.as_deref());
             Err(DomainError::new(ErrorKind::Internal, "H3_HANDLER_PANIC", "request handler panicked"))
         }
         Err(_elapsed) => {
-            emit_panicked_dispatch_once(state.hooks.as_ref(), req_id, 504, "H3_REQUEST_TIMEOUT", &destroy_emitted);
+            emit_panicked_dispatch_once(state.hooks.as_ref(), req_id, 504, "H3_REQUEST_TIMEOUT", destroy_emitted.as_deref());
             Err(DomainError::new(ErrorKind::Timeout, "H3_REQUEST_TIMEOUT", "request timed out"))
         }
     }

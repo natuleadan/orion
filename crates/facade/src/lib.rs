@@ -222,12 +222,15 @@ pub mod serverless;
 #[cfg(feature = "serverless")]
 pub mod serverless_runtime;
 #[cfg(all(test, feature = "resilience"))]
+mod access_log_finish_tests;
+#[cfg(all(test, feature = "resilience"))]
 mod access_log_tests;
 #[cfg(all(test, feature = "resilience"))]
 mod observability_tests;
 #[cfg(all(test, feature = "resilience"))]
 mod server_span_tests;
 mod http_metrics;
+pub(crate) mod proxy_trust;
 pub mod route_policies;
 pub use route_policies::HttpsPolicy;
 

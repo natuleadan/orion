@@ -208,6 +208,20 @@ fn read_into_buffer_reads_directly_into_spare_capacity() {
 }
 
 #[test]
+fn head_larger_than_the_old_window_parses_within_the_default_limit() {
+    use tokio::io::AsyncWriteExt;
+    run(async {
+        let (mut client, mut server) = tokio::io::duplex(16_384);
+        let big = "a".repeat(4_096);
+        let raw = format!("GET / HTTP/1.1\r\nhost: example.test\r\nx-big: {big}\r\n\r\n");
+        client.write_all(raw.as_bytes()).await.expect("write head");
+        drop(client);
+        let req = read_request_default(&mut server, |_| 1024).await.expect("head under the default limit parses");
+        assert_eq!(req.headers.get("x-big").map(String::len), Some(4_096), "big header value intact");
+    });
+}
+
+#[test]
 fn header_timer_reuses_one_sleep_slot_across_reads() {
     run(async {
         let mut timer = HeaderTimer::new();

@@ -377,7 +377,7 @@ impl AppBuilder {
         Arc<dyn Fn() -> Pipeline + Send + Sync>,
         Option<crate::admission::ConnectionAdmission>,
         Vec<String>,
-        Option<Arc<std::sync::RwLock<Vec<String>>>>,
+        Option<crate::proxy_trust::LiveTrustedProxies>,
         crate::shared::SharedGuards,
     ) {
         #[cfg(all(feature = "resilience", feature = "toml-config"))]
@@ -401,9 +401,9 @@ impl AppBuilder {
         #[cfg(all(feature = "resilience", feature = "toml-config"))]
         let live_trusted_proxies = live_gate
             .as_ref()
-            .map(|_| Arc::new(std::sync::RwLock::new(trusted_proxies.clone())));
+            .map(|_| Arc::new(std::sync::RwLock::new((trusted_proxies.clone(), crate::proxy_trust::parse_trusted_cidrs(&trusted_proxies)))));
         #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
-        let live_trusted_proxies: Option<Arc<std::sync::RwLock<Vec<String>>>> = None;
+        let live_trusted_proxies: Option<crate::proxy_trust::LiveTrustedProxies> = None;
         #[cfg(all(feature = "resilience", feature = "toml-config"))]
         let admission = self.admission.clone().or_else(|| {
             operational.as_ref().map(|config| {

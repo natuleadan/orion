@@ -113,6 +113,27 @@ pub struct TrustedCidrs {
     len: usize,
 }
 
+/// The empty trusted set admits no peer.
+///
+/// # Examples
+///
+/// ```
+/// use orion_security::TrustedCidrs;
+///
+/// assert_eq!(TrustedCidrs::default().len(), 0);
+/// ```
+impl Default for TrustedCidrs {
+    fn default() -> Self {
+        Self {
+            entries: [Cidr {
+                network: [0_u8; 16],
+                prefix: 0,
+            }; MAX_CIDRS],
+            len: 0,
+        }
+    }
+}
+
 impl TryFrom<&[&str]> for TrustedCidrs {
     type Error = SecurityError;
 

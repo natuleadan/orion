@@ -140,16 +140,16 @@ fn fallback_policies() -> RoutePolicies {
 #[test]
 fn xff_three_proxy_chain_walks_right_to_left_skipping_trusted_only() {
     let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4)), 8080);
-    let three_trusted = vec![
+    let three_trusted = crate::proxy_trust::parse_trusted_cidrs(&[
         String::from("10.0.0.4/32"),
         String::from("10.0.0.3/32"),
         String::from("10.0.0.2/32"),
-    ];
+    ]);
     let req = req_with_xff("203.0.113.9, 198.51.100.7, 10.0.0.2, 10.0.0.3");
     assert_eq!(effective_client_ip(peer, &req, &three_trusted), "198.51.100.7");
 
     // Only the direct peer (1 of 3) is trusted -> stops at rightmost untrusted proxy 10.0.0.3.
-    let one_trusted = vec![String::from("10.0.0.4/32")];
+    let one_trusted = crate::proxy_trust::parse_trusted_cidrs(&[String::from("10.0.0.4/32")]);
     assert_eq!(effective_client_ip(peer, &req, &one_trusted), "10.0.0.3");
 
     // Untrusted peer ignores X-Forwarded-For completely.

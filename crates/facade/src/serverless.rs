@@ -134,6 +134,7 @@ impl ServerlessApp {
     /// Sets trusted proxy CIDRs evaluated for `X-Forwarded-For` sanitization.
     #[must_use]
     pub fn with_trusted_proxies(mut self, proxies: Vec<String>) -> Self {
+        self.policies.trusted_cidrs = crate::proxy_trust::parse_trusted_cidrs(&proxies);
         self.policies.trusted_proxies = proxies;
         self
     }
@@ -216,7 +217,7 @@ impl ServerlessApp {
         }
         let outcome = crate::request_hooks::dispatch_with_hooks_tracked(
             &self.mux, self.invoker.as_ref(), self.factory.as_ref(), &mut http_request, peer, policies, &cancellation,
-            self.hooks.clone(), None, Arc::new(std::sync::atomic::AtomicBool::new(false)), None, &request_id,
+            self.hooks.clone(), None, self.hooks.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false))), None, &request_id,
         ).await;
         // Mirror the socket path's route-status recording (templates
         // when opted in, unmatched samples otherwise) so configured

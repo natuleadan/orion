@@ -246,6 +246,28 @@ fn job_delete_reports_pending_terminal_and_missing() {
     assert!(!ran.contains(&"skipped"), "expired observer skipped"); assert!(report.failures().contains(&HookFailure { hook: LifecycleHook::BeforeShutdown, fault: HookFault::Timeout }), "timeout recorded");
     assert!(report.failures().contains(&HookFailure { hook: LifecycleHook::OnModuleDestroy, fault: HookFault::Panic }), "panic contained"); }
 
+#[derive(Debug)] struct DenyAllGuard;
+
+impl orion_facade::RouteGuard for DenyAllGuard {
+    fn authorize(&self, _: Option<&str>, _: &str) -> Result<(), DomainError> {
+        Err(DomainError::new(ErrorKind::Forbidden, "DENY_ALL", "denied"))
+    }
+}
+
+#[test] fn pipeline_guard_denial_is_not_duplicated_by_dispatch() {
+    let mut hooks = HookRegistry::new(); let seen = Arc::new(Mutex::new(Vec::new())); let s = Arc::clone(&seen);
+    hooks.subscribe("guard", LifecycleHook::OnGuardDenied { guard: String::new() }, move |hook| { s.lock().expect("hook lock").push(hook); });
+    let mux = ProtocolMux::new();
+    let factory = || Pipeline::new().with_guard(Box::new(DenyAllGuard));
+    let request = HttpRequest { method: String::from("GET"), path: String::from("/denied"), headers: BTreeMap::new(), body: Vec::new(), is_http2: false };
+    let addr: SocketAddr = "127.0.0.1:0".parse().expect("address");
+    let result = block_on(dispatch_with_hooks(&mux, &Echo, &factory, &request, addr, &RoutePolicies::default(), &CancellationToken::new(), Some(Arc::new(hooks))));
+    assert!(result.is_err(), "guard denial propagates");
+    let seen = seen.lock().expect("hook lock");
+    assert_eq!(seen.len(), 1, "exactly one denial event, no dispatch duplicate: {seen:?}");
+    assert!(matches!(&seen[0], LifecycleHook::OnGuardDenied { guard } if guard == "<global>"), "denial carries the pipeline guard identity: {:?}", seen[0]);
+}
+
 #[test] fn forward_ref_and_single_lazy_load() {
     let mut di = ProviderCatalog::new(); let a = di.reject::<PeerA>(); let b = di.reject::<PeerB>();
     di.register::<PeerA, _>(Scope::Singleton, Vec::new(), move || PeerA { peer: b.clone() }); di.register::<PeerB, _>(Scope::Singleton, Vec::new(), move || PeerB { peer: a.clone() });

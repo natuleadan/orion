@@ -3,13 +3,15 @@
 //! When nothing is configured the seven stages would only run their
 //! empty-config branches, so the request goes straight to the invoker
 //! after the checks that still bite without configuration: canonical
-//! path validation, edge header validation and the pipeline body cap
-//! when set. Any other configured piece (limiter, auth, guard,
+//! path validation, edge header validation, the pipeline body cap
+//! when set, and a lone `pre_rate_limit` consumed at the same point
+//! (after edge, before the cap) and released on handler 5xx exactly
+//! like the full path. Any other configured piece (GCRA, auth, guard,
 //! idempotency, breaker, hooks, route table, CSRF cookie traffic on a
 //! mutation, ...) keeps the full stage path.
 
 use orion_contracts::{DomainError, ErrorKind, OperationOutput};
-use orion_resilience::FailurePolicy;
+use orion_resilience::{FailurePolicy, RateLimitDimension};
 use orion_runtime::PipelineStage;
 
 use crate::pipeline_edge::validate_edge as validate_edge_request;
@@ -20,7 +22,7 @@ impl Pipeline {
     /// Runs the request on the minimal path when eligible, else `None`.
     pub(super) async fn invoke_minimal(
         &mut self,
-        req: &PipelineRequest<'_>,
+        req: &mut PipelineRequest<'_>,
         now_ms: u64,
     ) -> Option<Result<OperationOutput, DomainError>> {
         if !self.minimal_eligible(req) {
@@ -34,6 +36,24 @@ impl Pipeline {
             return Some(self.recover_pre_handler(req, None, now_ms, error).await);
         }
         self.stages.extend([PipelineStage::Security, PipelineStage::Auth]);
+        // Mirror `apply_pre_policies`: pre-rate is consumed before the cap,
+        // so an over-cap request still burns its permit.
+        let rate_rejected = if self.pre_rate.is_some() {
+            let fallback = match req.client_ip() {
+                Some(ip) => RateLimitDimension::Ip.scoped_key(ip),
+                None => String::from("global"),
+            };
+            let key = self.resolved_rate_key(req, fallback);
+            match self.pre_rate.as_mut() {
+                Some(shared) => shared.lock().check_and_consume(&key, now_ms).is_err(),
+                None => false,
+            }
+        } else {
+            false
+        };
+        if rate_rejected {
+            return Some(Ok(self.rate_limited_output(req, now_ms)));
+        }
         if let Some(cap) = self.max_body_bytes
             && Self::body_exceeds_cap(req, cap)
         {
@@ -50,14 +70,22 @@ impl Pipeline {
             PipelineStage::Handler,
             PipelineStage::Egress,
         ]);
+        // Eligibility guarantees no retry and no interceptors, so an owned
+        // call can move straight into the invoker; borrowed views clone.
+        let call = req.take_call().unwrap_or_else(|| req.call().clone());
         let outcome = match super::panic_guard::catch_future(|| {
-            req.invoker().invoke(req.ctx(), req.call().clone())
+            req.invoker().invoke(req.ctx(), call)
         })
         .await
         {
             Ok(outcome) => outcome,
             Err(panic_error) => Err(panic_error),
         };
+        // Mirror `invoke_with_resilience`: a server failure refunds the
+        // pre-rate permit consumed above (post-rate is excluded here).
+        if matches!(&outcome, Err(error) if error.kind().http_status() >= 500) {
+            self.release_quotas(req, None);
+        }
         match self.translate(outcome) {
             Ok(output) => Some(self.finish_output(req, None, output)),
             Err(error) => Some(self.finish_chained(None, error)),
@@ -100,7 +128,6 @@ impl Pipeline {
             && self.skip_paths.is_empty()
             && self.max_response_bytes.is_none()
             && self.uniform_quota.is_none()
-            && self.pre_rate.is_none()
             && self.pre_gcra.is_none()
             && self.post_rate.is_none()
             && self.token_bucket.is_none()
@@ -138,258 +165,5 @@ impl Pipeline {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use orion_contracts::{
-        BoxFuture, CallContext, CancellationToken, CorrelationId, DomainError, ErrorKind,
-        OperationCall, OperationInvoker, OperationOutput, ProjectionRole, ReadConsistency,
-        TenantScope, Uuid,
-    };
-    use orion_resilience::RateLimiter;
-    use orion_runtime::PipelineStage;
-
-    use super::super::{Pipeline, PipelineRequest};
-
-    struct Counting {
-        calls: Arc<AtomicUsize>,
-        fail: bool,
-    }
-
-    impl OperationInvoker for Counting {
-        fn invoke<'a>(
-            &'a self,
-            _ctx: &'a CallContext,
-            call: OperationCall,
-        ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let fail = self.fail;
-            Box::pin(async move {
-                if fail {
-                    return Err(DomainError::new(
-                        ErrorKind::Internal,
-                        "DOWN",
-                        "secret internals",
-                    ));
-                }
-                Ok(OperationOutput { status: 201, payload: call.payload, metadata: BTreeMap::new() })
-            })
-        }
-    }
-
-    fn context() -> CallContext {
-        CallContext::new(
-            TenantScope::Global,
-            CorrelationId::new(Uuid::from_bytes([9; 16])),
-            CancellationToken::new(),
-            ReadConsistency::Primary,
-            ProjectionRole::Authenticated,
-        )
-    }
-
-    fn call() -> OperationCall {
-        OperationCall {
-            operation: String::from("probe.run"),
-            payload: b"payload-bytes".to_vec(),
-            metadata: BTreeMap::new(),
-        }
-    }
-
-    fn invoker(calls: &Arc<AtomicUsize>) -> Counting {
-        Counting { calls: Arc::clone(calls), fail: false }
-    }
-
-    fn failing_invoker(calls: &Arc<AtomicUsize>) -> Counting {
-        Counting { calls: Arc::clone(calls), fail: true }
-    }
-
-    #[tokio::test]
-    async fn unconfigured_pipeline_runs_all_seven_stages() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let echo = invoker(&calls);
-        let ctx = context();
-        let call = call();
-        let mut pipeline = Pipeline::new();
-        let out = pipeline
-            .invoke(PipelineRequest::new(&ctx, &call, &echo, &BTreeMap::new(), "GET", "/probe"))
-            .await
-            .expect("minimal dispatch serves");
-        assert_eq!(out.status, 201, "handler status passes through");
-        assert_eq!(out.payload, b"payload-bytes", "handler payload passes through");
-        assert_eq!(
-            pipeline.stages(),
-            [
-                PipelineStage::Ingress,
-                PipelineStage::Security,
-                PipelineStage::Auth,
-                PipelineStage::AccessGate,
-                PipelineStage::Resilience,
-                PipelineStage::Handler,
-                PipelineStage::Egress,
-            ],
-            "all seven stages recorded in order"
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "invoker called once");
-    }
-
-    #[tokio::test]
-    async fn traversal_path_never_reaches_the_invoker() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let echo = invoker(&calls);
-        let ctx = context();
-        let call = call();
-        let mut pipeline = Pipeline::new();
-        let result = pipeline
-            .invoke(PipelineRequest::new(&ctx, &call, &echo, &BTreeMap::new(), "GET", "/%2e%2e/admin"))
-            .await;
-        assert!(result.is_err(), "traversal path rejected like the full path");
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "invoker not called");
-        assert!(pipeline.stages().is_empty(), "rejection before any stage");
-    }
-
-    #[tokio::test]
-    async fn crlf_header_value_rejected_at_ingress() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let echo = invoker(&calls);
-        let ctx = context();
-        let call = call();
-        let headers = BTreeMap::from([(String::from("x-note"), String::from("a\r\nb"))]);
-        let mut pipeline = Pipeline::new();
-        let result = pipeline
-            .invoke(PipelineRequest::new(&ctx, &call, &echo, &headers, "GET", "/probe"))
-            .await;
-        assert!(result.is_err(), "CRLF value rejected at ingress");
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "invoker not called");
-        assert_eq!(pipeline.stages(), [PipelineStage::Ingress], "only ingress recorded");
-    }
-
-    #[tokio::test]
-    async fn cookie_mutation_stays_on_the_full_csrf_path() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let echo = invoker(&calls);
-        let ctx = context();
-        let call = call();
-        let headers = BTreeMap::from([(String::from("cookie"), String::from("session=abc"))]);
-        let mut pipeline = Pipeline::new();
-        let result = pipeline
-            .invoke(PipelineRequest::new(&ctx, &call, &echo, &headers, "POST", "/probe"))
-            .await;
-        let error = result.expect_err("cookie mutation without CSRF tokens is denied");
-        assert_eq!(error.kind(), ErrorKind::Forbidden, "CSRF denial keeps full-path kind");
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "invoker not called");
-    }
-
-    #[tokio::test]
-    async fn configured_limiter_stays_on_the_full_path() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let echo = invoker(&calls);
-        let ctx = context();
-        let call = call();
-        let mut pipeline = Pipeline::new().with_pre_rate_limit(RateLimiter::new(1, 60_000));
-        let first = pipeline
-            .invoke(PipelineRequest::new(&ctx, &call, &echo, &BTreeMap::new(), "GET", "/probe").with_client_ip("203.0.113.9"))
-            .await
-            .expect("first call passes");
-        assert_eq!(first.status, 201, "first call admitted");
-        let second = pipeline
-            .invoke(PipelineRequest::new(&ctx, &call, &echo, &BTreeMap::new(), "GET", "/probe").with_client_ip("203.0.113.9"))
-            .await
-            .expect("limiter rejection is an output");
-        assert_eq!(second.status, 429, "second call rate limited by the full path");
-    }
-
-    #[tokio::test]
-    async fn duplicate_host_headers_rejected_at_ingress() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let echo = invoker(&calls);
-        let ctx = context();
-        let call = call();
-        let headers = BTreeMap::from([
-            (String::from("Host"), String::from("one.example.test")),
-            (String::from("host"), String::from("two.example.test")),
-        ]);
-        let mut pipeline = Pipeline::new();
-        let result = pipeline
-            .invoke(PipelineRequest::new(&ctx, &call, &echo, &headers, "GET", "/probe"))
-            .await;
-        assert!(result.is_err(), "duplicate Host rejected at ingress");
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "invoker not called");
-        assert_eq!(pipeline.stages(), [PipelineStage::Ingress], "only ingress recorded");
-    }
-
-    #[tokio::test]
-    async fn safe_methods_and_cookieless_mutation_stay_minimal() {
-        for (method, headers) in [
-            ("OPTIONS", BTreeMap::from([(String::from("cookie"), String::from("session=abc"))])),
-            ("GET", BTreeMap::from([(String::from("cookie"), String::from("session=abc"))])),
-            ("POST", BTreeMap::new()),
-        ] {
-            let calls = Arc::new(AtomicUsize::new(0));
-            let echo = invoker(&calls);
-            let ctx = context();
-            let call = call();
-            let mut pipeline = Pipeline::new();
-            let out = pipeline
-                .invoke(PipelineRequest::new(&ctx, &call, &echo, &headers, method, "/probe"))
-                .await
-                .unwrap_or_else(|_| panic!("{method} must be served"));
-            assert_eq!(out.status, 201, "{method} served by the invoker");
-            assert_eq!(calls.load(Ordering::SeqCst), 1, "{method} reaches the invoker once");
-            assert_eq!(pipeline.stages().len(), 7, "{method} records all stages");
-        }
-    }
-
-    #[tokio::test]
-    async fn configured_body_cap_stays_minimal_and_is_enforced() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let echo = invoker(&calls);
-        let ctx = context();
-        let call = call();
-        let mut roomy = Pipeline::new().with_max_body_bytes(1_000);
-        let out = roomy
-            .invoke(PipelineRequest::new(&ctx, &call, &echo, &BTreeMap::new(), "POST", "/probe"))
-            .await
-            .expect("under-cap payload served");
-        assert_eq!(out.status, 201, "under-cap payload reaches the invoker");
-        assert_eq!(roomy.stages().len(), 7, "cap-only pipeline stays on the minimal path");
-
-        let mut tight = Pipeline::new().with_max_body_bytes(4);
-        let error = tight
-            .invoke(PipelineRequest::new(&ctx, &call, &echo, &BTreeMap::new(), "POST", "/probe"))
-            .await
-            .expect_err("over-cap payload rejected");
-        assert_eq!(error.kind(), ErrorKind::PayloadTooLarge, "actual-size cap kind matches full path");
-        assert_eq!(error.code(), "PAYLOAD_TOO_LARGE", "actual-size cap code matches full path");
-        assert_eq!(
-            tight.stages(),
-            [PipelineStage::Ingress, PipelineStage::Security, PipelineStage::Auth],
-            "cap rejection stops after the auth stage"
-        );
-
-        let declared_headers = BTreeMap::from([(String::from("content-length"), String::from("100"))]);
-        let mut declared = Pipeline::new().with_max_body_bytes(50);
-        let error = declared
-            .invoke(PipelineRequest::new(&ctx, &call, &echo, &declared_headers, "POST", "/probe"))
-            .await
-            .expect_err("declared length over cap rejected");
-        assert_eq!(error.kind(), ErrorKind::PayloadTooLarge, "declared-size cap kind matches full path");
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "only the under-cap call reached the invoker");
-    }
-
-    #[tokio::test]
-    async fn handler_error_is_translated_and_redacted() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let echo = failing_invoker(&calls);
-        let ctx = context();
-        let call = call();
-        let mut pipeline = Pipeline::new();
-        let error = pipeline
-            .invoke(PipelineRequest::new(&ctx, &call, &echo, &BTreeMap::new(), "GET", "/probe"))
-            .await
-            .expect_err("handler failure surfaces");
-        assert_eq!(error.message(), "internal operation failure", "5xx message redacted");
-        assert_eq!(pipeline.stages().len(), 7, "all stages recorded on handler error");
-    }
-}
+#[path = "minimal_tests.rs"]
+mod tests;

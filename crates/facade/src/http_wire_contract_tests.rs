@@ -191,6 +191,8 @@ fn graceful_cancel_mid_request_closes_after_response() {
             peer,
             ConnectionDisposition::KeepAlive,
             ResponseVersion::Http11,
+            None,
+            &mut String::new(),
         )
         .await;
         assert!(matches!(disposition, ConnectionDisposition::Close), "cancel during request closes gracefully");
