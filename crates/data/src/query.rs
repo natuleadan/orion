@@ -10,7 +10,7 @@ use orion_contracts::{DomainError, ErrorKind, SchemaNode};
 /// Maximum rows allowed per query specification.
 pub const MAX_QUERY_LIMIT: u32 = 1_000;
 /// Maximum pagination offset allowed per query specification.
-pub const MAX_QUERY_OFFSET: u64 = 100_000;
+pub const MAX_QUERY_OFFSET: u64 = orion_contracts::MAX_OFFSET;
 
 /// Supported filter comparison operators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -217,6 +217,8 @@ pub struct QuerySpec {
     /// only carries the budget. Timeout expiry surfaces as a typed
     /// driver error, never as a partial result presented as success.
     pub timeout_ms: u64,
+    /// Keyset position: only rows strictly after it are returned.
+    pub keyset_after: Option<orion_contracts::KeysetCursor>,
 }
 
 impl QuerySpec {
@@ -230,7 +232,7 @@ impl QuerySpec {
             limit: limit.min(MAX_QUERY_LIMIT),
             offset: offset.min(MAX_QUERY_OFFSET),
             include_deleted: false,
-            timeout_ms: 0,
+            timeout_ms: 0, keyset_after: None,
         }
     }
 
@@ -397,4 +399,61 @@ pub fn camel_to_snake_whitelisted(
             "field is not in table whitelist",
         ))
     }
+}
+
+/// Converts a stored cell to `u64` for keyset comparison. Only
+/// `Timestamp` and `I64` cells convert; anything else (including
+/// negatives) yields `None` and the row is excluded.
+pub(crate) fn keyset_cell_u64(value: Option<&crate::driver::DataValue>) -> Option<u64> {
+    match value {
+        Some(crate::driver::DataValue::Timestamp(raw) | crate::driver::DataValue::I64(raw)) => {
+            u64::try_from(*raw).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Whether `row` sorts strictly after `after` lexicographically on
+/// `(created_at, id)`; rows missing either column never match.
+pub(crate) fn keyset_row_after(
+    row: &crate::driver::DriverRow,
+    after: &orion_contracts::KeysetCursor,
+) -> bool {
+    let created_at = keyset_cell_u64(row.get("created_at"));
+    let id = keyset_cell_u64(row.get("id"));
+    match (created_at, id) {
+        (Some(created), Some(row_id)) => (created, row_id) > (after.created_at, after.id),
+        _ => false,
+    }
+}
+
+/// Validates that keyset pagination columns are allowed by the contract.
+///
+/// # Errors
+///
+/// Returns `ORION_DATA_KEYSET_COLUMNS` when `created_at` or `id` is not
+/// an allowed column.
+pub(crate) fn validate_keyset_columns(
+    table: &crate::TableContract,
+    spec: &QuerySpec,
+) -> Result<(), orion_contracts::DomainError> {
+    if spec.keyset_after.is_some()
+        && !(table.allowed_columns.contains(&String::from("created_at"))
+            && table.allowed_columns.contains(&String::from("id")))
+    {
+        return Err(orion_contracts::DomainError::new(
+            orion_contracts::ErrorKind::InvalidInput,
+            "ORION_DATA_KEYSET_COLUMNS",
+            "keyset pagination requires created_at and id columns",
+        ));
+    }
+    Ok(())
+}
+
+/// Forced ascending `(created_at, id)` ordering for keyset pages.
+pub(crate) fn keyset_forced_sorts() -> [SortSpec; 2] {
+    [
+        SortSpec { column: String::from("created_at"), direction: crate::query::SortDirection::Asc },
+        SortSpec { column: String::from("id"), direction: crate::query::SortDirection::Asc },
+    ]
 }

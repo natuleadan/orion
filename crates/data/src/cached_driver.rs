@@ -55,7 +55,7 @@ impl<D: DriverPort> CachedDriver<D> {
         // Length-prefixed components keep the canonical form injective, and
         // the projection role is part of the key so rows visible only to a
         // privileged role are never served to a lower one from cache.
-        let components: [String; 13] = [
+        let components: [String; 14] = [
             String::from(self.inner.driver_name()),
             table.table_name.clone(),
             alloc::format!("{:?}", spec.filters),
@@ -69,6 +69,7 @@ impl<D: DriverPort> CachedDriver<D> {
             alloc::format!("{:?}", ctx.role()),
             alloc::format!("{:?}", ctx.consistency()),
             ctx.authenticated_subject().unwrap_or("").to_string(),
+            alloc::format!("{:?}", spec.keyset_after),
         ];
         let mut canonical = String::new();
         {

@@ -253,6 +253,7 @@ where
                 ));
             }
             table.crud_policy.ensure_allowed(CrudOperation::Read)?;
+            crate::query::validate_keyset_columns(table, spec)?;
             let allow_deleted = spec.include_deleted && ctx.role() == ProjectionRole::Admin;
 
             let use_replica = ctx.consistency() == ReadConsistency::Replica;
@@ -293,16 +294,22 @@ where
                 if tenant_matches(ctx, row)
                     && live
                     && spec.filters.iter().all(|f| eval_filter(row.get(&f.column), f.op, &f.value))
+                    && spec
+                        .keyset_after
+                        .is_none_or(|after| crate::query::keyset_row_after(row, &after))
                 {
                     matched.push(row.clone());
                 }
             }
 
-            if !spec.sorts.is_empty() {
+            if spec.keyset_after.is_some() {
+                let forced = crate::query::keyset_forced_sorts();
+                matched.sort_by(|a, b| compare_rows(a, b, &forced));
+            } else if !spec.sorts.is_empty() {
                 matched.sort_by(|a, b| compare_rows(a, b, &spec.sorts));
             }
 
-            let start = usize::try_from(spec.effective_offset()).unwrap_or(usize::MAX);
+            let start = if spec.keyset_after.is_some() { 0 } else { usize::try_from(spec.effective_offset()).unwrap_or(usize::MAX) };
             let limit = usize::try_from(spec.effective_limit()).unwrap_or(usize::MAX);
             let projected = matched
                 .into_iter()

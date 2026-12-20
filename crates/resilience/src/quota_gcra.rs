@@ -233,6 +233,9 @@ impl GcraLimiter {
         if cost == 0 {
             return Ok(());
         }
+        if self.tats.len() > 4096 {
+            self.tats.retain(|_, tat| *tat > now_ms);
+        }
         let stored = self.tats.get(key).copied();
         match self.policy.decide(stored, now_ms, cost) {
             GcraDecision::Admitted { tat_ms } => {

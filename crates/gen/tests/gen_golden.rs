@@ -78,10 +78,22 @@ fn generate_to_dir_refuses_overwrite_and_compiles_with_rustc() {
 
     let lib_rs = base.join("lib.rs");
     fs::write(&lib_rs, "pub mod billing_items;\n").expect("write lib.rs");
+    // The generated DTO schema descriptors reference `orion_contracts`;
+    // build that zero-dependency crate as an rlib for the bare-rustc check.
+    let contracts_rlib = base.join("liborion_contracts.rlib");
+    let entry_point = Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts/src/lib.rs");
+    let contracts_status = Command::new("rustc")
+        .args(["--edition", "2024", "--crate-type", "rlib", "--crate-name", "orion_contracts", "-o"])
+        .arg(&contracts_rlib)
+        .arg(&entry_point)
+        .status()
+        .expect("run rustc for contracts");
+    assert!(contracts_status.success(), "orion-contracts rlib must build");
     let rlib = base.join("libbilling_check.rlib");
     let status = Command::new("rustc")
         .args(["--edition", "2024", "--crate-type", "lib", "-o"])
         .arg(&rlib)
+        .arg(format!("--extern=orion_contracts={}", contracts_rlib.display()))
         .arg(&lib_rs)
         .status()
         .expect("run rustc");

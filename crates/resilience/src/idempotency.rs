@@ -137,10 +137,21 @@ impl Drop for IdempotencyPermit<'_> {
 /// Default maximum response payload cached in [`IdempotencyGuard`] (`1 MiB`).
 pub const DEFAULT_MAX_IDEMPOTENCY_PAYLOAD_BYTES: usize = 1_048_576;
 
+/// Non-claiming snapshot of a lease's liveness, returned by
+/// [`IdempotencyGuard::peek_lease`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdempotencyLeasePeek {
+    /// Whether the entry has completed (a replay is available).
+    pub completed: bool,
+    /// Wall-clock millisecond at which the entry expires.
+    pub expires_at_ms: u64,
+}
+
 /// Lease-TTL idempotency guard preventing duplicate execution under concurrent storms.
 #[derive(Debug, Clone)]
 pub struct IdempotencyGuard {
     lease_ttl_ms: u64,
+    completed_ttl_ms: Option<u64>,
     max_payload_bytes: usize,
     entries: BTreeMap<String, IdempotencyEntry>,
 }
@@ -150,6 +161,7 @@ impl IdempotencyGuard {
     pub const fn new(lease_ttl_ms: u64) -> Self {
         Self {
             lease_ttl_ms,
+            completed_ttl_ms: None,
             max_payload_bytes: DEFAULT_MAX_IDEMPOTENCY_PAYLOAD_BYTES,
             entries: BTreeMap::new(),
         }
@@ -160,6 +172,54 @@ impl IdempotencyGuard {
     pub const fn with_max_payload_bytes(mut self, max_payload_bytes: usize) -> Self {
         self.max_payload_bytes = max_payload_bytes;
         self
+    }
+
+ /// Sets the TTL applied to completed entries, independently of the lease TTL.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_resilience::IdempotencyGuard;
+ ///
+ /// let guard = IdempotencyGuard::new(1_000).with_completed_ttl_ms(60_000);
+ /// assert!(guard.peek_lease("missing", 0).is_none());
+ /// ```
+    #[must_use]
+    pub const fn with_completed_ttl_ms(mut self, completed_ttl_ms: u64) -> Self {
+        self.completed_ttl_ms = Some(completed_ttl_ms);
+        self
+    }
+
+ /// Returns the liveness snapshot for `key` without claiming or mutating it.
+ ///
+ /// # Examples
+ ///
+ /// ```
+ /// use orion_resilience::IdempotencyGuard;
+ ///
+ /// let mut guard = IdempotencyGuard::new(1_000);
+ /// assert_eq!(guard.acquire_replay("k", [1_u8; 32], 0), Ok(None));
+ /// let peek = guard.peek_lease("k", 10).expect("in flight");
+ /// assert!(!peek.completed);
+ /// assert_eq!(peek.expires_at_ms, 1_000);
+ /// ```
+    #[must_use]
+    pub fn peek_lease(&self, key: &str, now_ms: u64) -> Option<IdempotencyLeasePeek> {
+        match self.entries.get(key) {
+            Some(IdempotencyEntry::InFlight { expires_at_ms, .. }) if now_ms < *expires_at_ms => {
+                Some(IdempotencyLeasePeek {
+                    completed: false,
+                    expires_at_ms: *expires_at_ms,
+                })
+            }
+            Some(IdempotencyEntry::Completed { expires_at_ms, .. }) if now_ms < *expires_at_ms => {
+                Some(IdempotencyLeasePeek {
+                    completed: true,
+                    expires_at_ms: *expires_at_ms,
+                })
+            }
+            _ => None,
+        }
     }
 
  /// Acquires an execution lease for `key` and `fingerprint`, or returns a cached response.
@@ -314,7 +374,7 @@ impl IdempotencyGuard {
                 status: replay.status,
                 response: replay.payload,
                 metadata,
-                expires_at_ms: now_ms.saturating_add(self.lease_ttl_ms),
+                expires_at_ms: now_ms.saturating_add(self.completed_ttl_ms.unwrap_or(self.lease_ttl_ms)),
             },
         );
     }
@@ -404,5 +464,25 @@ mod tests {
             Ok(None),
             "oversized payload is not cached and releases lease",
         );
+    }
+
+    #[test]
+    fn peek_reports_lease_and_completed_ttl_is_independent() {
+        let mut guard = IdempotencyGuard::new(1_000).with_completed_ttl_ms(60_000);
+        let fp = [5_u8; 32];
+        assert_eq!(guard.acquire_replay("k", fp, 100), Ok(None));
+        let inflight = guard.peek_lease("k", 200).expect("in flight");
+        assert!(!inflight.completed);
+        assert_eq!(inflight.expires_at_ms, 1_100, "lease expiry uses lease TTL");
+        guard.complete("k", fp, b"done".to_vec(), 300);
+        let done = guard.peek_lease("k", 400).expect("completed");
+        assert!(done.completed);
+        assert_eq!(done.expires_at_ms, 60_300, "completed expiry uses its own TTL");
+        // Past the lease TTL the completed entry still replays…
+        let replayed = guard.acquire_replay("k", fp, 2_000).expect("replay").expect("cached");
+        assert_eq!(replayed.payload, b"done");
+        // …and past the completed TTL the key can be claimed again.
+        assert_eq!(guard.acquire_replay("k", fp, 61_000), Ok(None));
+        assert!(guard.peek_lease("missing", 0).is_none());
     }
 }

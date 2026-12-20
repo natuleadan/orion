@@ -16,3 +16,47 @@ pub id: u64,
 /// Human-readable label.
 pub label: String,
 }
+
+/// Static schema descriptor for `CreateOrdersDto` (OpenAPI derivation input).
+pub const CREATE_ORDERS_SCHEMA: orion_contracts::SchemaDescriptor = orion_contracts::SchemaDescriptor {
+name: "CreateOrdersDto",
+unknown_fields: orion_contracts::UnknownFieldsPolicy::Reject,
+fields: &[orion_contracts::FieldDescriptor {
+name: "label",
+alias: None,
+schema: &orion_contracts::SchemaNode::Primitive(orion_contracts::PrimitiveKind::Str),
+presence: orion_contracts::Presence::Required,
+sensitivity: orion_contracts::Sensitivity::Normal,
+constraints: &[],
+default_value: None,
+min_role: orion_contracts::ProjectionRole::Public,
+}],
+};
+
+/// Static schema descriptor for `OrdersView` (OpenAPI derivation input).
+pub const ORDERS_VIEW_SCHEMA: orion_contracts::SchemaDescriptor = orion_contracts::SchemaDescriptor {
+name: "OrdersView",
+unknown_fields: orion_contracts::UnknownFieldsPolicy::Reject,
+fields: &[
+orion_contracts::FieldDescriptor {
+name: "id",
+alias: None,
+schema: &orion_contracts::SchemaNode::Primitive(orion_contracts::PrimitiveKind::U64),
+presence: orion_contracts::Presence::Required,
+sensitivity: orion_contracts::Sensitivity::Normal,
+constraints: &[],
+default_value: None,
+min_role: orion_contracts::ProjectionRole::Public,
+},
+orion_contracts::FieldDescriptor {
+name: "label",
+alias: None,
+schema: &orion_contracts::SchemaNode::Primitive(orion_contracts::PrimitiveKind::Str),
+presence: orion_contracts::Presence::Required,
+sensitivity: orion_contracts::Sensitivity::Normal,
+constraints: &[],
+default_value: None,
+min_role: orion_contracts::ProjectionRole::Public,
+},
+],
+};

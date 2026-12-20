@@ -5,7 +5,7 @@ use crate::{
     MAX_GENERATED_LINES, TemplateSet, validate_domain_name, validate_route_prefix,
 };
 
-/// Renders the canonical module tree with an explicit per-file line ceiling.
+/// Renders the canonical module tree with bounded file size.
 ///
 /// # Errors
 /// Returns [`GenError`] if the spec is invalid or a rendered file exceeds `max_lines`.
@@ -117,7 +117,7 @@ pub fn render_domain(spec: &DomainSpec) -> Result<Vec<GeneratedFile>, GenError> 
 ///
 /// An override registered for a generated file name replaces that file body
 /// (with `__PASCAL__`/`__SNAKE__`/`__PREFIX__` substituted) while keeping the
-/// generated-file marker and the per-file line ceiling.
+/// generated-file marker and bounded file size.
 ///
 /// # Errors
 /// Returns [`GenError`] if the spec is invalid or an overridden file exceeds
@@ -197,6 +197,7 @@ fn render_entity(snake: &str, pascal: &str) -> String {
 }
 
 fn render_dto(snake: &str, pascal: &str) -> String {
+    let upper = pascal.to_ascii_uppercase();
     format!(
         "//! Data transfer objects for `{snake}`.\n\n\
          /// Input payload to create a `{pascal}`.\n\
@@ -212,7 +213,49 @@ fn render_dto(snake: &str, pascal: &str) -> String {
              pub id: u64,\n\
              /// Human-readable label.\n\
              pub label: String,\n\
-         }}\n"
+         }}\n\n\
+         /// Static schema descriptor for `Create{pascal}Dto` (OpenAPI derivation input).\n\
+         pub const CREATE_{upper}_SCHEMA: orion_contracts::SchemaDescriptor = orion_contracts::SchemaDescriptor {{\n\
+             name: \"Create{pascal}Dto\",\n\
+             unknown_fields: orion_contracts::UnknownFieldsPolicy::Reject,\n\
+             fields: &[orion_contracts::FieldDescriptor {{\n\
+                 name: \"label\",\n\
+                 alias: None,\n\
+                 schema: &orion_contracts::SchemaNode::Primitive(orion_contracts::PrimitiveKind::Str),\n\
+                 presence: orion_contracts::Presence::Required,\n\
+                 sensitivity: orion_contracts::Sensitivity::Normal,\n\
+                 constraints: &[],\n\
+                 default_value: None,\n\
+                 min_role: orion_contracts::ProjectionRole::Public,\n\
+             }}],\n\
+         }};\n\n\
+         /// Static schema descriptor for `{pascal}View` (OpenAPI derivation input).\n\
+         pub const {upper}_VIEW_SCHEMA: orion_contracts::SchemaDescriptor = orion_contracts::SchemaDescriptor {{\n\
+             name: \"{pascal}View\",\n\
+             unknown_fields: orion_contracts::UnknownFieldsPolicy::Reject,\n\
+             fields: &[\n\
+                 orion_contracts::FieldDescriptor {{\n\
+                     name: \"id\",\n\
+                     alias: None,\n\
+                     schema: &orion_contracts::SchemaNode::Primitive(orion_contracts::PrimitiveKind::U64),\n\
+                     presence: orion_contracts::Presence::Required,\n\
+                     sensitivity: orion_contracts::Sensitivity::Normal,\n\
+                     constraints: &[],\n\
+                     default_value: None,\n\
+                     min_role: orion_contracts::ProjectionRole::Public,\n\
+                 }},\n\
+                 orion_contracts::FieldDescriptor {{\n\
+                     name: \"label\",\n\
+                     alias: None,\n\
+                     schema: &orion_contracts::SchemaNode::Primitive(orion_contracts::PrimitiveKind::Str),\n\
+                     presence: orion_contracts::Presence::Required,\n\
+                     sensitivity: orion_contracts::Sensitivity::Normal,\n\
+                     constraints: &[],\n\
+                     default_value: None,\n\
+                     min_role: orion_contracts::ProjectionRole::Public,\n\
+                 }},\n\
+             ],\n\
+         }};\n"
     )
 }
 

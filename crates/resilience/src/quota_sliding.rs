@@ -48,6 +48,12 @@ impl SlidingWindowLimiter {
     ///
     /// Returns [`ResilienceError::RateLimited`] when the trailing window is full.
     pub fn check_and_consume(&mut self, key: &str, now_ms: u64) -> Result<u32, ResilienceError> {
+        if self.timestamps.len() > 4096 {
+            let window_ms = self.window_ms;
+            self.timestamps.retain(|_, seen| {
+                seen.back().is_some_and(|&newest| now_ms.saturating_sub(newest) <= window_ms)
+            });
+        }
         let seen = self.timestamps.entry(String::from(key)).or_default();
         seen.retain(|&ts| now_ms.saturating_sub(ts) <= self.window_ms);
         let used = u32::try_from(seen.len()).unwrap_or(u32::MAX);
@@ -83,6 +89,27 @@ impl SlidingWindowLimiter {
         }
     }
 
+    /// Removes the newest retained timestamp for `key` (refund of the
+    /// most recent admission). No-op when the key has no live timestamps.
+    pub fn release_newest(&mut self, key: &str) {
+        let now_empty = match self.timestamps.get_mut(key) {
+            Some(seen) => {
+                let _removed = seen.pop_back();
+                seen.is_empty()
+            }
+            None => false,
+        };
+        if now_empty {
+            let _ = self.timestamps.remove(key);
+        }
+    }
+
+    /// Returns how many keys currently carry timestamp state.
+    #[must_use]
+    pub fn tracked(&self) -> usize {
+        self.timestamps.len()
+    }
+
     /// Drops the whole timestamp ledger for `key`.
     pub fn reset(&mut self, key: &str) {
         let _ = self.timestamps.remove(key);
@@ -111,5 +138,18 @@ mod tests {
         assert_eq!(sliding.check_and_consume("other", 1_001), Ok(1));
         sliding.reset("api");
         assert_eq!(sliding.remaining("api", 1_001), 2);
+    }
+
+    #[test]
+    fn release_newest_removes_only_the_latest_admission() {
+        let mut sliding = SlidingWindowLimiter::new(2, 1_000);
+        assert_eq!(sliding.check_and_consume("api", 0), Ok(1));
+        assert_eq!(sliding.check_and_consume("api", 10), Ok(0));
+        assert!(sliding.check_and_consume("api", 20).is_err());
+        sliding.release_newest("api");
+        assert_eq!(sliding.remaining("api", 20), 1);
+        assert_eq!(sliding.check_and_consume("api", 20), Ok(0));
+        sliding.release_newest("missing");
+        assert_eq!(sliding.active_count("missing", 20), 0);
     }
 }

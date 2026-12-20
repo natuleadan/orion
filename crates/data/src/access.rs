@@ -17,8 +17,9 @@ fn invalid_cursor() -> DomainError {
 
 /// Builds a bounded [`QuerySpec`] from an optional HMAC-authenticated cursor.
 ///
-/// A missing cursor yields offset zero without verification; a present cursor
-/// must carry exactly eight little-endian offset bytes.
+/// A missing cursor yields offset zero without verification; a present
+/// cursor carries either eight little-endian offset bytes (v1) or a
+/// versioned 17-byte keyset payload (v2).
 ///
 /// # Errors
 ///
@@ -34,18 +35,33 @@ fn invalid_cursor() -> DomainError {
 /// }
 /// ```
 pub fn resolve_page(request: &CursorRequest, key: &[u8]) -> Result<QuerySpec, DomainError> {
-    let offset = match request.cursor.as_deref() {
-        None => 0_u64,
+    let spec = match request.cursor.as_deref() {
+        None => QuerySpec::new(request.effective_limit(), 0),
         Some(token) => {
             let payload = verify_cursor(key, token)?;
-            let bytes: [u8; 8] = payload
-                .as_slice()
-                .try_into()
-                .map_err(|_err| invalid_cursor())?;
-            u64::from_le_bytes(bytes)
+            if payload.len() == 17 && payload.first() == Some(&2) {
+                let created: [u8; 8] = payload[1..9]
+                    .try_into()
+                    .map_err(|_err| invalid_cursor())?;
+                let id: [u8; 8] = payload[9..17]
+                    .try_into()
+                    .map_err(|_err| invalid_cursor())?;
+                let mut keyset_spec = QuerySpec::new(request.effective_limit(), 0);
+                keyset_spec.keyset_after = Some(orion_contracts::KeysetCursor::new(
+                    u64::from_le_bytes(created),
+                    u64::from_le_bytes(id),
+                ));
+                keyset_spec
+            } else {
+                let bytes: [u8; 8] = payload
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_err| invalid_cursor())?;
+                QuerySpec::new(request.effective_limit(), u64::from_le_bytes(bytes))
+            }
         }
     };
-    Ok(QuerySpec::new(request.effective_limit(), offset))
+    Ok(spec)
 }
 
 /// Checks that every CRUD operation is enabled by `policy`.
@@ -237,5 +253,25 @@ mod tests {
                 .kind(),
             ErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn page_resolves_a_signed_keyset_cursor() {
+        let key = b"pagination-key";
+        let mut payload = vec![2_u8];
+        payload.extend_from_slice(&100_u64.to_le_bytes());
+        payload.extend_from_slice(&7_u64.to_le_bytes());
+        let token = sign_cursor(key, &payload);
+        let spec = resolve_page(&CursorRequest::new(9_999, Some(token)), key).expect("v2 cursor");
+        assert_eq!(
+            spec.keyset_after,
+            Some(orion_contracts::KeysetCursor::new(100, 7))
+        );
+        assert_eq!(spec.effective_offset(), 0, "keyset ignores offset");
+        // v1 offset payloads keep working unchanged.
+        let v1 = sign_cursor(key, &42_u64.to_le_bytes());
+        let legacy = resolve_page(&CursorRequest::new(9, Some(v1)), key).expect("v1 cursor");
+        assert_eq!(legacy.effective_offset(), 42);
+        assert_eq!(legacy.keyset_after, None);
     }
 }

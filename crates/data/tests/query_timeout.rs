@@ -110,3 +110,45 @@ fn query_inside_its_budget_and_without_budget_succeeds() {
     let none = QuerySpec::new(10, 0);
     assert_eq!(poll_once(unlimited.execute_query(&ctx(), &table(), &none)).expect("no budget").len(), 5);
 }
+
+#[test]
+fn keyset_pagination_walks_ties_without_repeats_or_skips() {
+    let driver = GenericInMemoryDriver::<SpinFactory>::new();
+    let mut keyset_table = table();
+    keyset_table.allowed_columns = vec![
+        "item_id".to_owned(),
+        "created_at".to_owned(),
+        "id".to_owned(),
+    ];
+    for (created_at, id) in [(100_i64, 1_i64), (100, 2), (100, 3), (200, 4), (200, 5)] {
+        let mut row = DriverRow::new();
+        row.insert("item_id".to_owned(), DataValue::I64(id));
+        row.insert("created_at".to_owned(), DataValue::Timestamp(created_at));
+        row.insert("id".to_owned(), DataValue::I64(id));
+        driver.insert_row("items", row).expect("seed keyset row");
+    }
+    let ids = |rows: &[DriverRow]| -> Vec<i64> {
+        rows.iter()
+            .map(|row| match row.get("item_id") {
+                Some(DataValue::I64(id)) => *id,
+                other => panic!("unexpected item_id cell: {other:?}"),
+            })
+            .collect()
+    };
+    let page1 = poll_once(driver.execute_query(&ctx(), &keyset_table, &QuerySpec::new(2, 0))).expect("page one");
+    assert_eq!(ids(&page1), vec![1, 2]);
+    let mut page2_spec = QuerySpec::new(2, 0);
+    page2_spec.keyset_after = Some(orion_contracts::KeysetCursor::new(100, 2));
+    let page2 = poll_once(driver.execute_query(&ctx(), &keyset_table, &page2_spec)).expect("page two");
+    assert_eq!(ids(&page2), vec![3, 4], "tie on created_at=100 must not skip id 3");
+    let mut page3_spec = QuerySpec::new(2, 0);
+    page3_spec.keyset_after = Some(orion_contracts::KeysetCursor::new(200, 4));
+    let page3 = poll_once(driver.execute_query(&ctx(), &keyset_table, &page3_spec)).expect("page three");
+    assert_eq!(ids(&page3), vec![5]);
+    // Keyset against a contract missing the columns is an error, not a silent pass.
+    let narrow = table();
+    let mut spec = QuerySpec::new(2, 0);
+    spec.keyset_after = Some(orion_contracts::KeysetCursor::new(100, 2));
+    let err = poll_once(driver.execute_query(&ctx(), &narrow, &spec)).expect_err("columns must be allowed");
+    assert_eq!(err.code(), "ORION_DATA_KEYSET_COLUMNS");
+}
