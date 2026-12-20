@@ -1,6 +1,6 @@
 //! Asset responses with strong preconditions and RFC 9110 byte ranges.
 
-use crate::assets::{AssetStore, safe_download_headers};
+use crate::assets::{AssetStore, safe_attachment_headers};
 use crate::error::RestError;
 use crate::pipeline::{CachePolicy, HttpPipeline, HttpRequest, HttpResponse};
 use crate::range::{range_response, unsatisfiable_range_response};
@@ -31,7 +31,7 @@ impl AcceptVary {
 /// ```
 /// use orion_transport_rest::asset_response::AssetDelivery;
 ///
-/// let delivery = AssetDelivery::new().as_download().without_range();
+/// let delivery = AssetDelivery::new().as_attachment().without_range();
 /// assert_eq!(delivery, delivery.clone());
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,11 +91,11 @@ impl AssetDelivery {
     /// ```
     /// use orion_transport_rest::asset_response::AssetDelivery;
     ///
-    /// let delivery = AssetDelivery::new().as_download();
+    /// let delivery = AssetDelivery::new().as_attachment();
     /// assert_ne!(delivery, AssetDelivery::new());
     /// ```
     #[must_use]
-    pub const fn as_download(mut self) -> Self {
+    pub const fn as_attachment(mut self) -> Self {
         self.download = true;
         self
     }
@@ -182,7 +182,7 @@ impl HttpPipeline {
         }
         if let Some(link) = self.deprecation_link() {
             response.push_header("Link", &format!("<{link}>; rel=\"deprecation\""));
-            response.push_header("Deprecation", "true");
+            response.push_header("Deprecation", "@0");
             response.push_header("Sunset", "Wed, 31 Dec 2031 23:59:59 GMT");
         }
         if vary_accept_encoding == AcceptVary::Present {
@@ -195,7 +195,7 @@ impl HttpPipeline {
             response.push_header("Content-Encoding", value);
         }
         if let Some(key) = download_key {
-            for (name, value) in safe_download_headers(key) {
+            for (name, value) in safe_attachment_headers(key) {
                 response.push_header(name, &value);
             }
         }
@@ -269,7 +269,7 @@ impl HttpPipeline {
         let (body, coding) = {
             let mut body = plain_bytes.to_vec();
             let mut coding = coding;
-            if coding.is_none() && accept_encoding.to_ascii_lowercase().contains("gzip") && body.len() >= self.gzip_threshold() {
+            if coding.is_none() && crate::router::negotiate_accept(Some(accept_encoding), &["gzip", "identity"]).is_ok_and(|c| c == "gzip") && body.len() >= self.gzip_threshold() {
                 body = orion_codec::gzip_compress(&body);
                 coding = Some("gzip");
             }

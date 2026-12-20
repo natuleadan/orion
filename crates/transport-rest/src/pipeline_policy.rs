@@ -25,6 +25,7 @@ impl PipelinePolicy {
             redirect: RedirectPolicy::Https,
             cache: CachePolicy::Public,
             gzip_threshold: 256,
+            allowed_hosts: None,
         }
     }
 
@@ -78,6 +79,14 @@ impl PipelinePolicy {
     #[must_use]
     pub const fn with_gzip_threshold(mut self, threshold: usize) -> Self {
         self.gzip_threshold = threshold;
+        self
+    }
+
+    /// Restricts accepted `Host` authorities to an allowlist (exact and
+    /// `*.domain` wildcard patterns, normalized at construction).
+    #[must_use]
+    pub fn with_allowed_hosts(mut self, allowed: orion_security::AllowedHosts) -> Self {
+        self.allowed_hosts = Some(allowed);
         self
     }
 

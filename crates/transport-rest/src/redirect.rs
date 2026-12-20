@@ -2,14 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use orion_security::HeaderSanitize;
-
 use crate::error::RestError;
 use crate::extract::query_is_safe;
 use crate::http_types::{HttpRequest, HttpResponse};
 use crate::method::HttpMethod;
 #[path = "redirect_match.rs"]
-mod redirect_match;
+pub(crate) mod redirect_match;
 use crate::pipeline::{HttpPipeline, PipelinePolicy};
 use crate::router::{
     RouteMatch, RoutePolicy, RouteResolution, Router, https_redirect_location,
@@ -188,6 +186,8 @@ pub enum RedirectStatus {
     MovedPermanently,
     /// `302 Found`.
     Found,
+    /// `303 See Other`.
+    SeeOther,
     /// `307 Temporary Redirect`.
     TemporaryRedirect,
     /// `308 Permanent Redirect`.
@@ -201,6 +201,7 @@ impl RedirectStatus {
         match self {
             Self::MovedPermanently => 301,
             Self::Found => 302,
+            Self::SeeOther => 303,
             Self::TemporaryRedirect => 307,
             Self::PermanentRedirect => 308,
         }
@@ -310,16 +311,18 @@ impl RedirectTable {
         {
             return Err(RestError::BadRequest("unsafe redirect source"));
         }
-        let (_, query) = target.split_once('?').unwrap_or((target, ""));
-        if !query.is_empty() && !query_is_safe(query) {
-            return Err(RestError::BadRequest("unsafe redirect query"));
-        }
-        let checked = HeaderSanitize::validate_location(target)
-            .map_err(|_e| RestError::BadRequest("unsafe redirect target"))?;
-        if checked.contains('@') || checked.contains('#') {
-            return Err(RestError::BadRequest("unsafe redirect target"));
-        }
+        let checked = validate_redirect_target(target)?;
         let is_pattern = source.contains(':') || source.ends_with("/*");
+        if !is_pattern {
+            let exact_edges: Vec<(String, String)> = self
+                .rules
+                .iter()
+                .map(|(from, rule)| (from.clone(), rule.target.clone()))
+                .collect();
+            if redirect_match::redirect_edge_creates_cycle(&exact_edges, source, checked) {
+                return Err(RestError::BadRequest("redirect rule creates a cycle"));
+            }
+        }
         if self.rules.contains_key(source) || self.patterns.iter().any(|(s, _)| s == source) {
             return Err(RestError::BadRequest("duplicate redirect source"));
         }
@@ -389,13 +392,12 @@ impl RedirectTable {
             }
         }
         let (rule, resolved, _) = best?;
-        let checked = HeaderSanitize::validate_location(&resolved).ok()?;
-        if checked.contains('@') || checked.contains('#') {
-            return None;
-        }
+        let checked = validate_redirect_target(&resolved).ok()?;
         Some((rule, String::from(checked)))
     }
 }
+
+pub use redirect_match::validate_redirect_target;
 
 fn build_redirect_reply(status: RedirectStatus, location: String) -> (u16, Vec<(String, String)>, Vec<u8>) {
     (

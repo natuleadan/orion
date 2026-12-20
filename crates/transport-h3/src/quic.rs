@@ -121,6 +121,8 @@ impl QuicEndpointConfig {
                     "QUIC certificate and key mismatch",
                 )
             })?;
+        // 0-RTT stays disabled explicitly (see transport-rest TLS wiring).
+        tls_cfg.max_early_data_size = 0;
         tls_cfg.alpn_protocols = vec![self.alpn.to_vec()];
         let quic_tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg).map_err(|_e| {
             DomainError::new(

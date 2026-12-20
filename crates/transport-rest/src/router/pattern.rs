@@ -1,0 +1,455 @@
+//! Route pattern parsing: segment model, inline constraints, mixed
+//! segments, optional expansion, and URL building from patterns.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use orion_contracts::Uuid;
+
+/// Options threaded through structural probing.
+#[derive(Clone, Copy)]
+pub(super) struct MatchOptions<'a> {
+    /// ASCII case-insensitive literal comparison.
+    pub insensitive: bool,
+    /// Named constraint predicates available to patterns.
+    pub constraints: &'a ConstraintRegistry,
+}
+
+impl core::fmt::Debug for MatchOptions<'_> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("MatchOptions")
+            .field("insensitive", &self.insensitive)
+            .field("constraints", &self.constraints.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Named capture predicates for inline pattern constraints.
+pub(super) type ConstraintRegistry = BTreeMap<String, Arc<dyn Fn(&str) -> bool + Send + Sync>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SegmentPart {
+    Literal(String),
+    Capture { name: String, constraint: Option<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Segment {
+    Exact(String),
+    Param(String),
+    Constrained { name: String, constraint: String },
+    Mixed(Vec<SegmentPart>),
+    Wildcard(String),
+    WildcardRequired(String),
+}
+
+pub(super) fn is_wildcard(seg: &Segment) -> bool {
+    matches!(seg, Segment::Wildcard(_) | Segment::WildcardRequired(_))
+}
+
+
+/// Parsed form of a built-in constraint specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltinSpec {
+    Int,
+    Uint,
+    Bool,
+    Uuid,
+    Float,
+    Alpha,
+    Alnum,
+    Hex,
+    Datetime,
+    Len(i64),
+    MinLen(i64),
+    MaxLen(i64),
+    BetweenLen(i64, i64),
+    MinValue(i64),
+    MaxValue(i64),
+    RangeValue(i64, i64),
+}
+
+fn parse_builtin_args(rest: &str) -> Vec<i64> {
+    let body = rest.trim_start_matches('(').trim_end_matches(')');
+    if body.is_empty() {
+        return Vec::new();
+    }
+    let mut parts: Vec<&str> = body.split(',').collect();
+    if parts.len() == 1 && body.contains('-') {
+        parts = body.split('-').collect();
+    }
+    parts.iter().filter_map(|part| part.trim().parse::<i64>().ok()).collect()
+}
+
+fn parse_builtin_spec(name: &str) -> Option<BuiltinSpec> {
+    let alpha_end = name.find(|c: char| c.is_ascii_digit() || c == '(').unwrap_or(name.len());
+    let (base, rest) = name.split_at(alpha_end);
+    let args = parse_builtin_args(rest);
+    let spec = match base {
+        "int" if rest.is_empty() => BuiltinSpec::Int,
+        "uint" if rest.is_empty() => BuiltinSpec::Uint,
+        "bool" if rest.is_empty() => BuiltinSpec::Bool,
+        "uuid" | "guid" if rest.is_empty() => BuiltinSpec::Uuid,
+        "float" if rest.is_empty() => BuiltinSpec::Float,
+        "alpha" if rest.is_empty() => BuiltinSpec::Alpha,
+        "alnum" if rest.is_empty() => BuiltinSpec::Alnum,
+        "hex" if rest.is_empty() => BuiltinSpec::Hex,
+        "datetime" if rest.is_empty() => BuiltinSpec::Datetime,
+        "len" if args.len() == 1 => BuiltinSpec::Len(args[0]),
+        "minlen" if args.len() == 1 => BuiltinSpec::MinLen(args[0]),
+        "maxlen" if args.len() == 1 => BuiltinSpec::MaxLen(args[0]),
+        "betweenlen" if args.len() == 2 => BuiltinSpec::BetweenLen(args[0], args[1]),
+        "min" if args.len() == 1 => BuiltinSpec::MinValue(args[0]),
+        "max" if args.len() == 1 => BuiltinSpec::MaxValue(args[0]),
+        "range" if args.len() == 2 => BuiltinSpec::RangeValue(args[0], args[1]),
+        _ => return None,
+    };
+    Some(spec)
+}
+
+fn is_rfc3339_like(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let digit = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_digit);
+    let num2 = |i: usize| -> Option<i64> {
+        let text = value.get(i..i + 2)?;
+        text.parse::<i64>().ok()
+    };
+    if bytes.len() < 10 || !digit(0) || !digit(1) || !digit(2) || !digit(3) || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let Some(month) = num2(5) else { return false };
+    let Some(day) = num2(8) else { return false };
+    if !(1..=12).contains(&month) {
+        return false;
+    }
+    let year: i64 = match value.get(0..4).and_then(|text| text.parse().ok()) {
+        Some(year) => year,
+        None => return false,
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if leap => 29,
+        _ => 28,
+    };
+    if day < 1 || day > max_day {
+        return false;
+    }
+    if bytes.len() == 10 {
+        return true;
+    }
+    if !(matches!(bytes[10], b'T' | b't' | b' ') && digit(11) && digit(13) && bytes.get(14) == Some(&b':')) {
+        return false;
+    }
+    let Some(hour) = num2(11) else { return false };
+    let Some(minute) = num2(14) else { return false };
+    if hour > 23 || minute > 59 {
+        return false;
+    }
+    let mut idx = 17;
+    if bytes.get(idx) == Some(&b':') {
+        if !(digit(18) && digit(19)) {
+            return false;
+        }
+        match num2(18) {
+            Some(second) if second <= 60 => idx = 20,
+            _ => return false,
+        }
+    }
+    match bytes.get(idx) {
+        None => true,
+        Some(b'Z' | b'z') => idx + 1 == bytes.len(),
+        Some(b'+' | b'-') => {
+            bytes.len() == idx + 6 && bytes[idx + 3] == b':' && digit(idx + 1) && digit(idx + 2) && digit(idx + 4) && digit(idx + 5)
+        }
+        Some(b'.') => {
+            let tail = &value[idx + 1..];
+            !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+fn eval_builtin(spec: BuiltinSpec, value: &str) -> bool {
+    match spec {
+        BuiltinSpec::Int => value.parse::<i64>().is_ok(),
+        BuiltinSpec::Uint => value.parse::<u64>().is_ok(),
+        BuiltinSpec::Bool => matches!(value, "true" | "false" | "True" | "False" | "TRUE" | "FALSE" | "t" | "T" | "f" | "F" | "1" | "0"),
+        BuiltinSpec::Uuid => Uuid::parse_str(value).is_ok(),
+        BuiltinSpec::Float => value.parse::<f64>().is_ok(),
+        BuiltinSpec::Alpha => !value.is_empty() && value.chars().all(char::is_alphabetic),
+        BuiltinSpec::Alnum => !value.is_empty() && value.chars().all(char::is_alphanumeric),
+        BuiltinSpec::Hex => !value.is_empty() && value.bytes().all(|b| b.is_ascii_hexdigit()),
+        BuiltinSpec::Datetime => is_rfc3339_like(value),
+        BuiltinSpec::Len(n) => i64::try_from(value.chars().count()).unwrap_or(-1) == n,
+        BuiltinSpec::MinLen(n) => i64::try_from(value.chars().count()).unwrap_or(0) >= n,
+        BuiltinSpec::MaxLen(n) => i64::try_from(value.chars().count()).unwrap_or(i64::MAX) <= n,
+        BuiltinSpec::BetweenLen(lo, hi) => {
+            let count = i64::try_from(value.chars().count()).unwrap_or(-1);
+            count >= lo && count <= hi
+        }
+        BuiltinSpec::MinValue(n) => value.parse::<i64>().is_ok_and(|v| v >= n),
+        BuiltinSpec::MaxValue(n) => value.parse::<i64>().is_ok_and(|v| v <= n),
+        BuiltinSpec::RangeValue(lo, hi) => value.parse::<i64>().is_ok_and(|v| v >= lo && v <= hi),
+    }
+}
+
+/// Whether `name` names a built-in or registered constraint. Combined
+/// specs (`"int;min0"`) require every part to be known.
+pub(super) fn constraint_known(name: &str, registry: &ConstraintRegistry) -> bool {
+    name.split(';').all(|part| registry.contains_key(part) || parse_builtin_spec(part).is_some())
+}
+
+/// Evaluates a named constraint; registered predicates win over built-ins.
+/// Combined specs (`"int;min0"`) require every part to pass.
+pub(super) fn constraint_allows(registry: &ConstraintRegistry, name: &str, value: &str) -> bool {
+    name.split(';').all(|part| match registry.get(part) {
+        Some(f) => f(value),
+        None => parse_builtin_spec(part).is_some_and(|spec| eval_builtin(spec, value)),
+    })
+}
+
+/// Parses one raw pattern segment into a [`Segment`].
+pub(super) fn parse_segment(seg: &str) -> Segment {
+    if let Some(rest) = seg.strip_prefix('*').or_else(|| seg.strip_prefix('+')) {
+        let required = seg.starts_with('+') || rest.ends_with('+');
+        let name = rest.strip_suffix('+').unwrap_or(rest);
+        assert!(!name.contains('<'), "constraints are not supported on wildcard segments: {seg}");
+        return if required {
+            Segment::WildcardRequired(String::from(name))
+        } else {
+            Segment::Wildcard(String::from(name))
+        };
+    }
+    if seg.contains(':') {
+        let mut parts: Vec<SegmentPart> = Vec::new();
+        let bytes = seg.as_bytes();
+        let mut literal_start = 0_usize;
+        let mut i = 0_usize;
+        while i < bytes.len() {
+            if bytes[i] == b':' {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                    end += 1;
+                }
+                if end > start {
+                    if literal_start < i {
+                        parts.push(SegmentPart::Literal(String::from(&seg[literal_start..i])));
+                    }
+                    let mut constraint = None;
+                    let mut next = end;
+                    if bytes.get(end) == Some(&b'<') {
+                        match seg[end + 1..].find('>') {
+                            Some(close) => {
+                                constraint = Some(String::from(&seg[end + 1..end + 1 + close]));
+                                next = end + 2 + close;
+                            }
+                            None => panic!("unclosed constraint in route segment: {seg}"),
+                        }
+                    }
+                    parts.push(SegmentPart::Capture {
+                        name: String::from(&seg[start..end]),
+                        constraint,
+                    });
+                    i = next;
+                    literal_start = next;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if literal_start < seg.len() {
+            parts.push(SegmentPart::Literal(String::from(&seg[literal_start..])));
+        }
+        for pair in parts.windows(2) {
+            assert!(
+                !(matches!(pair[0], SegmentPart::Capture { .. }) && matches!(pair[1], SegmentPart::Capture { .. })),
+                "adjacent captures need a literal separator in segment: {seg}"
+            );
+        }
+        if parts.len() == 1
+            && let SegmentPart::Capture { name, constraint } = &parts[0]
+        {
+            return match constraint {
+                Some(c) => Segment::Constrained { name: name.clone(), constraint: c.clone() },
+                None => Segment::Param(name.clone()),
+            };
+        }
+        return Segment::Mixed(parts);
+    }
+    Segment::Exact(String::from(seg))
+}
+
+/// Parses a full pattern into concrete segment lists, expanding optional
+/// whole-segment params (`:name?`) and wildcards (`*name?`) by presence.
+/// At most six optional segments are accepted per pattern.
+pub(super) fn parse_pattern_expansions(pattern: &str, registry: &ConstraintRegistry) -> Vec<Vec<Segment>> {
+    let raws = split_path(pattern);
+    let mut optionals = 0_usize;
+    let mut parsed: Vec<(Segment, bool)> = Vec::with_capacity(raws.len());
+    for raw in &raws {
+        let (base, optional) = match raw.strip_suffix('?') {
+            Some(stripped) if (stripped.starts_with(':') || stripped.starts_with('*')) && stripped.len() > 1 => {
+                optionals += 1;
+                (stripped, true)
+            }
+            _ => (*raw, false),
+        };
+        let segment = parse_segment(base);
+        for part_seg in [&segment] {
+            match part_seg {
+                Segment::Constrained { constraint, .. } => {
+                    assert!(constraint_known(constraint, registry), "unknown route constraint: {constraint}");
+                }
+                Segment::Mixed(parts) => {
+                    for part in parts {
+                        if let SegmentPart::Capture { constraint: Some(c), .. } = part {
+                            assert!(constraint_known(c, registry), "unknown route constraint: {c}");
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        parsed.push((segment, optional));
+    }
+    assert!(optionals <= 6, "at most 6 optional segments per route pattern");
+    let mut seen_names: Vec<String> = Vec::new();
+    for (segment, _optional) in &parsed {
+        macro_rules! note_name {
+            ($name:expr) => {{
+                let captured: &str = $name;
+                assert!(!seen_names.iter().any(|seen| seen == captured), "duplicate capture name in route pattern: {captured}");
+                seen_names.push(String::from(captured));
+            }};
+        }
+        match segment {
+            Segment::Param(name) | Segment::Constrained { name, .. } => { note_name!(name) }
+            Segment::Wildcard(name) | Segment::WildcardRequired(name) => {
+                if !name.is_empty() {
+                    note_name!(name);
+                }
+            }
+            Segment::Mixed(parts) => {
+                for part in parts {
+                    if let SegmentPart::Capture { name, .. } = part {
+                        note_name!(name);
+                    }
+                }
+            }
+            Segment::Exact(_) => {}
+        }
+    }
+    let mut variants: Vec<Vec<Segment>> = vec![Vec::new()];
+    for (segment, optional) in parsed {
+        let mut next: Vec<Vec<Segment>> = Vec::with_capacity(variants.len() * if optional { 2 } else { 1 });
+        for variant in &variants {
+            let mut with_seg = variant.clone();
+            with_seg.push(segment.clone());
+            next.push(with_seg);
+            if optional {
+                next.push(variant.clone());
+            }
+        }
+        variants = next;
+    }
+    variants
+}
+
+/// Matches mixed parts against one decoded segment, returning captures as
+/// `(name, value, constraint)` triples. Captures end at the following
+/// literal with backtracking when several parses are possible.
+pub(super) fn match_mixed(
+    parts: &[SegmentPart],
+    text: &str,
+    options: &MatchOptions<'_>,
+) -> Option<Vec<(String, String, Option<String>)>> {
+    fn slice_starts_with(haystack: &str, needle: &str, options: &MatchOptions<'_>) -> bool {
+        if options.insensitive {
+            haystack
+                .chars()
+                .zip(needle.chars())
+                .take_while(|(a, b)| a.to_lowercase().eq(b.to_lowercase()))
+                .count()
+                == needle.chars().count()
+        } else {
+            haystack.starts_with(needle)
+        }
+    }
+
+    fn find_from(haystack: &str, needle: &str, options: &MatchOptions<'_>) -> Option<usize> {
+        if !options.insensitive {
+            return haystack.find(needle);
+        }
+        let mut start = 0_usize;
+        while start < haystack.len() {
+            if slice_starts_with(&haystack[start..], needle, options) {
+                return Some(start);
+            }
+            start += haystack[start..].chars().next().map_or(1, char::len_utf8);
+        }
+        None
+    }
+
+    fn go(
+        parts: &[SegmentPart],
+        text: &str,
+        pos: usize,
+        options: &MatchOptions<'_>,
+        out: &mut Vec<(String, String, Option<String>)>,
+    ) -> bool {
+        let Some((part, rest)) = parts.split_first() else {
+            return pos == text.len();
+        };
+        match part {
+            SegmentPart::Literal(lit) => {
+                slice_starts_with(&text[pos..], lit, options) && go(rest, text, pos + lit.len(), options, out)
+            }
+            SegmentPart::Capture { name, constraint } => {
+                let mut search_from = pos;
+                loop {
+                    let end = match rest.first() {
+                        Some(SegmentPart::Literal(next)) => {
+                            let Some(found) = find_from(&text[search_from..], next, options) else {
+                                return false;
+                            };
+                            search_from + found
+                        }
+                        _ => text.len(),
+                    };
+                    if end > pos {
+                        out.push((name.clone(), String::from(&text[pos..end]), constraint.clone()));
+                        if go(rest, text, end, options, out) {
+                            return true;
+                        }
+                        out.pop();
+                    }
+                    match rest.first() {
+                        Some(SegmentPart::Literal(next)) if end < text.len() => {
+                            search_from = end + text[end..].chars().next().map_or(1, char::len_utf8);
+                            if search_from > text.len() {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+        }
+    }
+
+    let mut captures = Vec::new();
+    go(parts, text, 0, options, &mut captures).then_some(captures)
+}
+
+pub(super) fn split_pattern_segments(pattern: &str) -> Vec<&str> {
+    pattern.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect()
+}
+
+/// Splits a pattern or path into non-empty raw `/`-separated segments.
+pub(super) fn split_path(path: &str) -> Vec<&str> {
+    split_pattern_segments(path)
+}

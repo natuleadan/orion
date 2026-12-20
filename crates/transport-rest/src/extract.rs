@@ -76,8 +76,8 @@ pub fn require_host(headers: &[(String, String)]) -> Result<&str, RestError> {
 /// Returns the first `Cookie` value for `name` across all `Cookie` headers.
 ///
 /// Cookie pairs are separated by `;`; names and values are trimmed and
-/// compared case-sensitively per RFC 6265. A bare name without `=` is
-/// present with an empty value. Returns `None` when absent.
+/// compared case-sensitively per RFC 6265.
+/// A bare cookie name without `=` yields an empty value; absence yields `None`.
 ///
 /// # Examples
 ///
@@ -96,14 +96,26 @@ pub fn require_host(headers: &[(String, String)]) -> Result<&str, RestError> {
 #[must_use]
 pub fn cookie_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     for (header, value) in headers {
-        if header.eq_ignore_ascii_case("cookie") {
-            for pair in value.split(';') {
-                let mut parts = pair.splitn(2, '=');
-                let key = parts.next().unwrap_or("").trim();
-                if key == name {
-                    return Some(parts.next().map_or("", str::trim));
-                }
-            }
+        if header.eq_ignore_ascii_case("cookie")
+            && let Some(found) = cookie_pair_value(value, name)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Value of one pair in a `Cookie` header value (`a=1; b=2`).
+///
+/// Keys are trimmed and matched case-sensitively; a bare name without `=`
+/// yields `Some("")`. Values may contain `=` (split happens at most once).
+#[must_use]
+pub fn cookie_pair_value<'a>(value: &'a str, name: &str) -> Option<&'a str> {
+    for pair in value.split(';') {
+        let mut parts = pair.splitn(2, '=');
+        let key = parts.next().unwrap_or("").trim();
+        if key == name {
+            return Some(parts.next().map_or("", str::trim));
         }
     }
     None

@@ -21,6 +21,16 @@ use crate::router::{
 };
 pub use crate::http_types::{HttpRequest, HttpResponse};
 /// Builds the per-host rate-limit bucket key, falling back to the global bucket.
+fn normalized_bucket_host(request: &HttpRequest) -> String {
+    match request.header("host") {
+        Some(raw) => match orion_security::parse_host_authority(raw) {
+            Ok((host, _port)) => host,
+            Err(_) => raw.trim().to_ascii_lowercase(),
+        },
+        None => String::new(),
+    }
+}
+
 fn bucket_key<'a>(host: Option<&'a str>, fallback: &'a mut String) -> &'a str {
     match host {
         Some(host) => {
@@ -49,7 +59,7 @@ pub enum CachePolicy {
     NoStore,
 }
 /// Immutable guard configuration for [`HttpPipeline`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelinePolicy {
     max_response_bytes: u64,
     response_ceiling: Option<MaxResponseBytes>,
@@ -62,6 +72,7 @@ pub struct PipelinePolicy {
     redirect: RedirectPolicy,
     cache: CachePolicy,
     gzip_threshold: usize,
+    allowed_hosts: Option<orion_security::AllowedHosts>,
 }
 #[path = "pipeline_policy.rs"]
 mod policy_impl;
@@ -70,6 +81,8 @@ mod policy_impl;
 pub mod compression;
 #[path = "pipeline_fallback.rs"]
 mod fallback_impl;
+#[path = "pipeline_errors.rs"]
+mod errors_impl;
 #[cfg(test)]
 #[path = "pipeline_tests.rs"]
 mod tests;
@@ -214,7 +227,8 @@ impl HttpPipeline {
             .any(|prefix| canonical.starts_with(prefix));
         if !skip {
             let mut fallback = String::new();
-            let key = bucket_key(request.header("host"), &mut fallback);
+            let normalized_host = normalized_bucket_host(request);
+            let key = bucket_key(Some(&normalized_host), &mut fallback);
             if apply_rate_limit(&mut self.limiter, key, request.now_ms).is_err() {
                 return self.rate_limited_response_for(request);
             }
@@ -290,7 +304,8 @@ impl HttpPipeline {
             return Self::error_response_for(request, &error);
         }
         let mut fallback = String::new();
-        let key = bucket_key(request.header("host"), &mut fallback);
+        let normalized_host = normalized_bucket_host(request);
+        let key = bucket_key(Some(&normalized_host), &mut fallback);
         if apply_rate_limit(&mut self.limiter, key, request.now_ms).is_err() {
             return self.rate_limited_response_for(request);
         }
@@ -318,6 +333,9 @@ impl HttpPipeline {
     }
     pub(crate) fn guards<'a>(&self, request: &'a HttpRequest) -> Result<&'a str, RestError> {
         let host = require_host(request.headers())?;
+        if let Some(allowed) = &self.policy.allowed_hosts {
+            allowed.validate(host).map_err(|_e| RestError::Forbidden)?;
+        }
         reject_smuggling(request.headers())?;
         let pairs: Vec<(&str, &str)> = request
             .headers()
@@ -363,7 +381,8 @@ impl HttpPipeline {
             return Err(Self::error_response_for(request, &error));
         }
         let mut fallback = String::new();
-        let key = bucket_key(request.header("host"), &mut fallback);
+        let normalized_host = normalized_bucket_host(request);
+        let key = bucket_key(Some(&normalized_host), &mut fallback);
         if apply_rate_limit(&mut self.limiter, key, request.now_ms).is_err() {
             return Err(self.rate_limited_response(request));
         }
@@ -374,7 +393,8 @@ impl HttpPipeline {
         let (limit, window) = self.policy.rate_limit_values();
         let window_seconds = (window / 1_000).max(1);
         let mut fallback = String::new();
-        let key = bucket_key(request.header("host"), &mut fallback);
+        let normalized_host = normalized_bucket_host(request);
+        let key = bucket_key(Some(&normalized_host), &mut fallback);
         let retry_seconds = self.limiter.window_resets_in_ms(key, request.now_ms).div_ceil(1_000).max(1);
         let mut response = HttpResponse::new(429);
         response.push_header("Cache-Control", "no-store");
@@ -415,14 +435,17 @@ impl HttpPipeline {
         }
         if let Some(link) = self.deprecation_link() {
             response.push_header("Link", &format!("<{link}>; rel=\"deprecation\""));
-            response.push_header("Deprecation", "true");
+            response.push_header("Deprecation", "@0");
             response.push_header("Sunset", "Wed, 31 Dec 2031 23:59:59 GMT");
         }
         if body_state == ResponseBody::Present {
             #[cfg(feature = "compression")]
             let body = if request
                 .header("accept-encoding")
-                .is_some_and(|value| value.contains("gzip"))
+                .is_some_and(|value| {
+                    crate::router::negotiate_accept(Some(value), &["gzip", "identity"])
+                        .is_ok_and(|coding| coding == "gzip")
+                })
                 && compression_allowed(&compression)
             {
                 response.push_header("Content-Encoding", "gzip");
@@ -467,28 +490,5 @@ impl HttpPipeline {
         response.push_header("X-Request-Timestamp", &context.timestamp_ms().to_string());
         response.body = error.to_problem_json_with(&context).into_bytes();
         response
-    }
-    pub(crate) fn rate_limited_response_for(&self, request: &HttpRequest) -> HttpResponse {
-        let mut response = self.rate_limited_response(request);
-        let context = ProblemContext::from_request(request);
-        response.push_header("X-Request-Id", &context.request_id_header());
-        response.push_header("X-Request-Timestamp", &context.timestamp_ms().to_string());
-        response.body = RestError::RateLimited.to_problem_json_with(&context).into_bytes();
-        response
-    }
-    pub(crate) fn error_response(error: &RestError) -> HttpResponse {
-        record_http_error();
-        let mut response = HttpResponse::new(error.status_code());
-        response.push_header("Content-Type", "application/problem+json");
-        response.push_header("Cache-Control", "no-store");
-        response.body = error.to_problem_json().into_bytes();
-        response
-    }
-    fn query_suffix(query: &str) -> String {
-        if query.is_empty() {
-            String::new()
-        } else {
-            format!("?{query}")
-        }
     }
 }

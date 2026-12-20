@@ -220,14 +220,16 @@ where
     if roots.is_empty() {
         return Err(RestError::TlsConfigError);
     }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|_e| RestError::TlsConfigError)?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let name = ServerName::try_from(server_name.to_owned()).map_err(|_e| RestError::TlsConfigError)?;
     let mut connection = rustls::ClientConnection::new(Arc::new(config), name).map_err(|_e| RestError::TlsConfigError)?;
     let mut tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|_e| RestError::TlsConfigError)?;
+    tcp.set_nonblocking(false).map_err(|_e| RestError::TlsConfigError)?;
     tcp.set_read_timeout(Some(timeout)).map_err(|_e| RestError::TlsConfigError)?;
     tcp.set_write_timeout(Some(timeout)).map_err(|_e| RestError::TlsConfigError)?;
     while connection.is_handshaking() {

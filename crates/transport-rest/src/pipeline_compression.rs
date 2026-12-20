@@ -54,7 +54,8 @@ fn has_body(status: u16) -> bool {
 /// Reports whether gzip may be applied to the described response.
 #[must_use]
 pub fn compression_allowed(input: &CompressionInput<'_>) -> bool {
-    has_body(input.status)
+    // Gzip is only ever applied to whole 200 responses (never 206 ranges).
+    input.status == 200
         && input.body_len >= input.threshold
         && !is_event_stream(input)
         && !is_precompressed(input)

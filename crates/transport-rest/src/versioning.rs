@@ -106,15 +106,118 @@ pub fn negotiate_version(
 }
 
 /// Builds `Deprecation` and `Sunset` headers for a version being retired.
+///
+/// The version is already deprecated (`@0`); `Sunset` carries the removal
+/// time as an HTTP-date.
 pub fn deprecation_headers(version: ApiVersion, sunset_secs: u64) -> BTreeMap<String, String> {
     BTreeMap::from([
-        (String::from("deprecation"), String::from("true")),
+        (String::from("deprecation"), String::from("@0")),
         (
             String::from("sunset"),
-            format!("{sunset_secs}"),
+            format_http_date_utc(sunset_secs),
         ),
         (String::from("accept-version"), version.to_string()),
     ])
+}
+
+/// Formats unix seconds as an HTTP-date (`Sun, 17 Mar 2030 17:46:40 GMT`).
+#[must_use]
+pub fn format_http_date_utc(secs: u64) -> String {
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = i64::try_from(secs / 86_400).unwrap_or(i64::MAX);
+    let tod = secs % 86_400;
+    // Civil-from-days (Howard Hinnant's algorithm), proleptic Gregorian.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    let weekday = WEEKDAYS[usize::try_from((days + 4).rem_euclid(7)).unwrap_or(0)];
+    format!(
+        "{weekday}, {day:02} {} {year} {:02}:{:02}:{:02} GMT",
+        MONTHS[usize::try_from(month - 1).unwrap_or(0)],
+        tod / 3_600,
+        (tod % 3_600) / 60,
+        tod % 60,
+    )
+}
+
+/// Deprecation signal for one route or version: when it was deprecated,
+/// when it stops responding, and optional documentation/successor links
+/// (RFC 9745 / RFC 8594 shape).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeprecationNotice {
+    deprecated_at_unix: u64,
+    sunset_unix: u64,
+    documentation: Option<String>,
+    successor: Option<String>,
+}
+
+impl DeprecationNotice {
+    /// Creates a notice deprecated at `deprecated_at_unix`, removed at
+    /// `sunset_unix` (both unix seconds).
+    #[must_use]
+    pub const fn new(deprecated_at_unix: u64, sunset_unix: u64) -> Self {
+        Self {
+            deprecated_at_unix,
+            sunset_unix,
+            documentation: None,
+            successor: None,
+        }
+    }
+
+    /// Adds the documentation link (`rel="deprecation"`); unsafe targets
+    /// (per the redirect target validator) are ignored.
+    #[must_use]
+    pub fn with_documentation(mut self, url: &str) -> Self {
+        if crate::redirect::validate_redirect_target(url).is_ok() {
+            self.documentation = Some(String::from(url));
+        }
+        self
+    }
+
+    /// Adds the successor link (`rel="successor-version"`); unsafe targets
+    /// are ignored.
+    #[must_use]
+    pub fn with_successor(mut self, url: &str) -> Self {
+        if crate::redirect::validate_redirect_target(url).is_ok() {
+            self.successor = Some(String::from(url));
+        }
+        self
+    }
+
+    /// Renders the `(name, value)` response headers for this notice.
+    /// `Sunset` is omitted when it precedes the deprecation time.
+    #[must_use]
+    pub fn headers(&self) -> Vec<(String, String)> {
+        let mut headers = vec![
+            (String::from("deprecation"), format!("@{}", self.deprecated_at_unix)),
+        ];
+        if self.sunset_unix >= self.deprecated_at_unix {
+            headers.push((String::from("sunset"), format_http_date_utc(self.sunset_unix)));
+        }
+        let mut links: Vec<String> = Vec::new();
+        if let Some(doc) = &self.documentation {
+            links.push(format!("<{doc}>; rel=\"deprecation\""));
+        }
+        if let Some(successor) = &self.successor {
+            links.push(format!("<{successor}>; rel=\"successor-version\""));
+        }
+        if !links.is_empty() {
+            headers.push((String::from("link"), links.join(", ")));
+        }
+        headers
+    }
 }
 
 #[cfg(test)]
@@ -177,7 +280,8 @@ mod tests {
     #[test]
     fn deprecation_headers_include_sunset() {
         let headers = deprecation_headers(ApiVersion::new(2), 1_900_000_000);
-        assert_eq!(headers.get("deprecation").map(String::as_str), Some("true"));
-        assert_eq!(headers.get("sunset").map(String::as_str), Some("1900000000"));
+        assert_eq!(headers.get("deprecation").map(String::as_str), Some("@0"));
+        assert_eq!(headers.get("sunset").map(String::as_str), Some("Sun, 17 Mar 2030 17:46:40 GMT"));
+        assert_eq!(headers.get("accept-version").map(String::as_str), Some("v2"));
     }
 }

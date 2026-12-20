@@ -213,16 +213,18 @@ impl InMemoryAssetStore {
         accept_encoding: &str,
         now_ms: u64,
     ) -> Result<(Option<&'static str>, &[u8]), RestError> {
-        let lower = accept_encoding.to_ascii_lowercase();
-        if lower.contains("br")
-            && let Ok(bytes) = self.get_at(&format!("{key}.br"), now_ms)
-        {
-            return Ok((Some("br"), bytes));
-        }
-        if lower.contains("gzip")
-            && let Ok(bytes) = self.get_at(&format!("{key}.gz"), now_ms)
-        {
-            return Ok((Some("gzip"), bytes));
+        match crate::router::negotiate_accept(Some(accept_encoding), &["br", "gzip", "identity"]) {
+            Ok("br") => {
+                if let Ok(bytes) = self.get_at(&format!("{key}.br"), now_ms) {
+                    return Ok((Some("br"), bytes));
+                }
+            }
+            Ok("gzip") => {
+                if let Ok(bytes) = self.get_at(&format!("{key}.gz"), now_ms) {
+                    return Ok((Some("gzip"), bytes));
+                }
+            }
+            _ => {}
         }
         self.get_at(key, now_ms).map(|b| (None, b))
     }

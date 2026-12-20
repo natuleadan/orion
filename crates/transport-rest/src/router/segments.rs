@@ -1,88 +1,304 @@
 //! Segment matching and strict path-parameter percent decoding.
 
-use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use orion_contracts::{Constraint, DecodedStr, MaxBytes, Uuid};
 
 use crate::error::RestError;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Segment {
-    Exact(String),
-    Param(String),
-    Wildcard(String),
-}
+use super::pattern::{MatchOptions, Segment, SegmentPart, constraint_allows, is_wildcard, match_mixed};
 
-pub(super) fn segments_conflict(existing: &[Segment], candidate: &[Segment]) -> bool {
+pub(super) fn segments_conflict(
+    existing: &[Segment],
+    candidate: &[Segment],
+    options: &MatchOptions<'_>,
+) -> bool {
+    fn mixed_shape(parts: &[super::pattern::SegmentPart]) -> Vec<(String, Option<String>)> {
+        parts
+            .iter()
+            .map(|part| match part {
+                super::pattern::SegmentPart::Literal(lit) => (lit.clone(), None),
+                super::pattern::SegmentPart::Capture { constraint, .. } => (String::new(), constraint.clone()),
+            })
+            .collect()
+    }
+    fn lit_eq(a: &str, b: &str, options: &MatchOptions<'_>) -> bool {
+        a == b || (options.insensitive && a.eq_ignore_ascii_case(b))
+    }
     existing.len() == candidate.len()
         && existing.iter().zip(candidate.iter()).all(|(a, b)| match (a, b) {
-            (Segment::Exact(x), Segment::Exact(y)) => x == y,
+            (Segment::Exact(x), Segment::Exact(y)) => lit_eq(x, y, options),
             (Segment::Param(_), Segment::Param(_))
-            | (Segment::Wildcard(_), Segment::Wildcard(_)) => true,
+            | (Segment::Wildcard(_), Segment::Wildcard(_))
+            | (Segment::WildcardRequired(_), Segment::WildcardRequired(_)) => true,
+            (Segment::Constrained { constraint: x, .. }, Segment::Constrained { constraint: y, .. }) => x == y,
+            (Segment::Mixed(x), Segment::Mixed(y)) => {
+                mixed_shape(x).len() == mixed_shape(y).len()
+                    && mixed_shape(x)
+                        .iter()
+                        .zip(mixed_shape(y).iter())
+                        .all(|((lx, cx), (ly, cy))| lit_eq(lx, ly, options) && cx == cy)
+            }
             _ => false,
         })
 }
 
-pub(super) fn split_path(path: &str) -> Vec<&str> {
-    path.trim_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect()
+/// Structural probe: matches without decoding captures, then validates them.
+///
+/// Returns the score's third component (wildcard position, or the full
+/// pattern length when there is no wildcard) on a structural match whose
+/// captures all decode cleanly, `None` when the pattern does not match, and
+/// the first capture error in the historical decode order (wildcard tail
+/// first, then prior params) when a structurally matching pattern holds an
+/// invalid capture. Validation runs only after complete structural success:
+/// a length or literal mismatch is `None`, never an error.
+enum PendingCapture {
+    Whole { idx: usize, constraint: Option<String> },
+    Mixed(Vec<(String, String, Option<String>)>),
 }
 
-/// Precedence score: per-segment ranks compared lexicographically
-/// (exact 2 > param 1 > wildcard 0), then shorter pattern, then later index.
-pub(super) type RouteScore = (Vec<u8>, Reverse<usize>, usize);
+fn match_one(
+    seg: &Segment,
+    raw: Option<&str>,
+    req_idx: usize,
+    pending: &mut Vec<PendingCapture>,
+    options: &MatchOptions<'_>,
+) -> Result<bool, RestError> {
+    match seg {
+        Segment::Exact(lit) => Ok(match raw {
+            Some(raw) => raw == lit.as_str() || (options.insensitive && raw.eq_ignore_ascii_case(lit)),
+            None => false,
+        }),
+        Segment::Param(_) => {
+            if raw.is_none() {
+                return Ok(false);
+            }
+            pending.push(PendingCapture::Whole { idx: req_idx, constraint: None });
+            Ok(true)
+        }
+        Segment::Constrained { constraint, .. } => {
+            if raw.is_none() {
+                return Ok(false);
+            }
+            pending.push(PendingCapture::Whole { idx: req_idx, constraint: Some(constraint.clone()) });
+            Ok(true)
+        }
+        Segment::Mixed(parts) => {
+            let Some(raw) = raw else {
+                return Ok(false);
+            };
+            let decoded = match decode_path_component(raw) {
+                Ok(decoded) => decoded,
+                Err(error) => {
+                    let plausible = match parts.first() {
+                        Some(SegmentPart::Literal(lit)) => {
+                            raw.starts_with(lit.as_str())
+                                || (options.insensitive && raw.get(..lit.len()).is_some_and(|head| head.eq_ignore_ascii_case(lit)))
+                        }
+                        Some(SegmentPart::Capture { .. }) => true,
+                        None => false,
+                    };
+                    if plausible {
+                        return Err(error);
+                    }
+                    return Ok(false);
+                }
+            };
+            let Some(captures) = match_mixed(parts, &decoded, options) else {
+                return Ok(false);
+            };
+            pending.push(PendingCapture::Mixed(captures));
+            Ok(true)
+        }
+        Segment::Wildcard(_) | Segment::WildcardRequired(_) => Ok(false),
+    }
+}
 
-type SegmentMatch = Option<(RouteScore, BTreeMap<String, String>)>;
-
-pub(super) fn match_segments(pattern: &[Segment], req: &[&str]) -> Result<SegmentMatch, RestError> {
-    let mut raw_params: Vec<(&str, &str)> = Vec::new();
-    let mut ranks: Vec<u8> = Vec::with_capacity(pattern.len());
-
+pub(super) fn probe_segments(
+    pattern: &[Segment],
+    req: &[&str],
+    scratch: &mut Vec<u8>,
+    options: &MatchOptions<'_>,
+) -> Result<Option<usize>, RestError> {
+    let constraints = options.constraints;
+    let mut pending: Vec<PendingCapture> = Vec::new();
+    let constraints_ok = |pending: &[PendingCapture]| -> bool {
+        pending.iter().all(|entry| match entry {
+            PendingCapture::Whole { idx, constraint: Some(name) } => {
+                let decoded = decode_path_component(req[*idx]).unwrap_or_default();
+                constraint_allows(constraints, name, &decoded)
+            }
+            PendingCapture::Whole { constraint: None, .. } => true,
+            PendingCapture::Mixed(captures) => captures.iter().all(|(_, value, constraint)| {
+                constraint.as_ref().is_none_or(|name| constraint_allows(constraints, name, value))
+            }),
+        })
+    };
+    if let Some(w) = pattern.iter().position(is_wildcard) {
+        let suffix_len = pattern.len() - w - 1;
+        if req.len() < w + suffix_len {
+            return Ok(None);
+        }
+        let middle_len = req.len() - w - suffix_len;
+        if matches!(pattern[w], Segment::WildcardRequired(_)) && middle_len == 0 {
+            return Ok(None);
+        }
+        for (idx, seg) in pattern[..w].iter().enumerate() {
+            if !match_one(seg, req.get(idx).copied(), idx, &mut pending, options)? {
+                return Ok(None);
+            }
+        }
+        for i in 0..suffix_len {
+            let ridx = req.len() - suffix_len + i;
+            if !match_one(&pattern[w + 1 + i], req.get(ridx).copied(), ridx, &mut pending, options)? {
+                return Ok(None);
+            }
+        }
+        for raw in &req[w..w + middle_len] {
+            validate_capture(raw, scratch)?;
+        }
+        for entry in &pending {
+            if let PendingCapture::Whole { idx, .. } = entry {
+                validate_capture(req[*idx], scratch)?;
+            }
+        }
+        if !constraints_ok(&pending) {
+            return Ok(None);
+        }
+        return Ok(Some(w));
+    }
     for (idx, seg) in pattern.iter().enumerate() {
-        match seg {
-            Segment::Wildcard(name) => {
-                if idx > req.len() {
-                    return Ok(None);
-                }
-                let mut decoded: Vec<String> = Vec::with_capacity(req.len() - idx);
-                for raw in &req[idx..] {
-                    decoded.push(decode_path_component(raw)?);
-                    ranks.push(0);
-                }
-                let rest = decoded.join("/");
-                let mut params = BTreeMap::new();
-                for (param_name, raw) in raw_params {
-                    params.insert(String::from(param_name), decode_path_component(raw)?);
-                }
-                params.insert(name.clone(), rest);
-                return Ok(Some(((ranks, Reverse(pattern.len()), idx), params)));
-            }
-            Segment::Exact(lit) => {
-                if req.get(idx) != Some(&lit.as_str()) {
-                    return Ok(None);
-                }
-                ranks.push(2);
-            }
-            Segment::Param(name) => {
-                let Some(val) = req.get(idx) else {
-                    return Ok(None);
-                };
-                raw_params.push((name.as_str(), val));
-                ranks.push(1);
-            }
+        if !match_one(seg, req.get(idx).copied(), idx, &mut pending, options)? {
+            return Ok(None);
         }
     }
     if pattern.len() != req.len() {
         return Ok(None);
     }
-    let mut params = BTreeMap::new();
-    for (param_name, raw) in raw_params {
-        params.insert(String::from(param_name), decode_path_component(raw)?);
+    for entry in &pending {
+        if let PendingCapture::Whole { idx, .. } = entry {
+            validate_capture(req[*idx], scratch)?;
+        }
     }
-    Ok(Some(((ranks, Reverse(pattern.len()), pattern.len()), params)))
+    if !constraints_ok(&pending) {
+        return Ok(None);
+    }
+    Ok(Some(pattern.len()))
+}
+
+/// Validates one raw capture decodes to UTF-8 text, reusing `scratch`
+/// instead of allocating the decoded string. Error texts match
+/// [`decode_path_component`] exactly.
+fn validate_capture(raw: &str, scratch: &mut Vec<u8>) -> Result<(), RestError> {
+    scratch.clear();
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' => {
+                if index + 2 >= bytes.len() {
+                    return Err(RestError::BadRequest("malformed percent escape"));
+                }
+                let high = hex_digit(bytes[index + 1])
+                    .ok_or(RestError::BadRequest("malformed percent escape"))?;
+                let low = hex_digit(bytes[index + 2])
+                    .ok_or(RestError::BadRequest("malformed percent escape"))?;
+                scratch.push(high * 16 + low);
+                index += 3;
+            }
+            byte => {
+                scratch.push(byte);
+                index += 1;
+            }
+        }
+    }
+    core::str::from_utf8(scratch).map_err(|_e| RestError::BadRequest("invalid utf-8 parameter"))?;
+    Ok(())
+}
+
+/// Streaming equivalent of the historical precedence tuple
+/// `(ranks, Reverse(pattern.len()), third)`: ranks are compared
+/// lexicographically over the request's segment positions (a wildcard
+/// contributes 0 from its position on), then shorter patterns win, then
+/// the third component decides. Allocates nothing.
+pub(super) fn score_cmp(
+    a: &[Segment],
+    a_third: usize,
+    b: &[Segment],
+    b_third: usize,
+    req_len: usize,
+) -> core::cmp::Ordering {
+    use core::cmp::Ordering;
+    let a_wild = a.iter().position(|s| matches!(s, Segment::Wildcard(_) | Segment::WildcardRequired(_)));
+    let b_wild = b.iter().position(|s| matches!(s, Segment::Wildcard(_) | Segment::WildcardRequired(_)));
+    for i in 0..req_len {
+        let ord = rank_at(a, a_wild, i, req_len).cmp(&rank_at(b, b_wild, i, req_len));
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    b.len().cmp(&a.len()).then_with(|| a_third.cmp(&b_third))
+}
+
+fn seg_rank(seg: Option<&Segment>) -> u8 {
+    match seg {
+        Some(Segment::Exact(_)) => 2,
+        Some(Segment::Param(_) | Segment::Constrained { .. } | Segment::Mixed(_)) => 1,
+        _ => 0,
+    }
+}
+
+fn rank_at(pattern: &[Segment], wild_at: Option<usize>, i: usize, req_len: usize) -> u8 {
+    if let Some(w) = wild_at {
+        let suffix_len = pattern.len() - w - 1;
+        if i >= w && i < req_len.saturating_sub(suffix_len) {
+            return 0;
+        }
+        let pidx = if i < w { i } else { w + 1 + (i - req_len.saturating_sub(suffix_len)) };
+        return seg_rank(pattern.get(pidx));
+    }
+    seg_rank(pattern.get(i))
+}
+
+/// Materializes captures for a pattern already proven by [`probe_segments`]:
+/// strict percent-decoding exactly as the historical matcher did.
+pub(super) fn materialize_params(
+    pattern: &[Segment],
+    req: &[&str],
+    options: &MatchOptions<'_>,
+) -> Result<BTreeMap<String, String>, RestError> {
+    let wild_at = pattern.iter().position(is_wildcard);
+    let suffix_len = wild_at.map_or(0, |w| pattern.len() - w - 1);
+    let mut params = BTreeMap::new();
+    for (idx, seg) in pattern.iter().enumerate() {
+        let ridx = match wild_at {
+            Some(w) if idx > w => req.len() - (pattern.len() - idx),
+            _ => idx,
+        };
+        match seg {
+            Segment::Wildcard(name) | Segment::WildcardRequired(name) => {
+                let end = req.len() - suffix_len;
+                let mut decoded: Vec<String> = Vec::with_capacity(end - idx);
+                for raw in &req[idx..end] {
+                    decoded.push(decode_path_component(raw)?);
+                }
+                params.insert(name.clone(), decoded.join("/"));
+            }
+            Segment::Exact(_) => {}
+            Segment::Param(name) | Segment::Constrained { name, .. } => {
+                params.insert(String::from(name), decode_path_component(req[ridx])?);
+            }
+            Segment::Mixed(parts) => {
+                let decoded = decode_path_component(req[ridx])?;
+                if let Some(captures) = match_mixed(parts, &decoded, options) {
+                    for (cap_name, value, _constraint) in captures {
+                        params.insert(cap_name, value);
+                    }
+                }
+            }
+        }
+    }
+    Ok(params)
 }
 
 /// Percent-decodes a path capture without translating `+` (reserved in paths).

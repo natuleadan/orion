@@ -288,7 +288,7 @@ fn pipeline_evaluates_304_before_gzip_and_protects_sensitive_responses() {
     assert!(deprecated
         .header("link")
         .is_some_and(|v| v.contains("rel=\"deprecation\"")));
-    assert_eq!(deprecated.header("deprecation"), Some("true"));
+    assert_eq!(deprecated.header("deprecation"), Some("@0"));
     let mut tiny = HttpPipeline::new(
         PipelinePolicy::new()
             .with_max_response_bytes(4)

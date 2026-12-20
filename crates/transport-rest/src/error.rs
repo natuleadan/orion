@@ -13,6 +13,8 @@ use crate::http_types::HttpRequest;
 pub enum RestError {
  /// Route does not exist (`404`).
     NotFound,
+    /// Host is not on the configured allowlist (`403`).
+    Forbidden,
  /// Invalid extractor, HPP duplicate, or `ValueTransformer` validation failure (`400`).
     BadRequest(&'static str),
  /// Missing or mismatched `Content-Type` (`415`).
@@ -68,6 +70,7 @@ impl RestError {
     pub const fn status_code(&self) -> u16 {
         match self {
             Self::NotFound => 404,
+            Self::Forbidden => 403,
             Self::BadRequest(_) => 400,
             Self::UnsupportedMediaType => 415,
             Self::NotAcceptable => 406,
@@ -90,6 +93,7 @@ impl RestError {
         let status = self.status_code();
         let (title, detail) = match self {
             Self::NotFound => ("Not Found", "route not found"),
+            Self::Forbidden => ("Forbidden", "host not allowed"),
             Self::BadRequest(msg) => ("Bad Request", *msg),
             Self::UnsupportedMediaType => ("Unsupported Media Type", "unsupported content-type"),
             Self::NotAcceptable => ("Not Acceptable", "no acceptable media type"),
@@ -123,6 +127,7 @@ impl RestError {
         }
         match self {
             Self::NotFound => "not_found",
+            Self::Forbidden => "forbidden",
             Self::BadRequest(_) => "bad_request",
             Self::UnsupportedMediaType => "unsupported_media_type",
             Self::NotAcceptable => "not_acceptable",
@@ -173,6 +178,7 @@ impl From<RestError> for DomainError {
     fn from(value: RestError) -> Self {
         match value {
             RestError::NotFound => Self::new(ErrorKind::NotFound, "REST_NOT_FOUND", "route not found"),
+            RestError::Forbidden => Self::new(ErrorKind::Forbidden, "REST_FORBIDDEN", "host not allowed"),
             RestError::BadRequest(msg) => Self::new(ErrorKind::InvalidInput, "REST_BAD_REQUEST", msg),
             RestError::UnsupportedMediaType => Self::new(
                 ErrorKind::UnsupportedMediaType,

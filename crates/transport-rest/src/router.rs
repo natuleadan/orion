@@ -3,13 +3,24 @@
 //! Preconditions and egress guards live in `preconditions` and are re-exported
 //! here so existing `router::` paths keep resolving.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::error::RestError;
 use crate::extract::query_is_safe;
 
+mod group;
+mod index;
+mod url_build;
+mod pattern;
+mod scan;
 mod segments;
-use segments::{Segment, match_segments, segments_conflict, split_path};
+use index::RouteIndex;
+use pattern::{ConstraintRegistry, MatchOptions, Segment, parse_pattern_expansions, split_path};
+
+pub use group::GroupRegistrar;
+pub use url_build::build_route_url;
+use segments::{materialize_params, segments_conflict};
 pub use segments::{DuplicateParamPolicy, MAX_FORM_VALUES, parse_constrained_param, parse_form_urlencoded, parse_query_strict, parse_uuid_param};
 
 /// Route match with extracted path parameters.
@@ -105,12 +116,28 @@ struct RouteEntry<H> {
     handler: H,
     policy: RoutePolicy,
     trailing_slash: bool,
+    name: Option<String>,
+    pattern: String,
 }
 
 /// Deterministic REST router enforcing exact precedence: `exact >:param > *rest`.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Router<H> {
     routes: Vec<RouteEntry<H>>,
+    index: RouteIndex,
+    trailing_optins: Vec<usize>,
+    constraints: Arc<ConstraintRegistry>,
+    case_insensitive: bool,
+}
+
+impl<H> core::fmt::Debug for Router<H> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("Router")
+            .field("routes", &self.routes.len())
+            .field("case_insensitive", &self.case_insensitive)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Resolution of a method/path pair before handler dispatch.
@@ -140,55 +167,117 @@ pub enum RouteResolution {
 impl<H> Router<H> {
  /// Creates an empty [`Router`].
     pub fn new() -> Self {
-        Self { routes: Vec::new() }
+        Self {
+            routes: Vec::new(),
+            index: RouteIndex::default(),
+            trailing_optins: Vec::new(),
+            constraints: Arc::new(BTreeMap::new()),
+            case_insensitive: false,
+        }
     }
 
+}
+
+impl<H: Clone> Router<H> {
  /// Registers a route for `method` and `pattern` (e.g. `"/users/:id"` or `"/files/*rest"`).
+    ///
+    /// Pattern syntax: `:name` captures one segment, `*name` captures the
+    /// remaining tail (possibly empty), `*name+` requires at least one tail
+    /// segment, `:name?` makes a whole segment optional, mixed segments may
+    /// embed captures (`"file-:name.:ext"`), and `:name<constraint>` applies
+    /// a named predicate (built-ins: `int`, `uint`, `bool`, `uuid`, `float`,
+    /// `alpha`, `alnum`, `hex`; custom ones via [`Self::register_constraint`]).
+    /// A failed constraint makes the route not match.
     ///
     /// # Panics
     ///
-    /// Panics on duplicate `method` + `pattern` to fail fast at startup.
+    /// Panics on duplicate `method` + expanded `pattern`, on an unknown
+    /// constraint name, or on more than six optional segments.
     pub fn add_route(&mut self, method: &str, pattern: &str, handler: H) {
-        let segments = split_path(pattern)
-            .into_iter()
-            .map(|seg| {
-                if let Some(name) = seg.strip_prefix(':') {
-                    Segment::Param(String::from(name))
-                } else if let Some(name) = seg.strip_prefix('*') {
-                    Segment::Wildcard(String::from(name))
-                } else {
-                    Segment::Exact(String::from(seg))
-                }
-            })
-            .collect::<Vec<_>>();
-        let upper = method.to_ascii_uppercase();
-        assert!(
-            !self
-                .routes
-                .iter()
-                .any(|entry| entry.method == upper && segments_conflict(&entry.segments, &segments)),
-            "duplicate route: {upper} {pattern}"
-        );
-        self.routes.push(RouteEntry {
-            method: upper,
-            segments,
-            handler,
-            policy: RoutePolicy::new(),
-            trailing_slash: pattern.ends_with('/') && pattern.len() > 1,
-        });
+        self.register_expansions(method, pattern, handler, &RoutePolicy::new(), None);
     }
 
  /// Registers a route with an explicit per-route [`RoutePolicy`].
     ///
     /// # Panics
     ///
-    /// Panics on duplicate `method` + `pattern` to fail fast at startup.
+    /// Panics under the same conditions as [`Self::add_route`].
+    #[expect(clippy::needless_pass_by_value, reason = "owned policy is the registration builder style")]
     pub fn add_route_with_policy(&mut self, method: &str, pattern: &str, handler: H, policy: RoutePolicy) {
-        let before = self.routes.len();
-        self.add_route(method, pattern, handler);
-        if let Some(entry) = self.routes.get_mut(before) {
-            entry.policy = policy;
+        self.register_expansions(method, pattern, handler, &policy, None);
+    }
+
+ /// Registers a route under a stable `name` for [`Self::url_for`] generation.
+    ///
+    /// # Panics
+    ///
+    /// Panics under the same conditions as [`Self::add_route`].
+    pub fn add_route_named(&mut self, method: &str, pattern: &str, name: &str, handler: H) {
+        self.register_expansions(method, pattern, handler, &RoutePolicy::new(), Some(name));
+    }
+
+ /// Registers a named route with an explicit [`RoutePolicy`].
+    ///
+    /// # Panics
+    ///
+    /// Panics under the same conditions as [`Self::add_route`].
+    #[expect(clippy::needless_pass_by_value, reason = "owned policy is the registration builder style")]
+    pub fn add_route_named_with_policy(&mut self, method: &str, pattern: &str, name: &str, handler: H, policy: RoutePolicy) {
+        self.register_expansions(method, pattern, handler, &policy, Some(name));
+    }
+
+    fn register_expansions(&mut self, method: &str, pattern: &str, handler: H, policy: &RoutePolicy, name: Option<&str>) {
+        if let Some(name) = name {
+            assert!(
+                !self.routes.iter().any(|entry| entry.name.as_deref() == Some(name)),
+                "duplicate route name: {name}"
+            );
         }
+        let expansions = parse_pattern_expansions(pattern, &self.constraints);
+        let upper = method.to_ascii_uppercase();
+        let options = MatchOptions { insensitive: self.case_insensitive, constraints: &self.constraints };
+        let mut prepared: Vec<(usize, RouteEntry<H>, Option<String>)> = Vec::with_capacity(expansions.len());
+        for segments in expansions {
+            assert!(
+                !self.routes.iter().any(|entry| entry.method == upper && segments_conflict(&entry.segments, &segments, &options)),
+                "duplicate route: {upper} {pattern}"
+            );
+            let first_exact = if self.case_insensitive {
+                None
+            } else {
+                match segments.first() {
+                    Some(Segment::Exact(lit)) => Some(lit.clone()),
+                    _ => None,
+                }
+            };
+            prepared.push((
+                self.routes.len() + prepared.len(),
+                RouteEntry {
+                    method: upper.clone(),
+                    segments,
+                    handler: handler.clone(),
+                    policy: policy.clone(),
+                    trailing_slash: pattern.ends_with('/') && pattern.len() > 1,
+                    name: name.map(String::from),
+                    pattern: String::from(pattern),
+                },
+                first_exact,
+            ));
+        }
+        let opt_in = policy.trailing_slash_redirect;
+        for (idx, entry, first_exact) in prepared {
+            self.routes.push(entry);
+            if opt_in {
+                self.trailing_optins.push(idx);
+            }
+            self.index.insert(idx, &upper, first_exact.as_deref());
+        }
+    }
+
+ /// Opens a nested group registrar rooted at `prefix` with a shared `policy`.
+    #[must_use]
+    pub fn group(&mut self, prefix: &str, policy: RoutePolicy) -> GroupRegistrar<'_, H> {
+        GroupRegistrar { router: self, prefix: join_group_prefix("", prefix), policy }
     }
 
  /// Registers every route in `routes` under the group's prefix with its shared [`RoutePolicy`].
@@ -214,6 +303,9 @@ impl<H> Router<H> {
         }
     }
 
+}
+
+impl<H> Router<H> {
  /// Matches `(method, path)` picking the highest-precedence route.
     pub fn match_route<'a>(&'a self, method: &str, path: &str) -> Option<RouteMatch<'a, H>> {
         self.match_route_checked(method, path).ok().flatten()
@@ -230,30 +322,19 @@ impl<H> Router<H> {
     pub fn match_route_checked<'a>(&'a self, method: &str, path: &str) -> Result<Option<RouteMatch<'a, H>>, RestError> {
         let upper = method.to_ascii_uppercase();
         let req_segs = split_path(path);
-        let mut best: Option<(segments::RouteScore, RouteMatch<'a, H>)> = None;
-
-        for entry in &self.routes {
-            if entry.method != upper {
-                continue;
-            }
-            if let Some((score, params)) = match_segments(&entry.segments, &req_segs)? {
-                let replace = match &best {
-                    None => true,
-                    Some((best_score, _)) => &score > best_score,
-                };
-                if replace {
-                    best = Some((
-                        score,
-                        RouteMatch {
-                            handler: &entry.handler,
-                            params,
-                            policy: &entry.policy,
-                        },
-                    ));
-                }
-            }
-        }
-        Ok(best.map(|(_, m)| m))
+        let Some(idx) = scan::scan_method(&self.routes, &self.index, &upper, &req_segs, &MatchOptions { insensitive: self.case_insensitive, constraints: &self.constraints })? else {
+            return Ok(None);
+        };
+        let entry = &self.routes[idx];
+        Ok(Some(RouteMatch {
+            handler: &entry.handler,
+            params: materialize_params(
+                &entry.segments,
+                &req_segs,
+                &MatchOptions { insensitive: self.case_insensitive, constraints: &self.constraints },
+            )?,
+            policy: &entry.policy,
+        }))
     }
 
     /// Resolves a request without running its handler; `OPTIONS` is never a 405.
@@ -264,25 +345,25 @@ impl<H> Router<H> {
     pub fn resolve(&self, method: &str, path: &str) -> RouteResolution {
         let upper = method.to_ascii_uppercase();
         let req_segs = split_path(path);
-        for entry in &self.routes {
-            if match_segments(&entry.segments, &req_segs).is_err() {
-                return RouteResolution::BadRequest;
-            }
+        let scan = scan::scan_resolve(&self.routes, &self.index, &upper, &req_segs, &MatchOptions { insensitive: self.case_insensitive, constraints: &self.constraints });
+        if scan.decode_error {
+            return RouteResolution::BadRequest;
         }
         if upper != "OPTIONS"
             && let Some(location) = self.trailing_slash_target(&upper, path)
         {
             return RouteResolution::TrailingSlashRedirect { location };
         }
-        if self.match_route_checked(&upper, path).ok().flatten().is_some() {
+        if scan.matched {
             return RouteResolution::Matched;
         }
-        if upper == "HEAD" && self.match_route_checked("GET", path).ok().flatten().is_some() {
+        if upper == "HEAD" && scan.head_fallback {
             return RouteResolution::HeadFallback;
         }
-        let allow = self.allow_for(path);
-        if upper != "OPTIONS" && !allow.is_empty() {
-            return RouteResolution::MethodNotAllowed { allow };
+        if upper != "OPTIONS" && !scan.allow.is_empty() {
+            return RouteResolution::MethodNotAllowed {
+                allow: scan::format_allow(&scan.allow),
+            };
         }
         RouteResolution::NotFound
     }
@@ -291,16 +372,8 @@ impl<H> Router<H> {
     #[must_use]
     pub fn allow_for(&self, path: &str) -> String {
         let req = split_path(path);
-        let mut methods = BTreeSet::new();
-        for entry in &self.routes {
-            if match_segments(&entry.segments, &req).ok().flatten().is_some() {
-                methods.insert(entry.method.as_str());
-            }
-        }
-        if methods.contains("GET") {
-            methods.insert("HEAD");
-        }
-        methods.into_iter().collect::<Vec<_>>().join(", ")
+        let scan = scan::scan_resolve(&self.routes, &self.index, "", &req, &MatchOptions { insensitive: self.case_insensitive, constraints: &self.constraints });
+        scan::format_allow(&scan.allow)
     }
 
     /// Canonical target when only the trailing slash differs from an opt-in route.
@@ -322,8 +395,9 @@ impl<H> Router<H> {
             format!("{bare}/")
         };
         let incoming_slash = bare.ends_with('/') && bare.len() > 1;
-        for entry in &self.routes {
-            if !entry.policy.trailing_slash_redirect || entry.trailing_slash == incoming_slash {
+        for &idx in &self.trailing_optins {
+            let entry = &self.routes[idx];
+            if entry.trailing_slash == incoming_slash {
                 continue;
             }
             let allowed = entry.method == upper || (upper == "HEAD" && entry.method == "GET");
@@ -362,96 +436,11 @@ pub mod negotiation;
 
 pub use self::negotiation::{negotiate_accept, parse_ranges_bounded};
 pub use crate::preconditions::{
-    apply_rate_limit, build_pagination_link, check_header_block_limits, check_max_response_bytes,
+    apply_rate_limit, build_pagination_link, check_header_block_limits, check_max_response_bytes, pagination_link_header,
     etag_matches, https_redirect_location, if_match_precondition, if_range_applies,
     sanitize_csv_cell,
 };
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    #[should_panic(expected = "duplicate route")]
-    fn duplicate_route_fails_fast_at_startup() {
-        let mut router = super::Router::new();
-        router.add_route("GET", "/files/:id", "one");
-        router.add_route("GET", "/files/:id", "two");
-    }
-
-    #[test]
-    fn trailing_slash_redirect_is_opt_in_and_preserves_query() {
-        let mut router = super::Router::new();
-        router.add_route_with_policy("GET", "/orders", "orders", super::RoutePolicy::new().with_trailing_slash_redirect());
-        assert_eq!(
-            router.resolve("GET", "/orders/"),
-            super::RouteResolution::TrailingSlashRedirect { location: String::from("/orders") },
-            "slash form redirects to canonical without slash"
-        );
-        assert_eq!(
-            router.resolve("GET", "/orders/?page=2"),
-            super::RouteResolution::TrailingSlashRedirect { location: String::from("/orders?page=2") },
-            "safe query is preserved"
-        );
-        assert_eq!(router.resolve("GET", "/orders"), super::RouteResolution::Matched, "canonical form still matches");
-        assert_eq!(router.resolve("GET", "/"), super::RouteResolution::NotFound, "root never redirects");
-
-        let mut plain = super::Router::new();
-        plain.add_route("GET", "/orders", "orders");
-        assert_eq!(plain.resolve("GET", "/orders/"), super::RouteResolution::Matched, "without opt-in the collapsed match is preserved");
-        assert_eq!(
-            router.resolve("GET", "/orders//"),
-            super::RouteResolution::TrailingSlashRedirect { location: String::from("/orders") },
-            "multiple trailing slashes collapse to the canonical target in one hop"
-        );
-        assert_eq!(
-            router.resolve("GET", "/orders/?page=2&page=3"),
-            super::RouteResolution::TrailingSlashRedirect { location: String::from("/orders") },
-            "unsafe duplicate query is dropped, never forwarded"
-        );
-
-        let mut posting = super::Router::new();
-        posting.add_route_with_policy("POST", "/submit", "submit", super::RoutePolicy::new().with_trailing_slash_redirect());
-        assert_eq!(
-            posting.resolve("POST", "/submit/"),
-            super::RouteResolution::TrailingSlashRedirect { location: String::from("/submit") },
-            "307 preserves the POST method on redirect"
-        );
-        assert_eq!(posting.resolve("POST", "/submit"), super::RouteResolution::Matched, "canonical POST still matches");
-
-        assert_eq!(router.trailing_slash_target("OPTIONS", "/orders/"), None, "OPTIONS never redirects");
-        let mut options_router = super::Router::new();
-        options_router.add_route_with_policy("OPTIONS", "/opts", "opts", super::RoutePolicy::new().with_trailing_slash_redirect());
-        assert_eq!(options_router.trailing_slash_target("OPTIONS", "/opts/"), None, "even an opt-in OPTIONS route never redirects");
-        assert_ne!(options_router.resolve("OPTIONS", "/opts/"), super::RouteResolution::TrailingSlashRedirect { location: String::from("/opts") }, "resolve never redirects OPTIONS");
-    }
-    #[test]
-    fn precedence_is_per_segment_not_aggregate() {
-        let mut router = super::Router::new();
-        router.add_route("GET", "/:x/b/c", "param-first");
-        router.add_route("GET", "/a/:y/:z", "exact-first");
-        let matched = router.match_route("GET", "/a/b/c").expect("a route matches");
-        assert_eq!(*matched.handler, "exact-first", "exact first segment beats two later exacts");
-        assert_eq!(matched.params.get("y").map(String::as_str), Some("b"), "winner params captured");
-    }
-
-    #[test]
-    fn options_only_route_resolves_matched_and_advertises_options() {
-        let mut router = super::Router::new();
-        router.add_route("OPTIONS", "/opts", "opts-handler");
-        assert_eq!(router.resolve("OPTIONS", "/opts"), super::RouteResolution::Matched, "own OPTIONS route matches");
-        assert_eq!(
-            router.resolve("POST", "/opts"),
-            super::RouteResolution::MethodNotAllowed { allow: String::from("OPTIONS") },
-            "only-OPTIONS path advertises OPTIONS in Allow"
-        );
-    }
-
-    #[test]
-    fn wildcard_captures_are_percent_decoded_strictly() {
-        let mut router = super::Router::new();
-        router.add_route("GET", "/files/*rest", "files");
-        let matched = router.match_route("GET", "/files/a%20b/c%3Fd").expect("wildcard matches");
-        assert_eq!(matched.params.get("rest").map(String::as_str), Some("a b/c?d"), "wildcard segments decoded");
-        assert!(router.match_route_checked("GET", "/files/%ZZ").is_err(), "invalid escape in wildcard rejects");
-    }
-
-}
+#[path = "router/router_tests.rs"]
+mod tests;

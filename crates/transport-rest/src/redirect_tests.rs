@@ -57,10 +57,10 @@
     fn redirect_table_emits_safe_statuses() {
         let mut table = RedirectTable::new();
         table.insert("/old", RedirectStatus::MovedPermanently, "/new?next=1").expect("safe relative");
-        table.insert("/legacy", RedirectStatus::Found, "https://ok.example/x").expect("safe absolute");
+        table.insert("/legacy", RedirectStatus::TemporaryRedirect, "https://ok.example/x").expect("safe absolute");
         table.insert("/move", RedirectStatus::PermanentRedirect, "/final").expect("safe relative");
         assert_eq!(table.response_for("/old").map(|reply| reply.0), Some(301));
-        assert_eq!(table.response_for("/legacy").map(|reply| reply.0), Some(302));
+        assert_eq!(table.response_for("/legacy").map(|reply| reply.0), Some(307));
         assert_eq!(table.response_for("/move").map(|reply| reply.0), Some(308));
         let (_, headers, body) = table.response_for("/old").expect("registered rule");
         assert_eq!(headers[0].1, "/new?next=1", "validated target is emitted");
@@ -79,18 +79,18 @@
             "https://ok.example/a#frag",
             "https://ok.example/a?x=1&x=2",
         ] {
-            assert!(table.insert("/old", RedirectStatus::Found, target).is_err(), "unsafe target {target}");
+            assert!(table.insert("/old", RedirectStatus::TemporaryRedirect, target).is_err(), "unsafe target {target}");
         }
-        assert!(table.insert("old", RedirectStatus::Found, "/new").is_err());
-        assert!(table.insert("/old", RedirectStatus::Found, "/new").is_ok());
-        assert!(table.insert("/old", RedirectStatus::Found, "/again").is_err(), "duplicate rejected");
+        assert!(table.insert("old", RedirectStatus::TemporaryRedirect, "/new").is_err());
+        assert!(table.insert("/old", RedirectStatus::TemporaryRedirect, "/new").is_ok());
+        assert!(table.insert("/old", RedirectStatus::TemporaryRedirect, "/again").is_err(), "duplicate rejected");
         assert_eq!(table.rule_for("/old").map(RedirectRule::target), Some("/new"));
     }
 
     #[test]
     fn redirect_method_filter_and_same_origin_back() {
         let mut table = RedirectTable::new();
-        table.insert("/old", RedirectStatus::Found, "/new").expect("safe target");
+        table.insert("/old", RedirectStatus::TemporaryRedirect, "/new").expect("safe target");
         assert!(table.response_for_method("/old", "GET").is_some());
         assert!(table.response_for_method("/old", "HEAD").is_some());
         assert!(
@@ -102,7 +102,7 @@
         let host = "api.example.test";
         let same = format!("https://{host}/dashboard?tab=1");
         assert_eq!(
-            back_target_from_referer(Some(&same), host).as_deref(),
+            referer_return_target(Some(&same), host).as_deref(),
             Some("/dashboard?tab=1")
         );
         for hostile in [
@@ -112,11 +112,11 @@
             "https://api.example.test/dashboard#frag",
         ] {
             assert!(
-                back_target_from_referer(Some(hostile), host).is_none(),
+                referer_return_target(Some(hostile), host).is_none(),
                 "hostile referer {hostile}"
             );
         }
-        assert!(back_target_from_referer(None, host).is_none());
+        assert!(referer_return_target(None, host).is_none());
     }
 
     #[test]
@@ -224,7 +224,7 @@
     fn redirect_param_substitution_respects_name_boundaries() {
         let mut table = RedirectTable::new();
         table
-            .insert("/users/:id/:id2", RedirectStatus::Found, "/target/:id2/:id")
+            .insert("/users/:id/:id2", RedirectStatus::TemporaryRedirect, "/target/:id2/:id")
             .expect("param pattern");
         let (_, headers, _) = table.response_for("/users/7/9").expect("params resolve");
         assert_eq!(headers[0].1, "/target/9/7");
@@ -234,8 +234,61 @@
     fn redirect_resolved_location_is_revalidated() {
         let mut table = RedirectTable::new();
         table
-            .insert("/jump/:next", RedirectStatus::Found, "/go/:next")
+            .insert("/jump/:next", RedirectStatus::TemporaryRedirect, "/go/:next")
             .expect("param rule");
         assert!(table.response_for("/jump/a@b").is_none(), "resolved location with authority marker is rejected");
     }
 
+
+    #[test]
+    fn redirect_rejects_authority_captures_backslash_and_dot_segments() {
+        let mut table = RedirectTable::new();
+        for target in [
+            "https://:tenant.example.com/x",
+            "https://cdn.example.com:$port/x",
+            "https://*example.com/x",
+            "/\\evil.example",
+            "/a/..//admin",
+            "/a/%2e%2e/admin",
+            "https://ok.example/a/../admin",
+        ] {
+            assert!(table.insert("/r", RedirectStatus::TemporaryRedirect, target).is_err(), "unsafe target {target}");
+        }
+        assert_eq!(table.rule_for("/r"), None, "no unsafe rule registered");
+        assert!(table.insert("/port", RedirectStatus::TemporaryRedirect, "https://ok.example:8443/x").is_ok(), "numeric port is not a capture");
+        assert!(table.insert("/plain", RedirectStatus::TemporaryRedirect, "/a/b").is_ok());
+    }
+
+    #[test]
+    fn redirect_status_see_other_emits_303() {
+        assert_eq!(RedirectStatus::SeeOther.code(), 303);
+        let mut table = RedirectTable::new();
+        table.insert("/see", RedirectStatus::SeeOther, "/there").expect("303 rule");
+        assert_eq!(table.response_for("/see").map(|reply| reply.0), Some(303));
+    }
+
+    #[test]
+    fn redirect_cycles_are_rejected_at_insert() {
+        let mut table = RedirectTable::new();
+        table.insert("/a", RedirectStatus::TemporaryRedirect, "/b").expect("a->b");
+        table.insert("/b", RedirectStatus::TemporaryRedirect, "/c").expect("b->c");
+        assert!(table.insert("/c", RedirectStatus::TemporaryRedirect, "/a").is_err(), "cycle c->a rejected");
+        assert!(table.insert("/self", RedirectStatus::TemporaryRedirect, "/self").is_err(), "self-loop rejected");
+        assert!(table.insert("/d", RedirectStatus::TemporaryRedirect, "/a").is_ok(), "acyclic insert still works");
+        // Conservative methods-agnostic graph: GET-only forward plus
+        // POST-only back edge still counts as a cycle (pinned).
+        let mut crossed = RedirectTable::new();
+        crossed
+            .insert_rule("/x", RedirectStatus::TemporaryRedirect, "/y", &["GET"], RedirectQueryPolicy::Drop)
+            .expect("x->y GET");
+        assert!(
+            crossed
+                .insert_rule("/y", RedirectStatus::TemporaryRedirect, "/x", &["POST"], RedirectQueryPolicy::Drop)
+                .is_err(),
+            "crossed-method cycle rejected conservatively"
+        );
+        // Absolute external targets form no edges.
+        let mut external = RedirectTable::new();
+        external.insert("/out", RedirectStatus::TemporaryRedirect, "https://ok.example/home").expect("external");
+        assert!(external.insert("/home", RedirectStatus::TemporaryRedirect, "/out").is_ok(), "no edge into absolute targets");
+    }

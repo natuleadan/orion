@@ -23,13 +23,13 @@ fn assert_matrix(version: ApiVersion) {
             let headers = deprecation_headers(version, 1_900_000_000);
             assert_eq!(
                 headers.get("deprecation").map(String::as_str),
-                Some("true"),
+                Some("@0"),
                 "v1 must advertise deprecation"
             );
             assert_eq!(
                 headers.get("sunset").map(String::as_str),
-                Some("1900000000"),
-                "v1 sunset must use the epoch contract"
+                Some("Sun, 17 Mar 2030 17:46:40 GMT"),
+                "v1 sunset must use the HTTP-date contract"
             );
             assert_eq!(
                 headers.get("accept-version").map(String::as_str),

@@ -21,6 +21,7 @@ fn sse_stream_pings_tracks_cursor_and_cancels() {
     let response = sse_response(hostile.into_bytes());
     assert_eq!(response.header("content-type"), Some("text/event-stream"));
     assert_eq!(response.header("content-encoding"), None);
+    assert_eq!(response.header("x-accel-buffering"), Some("no"));
 }
 #[test]
 fn post_sse_authorization_and_content_codec_registry() {
@@ -37,5 +38,5 @@ fn post_sse_authorization_and_content_codec_registry() {
     let codec = orion_codec::select_content_codec("text/csv").expect("csv codec");
     let expected = orion_codec::CodecValue::Csv(vec![vec![String::from("a"), String::from("b")]]);
     assert_eq!((codec.decode)(b"a,b").ok(), Some(expected));
-    assert!(orion_codec::select_content_codec("application/xml").is_none());
+    assert!(orion_codec::select_content_codec("application/xml").is_some());
 }
