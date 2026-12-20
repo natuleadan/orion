@@ -1,4 +1,4 @@
-//! Structural tripwire pairing standalone security policy helpers with tests.
+//! Structural check pairing standalone security policy helpers with tests.
 
 const PROFILES: &str = include_str!("../../security/src/profiles.rs");
 const POLICIES: &str = include_str!("../../security/src/policies.rs");
@@ -27,8 +27,8 @@ fn csrf_rules_avoid_bool_parameters() {
     assert!(CSRF.contains("pub enum CsrfBody"));
     assert!(CSRF.contains("issue_csrf_cookie"));
     assert!(CSRF.contains("is_exempt_path"));
-    assert!(CSRF.contains("is_exempt_path(route.path, route.pattern)"));
-    assert!(CSRF.contains("route_pattern_exemption_skips_csrf"));
+    assert!(!CSRF.contains("is_exempt_path(route.path, route.pattern)"), "verify_csrf_request must not self-exempt by route pattern");
+    assert!(CSRF.contains("route_pattern_no_longer_exempts_csrf"));
     assert!(CSRF.contains("json_body_requires_json_content_type"));
 }
 

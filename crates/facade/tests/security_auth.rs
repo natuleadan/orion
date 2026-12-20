@@ -7,7 +7,7 @@ use orion_contracts::{CancellationToken, PeerCredentials, BoxFuture, CallContext
 use orion_crypto::sha256;
 use orion_facade::{extract_unix_peer_credentials, UdsPeerPolicy, AuthHook, RouteGuard, RoleRouteGuard, RouterAuthHook};
 use orion_runtime::{HttpCacheKey, HttpCacheMetadata, is_http_response_cacheable};
-use orion_security::{SsrfPolicy, AuthTransport, CsrfBody, CsrfRoute, SecurityError, verify_csrf_request, ProxyTrust};
+use orion_security::{CsrfContext, SsrfPolicy, AuthTransport, CsrfBody, SecurityError, verify_csrf_request, ProxyTrust};
 use std::future::Future;
 use orion_auth::introspection::{AsymmetricAlg, AsymmetricJwtVerifier, CachingIntrospector, Introspection, JwksProvider, JwksSignatureVerifier, OAuthIntrospector};
 use orion_auth::session_store::{VolatileSessionStore, SerializedSessionError};
@@ -82,9 +82,10 @@ fn cookie_needs_csrf_bearer_does_not() {
     let bearer = router.authenticate(Some(&jwt), None, None, None, None, 150).expect("bearer");
     let cookie = router.authenticate(None, Some(&jwt), None, None, None, 150).expect("cookie");
     assert!(!bearer.requires_csrf); assert!(cookie.requires_csrf);
-    let route = CsrfRoute::new("/orders", "/orders/:id");
-    assert!(verify_csrf_request("POST", AuthTransport::HeaderToken, None, None, CsrfBody::Json, Some("application/json"), route).is_ok());
-    assert_eq!(verify_csrf_request("POST", AuthTransport::Cookie, None, None, CsrfBody::Json, None, route), Err(SecurityError::CsrfRejected));
+    let header_ctx = CsrfContext::new("POST", AuthTransport::HeaderToken).with_body(CsrfBody::Json).with_content_type(Some("application/json"));
+    assert!(verify_csrf_request(&header_ctx).is_ok());
+    let cookie_ctx = CsrfContext::new("POST", AuthTransport::Cookie).with_body(CsrfBody::Json);
+    assert_eq!(verify_csrf_request(&cookie_ctx), Err(SecurityError::CsrfRejected));
 }
 
 #[test]
@@ -335,7 +336,7 @@ fn role_cycles_and_prefix_bounds_are_exact() {
 #[test] fn jwt_header_key_confusion_is_rejected() {
  let hostile = format!("{}.{}.{}", orion_auth::b64url_encode(br#"{"alg":"HS256","typ":"JWT","kid":"k","jku":"https://evil/keys"}"#), orion_auth::b64url_encode(br#"{"sub":"u"}"#), orion_auth::b64url_encode(&[0_u8; 32])); let issuer = TokenIssuer::new("k", vec![1_u8; 32]);
  assert!(matches!(issuer.verify(&hostile, "access", 0), Err(orion_auth::AccessFailure::TokenAlgorithmRejected)), "jku header refused");
- // Limit: reject_unsafe_header is pub(crate); public issuer verification exercises the same guard.
+ // Exercises the linked public surface.
 }
 
 #[test] fn cookie_policy_prefixes_and_no_store() {

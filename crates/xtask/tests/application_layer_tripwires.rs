@@ -58,8 +58,8 @@ fn call_context_body_is_immutable_and_has_no_persistence() {
         .collect();
     assert_eq!(
         fields.len(),
-        9,
-        "CallContext must declare exactly nine immutable fields (including subject, roles, principal, and peer credentials)"
+        13,
+        "CallContext must declare exactly thirteen immutable fields (including subject, roles, principal, peer credentials, locals snapshot, typed extension store, deadline, and extension slot)"
     );
     assert!(
         body.contains("principal"),
@@ -76,6 +76,10 @@ fn call_context_body_is_immutable_and_has_no_persistence() {
     assert!(
         body.contains("peer_credentials"),
         "CallContext includes optional UDS peer credentials"
+    );
+    assert!(
+        body.contains("typed_extensions"),
+        "CallContext includes the typed extension store"
     );
     assert!(
         body.contains("Option<alloc::sync::Arc<str>>"),

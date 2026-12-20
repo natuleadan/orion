@@ -252,7 +252,7 @@ fn ready_hooks() -> (Arc<orion_runtime::HookRegistry>, Arc<std::sync::atomic::At
     let flag = Arc::new(AtomicBool::new(false));
     let f2 = Arc::clone(&flag);
     let mut reg = orion_runtime::HookRegistry::new();
-    reg.subscribe("ready", orion_runtime::LifecycleHook::ListenerReady, move |_| {
+    reg.subscribe("ready", orion_runtime::LifecycleEvent::ListenerReady, move |_| {
         f2.store(true, Ordering::Release);
     });
     (Arc::new(reg), flag)
@@ -457,3 +457,4 @@ fn app_builder_tls_serves_alpn_h2_with_settings_and_graceful_goaway() {
         server.await.expect("server join").expect("app run");
     });
 }
+

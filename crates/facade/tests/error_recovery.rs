@@ -1,4 +1,4 @@
-//! Exception filter recovery, redaction, and lease semantics.
+//! Error recovery, redaction, and lease semantics.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -57,7 +57,7 @@ where
 }
 
 #[test]
-fn exception_filters_recover_first_match_wins_else_propagate() {
+fn error_recoverers_recover_last_registered_wins_else_propagate() {
     #[derive(Debug)]
     struct Recover {
         payload: &'static [u8],
@@ -65,7 +65,7 @@ fn exception_filters_recover_first_match_wins_else_propagate() {
     }
 
     impl ErrorRecoverer for Recover {
-        fn filter<'a>(
+        fn try_recover<'a>(
             &'a self,
             _ctx: &'a CallContext,
             error: &'a DomainError,
@@ -88,7 +88,7 @@ fn exception_filters_recover_first_match_wins_else_propagate() {
         let ctx = context();
         let failing = FailingInvoker;
 
-        let mut recovering = Pipeline::new().with_exception_filter(Arc::new(Recover {
+        let mut recovering = Pipeline::new().with_error_recoverer(Arc::new(Recover {
             payload: b"fallback",
             only_code: Some("INVOKER_FAILURE"),
         }));
@@ -99,7 +99,7 @@ fn exception_filters_recover_first_match_wins_else_propagate() {
             .expect("filter recovers the handler error");
         assert_eq!(out.payload, b"fallback");
 
-        let mut passthrough = Pipeline::new().with_exception_filter(Arc::new(Recover {
+        let mut passthrough = Pipeline::new().with_error_recoverer(Arc::new(Recover {
             payload: b"never",
             only_code: Some("OTHER_CODE"),
         }));
@@ -110,15 +110,15 @@ fn exception_filters_recover_first_match_wins_else_propagate() {
             .expect_err("non-matching filter propagates the error");
         assert_eq!(err.code(), "INVOKER_FAILURE");
 
-        let mut first_wins = Pipeline::new()
-            .with_exception_filter(Arc::new(Recover { payload: b"first", only_code: None }))
-            .with_exception_filter(Arc::new(Recover { payload: b"second", only_code: None }));
+        let mut last_wins = Pipeline::new()
+            .with_error_recoverer(Arc::new(Recover { payload: b"first", only_code: None }))
+            .with_error_recoverer(Arc::new(Recover { payload: b"second", only_code: None }));
         let call3 = mk_call("orders.create", b"{}");
-        let out3 = first_wins
+        let out3 = last_wins
             .invoke(PipelineRequest::new(&ctx, &call3, &failing, &empty, "POST", "/o"))
             .await
-            .expect("first matching filter recovers");
-        assert_eq!(out3.payload, b"first");
+            .expect("last registered recoverer recovers");
+        assert_eq!(out3.payload, b"second");
     });
 }
 
@@ -151,7 +151,7 @@ fn filters_observe_only_translated_errors_and_complete_the_lease() {
         seen: Arc<std::sync::Mutex<String>>,
     }
     impl ErrorRecoverer for Capture {
-        fn filter<'a>(
+        fn try_recover<'a>(
             &'a self,
             _ctx: &'a CallContext,
             error: &'a DomainError,
@@ -172,7 +172,7 @@ fn filters_observe_only_translated_errors_and_complete_the_lease() {
         let ctx = context();
         let seen = Arc::new(std::sync::Mutex::new(String::new()));
         let mut pipeline =
-            Pipeline::new().with_exception_filter(Arc::new(Capture { seen: Arc::clone(&seen) }));
+            Pipeline::new().with_error_recoverer(Arc::new(Capture { seen: Arc::clone(&seen) }));
         let call = mk_call("orders.create", b"{}");
         let out = pipeline
             .invoke(PipelineRequest::new(&ctx, &call, &SecretFail, &empty, "POST", "/o"))
@@ -213,7 +213,7 @@ fn filter_recovery_completes_idempotency_lease_and_replays() {
     #[derive(Debug)]
     struct RecoverAll;
     impl ErrorRecoverer for RecoverAll {
-        fn filter<'a>(
+        fn try_recover<'a>(
             &'a self,
             _ctx: &'a CallContext,
             _error: &'a DomainError,
@@ -229,17 +229,17 @@ fn filter_recovery_completes_idempotency_lease_and_replays() {
     }
 
     run(async {
-        let empty = BTreeMap::new();
         let ctx = context();
         let invoker = CountingFailer { calls: Arc::new(AtomicU32::new(0)) };
         let calls = Arc::clone(&invoker.calls);
         let mut pipeline = Pipeline::new()
             .with_idempotency(IdempotencyGuard::new(60_000))
-            .with_exception_filter(Arc::new(RecoverAll));
+            .with_error_recoverer(Arc::new(RecoverAll));
+        let idem_headers = BTreeMap::from([(String::from("idempotency-key"), String::from("recover-1"))]);
         for _ in 0..2 {
             let call = mk_call("orders.create", b"{}");
             let out = pipeline
-                .invoke(PipelineRequest::new(&ctx, &call, &invoker, &empty, "POST", "/orders"))
+                .invoke(PipelineRequest::new(&ctx, &call, &invoker, &idem_headers, "POST", "/orders"))
                 .await
                 .expect("recovered");
             assert_eq!(out.payload, b"fallback");
@@ -276,7 +276,7 @@ fn filters_observe_interceptor_after_rewrites() {
     #[derive(Debug)]
     struct OnlyRewritten;
     impl ErrorRecoverer for OnlyRewritten {
-        fn filter<'a>(
+        fn try_recover<'a>(
             &'a self,
             _ctx: &'a CallContext,
             error: &'a DomainError,
@@ -297,7 +297,7 @@ fn filters_observe_interceptor_after_rewrites() {
         let failing = FailingInvoker;
         let mut pipeline = Pipeline::new()
             .with_interceptor(Arc::new(RewriteAfter))
-            .with_exception_filter(Arc::new(OnlyRewritten));
+            .with_error_recoverer(Arc::new(OnlyRewritten));
         let call = mk_call("orders.create", b"{}");
         let out = pipeline
             .invoke(PipelineRequest::new(&ctx, &call, &failing, &empty, "POST", "/o"))

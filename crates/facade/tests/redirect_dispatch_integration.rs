@@ -128,8 +128,8 @@ fn redirect_table_is_applied_on_the_real_listener() {
             .insert("/old", RedirectStatus::MovedPermanently, "/new")
             .expect("301 rule");
         table
-            .insert("/found", RedirectStatus::Found, "/target")
-            .expect("302 rule");
+            .insert("/found", RedirectStatus::TemporaryRedirect, "/target")
+            .expect("307 rule");
         table
             .insert("/gone", RedirectStatus::PermanentRedirect, "/stable")
             .expect("308 rule");
@@ -140,8 +140,8 @@ fn redirect_table_is_applied_on_the_real_listener() {
         assert!(moved.contains("Location: /new"), "301 target: {moved}");
 
         let found = raw_request(addr, "GET /found HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n").await;
-        assert!(found.starts_with("HTTP/1.1 302"), "302 reply: {found}");
-        assert!(found.contains("Location: /target"), "302 target: {found}");
+        assert!(found.starts_with("HTTP/1.1 307"), "307 reply: {found}");
+        assert!(found.contains("Location: /target"), "307 target: {found}");
 
         let permanent = raw_request(addr, "GET /gone HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n").await;
         assert!(permanent.starts_with("HTTP/1.1 308"), "308 reply: {permanent}");
@@ -169,6 +169,29 @@ fn head_fallback_and_method_not_allowed_flow_through_the_wire() {
         .await;
         assert!(post.starts_with("HTTP/1.1 405"), "disallowed method: {post}");
         assert!(post.contains("Allow: GET, HEAD"), "canonical Allow: {post}");
+        token.cancel();
+    });
+}
+
+#[test]
+fn get_only_redirect_rule_does_not_redirect_post_on_the_wire() {
+    runtime().block_on(async {
+        let mut table = RedirectTable::new();
+        table
+            .insert_rule("/legacy", RedirectStatus::TemporaryRedirect, "/target", &["GET"], orion_transport_rest::redirect::RedirectQueryPolicy::Drop)
+            .expect("GET-only rule");
+        let (addr, token) = spawn_listener(RoutePolicies::new().with_redirects(table)).await;
+
+        let get = raw_request(addr, "GET /legacy HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n").await;
+        assert!(get.starts_with("HTTP/1.1 307"), "GET redirects: {get}");
+        assert!(get.contains("Location: /target"), "GET target: {get}");
+
+        let post = raw_request(
+            addr,
+            "POST /legacy HTTP/1.1\r\nHost: api.example.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(!post.contains("Location: /target"), "POST must not take the GET-only redirect: {post}");
         token.cancel();
     });
 }

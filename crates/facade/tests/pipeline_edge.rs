@@ -116,13 +116,14 @@ fn fingerprint_uses_raw_payload_and_canonical_key_replays_encoded_path() {
             calls: Arc::clone(&calls),
             fail_with: None,
         };
+        let keyed = BTreeMap::from([(String::from("idempotency-key"), String::from("fp-1"))]);
         let mut pipeline = Pipeline::new().with_idempotency(IdempotencyGuard::new(60_000));
         pipeline
             .invoke(PipelineRequest::new(
                 &context(TenantScope::Global),
                 &call(b"payload-a"),
                 &invoker,
-                &headers(),
+                &keyed,
                 "POST",
                 "/orders",
             ))
@@ -133,7 +134,7 @@ fn fingerprint_uses_raw_payload_and_canonical_key_replays_encoded_path() {
                 &context(TenantScope::Global),
                 &call(b"payload-b"),
                 &invoker,
-                &headers(),
+                &keyed,
                 "POST",
                 "/orders",
             ))
@@ -148,7 +149,7 @@ fn fingerprint_uses_raw_payload_and_canonical_key_replays_encoded_path() {
                 &context(TenantScope::Global),
                 &call(b"same"),
                 &invoker,
-                &headers(),
+                &keyed,
                 "POST",
                 "/public/%61dmin",
             ))
@@ -159,7 +160,7 @@ fn fingerprint_uses_raw_payload_and_canonical_key_replays_encoded_path() {
                 &context(TenantScope::Global),
                 &call(b"same"),
                 &invoker,
-                &headers(),
+                &keyed,
                 "POST",
                 "/public/admin",
             ))

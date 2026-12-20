@@ -5,7 +5,7 @@ use orion_contracts::test_util::Xoshiro256StarStar;
 use orion_contracts::{CancellationToken, BoxFuture, CallContext, CorrelationId, Decimal, DomainError, ErrorKind, OperationCall, OperationInvoker, OperationOutput, ProjectionRole, ReadConsistency, TenantScope, Uuid, OutboundHttpPort};
 use orion_facade::{ClientTarget, ClientTlsConfig, OutboundHttpClient, ReloadOutcome, Reloadable, UdsPeerPolicy, RoutePolicy, Pipeline, PipelineRequest, CsrfEnforcement, UnixBindingSupport, binding_support, Backoff, DispatchOutcome, RetryClass, WebhookDispatcher, classify_status};
 use orion_resilience::RetryPolicy;
-use orion_security::{SsrfPolicy, AuthTransport, CsrfBody, CsrfRoute, CorsPolicy, CredentialsMode, SecurityError, SecurityHeadersPolicy, verify_csrf_request, AllowedHosts, CorsOutcome, ProxyTrust, nonce_from_entropy, strip_untrusted_headers, fuzz_parse_ssrf, HeaderSanitize, canonicalize_path, reject_bidi};
+use orion_security::{SsrfPolicy, AuthTransport, CsrfBody, CsrfContext, CorsPolicy, CredentialsMode, SecurityError, SecurityHeadersPolicy, verify_csrf_request, AllowedHosts, CorsOutcome, ProxyTrust, nonce_from_entropy, strip_untrusted_headers, fuzz_parse_ssrf, HeaderSanitize, canonicalize_path, reject_bidi};
 use std::future::Future;
 use std::sync::Mutex;
 use orion_facade::route_policies::RouteTable;
@@ -119,7 +119,7 @@ fn post_route_csrf_enforcement_is_explicit() {
     let table = RouteTable::new().group("hooks", RoutePolicy::new().with_csrf(CsrfEnforcement::Disabled)).route("/hooks", "hooks");
     assert_eq!(table.policy_for("/hooks/ingest").expect("hooks").1.csrf, CsrfEnforcement::Disabled);
     assert_eq!(RoutePolicy::new().csrf, CsrfEnforcement::Enforce);
-    assert_eq!(verify_csrf_request("POST", AuthTransport::Cookie, None, None, CsrfBody::Json, Some("application/json"), CsrfRoute::new("/orders", "/orders/:id")), Err(SecurityError::CsrfRejected)); }
+    assert_eq!(verify_csrf_request(&CsrfContext::new("POST", AuthTransport::Cookie).with_body(CsrfBody::Json).with_content_type(Some("application/json"))), Err(SecurityError::CsrfRejected)); }
 
 #[test]
 fn inbound_header_sanitization_is_fail_closed() {
@@ -191,12 +191,19 @@ fn security_headers_cover_api_and_reporting_profiles() {
 
 #[test]
 fn csrf_json_check_and_route_exemption_are_exact() {
-    use orion_security::{AuthTransport, CsrfBody, CsrfRoute, verify_csrf_request};
-    let t = "0123456789abcdef"; let exempt = CsrfRoute::new("/users/42", "/users/:id");
-    let guarded = CsrfRoute::new("/users/42", "/users/99");
-    assert!(verify_csrf_request("POST", AuthTransport::Cookie, Some(t), Some(t), CsrfBody::Json, Some("application/json"), guarded).is_ok());
-    assert_eq!(verify_csrf_request("POST", AuthTransport::Cookie, Some(t), Some(t), CsrfBody::Json, Some("text/plain"), guarded), Err(orion_security::SecurityError::CsrfRejected));
-    assert!(verify_csrf_request("POST", AuthTransport::Cookie, None, None, CsrfBody::Other, None, exempt).is_ok(), "exempt route skips CSRF");
+    use orion_security::{AuthTransport, CsrfBody, CsrfContext, verify_csrf_request};
+    let t = "0123456789abcdef";
+    let ctx = |content_type: Option<&'static str>| {
+        CsrfContext::new("POST", AuthTransport::Cookie)
+            .with_cookie_token(Some(t))
+            .with_header_token(Some(t))
+            .with_body(CsrfBody::Json)
+            .with_content_type(content_type)
+    };
+    assert!(verify_csrf_request(&ctx(Some("application/json"))).is_ok());
+    assert_eq!(verify_csrf_request(&ctx(Some("text/plain"))), Err(orion_security::SecurityError::CsrfRejected));
+    let bare = CsrfContext::new("POST", AuthTransport::Cookie);
+    assert_eq!(verify_csrf_request(&bare), Err(orion_security::SecurityError::CsrfRejected), "no self-exemption by route pattern");
 }
 
 #[test]
@@ -294,4 +301,18 @@ fn raw_body_gunzip_max_bytes_and_json_body_compose() {
     let err = orion_codec::gzip_decompress_bounded(&compressed, 12)
         .expect_err("gunzip over MaxBytes 12 must reject");
     assert_ne!(format!("{err:?}"), "");
+}
+
+#[test]
+fn cors_preflight_headers_carry_full_vary_and_expose() {
+    let policy = CorsPolicy::new(["https://app.example.test"], CredentialsMode::Omit)
+        .expect("cors")
+        .with_expose_headers(["x-page"]);
+    assert!(policy.allows_method("HEAD"), "HEAD allowed by default");
+    assert_eq!(policy.expose_headers(), ["x-page"]);
+    let plain = policy.preflight_response_headers("https://app.example.test", None);
+    assert!(plain.iter().any(|(k, v)| *k == "vary" && v == "Access-Control-Request-Method, Access-Control-Request-Headers, Origin"));
+    assert!(plain.iter().any(|(k, v)| *k == "access-control-expose-headers" && v == "x-page"));
+    let pna = policy.preflight_response_headers("https://app.example.test", Some("true"));
+    assert!(pna.iter().any(|(k, v)| *k == "vary" && v.ends_with(", Access-Control-Request-Private-Network")));
 }

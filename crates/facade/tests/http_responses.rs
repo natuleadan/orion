@@ -18,7 +18,8 @@ fn multipart_body() -> Vec<u8> {
 #[test]
 fn version_negotiation_and_deprecation_headers() {
     let supported = [ApiVersion::new(1), ApiVersion::new(2)]; assert_eq!(negotiate_version(Some("v2"), &supported).expect("current"), ApiVersion::new(2));
-    assert_eq!(deprecation_headers(ApiVersion::new(1), 1_900_000_000).get("deprecation").map(String::as_str), Some("true"));
+    assert_eq!(deprecation_headers(ApiVersion::new(1), 1_900_000_000).get("deprecation").map(String::as_str), Some("@0"));
+    assert_eq!(deprecation_headers(ApiVersion::new(1), 1_900_000_000).get("sunset").map(String::as_str), Some("Sun, 17 Mar 2030 17:46:40 GMT"));
     assert_eq!(negotiate_version(Some("v0"), &supported), Err(RestError::Gone)); assert_eq!(RestError::Gone.status_code(), 410); assert_eq!(VersionStrategy::from_path("/api/v2/orders"), Some(ApiVersion::new(2)));
 }
 

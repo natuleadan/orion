@@ -31,6 +31,55 @@ fn run_router_bench(iters: u32) -> f64 {
     f64::from(iters) / start.elapsed().as_secs_f64().max(1e-9)
 }
 
+/// Pre-registered route shapes for the routing scenarios.
+#[derive(Clone, Copy)]
+enum RouterShape {
+    /// Shared first segment (`/v1/r{i}/:id`): index cannot flatten the bucket.
+    SharedPrefix,
+    /// Distinct first segment (`/r{i}/:id`): index should flatten it.
+    DistinctFirst,
+}
+
+/// Builds an `n`-route router in one of the two pre-registered shapes .
+fn build_router_n(n: usize, shape: RouterShape) -> Router<&'static str> {
+    let mut router = Router::new();
+    for i in 0..n {
+        let pattern = match shape {
+            RouterShape::SharedPrefix => format!("/v1/r{i}/:id"),
+            RouterShape::DistinctFirst => format!("/r{i}/:id"),
+        };
+        router.add_route("GET", Box::leak(pattern.into_boxed_str()), "hit");
+    }
+    router
+}
+
+/// Shape A2 (discriminating): `/v1/:x/s{i}` — losers match structurally up to
+/// the exact suffix, so decoding during the structural phase is measurable.
+fn build_router_a2(n: usize) -> Router<&'static str> {
+    let mut router = Router::new();
+    for i in 0..n {
+        let pattern = format!("/v1/:x/s{i}");
+        router.add_route("GET", Box::leak(pattern.into_boxed_str()), "hit");
+    }
+    router
+}
+
+fn run_router_n_bench(router: &Router<&'static str>, path: &str, iters: u32) -> f64 {
+    let start = Instant::now();
+    for _ in 0..iters {
+        let _ = router.match_route_checked("GET", path).is_ok();
+    }
+    f64::from(iters) / start.elapsed().as_secs_f64().max(1e-9)
+}
+
+fn run_resolve_n_bench(router: &Router<&'static str>, path: &str, iters: u32) -> f64 {
+    let start = Instant::now();
+    for _ in 0..iters {
+        let _ = router.resolve("GET", path);
+    }
+    f64::from(iters) / start.elapsed().as_secs_f64().max(1e-9)
+}
+
 fn run_cache_bench(iters: u32) -> f64 {
     let cache = InMemoryCacheStore::new();
     let start = Instant::now();
@@ -77,4 +126,35 @@ fn layer_benchmarks_release() {
     println!("METRIC router_ops_per_sec={router_ops:.1}");
     println!("METRIC cache_ops_per_sec={cache_ops:.1}");
     println!("METRIC wire_ops_per_sec={wire_ops:.1}");
+    // Routing scenarios: A (shared prefix), A2 (near-miss losers), B (distinct first segment).
+    for n in [200_usize, 2000] {
+        let a = build_router_n(n, RouterShape::SharedPrefix);
+        let a2 = build_router_a2(n);
+        let b = build_router_n(n, RouterShape::DistinctFirst);
+        let last = n - 1;
+        println!(
+            "METRIC routerA_match_n{n}={:.1}",
+            run_router_n_bench(&a, &format!("/v1/r{last}/42"), 20_000)
+        );
+        println!(
+            "METRIC routerA2_match_n{n}={:.1}",
+            run_router_n_bench(&a2, &format!("/v1/42/s{last}"), 20_000)
+        );
+        println!(
+            "METRIC routerB_match_n{n}={:.1}",
+            run_router_n_bench(&b, &format!("/r{last}/42"), 20_000)
+        );
+        println!(
+            "METRIC routerB_resolve_n{n}={:.1}",
+            run_resolve_n_bench(&b, &format!("/r{last}/42"), 20_000)
+        );
+        println!(
+            "METRIC routerA_miss_n{n}={:.1}",
+            run_router_n_bench(&a, "/v1/nope", 20_000)
+        );
+        println!(
+            "METRIC routerB_miss_n{n}={:.1}",
+            run_router_n_bench(&b, "/nope", 20_000)
+        );
+    }
 }

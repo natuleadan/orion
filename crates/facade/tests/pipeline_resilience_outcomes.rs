@@ -250,10 +250,11 @@ fn pipeline_records_dispatched_outcomes_in_red_counters() {
         let mut idem_pipeline =
             Pipeline::new().with_outcome_metrics().with_idempotency(IdempotencyGuard::new(60_000));
         let replay_before = red_snapshot().requests;
+        let idem_headers = BTreeMap::from([(String::from("idempotency-key"), String::from("replay-1"))]);
         for _ in 0..2 {
             let call4 = mk_call("orders.create", b"{}");
             idem_pipeline
-                .invoke(PipelineRequest::new(&ctx, &call4, &counting, &empty, "POST", "/orders"))
+                .invoke(PipelineRequest::new(&ctx, &call4, &counting, &idem_headers, "POST", "/orders"))
                 .await
                 .expect("dispatched or replayed");
         }
@@ -487,3 +488,4 @@ fn shared_token_bucket_spans_pipeline_instances() {
         assert_eq!(denied.status, 429, "shared bundle spans pipeline instances");
     });
 }
+

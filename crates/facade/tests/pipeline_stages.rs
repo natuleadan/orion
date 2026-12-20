@@ -411,7 +411,7 @@ fn idempotency_replays_cached_response_without_dispatch() {
         let invoker = EchoInvoker;
         let ctx = context();
         let call = call("orders.create", b"same-payload");
-        let hdrs = headers();
+        let hdrs = BTreeMap::from([(String::from("idempotency-key"), String::from("stages-1"))]);
         let mut pipeline = Pipeline::new().with_idempotency(IdempotencyGuard::new(60_000));
         let first = PipelineRequest::new(&ctx, &call, &invoker, &hdrs, "POST", "/orders");
         let out = pipeline.invoke(first).await.expect("first");
@@ -481,3 +481,4 @@ fn pipeline_breaker_observer_records_open_transition() {
         assert_eq!(counter.transitions_total(), 1);
     });
 }
+

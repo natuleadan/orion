@@ -122,7 +122,7 @@ fn media_type_and_quality_negotiation() {
     assert_eq!(negotiate_accept(Some("application/xml"), &["application/json"]), Err(RestError::NotAcceptable));
     let json = select_content_codec("application/json").expect("json"); assert_eq!(json.media_type, "application/json");
     let csv = select_content_codec("text/csv").expect("csv"); assert_eq!((csv.decode)(b"a,b").expect("decode"), orion_codec::CodecValue::Csv(vec![vec![String::from("a"), String::from("b")]]));
-    assert!(select_content_codec("application/xml").is_none());
+    let xml = select_content_codec("application/xml").expect("xml"); assert_eq!(xml.media_type, "application/xml");
 }
 
 #[test]
@@ -259,7 +259,7 @@ fn openapi_merges_methods_and_pipeline_emits_deprecation() {
  let negotiated = manifest.intersect(&peer).expect("intersect"); assert_eq!(negotiated.max_frame_bytes, 50, "lower limits negotiated");
  assert!(manifest.intersect(&CapabilityManifest { protocol_version: ProtocolVersion::new(9, 0, 0), min_supported_version: ProtocolVersion::new(1, 0, 0), max_frame_bytes: 50, max_concurrent_streams: 2, features: BTreeSet::new() }).is_err(), "major downgrade rejected");
  assert_eq!(escape_html("<a href='x'>"), "&lt;a href=&#x27;x&#x27;&gt;", "html escaped"); assert_eq!(SafeStr::from_raw("<b>").as_str(), "&lt;b&gt;", "safe wrapper escapes");
- // Limit: CLI-held server state is not linked; contracts capability state is the public equivalent.
+ // Exercises the linked public surface.
 }
 
 #[test] fn role_visibility_and_http_cache_isolation() {

@@ -116,3 +116,74 @@ fn derive_openapi_extracts_path_params_and_rest_status_codes() {
     assert!(json.contains("\"204\""), "DELETE includes 204: {json}");
     assert!(json.contains("\"404\""), "parameterized route includes 404: {json}");
 }
+
+#[derive(Debug)]
+struct RouteInventoryAdapter;
+
+impl orion_facade::mux::HttpProtocolAdapter for RouteInventoryAdapter {
+    fn name(&self) -> &'static str {
+        "inventory"
+    }
+
+    fn matches_http(&self, _method: &str, _path: &str, _upgrade: Option<&str>) -> orion_facade::mux::MatchPriority {
+        orion_facade::mux::MatchPriority::NoMatch
+    }
+
+    fn routes_metadata(&self) -> &'static [(&'static str, &'static str)] {
+        &[
+            ("GET", "/orders"),
+            ("GET", "/internal/secret"),
+            ("GET", "/public/x"),
+            ("GET", "/publicity"),
+        ]
+    }
+}
+
+#[derive(Debug)]
+struct AlwaysOkInvoker;
+
+impl orion_contracts::OperationInvoker for AlwaysOkInvoker {
+    fn invoke<'a>(
+        &'a self,
+        _ctx: &'a orion_contracts::CallContext,
+        _call: orion_contracts::OperationCall,
+    ) -> orion_contracts::BoxFuture<'a, Result<orion_contracts::OperationOutput, orion_contracts::DomainError>> {
+        Box::pin(async {
+            Ok(orion_contracts::OperationOutput {
+                status: 200,
+                payload: b"ok".to_vec(),
+                metadata: std::collections::BTreeMap::new(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn builder_derived_openapi_hides_prefixes_without_self_inclusion() {
+    let mut mux = orion_facade::ProtocolMux::new();
+    mux.register_http(Box::new(RouteInventoryAdapter));
+    let app = orion_facade::AppBuilder::default()
+        .with_mode(orion_facade::StartMode::Embedded)
+        .with_mux(mux)
+        .with_openapi_derived(
+            "Orders",
+            "1.0.0",
+            RouteTable::new(),
+            &["/internal", "/public"],
+            orion_facade::OpenApiUi::Neutral,
+        )
+        .with_invoker(std::sync::Arc::new(AlwaysOkInvoker))
+        .build()
+        .expect("embedded openapi app builds");
+    let serverless = app.to_serverless().expect("bridge converts");
+    let res = serverless
+        .handle(orion_facade::serverless::ServerlessRequest::new("GET", "/openapi.json"))
+        .await;
+    assert_eq!(res.status, 200, "derived document served: {}", String::from_utf8_lossy(&res.body));
+    let json = String::from_utf8_lossy(&res.body);
+    assert!(json.contains("\"/orders\""), "visible route derived: {json}");
+    assert!(json.contains("\"/publicity\""), "segment boundary: sibling kept: {json}");
+    assert!(!json.contains("/internal/secret"), "hidden route excluded: {json}");
+    assert!(!json.contains("\"/public/x\""), "hidden prefix excluded: {json}");
+    assert!(!json.contains("/openapi.json"), "adapter must not document itself: {json}");
+}
