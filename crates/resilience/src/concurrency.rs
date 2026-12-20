@@ -126,7 +126,7 @@ impl fmt::Debug for BulkheadPermit {
 }
 
 /// Fixed-cap load shedder rejecting excess in-flight load above `max_in_flight`
-/// (static cap until reconstructed; no adaptive policy is claimed here).
+/// (static cap until reconstructed; no dynamic policy is claimed here).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoadShedder {
     max_in_flight: usize,
@@ -210,10 +210,18 @@ impl TimeoutPolicy {
 pub struct RetryPolicy {
     /// Maximum retry attempts after the initial try.
     pub max_retries: u32,
-    /// Initial backoff delay in milliseconds.
+    /// Starting retry delay, in milliseconds.
     pub base_delay_ms: u64,
     /// Maximum capped delay in milliseconds.
     pub max_delay_ms: u64,
+    /// Growth multiplier in basis points (`20_000` doubles per attempt,
+    /// the historical default; `10_000` keeps the delay constant).
+    /// Zero leaves the value unchanged when set through
+    /// [`Self::with_multiplier_bps`].
+    pub multiplier_bps: u32,
+    /// Symmetric jitter bound as a percent of the computed delay
+    /// (`0` disables jitter, values above 100 saturate at 100).
+    pub jitter_percent: u32,
 }
 
 impl RetryPolicy {
@@ -223,21 +231,67 @@ impl RetryPolicy {
             max_retries,
             base_delay_ms,
             max_delay_ms,
+            multiplier_bps: 20_000,
+            jitter_percent: 0,
         }
     }
 
+    /// Sets the growth multiplier in basis points (`0` is ignored).
+    #[must_use]
+    pub const fn with_multiplier_bps(mut self, multiplier_bps: u32) -> Self {
+        if multiplier_bps != 0 {
+            self.multiplier_bps = multiplier_bps;
+        }
+        self
+    }
+
+    /// Sets the symmetric jitter bound as a percent (saturates at 100).
+    #[must_use]
+    pub const fn with_jitter_percent(mut self, jitter_percent: u32) -> Self {
+        self.jitter_percent = if jitter_percent > 100 { 100 } else { jitter_percent };
+        self
+    }
+
     /// Computes the delay for zero-based `attempt`, or `None` if `attempt >= max_retries`.
+    #[expect(clippy::as_conversions, reason = "const fn arithmetic; widening casts are lossless and the narrowing cast is capped above")]
+    #[expect(clippy::cast_possible_truncation, reason = "value is already capped at max_delay_ms (u64) before narrowing")]
     pub const fn delay_for_attempt(&self, attempt: u32) -> Option<u64> {
         if attempt >= self.max_retries {
             return None;
         }
-        let shift = if attempt > 30 { 30 } else { attempt };
-        let scaled = self.base_delay_ms.saturating_mul(1_u64 << shift);
-        if scaled > self.max_delay_ms {
+        let factor = if self.multiplier_bps == 0 { 20_000 } else { self.multiplier_bps };
+        let mut scaled = self.base_delay_ms as u128;
+        let steps = if attempt > 63 { 63 } else { attempt };
+        let mut step = 0_u32;
+        while step < steps {
+            scaled = scaled * factor as u128 / 10_000;
+            if scaled > self.max_delay_ms as u128 {
+                return Some(self.max_delay_ms);
+            }
+            step += 1;
+        }
+        if scaled > self.max_delay_ms as u128 {
             Some(self.max_delay_ms)
         } else {
-            Some(scaled)
+            Some(scaled as u64)
         }
+    }
+
+    /// Computes the delay for `attempt` with symmetric jitter derived
+    /// from `entropy` (clamped to the same cap afterwards), or `None`
+    /// when `attempt >= max_retries`. With jitter disabled this is
+    /// exactly [`Self::delay_for_attempt`].
+    pub fn delay_for_attempt_with_entropy(&self, attempt: u32, entropy: u64) -> Option<u64> {
+        let base = self.delay_for_attempt(attempt)?;
+        let percent = u64::from(self.jitter_percent.min(100));
+        if percent == 0 || base == 0 {
+            return Some(base);
+        }
+        let delta = u64::try_from((u128::from(base) * u128::from(percent)) / 100).unwrap_or(u64::MAX).min(base);
+        let span = 2 * delta + 1;
+        let swing = i128::from(entropy % span) - i128::from(delta);
+        let jittered = i128::from(base).saturating_add(swing).clamp(0, i128::from(self.max_delay_ms));
+        Some(u64::try_from(jittered).unwrap_or(u64::MAX).min(self.max_delay_ms))
     }
 }
 

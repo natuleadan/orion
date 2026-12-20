@@ -85,6 +85,8 @@ pub struct JobQueue {
     pub(crate) observer: orion_resilience::TransitionCounter,
     pub(crate) store: Option<Arc<dyn JobStorePort>>,
     pub(crate) persist_failures: usize,
+    pub(crate) callback_delay: Arc<dyn crate::jobs_callback::CallbackDelay>,
+    pub(crate) callback_predicate: Option<orion_resilience::RetryPredicateFn>,
 }
 
 
@@ -108,6 +110,8 @@ impl std::fmt::Debug for JobQueue {
             .field("observer", &self.observer)
             .field("has_store", &self.store.is_some())
             .field("persist_failures", &self.persist_failures)
+            .field("callback_delay", &"<sink>")
+            .field("callback_predicate_present", &self.callback_predicate.is_some())
             .finish()
     }
 }
@@ -139,6 +143,8 @@ impl JobQueue {
             observer: orion_resilience::TransitionCounter::new(),
             store: None,
             persist_failures: 0,
+            callback_delay: Arc::new(crate::jobs_callback::ThreadCallbackDelay),
+            callback_predicate: None,
         }
     }
 
