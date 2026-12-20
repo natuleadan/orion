@@ -43,9 +43,9 @@ pub enum PipelineStage {
     Egress = 7,
 }
 
-/// Complete set of 15 lifecycle hooks across startup, request, shutdown, and dynamic modules.
+/// Complete set of lifecycle hooks across startup, request, shutdown, and dynamic modules.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[expect(clippy::exhaustive_enums, reason = "fixed 15 lifecycle hooks")]
+#[expect(clippy::exhaustive_enums, reason = "fixed lifecycle hook set")]
 pub enum LifecycleHook {
  /// Startup 1: module configuration.
     OnModuleConfigure,
@@ -81,6 +81,12 @@ pub enum LifecycleHook {
     OnModuleLoad,
  /// Dynamic 2: module dynamically unloaded.
     OnModuleUnload,
+ /// Registration: a route was registered, carrying its pattern.
+    RouteDeclared,
+ /// Registration: a route group was opened, carrying its prefix.
+    GroupDeclared,
+ /// Registration: an invoker was mounted under a prefix.
+    MountDeclared,
 }
 
 /// Dependency injection lifetime scope.

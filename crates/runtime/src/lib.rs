@@ -45,6 +45,8 @@ pub mod startup_metrics;
 pub mod typed_bus;
 pub mod typed_kv;
 pub mod lifecycle;
+pub mod services;
+pub use services::{ManagedComponent, ComponentEntry};
 pub mod pipeline_chain;
 #[cfg(feature = "parallel")]
 pub mod parallel;
@@ -62,8 +64,10 @@ pub mod scheduler_interval;
 pub use cache_cluster::ClusterCacheStore;
 #[cfg(feature = "cache")]
 pub use cache::{
-    BloomFilter, CacheRead, HttpCacheKey, HttpCacheMetadata, InMemoryCacheStore, TieredCache,
-    apply_ttl_jitter, is_http_response_cacheable,
+    BloomFilter, CacheControlDirectives, CacheRead, HttpCacheKey, HttpCacheMetadata,
+    InMemoryCacheStore, TieredCache, apply_ttl_jitter, cache_read_bypassed,
+    effective_cache_ttl_ms, is_cacheable_status, is_http_response_cacheable, parse_cache_control,
+    vary_blocks_storage,
 };
 pub use cgroup::read_cgroup_limit;
 pub use semaphore::{BoundedSemaphore, SemaphorePermit};
@@ -110,7 +114,7 @@ pub use lifecycle::{
     RequestId, ProviderCatalog, MAX_REQUEST_CACHE, Scope,
 };
 pub use pipeline_chain::{
-    CANONICAL_STAGES, ChainDecision, StageChain,
+    CANONICAL_STAGES, ChainDecision, SkipRule, SkipStage, StageChain, skip_prefix_matches,
 };
 #[cfg(feature = "parallel")]
 pub use parallel::{MapReduceOutcome, ParallelExecutor};

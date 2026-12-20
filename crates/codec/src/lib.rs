@@ -13,6 +13,14 @@ pub mod error;
 #[cfg(feature = "json")]
 pub mod json;
 #[cfg(feature = "json")]
+pub mod json_codec;
+#[cfg(feature = "json")]
+pub mod cbor;
+#[cfg(feature = "json")]
+pub mod msgpack;
+#[cfg(feature = "json")]
+pub mod xml_codec;
+#[cfg(feature = "json")]
 pub mod json_pointer;
 #[cfg(feature = "json")]
 pub mod json_scan;
@@ -44,8 +52,16 @@ pub mod compression;
 #[cfg(feature = "alloc")]
 pub use content_codec::{CodecEntry, CodecValue, sanitize_csv_cell, select as select_content_codec};
 pub use error::CodecError;
+#[cfg(feature = "json")]
+pub use cbor::{decode_cbor, encode_cbor};
+#[cfg(feature = "json")]
+pub use msgpack::{decode_msgpack, encode_msgpack};
+#[cfg(feature = "json")]
+pub use xml_codec::{decode_xml, encode_xml};
 #[cfg(feature = "json5")]
 pub use json5::{parse_json5, parse_json5_with_limits};
+#[cfg(feature = "json")]
+pub use json_codec::{DefaultJsonCodec, JsonCodec};
 #[cfg(feature = "json")]
 pub use json::{
     JsonLimits, JsonParseError, JsonValue, NdjsonDecoder, fuzz_parse_json, parse_json,

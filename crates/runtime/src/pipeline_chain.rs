@@ -43,11 +43,87 @@ impl ChainDecision {
     }
 }
 
+/// One pipeline protection a [`SkipRule`] can bypass for a path prefix.
+///
+/// `Csrf` is decomposed from authentication: skipping `Authn` alone does
+/// not skip the CSRF check. `Mfa` and route auth-mode enforcement stay
+/// coupled to `Authn` (they need an authenticated identity to run).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SkipStage {
+    /// Identity resolution (auth hook / issuers, brute-force gate).
+    Authn,
+    /// CSRF double-submit / signed-token verification.
+    Csrf,
+    /// Authorization guards (global and named).
+    Guard,
+    /// Quota rails (pre-auth consumption and post-auth buckets).
+    Quota,
+    /// MFA step-up verification after authentication.
+    Mfa,
+}
+
+/// Path-prefix bypass for an explicit set of [`SkipStage`] protections.
+///
+/// Matching is segment-boundary aware on canonical paths: prefix
+/// `/public` covers `/public` and `/public/health` but not `/publicity`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkipRule {
+    prefix: String,
+    stages: Vec<SkipStage>,
+}
+
+impl SkipRule {
+    /// Creates a rule for `prefix` bypassing `stages`. The prefix is
+    /// normalized by stripping trailing slashes (except the root).
+    #[must_use]
+    pub fn new(prefix: impl Into<String>, stages: impl IntoIterator<Item = SkipStage>) -> Self {
+        let raw = prefix.into();
+        let trimmed = raw.trim_end_matches('/');
+        let prefix = if trimmed.is_empty() { String::from("/") } else { String::from(trimmed) };
+        Self {
+            prefix,
+            stages: stages.into_iter().collect(),
+        }
+    }
+
+    /// Returns the normalized bypass prefix.
+    #[must_use]
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// Returns the bypassed stages for this rule.
+    #[must_use]
+    pub fn stages(&self) -> &[SkipStage] {
+        &self.stages
+    }
+
+    /// Reports whether `stage` is bypassed by this rule.
+    #[must_use]
+    pub fn skips(&self, stage: SkipStage) -> bool {
+        self.stages.contains(&stage)
+    }
+}
+
+/// Segment-boundary prefix match used by every skip surface.
+#[must_use]
+pub fn skip_prefix_matches(prefix: &str, path: &str) -> bool {
+    if prefix == "/" {
+        return true;
+    }
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Ordered list of pipeline stage names with path-based bypasses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageChain {
     steps: Vec<String>,
     skip_paths: Vec<String>,
+    skip_rules: Vec<SkipRule>,
 }
 
 impl Default for StageChain {
@@ -55,6 +131,7 @@ impl Default for StageChain {
         Self {
             steps: CANONICAL_STAGES.iter().map(|s| (*s).to_owned()).collect(),
             skip_paths: Vec::new(),
+            skip_rules: Vec::new(),
         }
     }
 }
@@ -166,9 +243,63 @@ impl StageChain {
         &self.skip_paths
     }
 
-    /// Reports whether `path` starts with a configured bypass prefix.
+    /// Reports whether `path` falls under a configured bypass prefix
+    /// (segment-boundary match, legacy full-bypass semantics).
     pub fn should_skip(&self, path: &str) -> bool {
-        self.skip_paths.iter().any(|prefix| path.starts_with(prefix))
+        self.skip_paths
+            .iter()
+            .any(|prefix| skip_prefix_matches(prefix, path))
+            || self.skip_rules.iter().any(|rule| skip_prefix_matches(rule.prefix(), path))
+    }
+
+    /// Adds one typed bypass rule (invalid prefixes are ignored, like
+    /// [`StageChain::with_skip_paths`]).
+    #[must_use]
+    pub fn with_skip_rule(mut self, rule: SkipRule) -> Self {
+        if rule.prefix().starts_with('/') {
+            self.skip_rules.push(rule);
+        }
+        self
+    }
+
+    /// Returns the configured typed bypass rules.
+    pub fn skip_rules(&self) -> &[SkipRule] {
+        &self.skip_rules
+    }
+
+    /// Union of stages bypassed for `path` by typed rules and by legacy
+    /// [`StageChain::with_skip_paths`] prefixes (legacy = every stage).
+    #[must_use]
+    pub fn skip_stages_for(&self, path: &str) -> Vec<SkipStage> {
+        let mut stages: Vec<SkipStage> = Vec::new();
+        let mut push = |stage: SkipStage| {
+            if !stages.contains(&stage) {
+                stages.push(stage);
+            }
+        };
+        if self
+            .skip_paths
+            .iter()
+            .any(|prefix| skip_prefix_matches(prefix, path))
+        {
+            for stage in [
+                SkipStage::Authn,
+                SkipStage::Csrf,
+                SkipStage::Guard,
+                SkipStage::Quota,
+                SkipStage::Mfa,
+            ] {
+                push(stage);
+            }
+        }
+        for rule in &self.skip_rules {
+            if skip_prefix_matches(rule.prefix(), path) {
+                for stage in &rule.stages {
+                    push(*stage);
+                }
+            }
+        }
+        stages
     }
 
     /// Verifies that no stage appears twice and that the canonical relative order holds.
@@ -198,6 +329,10 @@ impl StageChain {
             .skip_paths
             .iter()
             .any(|prefix| !prefix.starts_with('/'))
+            || self
+                .skip_rules
+                .iter()
+                .any(|rule| !rule.prefix().starts_with('/'))
         {
             return Err(RuntimeError::InvalidStage);
         }
@@ -254,6 +389,22 @@ mod tests {
         assert!(chain.should_skip("/public/health"));
         assert!(chain.should_skip("/health"));
         assert!(!chain.should_skip("/orders"));
+    }
+
+    #[test]
+    fn skip_matching_respects_segment_boundaries() {
+        let chain = StageChain::new().with_skip_paths(["/public"]);
+        assert!(chain.should_skip("/public"));
+        assert!(chain.should_skip("/public/health"));
+        assert!(!chain.should_skip("/publicity"), "sibling prefix must not inherit the bypass");
+        let root = StageChain::new().with_skip_paths(["/"]);
+        assert!(root.should_skip("/anything"), "root prefix covers every path");
+        let typed = StageChain::new().with_skip_rule(SkipRule::new("/api/", [SkipStage::Authn]));
+        assert_eq!(typed.skip_rules()[0].prefix(), "/api", "trailing slash normalized");
+        assert_eq!(typed.skip_stages_for("/api/users"), vec![SkipStage::Authn]);
+        assert_eq!(typed.skip_stages_for("/apis"), Vec::new());
+        let legacy = StageChain::new().with_skip_paths(["/public"]);
+        assert_eq!(legacy.skip_stages_for("/public/x").len(), 5, "legacy paths bypass every stage");
     }
 
     #[test]

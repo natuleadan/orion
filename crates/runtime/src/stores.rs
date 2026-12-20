@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use orion_contracts::{
     BoxFuture, DistributedLockPort, DomainError, ErrorKind, IdempotencyStore, RateLimitStore,
+    StoredIdempotencyReplay,
 };
 
 fn now_ms() -> u64 {
@@ -79,10 +80,16 @@ impl RateLimitStore for InMemoryRateLimitStore {
     }
 }
 
-/// In-memory [`IdempotencyStore`] with TTL leases.
+#[derive(Debug, Clone)]
+struct IdempotencyLease {
+    expires_at_ms: u64,
+    completed: Option<StoredIdempotencyReplay>,
+}
+
+/// In-memory [`IdempotencyStore`] with TTL leases and completion records.
 #[derive(Debug, Default)]
 pub struct InMemoryIdempotencyStore {
-    leases: Mutex<BTreeMap<String, u64>>,
+    leases: Mutex<BTreeMap<String, IdempotencyLease>>,
 }
 
 impl InMemoryIdempotencyStore {
@@ -93,6 +100,10 @@ impl InMemoryIdempotencyStore {
     }
 }
 
+fn idempotency_lock_error() -> DomainError {
+    DomainError::new(ErrorKind::Internal, "IDEMPOTENCY_LOCK", "store poisoned")
+}
+
 impl IdempotencyStore for InMemoryIdempotencyStore {
     fn try_claim<'a>(
         &'a self,
@@ -101,14 +112,62 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
     ) -> BoxFuture<'a, Result<bool, DomainError>> {
         Box::pin(async move {
             let now = now_ms();
-            let mut leases = self.leases.lock().map_err(|_lock| {
-                DomainError::new(ErrorKind::Internal, "IDEMPOTENCY_LOCK", "store poisoned")
-            })?;
-            if let Some(expires) = leases.get(key) && now < *expires {
+            let mut leases = self.leases.lock().map_err(|_lock| idempotency_lock_error())?;
+            if let Some(lease) = leases.get(key) && now < lease.expires_at_ms {
                 return Ok(false);
             }
-            leases.insert(key.to_string(), now.saturating_add(ttl_ms.max(1)));
+            leases.insert(
+                key.to_string(),
+                IdempotencyLease {
+                    expires_at_ms: now.saturating_add(ttl_ms.max(1)),
+                    completed: None,
+                },
+            );
             Ok(true)
+        })
+    }
+
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<StoredIdempotencyReplay>, DomainError>> {
+        Box::pin(async move {
+            let now = now_ms();
+            let leases = self.leases.lock().map_err(|_lock| idempotency_lock_error())?;
+            Ok(match leases.get(key) {
+                Some(lease) if now < lease.expires_at_ms => lease.completed.clone(),
+                _ => None,
+            })
+        })
+    }
+
+    fn complete<'a>(
+        &'a self,
+        key: &'a str,
+        replay: StoredIdempotencyReplay,
+        ttl_ms: u64,
+    ) -> BoxFuture<'a, Result<(), DomainError>> {
+        Box::pin(async move {
+            let now = now_ms();
+            let mut leases = self.leases.lock().map_err(|_lock| idempotency_lock_error())?;
+            leases.insert(
+                key.to_string(),
+                IdempotencyLease {
+                    expires_at_ms: now.saturating_add(ttl_ms.max(1)),
+                    completed: Some(replay),
+                },
+            );
+            Ok(())
+        })
+    }
+
+    fn release<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), DomainError>> {
+        Box::pin(async move {
+            let mut leases = self.leases.lock().map_err(|_lock| idempotency_lock_error())?;
+            if matches!(leases.get(key), Some(IdempotencyLease { completed: None, .. })) {
+                let _ignored = leases.remove(key);
+            }
+            Ok(())
         })
     }
 }
@@ -207,6 +266,26 @@ mod tests {
         let store = InMemoryIdempotencyStore::new();
         assert!(block_on(store.try_claim("k", 60_000)).expect("claim"));
         assert!(!block_on(store.try_claim("k", 60_000)).expect("reclaim"));
+    }
+
+    #[test]
+    fn idempotency_completion_roundtrip_and_release_semantics() {
+        let store = InMemoryIdempotencyStore::new();
+        assert!(block_on(store.try_claim("k", 60_000)).expect("claim"));
+        assert!(block_on(store.get("k")).expect("get").is_none(), "in flight has no record");
+        let replay = StoredIdempotencyReplay {
+            fingerprint: [9_u8; 32],
+            status: 201,
+            payload: b"created".to_vec(),
+            metadata: BTreeMap::from([(String::from("location"), String::from("/x/1"))]),
+        };
+        block_on(store.complete("k", replay.clone(), 60_000)).expect("complete");
+        assert_eq!(block_on(store.get("k")).expect("get"), Some(replay));
+        block_on(store.release("k")).expect("release");
+        assert!(block_on(store.get("k")).expect("get").is_some(), "release keeps completed");
+        assert!(block_on(store.try_claim("k2", 60_000)).expect("claim2"));
+        block_on(store.release("k2")).expect("release2");
+        assert!(block_on(store.try_claim("k2", 60_000)).expect("reclaim after release"));
     }
 
     #[test]

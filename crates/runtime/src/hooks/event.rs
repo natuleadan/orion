@@ -11,6 +11,9 @@ pub struct HookEvent {
     status_code: Option<u16>,
     error_code: Option<String>,
     signal: Option<String>,
+    route_template: Option<String>,
+    group_path: Option<String>,
+    bound_addr: Option<String>,
 }
 
 impl HookEvent {
@@ -24,6 +27,9 @@ impl HookEvent {
             status_code: None,
             error_code: None,
             signal: None,
+            route_template: None,
+            group_path: None,
+            bound_addr: None,
         }
     }
 
@@ -62,6 +68,28 @@ impl HookEvent {
         self
     }
 
+    /// Attaches the registered route pattern (`METHOD /path` rendering is
+    /// the emitter's choice; the module slot carries the method when set).
+    #[must_use]
+    pub fn with_route_template(mut self, pattern: impl Into<String>) -> Self {
+        self.route_template = Some(pattern.into());
+        self
+    }
+
+    /// Attaches the opened group prefix.
+    #[must_use]
+    pub fn with_group_path(mut self, prefix: impl Into<String>) -> Self {
+        self.group_path = Some(prefix.into());
+        self
+    }
+
+    /// Attaches the bound listen address for ready emissions.
+    #[must_use]
+    pub fn with_bound_addr(mut self, addr: impl Into<String>) -> Self {
+        self.bound_addr = Some(addr.into());
+        self
+    }
+
     /// Returns the lifecycle hook discriminant and enum data.
     #[must_use]
     pub const fn hook(&self) -> &LifecycleHook {
@@ -96,5 +124,23 @@ impl HookEvent {
     #[must_use]
     pub fn signal(&self) -> Option<&str> {
         self.signal.as_deref()
+    }
+
+    /// Returns the registered route pattern, when attached.
+    #[must_use]
+    pub fn route_template(&self) -> Option<&str> {
+        self.route_template.as_deref()
+    }
+
+    /// Returns the opened group prefix, when attached.
+    #[must_use]
+    pub fn group_path(&self) -> Option<&str> {
+        self.group_path.as_deref()
+    }
+
+    /// Returns the bound listen address, when attached.
+    #[must_use]
+    pub fn bound_addr(&self) -> Option<&str> {
+        self.bound_addr.as_deref()
     }
 }

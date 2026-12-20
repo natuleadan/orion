@@ -1,5 +1,7 @@
 //! Media-type codec registry built on plain `DomainError`-returning functions.
 
+#[cfg(feature = "json")]
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -17,6 +19,8 @@ pub enum CodecValue {
     Ndjson(Vec<String>),
     /// SSE frame text.
     Sse(String),
+    /// Pre-encoded binary payload (passed through by binary codecs).
+    Binary(Vec<u8>),
 }
 
 type DecodeFn = fn(&[u8]) -> Result<CodecValue, DomainError>;
@@ -74,6 +78,7 @@ fn encode_csv_cell(cell: &str) -> String {
 fn encode_text(value: &CodecValue) -> Vec<u8> {
     match value {
         CodecValue::Json(text) | CodecValue::Sse(text) => text.as_bytes().to_vec(),
+        CodecValue::Binary(_) => Vec::new(),
         CodecValue::Ndjson(lines) => lines.join("\n").into_bytes(),
         CodecValue::Csv(rows) => rows
             .iter()
@@ -199,19 +204,126 @@ fn decode_sse(bytes: &[u8]) -> Result<CodecValue, DomainError> {
         .map_err(|_err| DomainError::new(orion_contracts::ErrorKind::InvalidInput, "CODEC_UTF8", "invalid utf-8"))
 }
 
-/// Returns the codec for an exact media type.
+#[cfg(feature = "json")]
+fn decode_cbor(bytes: &[u8]) -> Result<CodecValue, DomainError> {
+    let value = crate::decode_cbor(bytes).map_err(|e| {
+        DomainError::with_owned_message(
+            orion_contracts::ErrorKind::InvalidInput,
+            "CODEC_CBOR_INVALID",
+            format!("invalid cbor payload: {e}"),
+        )
+    })?;
+    let text = crate::to_json_string(&value).map_err(|_e| {
+        DomainError::new(orion_contracts::ErrorKind::InvalidInput, "CODEC_CBOR_INVALID", "decoded value is not JSON-serializable")
+    })?;
+    Ok(CodecValue::Json(text))
+}
+
+#[cfg(feature = "json")]
+fn encode_cbor(value: &CodecValue) -> Vec<u8> {
+    match value {
+        CodecValue::Binary(bytes) => bytes.clone(),
+        CodecValue::Json(text) => crate::parse_json(text).and_then(|value| crate::encode_cbor(&value)).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(feature = "json")]
+fn decode_msgpack(bytes: &[u8]) -> Result<CodecValue, DomainError> {
+    let value = crate::decode_msgpack(bytes).map_err(|e| {
+        DomainError::with_owned_message(
+            orion_contracts::ErrorKind::InvalidInput,
+            "CODEC_MSGPACK_INVALID",
+            format!("invalid msgpack payload: {e}"),
+        )
+    })?;
+    let text = crate::to_json_string(&value).map_err(|_e| {
+        DomainError::new(orion_contracts::ErrorKind::InvalidInput, "CODEC_MSGPACK_INVALID", "decoded value is not JSON-serializable")
+    })?;
+    Ok(CodecValue::Json(text))
+}
+
+#[cfg(feature = "json")]
+fn encode_msgpack(value: &CodecValue) -> Vec<u8> {
+    match value {
+        CodecValue::Binary(bytes) => bytes.clone(),
+        CodecValue::Json(text) => crate::parse_json(text).and_then(|value| crate::encode_msgpack(&value)).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(feature = "json")]
+fn decode_xml(bytes: &[u8]) -> Result<CodecValue, DomainError> {
+    let value = crate::decode_xml(bytes).map_err(|e| {
+        DomainError::with_owned_message(
+            orion_contracts::ErrorKind::InvalidInput,
+            "CODEC_XML_INVALID",
+            format!("invalid xml payload: {e}"),
+        )
+    })?;
+    let text = crate::to_json_string(&value).map_err(|_e| {
+        DomainError::new(orion_contracts::ErrorKind::InvalidInput, "CODEC_XML_INVALID", "decoded value is not JSON-serializable")
+    })?;
+    Ok(CodecValue::Json(text))
+}
+
+#[cfg(feature = "json")]
+fn encode_xml(value: &CodecValue) -> Vec<u8> {
+    match value {
+        CodecValue::Binary(bytes) => bytes.clone(),
+        CodecValue::Json(text) => crate::parse_json(text)
+            .and_then(|value| crate::encode_xml(&value))
+            .map(String::into_bytes)
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+#[expect(clippy::manual_ignore_case_cmp, reason = "const context cannot call eq_ignore_ascii_case")]
+const fn media_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a.as_bytes()[i].to_ascii_lowercase() != b.as_bytes()[i].to_ascii_lowercase() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn normalize_media(media_type: &str) -> &str {
+    let head = media_type.split(';').next().unwrap_or(media_type);
+    head.trim()
+}
+
+const ENTRIES: [(&str, DecodeFn, EncodeFn); 4] = [
+    ("application/json", decode_text, encode_text),
+    ("text/csv", decode_csv, encode_text),
+    ("application/x-ndjson", decode_ndjson, encode_text),
+    ("text/event-stream", decode_sse, encode_text),
+];
+
+#[cfg(feature = "json")]
+const BINARY_ENTRIES: [(&str, DecodeFn, EncodeFn); 5] = [
+    ("application/cbor", decode_cbor, encode_cbor),
+    ("application/msgpack", decode_msgpack, encode_msgpack),
+    ("application/vnd.msgpack", decode_msgpack, encode_msgpack),
+    ("application/xml", decode_xml, encode_xml),
+    ("text/xml", decode_xml, encode_xml),
+];
+
+/// Normalizes a lookup media type (parameters stripped, case-insensitive
+/// exact match against registered names).
 #[must_use]
-pub const fn select(media_type: &str) -> Option<CodecEntry> {
-    const ENTRIES: [(&str, DecodeFn, EncodeFn); 4] = [
-        ("application/json", decode_text, encode_text),
-        ("text/csv", decode_csv, encode_text),
-        ("application/x-ndjson", decode_ndjson, encode_text),
-        ("text/event-stream", decode_sse, encode_text),
-    ];
+pub fn select(media_type: &str) -> Option<CodecEntry> {
+    let media_type = normalize_media(media_type);
     let mut index = 0;
     while index < ENTRIES.len() {
         let (name, decode, encode) = ENTRIES[index];
-        if eq_str(name, media_type) {
+        if media_eq(name, media_type) {
             return Some(CodecEntry {
                 media_type: name,
                 decode,
@@ -220,24 +332,24 @@ pub const fn select(media_type: &str) -> Option<CodecEntry> {
         }
         index += 1;
     }
+    #[cfg(feature = "json")]
+    {
+        let mut index = 0;
+        while index < BINARY_ENTRIES.len() {
+            let (name, decode, encode) = BINARY_ENTRIES[index];
+            if media_eq(name, media_type) {
+                return Some(CodecEntry {
+                    media_type: name,
+                    decode,
+                    encode,
+                });
+            }
+            index += 1;
+        }
+    }
     None
 }
 
-const fn eq_str(left: &str, right: &str) -> bool {
-    let left = left.as_bytes();
-    let right = right.as_bytes();
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut index = 0;
-    while index < left.len() {
-        if left[index] != right[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
-}
 
 #[cfg(test)]
 mod tests {
@@ -255,7 +367,9 @@ mod tests {
         assert!(select("text/csv").is_some());
         assert!(select("application/x-ndjson").is_some());
         assert!(select("text/event-stream").is_some());
-        assert!(select("application/xml").is_none());
+        assert!(select("application/xml").is_some());
+        assert!(select("application/cbor").is_some());
+        assert!(select("application/msgpack").is_some());
     }
 
     #[test]
@@ -276,5 +390,30 @@ mod tests {
             ])
         );
         assert!((csv.decode)(b"\"unclosed").is_err(), "unclosed quote must error");
+    }
+}
+
+#[cfg(all(test, feature = "json"))]
+mod binary_registry_tests {
+    use alloc::string::String;
+
+    use super::{CodecValue, select};
+
+    #[test]
+    fn binary_entries_roundtrip_through_the_registry() {
+        for media in ["application/cbor", "application/msgpack", "application/vnd.msgpack"] {
+            let entry = select(media).expect("binary codec registered");
+            let json = CodecValue::Json(String::from("{\"a\":1}"));
+            let encoded = (entry.encode)(&json);
+            assert!(!encoded.is_empty(), "{media} encodes");
+            let decoded = (entry.decode)(&encoded).expect("decode");
+            assert_eq!(decoded, CodecValue::Json(String::from("{\"a\":1}")), "{media} roundtrips");
+        }
+        let xml_entry = select("application/xml").expect("xml codec registered");
+        let encoded = (xml_entry.encode)(&CodecValue::Json(String::from("{\"a\":1}")));
+        assert_eq!(encoded, b"<a>1</a>");
+        let decoded = (xml_entry.decode)(b"<a>1</a>").expect("xml decode");
+        assert_eq!(decoded, CodecValue::Json(String::from("{\"a\":\"1\"}")), "xml leaves are strings");
+        assert!(select("application/octet-stream").is_none());
     }
 }

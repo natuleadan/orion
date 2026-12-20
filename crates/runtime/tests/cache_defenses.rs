@@ -13,7 +13,8 @@ use orion_contracts::{
 };
 use orion_runtime::{
     CacheRead, HttpCacheKey, HttpCacheMetadata, InMemoryCacheStore, TieredCache,
-    is_http_response_cacheable,
+    cache_read_bypassed, effective_cache_ttl_ms, is_cacheable_status, is_http_response_cacheable,
+    parse_cache_control, vary_blocks_storage,
 };
 
 fn poll_ready<F: core::future::Future>(fut: F) -> F::Output {
@@ -344,4 +345,41 @@ fn invalidation_is_published_for_remote_replicas() {
         &[("cache.invalidate".to_owned(), b"t1|".to_vec())],
         "topic and payload must carry the invalidated prefix"
     );
+}
+
+#[test]
+fn cache_control_parser_honors_quotes_and_delta_seconds() {
+    let parsed = parse_cache_control("public, max-age=60, s-maxage=\"30\", ext=\"a,b\"");
+    assert_eq!(parsed.max_age_secs, Some(60));
+    assert_eq!(parsed.s_maxage_secs, Some(30));
+    assert!(!parsed.no_store && !parsed.no_cache && !parsed.private);
+    let hostile = parse_cache_control("ext=\"no-store, private\", No-Cache");
+    assert!(hostile.no_cache, "directive after a quoted comma still parses");
+    assert!(!hostile.no_store, "quoted directive text stays quoted");
+    assert!(!hostile.private);
+    assert_eq!(parse_cache_control("max-age=soon").max_age_secs, None, "invalid delta ignored");
+    assert_eq!(parse_cache_control("MAX-AGE=0").max_age_secs, Some(0), "names are case-insensitive");
+}
+
+#[test]
+fn cache_directive_decisions_cover_bypass_ttl_status_and_vary() {
+    assert!(cache_read_bypassed("no-cache"));
+    assert!(cache_read_bypassed("no-store"));
+    assert!(cache_read_bypassed("max-age=0"));
+    assert!(!cache_read_bypassed("public, max-age=60"));
+    assert_eq!(effective_cache_ttl_ms(60_000, "public, max-age=1"), Some(1_000));
+    assert_eq!(effective_cache_ttl_ms(60_000, "public, max-age=60, s-maxage=2"), Some(2_000), "s-maxage wins for shared caches");
+    assert_eq!(effective_cache_ttl_ms(5_000, "public, max-age=60"), Some(5_000), "configured TTL caps freshness");
+    assert_eq!(effective_cache_ttl_ms(60_000, "no-cache"), None);
+    assert_eq!(effective_cache_ttl_ms(60_000, "private, max-age=60"), None);
+    assert!(is_cacheable_status(200) && is_cacheable_status(204) && is_cacheable_status(301) && is_cacheable_status(304));
+    assert!(!is_cacheable_status(302) && !is_cacheable_status(404) && !is_cacheable_status(503) && !is_cacheable_status(100));
+    let base = HttpCacheMetadata { has_authorization: false, has_set_cookie: false, cache_control: "public", status: 200 };
+    assert!(!is_http_response_cacheable(HttpCacheMetadata { cache_control: "public, max-age=0", ..base }), "max-age=0 never stored");
+    assert!(!is_http_response_cacheable(HttpCacheMetadata { cache_control: "no-cache", ..base }), "no-cache never stored");
+    assert!(!is_http_response_cacheable(HttpCacheMetadata { status: 302, ..base }), "status outside the whitelist never stored");
+    assert!(vary_blocks_storage("Accept-Language"));
+    assert!(vary_blocks_storage("*"));
+    assert!(!vary_blocks_storage("Accept"));
+    assert!(!vary_blocks_storage(""));
 }

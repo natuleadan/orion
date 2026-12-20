@@ -210,13 +210,136 @@ pub struct HttpCacheMetadata<'a> {
     pub status: u16,
 }
 
-/// Returns `false` when response/request carries `Authorization`, `Set-Cookie`, `no-store`, or non-2xx/3xx.
+/// Parsed `Cache-Control` directives relevant to storage decisions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheControlDirectives {
+    /// `no-store` directive present.
+    pub no_store: bool,
+    /// `no-cache` directive present.
+    pub no_cache: bool,
+    /// `private` directive present.
+    pub private: bool,
+    /// `max-age` delta-seconds, when syntactically valid.
+    pub max_age_secs: Option<u64>,
+    /// `s-maxage` delta-seconds, when syntactically valid.
+    pub s_maxage_secs: Option<u64>,
+}
+
+/// Parses `Cache-Control` tokens, honoring quoted strings, into the
+/// directives a shared cache must act on. Unknown or malformed
+/// directives are ignored rather than guessed at.
+#[must_use]
+pub fn parse_cache_control(value: &str) -> CacheControlDirectives {
+    let mut out = CacheControlDirectives::default();
+    for token in split_cache_control_tokens(value) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let (name, raw_value) = match token.split_once('=') {
+            Some((name, value)) => (name.trim(), Some(value.trim())),
+            None => (token, None),
+        };
+        let parsed = raw_value.and_then(parse_delta_seconds);
+        if name.eq_ignore_ascii_case("no-store") {
+            out.no_store = true;
+        } else if name.eq_ignore_ascii_case("no-cache") {
+            out.no_cache = true;
+        } else if name.eq_ignore_ascii_case("private") {
+            out.private = true;
+        } else if name.eq_ignore_ascii_case("max-age") {
+            out.max_age_secs = parsed;
+        } else if name.eq_ignore_ascii_case("s-maxage") {
+            out.s_maxage_secs = parsed;
+        }
+    }
+    out
+}
+
+fn split_cache_control_tokens(value: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start = 0_usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, byte) in value.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match byte {
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => {
+                tokens.push(&value[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    tokens.push(&value[start..]);
+    tokens
+}
+
+fn parse_delta_seconds(raw: &str) -> Option<u64> {
+    let raw = raw.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).unwrap_or(raw);
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
+/// Statuses a shared cache may store by default.
+#[must_use]
+pub const fn is_cacheable_status(status: u16) -> bool {
+    matches!(status, 200..=299 | 300 | 301 | 304 | 308)
+}
+
+/// Whether a client `Cache-Control` forbids serving a stored response.
+#[must_use]
+pub fn cache_read_bypassed(request_cache_control: &str) -> bool {
+    let directives = parse_cache_control(request_cache_control);
+    directives.no_cache || directives.no_store || directives.max_age_secs == Some(0)
+}
+
+/// Effective entry lifetime: the configured TTL capped by the response
+/// freshness lifetime (`s-maxage` wins for shared caches). `None` when
+/// the response directives forbid storage.
+#[must_use]
+pub fn effective_cache_ttl_ms(configured_ms: u64, upstream_cache_directive: &str) -> Option<u64> {
+    let directives = parse_cache_control(upstream_cache_directive);
+    if directives.no_store || directives.no_cache || directives.private {
+        return None;
+    }
+    let freshness_secs = directives.s_maxage_secs.or(directives.max_age_secs);
+    Some(match freshness_secs {
+        Some(secs) => configured_ms.min(secs.saturating_mul(1000)),
+        None => configured_ms,
+    })
+}
+
+/// Whether a `Vary` value names anything beyond the `Accept` header
+/// already folded into the cache key, or `*`: such responses must not
+/// be stored under a key that cannot reproduce the variation.
+#[must_use]
+pub fn vary_blocks_storage(vary: &str) -> bool {
+    vary.split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .any(|token| token == "*" || !token.eq_ignore_ascii_case("accept"))
+}
+
+/// Returns `false` when response/request carries `Authorization`,
+/// `Set-Cookie`, a non-whitelisted status, or `no-store`/`no-cache`/
+/// `private`/`max-age=0` directives.
 pub fn is_http_response_cacheable(meta: HttpCacheMetadata<'_>) -> bool {
-    if meta.has_authorization || meta.has_set_cookie || meta.status >= 400 {
+    if meta.has_authorization || meta.has_set_cookie || !is_cacheable_status(meta.status) {
         return false;
     }
-    let lower = meta.cache_control.to_ascii_lowercase();
-    !lower.contains("no-store") && !lower.contains("private")
+    let directives = parse_cache_control(meta.cache_control);
+    !directives.no_store
+        && !directives.no_cache
+        && !directives.private
+        && directives.s_maxage_secs.or(directives.max_age_secs) != Some(0)
 }
 
 #[path = "cache_tiered.rs"]

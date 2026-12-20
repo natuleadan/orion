@@ -272,11 +272,11 @@ fn hooks_dispatch_in_canonical_sequence() {
 
 #[test]
 fn all_fifteen_hooks_dispatch_in_canonical_order_under_fixed_seed() {
-    const IDS: [&str; 15] = [
-        "h00", "h01", "h02", "h03", "h04", "h05", "h06", "h07", "h08", "h09", "h10", "h11",
-        "h12", "h13", "h14",
+    const IDS: [&str; 18] = [
+        "h00", "h01", "h02", "h03", "h04", "h05", "h06", "h07", "h08", "h09", "h10", "h11", "h12",
+        "h13", "h14", "h15", "h16", "h17",
     ];
-    const EXPECTED_ORDER: [LifecycleHook; 15] = [
+    const EXPECTED_ORDER: [LifecycleHook; 18] = [
         LifecycleHook::OnModuleConfigure,
         LifecycleHook::AsyncModuleInit,
         LifecycleHook::OnModuleInit,
@@ -292,6 +292,9 @@ fn all_fifteen_hooks_dispatch_in_canonical_order_under_fixed_seed() {
         LifecycleHook::AfterShutdown,
         LifecycleHook::OnModuleLoad,
         LifecycleHook::OnModuleUnload,
+        LifecycleHook::RouteDeclared,
+        LifecycleHook::GroupDeclared,
+        LifecycleHook::MountDeclared,
     ];
     assert_eq!(ALL_HOOKS, EXPECTED_ORDER);
     assert_eq!(ALL_HOOKS.len(), IDS.len());
