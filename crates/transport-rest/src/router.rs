@@ -32,6 +32,10 @@ pub struct RouteMatch<'a, H> {
     pub params: BTreeMap<String, String>,
  /// Policy attached to the matched route.
     pub policy: &'a RoutePolicy,
+ /// Registered pattern that matched (borrowed from the route entry).
+    pub pattern: &'a str,
+ /// Declared route name, when the route was registered with one.
+    pub name: Option<&'a str>,
 }
 
 /// Per-route policy carried by [`Router`] matches.
@@ -334,6 +338,8 @@ impl<H> Router<H> {
                 &MatchOptions { insensitive: self.case_insensitive, constraints: &self.constraints },
             )?,
             policy: &entry.policy,
+            pattern: &entry.pattern,
+            name: entry.name.as_deref(),
         }))
     }
 

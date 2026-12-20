@@ -113,7 +113,11 @@ fn read_der_tlv(input: &[u8]) -> Option<DerTlv<'_>> {
 }
 
 /// Rejects chunked/encoded transfers and verifies single `Content-Length` parity against `body`.
-pub(crate) fn validate_body_framing(head: &str, body: &[u8]) -> Result<(), DomainError> {
+/// Responses to `HEAD` and statuses without a body (`204`, `304`) are
+/// exempt from the parity check: they may declare a length while
+/// carrying no body bytes.
+pub(crate) fn validate_body_framing(head: &str, body: &[u8], verb: &str, status: u16) -> Result<(), DomainError> {
+    let exempt = verb.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304;
     if OutboundHttpClient::header_value(head, "transfer-encoding").is_some() {
         return Err(OutboundHttpClient::error(
             ErrorKind::InvalidInput,
@@ -138,6 +142,9 @@ pub(crate) fn validate_body_framing(head: &str, body: &[u8]) -> Result<(), Domai
         let declared = first_len.parse::<usize>().map_err(|_e| {
             OutboundHttpClient::error(ErrorKind::InvalidInput, "FACADE_MALFORMED_RESPONSE", "invalid content-length")
         })?;
+        if exempt {
+            return Ok(());
+        }
         if body.len() < declared {
             return Err(OutboundHttpClient::error(
                 ErrorKind::Unavailable,
@@ -243,6 +250,78 @@ pub(crate) fn https_roundtrip_pinned(
             "outbound tls exchange failed",
         ),
     })
+}
+
+/// HTTPS exchange presenting a client certificate pair when both
+/// halves are present; without a pair this is the plain pinned
+/// exchange. The caller validates that exactly one half is an error.
+#[cfg(all(feature = "rest", feature = "tls"))]
+#[expect(clippy::too_many_arguments, reason = "pinned exchange signature mirrors https_roundtrip_pinned plus the client pair")]
+pub(crate) fn https_roundtrip_pinned_mtls(
+    addr: std::net::SocketAddr,
+    sni: &str,
+    ca_pem: Option<&[u8]>,
+    pins: Option<&PinConfig>,
+    client_pair: Option<(&[u8], &[u8])>,
+    timeout: Duration,
+    wire: &[u8],
+    cap: usize,
+) -> Result<Vec<u8>, DomainError> {
+    let ca = ca_pem.unwrap_or_default();
+    let exchange = match client_pair {
+        Some((cert_pem, key_pem)) if pins.is_some() => {
+            let pin_cfg = pins;
+            orion_transport_rest::https_exchange_blocking_with_client_cert_and_peer_check(
+                addr,
+                sni,
+                ca,
+                cert_pem,
+                key_pem,
+                timeout,
+                wire,
+                cap,
+                |leaf_der| {
+                    if let Some(pin_cfg) = pin_cfg {
+                        verify_peer_cert_pins(leaf_der, pin_cfg).map_err(orion_transport_rest::RestError::Domain)?;
+                    }
+                    Ok(())
+                },
+            )
+        }
+        Some((cert_pem, key_pem)) => orion_transport_rest::https_exchange_blocking_with_client_cert(
+            addr, sni, ca, cert_pem, key_pem, timeout, wire, cap,
+        ),
+        None => {
+            return https_roundtrip_pinned(addr, sni, ca_pem, pins, timeout, wire, cap);
+        }
+    };
+    exchange.map_err(|err| match err {
+        orion_transport_rest::RestError::Domain(domain) => domain,
+        orion_transport_rest::RestError::PayloadLimitExceeded => OutboundHttpClient::error(
+            ErrorKind::InvalidInput,
+            "FACADE_RESPONSE_TOO_LARGE",
+            "outbound response exceeded size cap",
+        ),
+        _ => OutboundHttpClient::error(ErrorKind::Unavailable, "FACADE_TLS_FAILED", "outbound tls exchange failed"),
+    })
+}
+
+#[cfg(not(all(feature = "rest", feature = "tls")))]
+pub(crate) fn https_roundtrip_pinned_mtls(
+    _addr: std::net::SocketAddr,
+    _sni: &str,
+    _ca_pem: Option<&[u8]>,
+    _pins: Option<&PinConfig>,
+    _client_pair: Option<(&[u8], &[u8])>,
+    _timeout: Duration,
+    _wire: &[u8],
+    _cap: usize,
+) -> Result<Vec<u8>, DomainError> {
+    Err(OutboundHttpClient::error(
+        ErrorKind::Forbidden,
+        "FACADE_TLS_DELEGATED",
+        "tls transport requires a configured ca bundle or a trusted proxy",
+    ))
 }
 
 #[cfg(not(all(feature = "rest", feature = "tls")))]

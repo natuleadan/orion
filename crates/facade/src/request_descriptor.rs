@@ -9,6 +9,8 @@
 //! Undeclared verbs cannot be sent: [`OutboundVerb::parse`] rejects
 //! anything outside the enum.
 
+#[path = "request_descriptor_multipart.rs"]
+mod multipart_impl;
 use std::collections::BTreeMap;
 
 use orion_contracts::{DomainError, ErrorKind, OperationCall};
@@ -26,6 +28,14 @@ pub enum OutboundVerb {
     Put,
     /// Removal (body optional).
     Delete,
+    /// Header-only retrieval (no response body).
+    Head,
+    /// Discovery of communication options.
+    Options,
+    /// Partial replacement with a body.
+    Patch,
+    /// Safe query with a body (RFC 10008).
+    Query,
 }
 
 impl OutboundVerb {
@@ -37,6 +47,10 @@ impl OutboundVerb {
             Self::Post => "POST",
             Self::Put => "PUT",
             Self::Delete => "DELETE",
+            Self::Head => "HEAD",
+            Self::Options => "OPTIONS",
+            Self::Patch => "PATCH",
+            Self::Query => "QUERY",
         }
     }
 
@@ -57,17 +71,68 @@ impl OutboundVerb {
             Ok(Self::Put)
         } else if value.eq_ignore_ascii_case("DELETE") {
             Ok(Self::Delete)
+        } else if value.eq_ignore_ascii_case("HEAD") {
+            Ok(Self::Head)
+        } else if value.eq_ignore_ascii_case("OPTIONS") {
+            Ok(Self::Options)
+        } else if value.eq_ignore_ascii_case("PATCH") {
+            Ok(Self::Patch)
+        } else if value.eq_ignore_ascii_case("QUERY") {
+            Ok(Self::Query)
         } else {
             Err(UNKNOWN)
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum DescriptorBody {
     None,
     Json(String),
     Form(Vec<(String, String)>),
+    Xml(orion_codec::JsonValue),
+    Cbor(orion_codec::JsonValue),
+    Raw { content_type: String, bytes: Vec<u8> },
+    Multipart { fields: Vec<(String, String)>, files: Vec<UploadPart> },
+}
+
+/// One file part of a multipart outbound body. Header-bound fields
+/// are sanitized at construction: CR/LF characters cannot reach the
+/// wire through a part name, file name, or content type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadPart {
+    /// Form field name the file is sent under.
+    pub field_name: String,
+    /// File name advertised in the part disposition.
+    pub file_name: String,
+    /// Part content type (defaults to `application/octet-stream`).
+    pub content_type: String,
+    /// Part body bytes.
+    pub bytes: Vec<u8>,
+}
+
+impl UploadPart {
+    /// Creates a part, replacing CR/LF in header-bound fields.
+    #[must_use]
+    pub fn new(field_name: impl Into<String>, file_name: impl Into<String>, bytes: Vec<u8>) -> Self {
+        Self {
+            field_name: sanitize_part_field(&field_name.into()),
+            file_name: sanitize_part_field(&file_name.into()),
+            content_type: String::from("application/octet-stream"),
+            bytes,
+        }
+    }
+
+    /// Overrides the part content type (sanitized like the names).
+    #[must_use]
+    pub fn with_content_type(mut self, content_type: impl Into<String>) -> Self {
+        self.content_type = sanitize_part_field(&content_type.into());
+        self
+    }
+}
+
+fn sanitize_part_field(value: &str) -> String {
+    value.chars().map(|ch| if ch == '\r' || ch == '\n' { '_' } else { ch }).collect()
 }
 
 /// Typed outbound request: verb, URL, query, headers, body, retry policy.
@@ -88,7 +153,7 @@ enum DescriptorBody {
 /// assert_eq!(call.payload, br#"{"item":1}"#);
 /// assert_eq!(call.metadata.get("method").map(String::as_str), Some("POST"));
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct RequestDescriptor {
     verb: OutboundVerb,
     url: String,
@@ -96,6 +161,33 @@ pub struct RequestDescriptor {
     headers: Vec<(String, String)>,
     body: DescriptorBody,
     retry: Option<RetryPolicy>,
+    retry_predicate: Option<orion_resilience::RetryPredicateFn>,
+}
+
+impl core::fmt::Debug for RequestDescriptor {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("RequestDescriptor")
+            .field("verb", &self.verb)
+            .field("url", &self.url)
+            .field("query", &self.query)
+            .field("headers", &self.headers)
+            .field("body", &self.body)
+            .field("retry", &self.retry)
+            .field("retry_predicate_present", &self.retry_predicate.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for RequestDescriptor {
+    fn eq(&self, other: &Self) -> bool {
+        self.verb == other.verb
+            && self.url == other.url
+            && self.query == other.query
+            && self.headers == other.headers
+            && self.body == other.body
+            && self.retry == other.retry
+    }
 }
 
 impl RequestDescriptor {
@@ -109,6 +201,7 @@ impl RequestDescriptor {
             headers: Vec::new(),
             body: DescriptorBody::None,
             retry: None,
+            retry_predicate: None,
         }
     }
 
@@ -143,6 +236,63 @@ impl RequestDescriptor {
         self
     }
 
+    /// Sets an XML body rendered from `value` with the XML codec at
+    /// serialization time (`application/xml` unless the caller
+    /// declared its own content type header). Values the codec
+    /// cannot encode serialize to an empty body; validate inputs
+    /// beforehand when that matters.
+    #[must_use]
+    pub fn xml_body(mut self, value: orion_codec::JsonValue) -> Self {
+        self.body = DescriptorBody::Xml(value);
+        self
+    }
+
+    /// Sets a CBOR body rendered from `value` with the CBOR codec at
+    /// serialization time (`application/cbor` unless the caller
+    /// declared its own content type header). Values the codec
+    /// cannot encode serialize to an empty body; validate inputs
+    /// beforehand when that matters.
+    #[must_use]
+    pub fn cbor_body(mut self, value: orion_codec::JsonValue) -> Self {
+        self.body = DescriptorBody::Cbor(value);
+        self
+    }
+
+    /// Sets a raw byte body with an explicit content type (still
+    /// overridable by a declared `Content-Type` header, matching the
+    /// other body kinds).
+    #[must_use]
+    pub fn raw_body(mut self, bytes: Vec<u8>, content_type: impl Into<String>) -> Self {
+        self.body = DescriptorBody::Raw { content_type: content_type.into(), bytes };
+        self
+    }
+
+    /// Appends one file part, switching the body to multipart form
+    /// data (an existing non-multipart body is replaced).
+    #[must_use]
+    pub fn upload_part(mut self, part: UploadPart) -> Self {
+        match &mut self.body {
+            DescriptorBody::Multipart { files, .. } => files.push(part),
+            _ => {
+                self.body = DescriptorBody::Multipart { fields: Vec::new(), files: vec![part] };
+            }
+        }
+        self
+    }
+
+    /// Replaces the multipart form fields sent alongside uploaded
+    /// files (switches the body to multipart form data).
+    #[must_use]
+    pub fn multipart_fields(mut self, pairs: Vec<(String, String)>) -> Self {
+        match &mut self.body {
+            DescriptorBody::Multipart { fields, .. } => *fields = pairs,
+            _ => {
+                self.body = DescriptorBody::Multipart { fields: pairs, files: Vec::new() };
+            }
+        }
+        self
+    }
+
     /// Declares the per-call retry policy for transport failures.
     #[must_use]
     pub const fn with_retry(mut self, retry: RetryPolicy) -> Self {
@@ -154,6 +304,21 @@ impl RequestDescriptor {
     #[must_use]
     pub const fn verb(&self) -> OutboundVerb {
         self.verb
+    }
+
+    /// Sets the predicate consulted for every retry decision on
+    /// this descriptor (the outbound transport-kinds default
+    /// applies when unset).
+    #[must_use]
+    pub fn with_retry_predicate(mut self, predicate: orion_resilience::RetryPredicateFn) -> Self {
+        self.retry_predicate = Some(predicate);
+        self
+    }
+
+    /// Returns the declared retry predicate, if any.
+    #[must_use]
+    pub fn retry_predicate(&self) -> Option<orion_resilience::RetryPredicateFn> {
+        self.retry_predicate.clone()
     }
 
     /// Returns the declared retry policy, if any.
@@ -201,12 +366,32 @@ impl RequestDescriptor {
                     .join("&")
                     .into_bytes()
             }
+            DescriptorBody::Xml(value) => {
+                insert_content_type(&mut metadata, "application/xml");
+                orion_codec::encode_xml(value).map_or_else(|_e| Vec::new(), String::into_bytes)
+            }
+            DescriptorBody::Cbor(value) => {
+                insert_content_type(&mut metadata, "application/cbor");
+                orion_codec::encode_cbor(value).unwrap_or_default()
+            }
+            DescriptorBody::Raw { content_type, bytes } => {
+                insert_content_type(&mut metadata, content_type);
+                bytes.clone()
+            }
+            DescriptorBody::Multipart { fields, files } => {
+                let (bytes, boundary) = multipart_impl::render_multipart(fields, files);
+                let declared = metadata.keys().any(|key| key.eq_ignore_ascii_case("content-type"));
+                if !declared {
+                    metadata.insert(String::from("content-type"), format!("multipart/form-data; boundary={boundary}"));
+                }
+                bytes
+            }
         };
         OperationCall { operation, payload, metadata }
     }
 }
 
-fn insert_content_type(metadata: &mut BTreeMap<String, String>, value: &'static str) {
+fn insert_content_type(metadata: &mut BTreeMap<String, String>, value: &str) {
     let declared = metadata.keys().any(|key| key.eq_ignore_ascii_case("content-type"));
     if !declared {
         metadata.insert(String::from("content-type"), String::from(value));

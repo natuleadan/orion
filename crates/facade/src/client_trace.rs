@@ -1,19 +1,20 @@
 //! Outbound trace propagation and network-free breaker gating.
 
+#[path = "client_execute.rs"]
+mod execute_impl;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orion_contracts::{
-    BoxFuture, CallContext, DomainError, ErrorKind, OperationCall, OperationOutput,
+    BoxFuture, CallContext, CancellationToken, DomainError, ErrorKind, OperationCall, OperationOutput,
     OutboundHttpPort, TraceContext,
 };
-use orion_resilience::RetryPolicy;
+use orion_resilience::RetryMethodClass;
 
-use super::{ClientTarget, OutboundHttpClient};
+use super::OutboundHttpClient;
 use crate::client_fetch::{valid_header_name, valid_header_value};
-use crate::request_descriptor::{OutboundVerb, RequestDescriptor};
+use crate::request_descriptor::OutboundVerb;
 
 /// State of the outbound breaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,9 +344,10 @@ impl OutboundHttpClient {
 impl OutboundHttpPort for OutboundHttpClient {
     fn send<'a>(
         &'a self,
-        _ctx: &'a CallContext,
+        ctx: &'a CallContext,
         call: OperationCall,
     ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+        let cancel = ctx.cancellation().child();
         Box::pin(async move {
             let declared = call
                 .metadata
@@ -356,7 +358,7 @@ impl OutboundHttpPort for OutboundHttpClient {
                 Some(declared) => OutboundVerb::parse(declared)?,
                 None => OutboundVerb::Get,
             };
-            self.execute(&call, verb, None).await
+            self.execute(&call, verb, None, None, Some(&cancel)).await
         })
     }
 }
@@ -367,102 +369,30 @@ impl OutboundHttpClient {
         breaker.record_outcome(outcome, now_ms);
     }
 
-    /// Executes one logical outbound call: breaker admission, bounded
-    /// attempts under the declared retry policy, and exactly one
-    /// breaker outcome for the final result.
-    ///
-    /// # Errors
-    ///
-    /// Returns the breaker rejection, verb/target validation errors,
-    /// or the final transport error after retries.
-    async fn execute(
-        &self,
-        call: &OperationCall,
-        verb: OutboundVerb,
-        retry: Option<RetryPolicy>,
-    ) -> Result<OperationOutput, DomainError> {
-        let now_ms = host_now_ms();
-        {
-            let mut breaker = self.breaker.lock().expect("outbound breaker lock poisoned");
-            breaker.allow(now_ms)?;
-        }
-        let mut attempt: u32 = 0;
-        loop {
-            match self.send_guarded(call, verb).await {
-                Ok((status, payload)) => {
-                    let outcome = if status >= 400 {
-                        OutboundCallOutcome::ClientError
-                    } else {
-                        OutboundCallOutcome::Success
-                    };
-                    self.record_breaker(outcome, now_ms);
-                    return Ok(OperationOutput {
-                        status,
-                        payload,
-                        metadata: BTreeMap::new(),
-                    });
-                }
-                Err(error) => {
-                    let retryable = matches!(error.kind(), ErrorKind::Unavailable | ErrorKind::Timeout);
-                    let delay =
-                        if retryable { retry.and_then(|p| p.delay_for_attempt(attempt)) } else { None };
-                    if let Some(ms) = delay {
-                        attempt = attempt.saturating_add(1);
-                        tokio::time::sleep(Duration::from_millis(ms)).await;
-                    } else {
-                        let outcome = if retryable {
-                            OutboundCallOutcome::ServerFailure
-                        } else {
-                            OutboundCallOutcome::ClientError
-                        };
-                        self.record_breaker(outcome, now_ms);
-                        return Err(error);
-                    }
-                }
-            }
-        }
-    }
+}
 
-    /// Sends a typed request descriptor (verb, query, headers, body,
-    /// declared retry policy) through breaker-gated transport.
-    ///
-    /// # Errors
-    ///
-    /// Returns breaker, validation, or final transport errors as in
-    /// the [`OutboundHttpPort`] surface.
-    pub async fn send_descriptor(
-        &self,
-        descriptor: &RequestDescriptor,
-    ) -> Result<OperationOutput, DomainError> {
-        self.execute(&descriptor.to_operation_call(), descriptor.verb(), descriptor.retry())
-            .await
+/// Maps an outbound verb to its retry idempotency class.
+fn verb_method_class(verb: OutboundVerb) -> RetryMethodClass {
+    use crate::request_descriptor::OutboundVerb as Verb;
+    match verb {
+        Verb::Get | Verb::Head | Verb::Options | Verb::Query | Verb::Put | Verb::Delete => RetryMethodClass::Idempotent,
+        Verb::Post | Verb::Patch => RetryMethodClass::NonIdempotent,
     }
+}
 
-    async fn send_guarded(
-        &self,
-        call: &OperationCall,
-        verb: OutboundVerb,
-    ) -> Result<(u16, Vec<u8>), DomainError> {
-        let headers = self.outbound_headers(call)?;
-        let target = ClientTarget::Url(call.operation.clone());
-        self.validate_target(&target)?;
-        if let Some(pins) = &self.tls.spki_pins
-            && let Some(presented) = call.metadata.get("spki-pin")
-        {
-            pins.verify_fingerprint(presented)?;
+/// Sleeps in slices of at most 10 ms so a cancellation token is
+/// observed between attempts. Returns `true` when cancelled.
+async fn sleep_or_cancelled(ms: u64, cancel: Option<&CancellationToken>) -> bool {
+    let mut remaining = ms;
+    while remaining > 0 {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return true;
         }
-        let payload = call.payload.clone();
-        let verb_token = verb.as_str();
-        let policy = self.ssrf;
-        let audit = Arc::clone(&self.audit);
-        tokio::task::spawn_blocking(move || {
-            Self::fetch_blocking(&target, &payload, &headers, verb_token, policy, &audit)
-        })
-        .await
-        .map_err(|_join| {
-            DomainError::new(ErrorKind::Unavailable, "FACADE_HTTP_JOIN", "outbound worker failed")
-        })?
+        let step = remaining.min(10);
+        tokio::time::sleep(Duration::from_millis(step)).await;
+        remaining -= step;
     }
+    cancel.is_some_and(CancellationToken::is_cancelled)
 }
 
 #[cfg(test)]

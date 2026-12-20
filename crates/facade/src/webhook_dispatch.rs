@@ -1,6 +1,6 @@
 //! Deterministic outbound webhook dispatch with a bounded, injected retry budget.
 
-use orion_contracts::{BoxFuture, CallContext, DomainError, OperationCall, OutboundHttpPort};
+use orion_contracts::{BoxFuture, CallContext, CancellationToken, DomainError, ErrorKind, OperationCall, OutboundHttpPort};
 use orion_resilience::RetryPolicy;
 
 /// Retry decision derived from an HTTP response status.
@@ -49,6 +49,26 @@ pub const fn classify_status(status: u16) -> RetryClass {
 pub trait Backoff: Send + Sync {
     /// Resolves after `delay_ms`, or records it in a test implementation.
     fn wait(&self, delay_ms: u64) -> BoxFuture<'_, ()>;
+
+    /// Waits via [`Self::wait`], polling the token every 10 ms so
+    /// cancellation is observed during the wait. Returns `true`
+    /// when the token was cancelled before the wait completed.
+    fn wait_cancellable<'a>(&'a self, delay_ms: u64, token: &'a CancellationToken) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let mut fut = Box::pin(self.wait(delay_ms));
+            loop {
+                if token.is_cancelled() {
+                    return true;
+                }
+                let waker = core::task::Waker::noop();
+                let mut context = core::task::Context::from_waker(waker);
+                match fut.as_mut().poll(&mut context) {
+                    core::task::Poll::Ready(()) => return token.is_cancelled(),
+                    core::task::Poll::Pending => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
+        })
+    }
 }
 
 /// Observable result of a bounded webhook dispatch.
@@ -160,6 +180,7 @@ pub struct WebhookDispatcher<'a> {
     http: &'a dyn OutboundHttpPort,
     retry: RetryPolicy,
     backoff: &'a dyn Backoff,
+    predicate: Option<orion_resilience::RetryPredicateFn>,
 }
 
 impl core::fmt::Debug for WebhookDispatcher<'_> {
@@ -180,7 +201,30 @@ impl<'a> WebhookDispatcher<'a> {
         retry: RetryPolicy,
         backoff: &'a dyn Backoff,
     ) -> Self {
-        Self { http, retry, backoff }
+        Self { http, retry, backoff, predicate: None }
+    }
+
+    /// Replaces the status predicate consulted before each retry
+    /// (the delivered/rejected classification is unchanged).
+    #[must_use]
+    pub fn with_retry_predicate(mut self, predicate: orion_resilience::RetryPredicateFn) -> Self {
+        self.predicate = Some(predicate);
+        self
+    }
+
+    fn retry_delay(&self, attempt: u32, status: u16, method_class: orion_resilience::RetryMethodClass, entropy_seed: u64) -> Option<u64> {
+        let allowed = self.predicate.as_ref().is_none_or(|predicate| {
+            predicate.should_retry(&orion_resilience::RetryContext {
+                signal: orion_resilience::RetrySignal::Status(status),
+                method_class,
+            })
+        });
+        if allowed {
+            let entropy = entropy_seed ^ (u64::from(status) << 32) ^ u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            self.retry.delay_for_attempt_with_entropy(attempt, entropy)
+        } else {
+            None
+        }
     }
 
     /// Sends `call`, retrying only `429`/`5xx` within the injected budget.
@@ -197,8 +241,26 @@ impl<'a> WebhookDispatcher<'a> {
         ctx: &CallContext,
         call: OperationCall,
     ) -> Result<DispatchOutcome, DomainError> {
+        let entropy_seed = {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for byte in format!("{}", ctx.correlation_id().get()).bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            hash
+        };
+        let method_class = call
+            .metadata
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("method"))
+            .map_or(orion_resilience::RetryMethodClass::Unknown, |(_, method)| {
+                orion_resilience::method_class_for(method)
+            });
         let mut attempt = 0_u32;
         loop {
+            if ctx.cancellation().is_cancelled() {
+                return Err(DomainError::new(orion_contracts::ErrorKind::Cancelled, "WEBHOOK_CANCELLED", "webhook dispatch cancelled"));
+            }
             // Clone is the retransmission payload: each attempt must send the
             // same bytes because the port consumes `OperationCall` by value.
             let output = self.http.send(ctx, call.clone()).await?;
@@ -211,9 +273,11 @@ impl<'a> WebhookDispatcher<'a> {
                 RetryClass::Rejected => {
                     return Ok(DispatchOutcome::Rejected { status, attempts });
                 }
-                RetryClass::Retryable => match self.retry.delay_for_attempt(attempt) {
+                RetryClass::Retryable => match self.retry_delay(attempt, status, method_class, entropy_seed) {
                     Some(delay) => {
-                        self.backoff.wait(delay).await;
+                        if self.backoff.wait_cancellable(delay, ctx.cancellation()).await {
+                            return Err(DomainError::new(ErrorKind::Cancelled, "WEBHOOK_CANCELLED", "webhook dispatch cancelled during retry wait"));
+                        }
                         attempt += 1;
                     }
                     None => {

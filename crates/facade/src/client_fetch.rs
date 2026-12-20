@@ -1,10 +1,13 @@
 //! Pinned-address bounded HTTP fetching for the outbound client.
 
+#[path = "client_defaults.rs"]
+mod defaults_impl;
+#[path = "client_decode.rs"]
+mod decode_impl;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use orion_codec::GzipStreamDecoder;
 use orion_contracts::{DomainError, ErrorKind};
 use orion_security::HeaderSanitize;
 
@@ -28,7 +31,7 @@ impl OutboundHttpClient {
         max_response_bytes: u64,
         timeout_ms: u64,
     ) -> Result<Vec<u8>, DomainError> {
-        self.request_pinned(target, "GET", &[], &[], max_response_bytes, timeout_ms)
+        self.request_pinned_policy(target, "GET", &[], &[], max_response_bytes, timeout_ms, MutatorPolicy::Apply)
     }
 
     /// Performs a bounded plain-HTTP request with a declared verb,
@@ -48,12 +51,31 @@ impl OutboundHttpClient {
         max_response_bytes: u64,
         timeout_ms: u64,
     ) -> Result<Vec<u8>, DomainError> {
+        self.fetch_method_with_mutator_policy(target, verb, body, headers, max_response_bytes, timeout_ms, MutatorPolicy::Apply)
+    }
+
+    /// Like [`Self::fetch_method`] with an explicit mutator policy
+    /// for retry loops that already applied mutators for this
+    /// logical call.
+    #[expect(clippy::too_many_arguments, reason = "explicit policy variant of fetch_method")]
+    pub(crate) fn fetch_method_with_mutator_policy(
+        &self,
+        target: &ClientTarget,
+        verb: &str,
+        body: &[u8],
+        headers: &[(String, String)],
+        max_response_bytes: u64,
+        timeout_ms: u64,
+        mutator_policy: MutatorPolicy,
+    ) -> Result<Vec<u8>, DomainError> {
         let verb = crate::request_descriptor::OutboundVerb::parse(verb)?;
-        self.request_pinned(target, verb.as_str(), body, headers, max_response_bytes, timeout_ms)
+        self.request_pinned_policy(target, verb.as_str(), body, headers, max_response_bytes, timeout_ms, mutator_policy)
     }
 
     /// Performs a bounded HTTP request over a local Unix domain socket when
-    /// [`Self::allow_unix_sockets`] is enabled.
+    /// [`Self::allow_unix_sockets`] is enabled. Client defaults,
+    /// request mutators, cookie store, and redirects do not apply
+    /// on this path.
     ///
     /// # Errors
     ///
@@ -90,7 +112,7 @@ impl OutboundHttpClient {
         let total_cap = max_header_bytes.saturating_add(body_cap);
         let timeout = Duration::from_millis(timeout_ms);
         let received = crate::client_fetch_io::unix_roundtrip(socket_path, &wire, timeout, total_cap)?;
-        Self::finalize_response(&received, max_header_bytes, body_cap)
+        Self::finalize_response(&received, verb.as_str(), max_header_bytes, body_cap)
     }
 
     fn build_wire_request(
@@ -149,36 +171,36 @@ impl OutboundHttpClient {
         Ok(wire)
     }
 
-    fn request_pinned(
+    /// One SSRF-pinned HTTP exchange: resolves, validates and pins
+    /// the first address, sends one wire request, and parses the
+    /// complete response head and raw body. Status policy and body
+    /// decoding belong to the caller.
+    pub(crate) fn exchange_once_pinned(
         &self,
-        target: &ClientTarget,
+        url: &str,
         verb: &str,
         body: &[u8],
         headers: &[(String, String)],
         max_response_bytes: u64,
         timeout_ms: u64,
-    ) -> Result<Vec<u8>, DomainError> {
-        if let ClientTarget::Unix(socket_path) = target {
-            return self.fetch_unix_method(
-                socket_path,
-                verb,
-                "/",
-                body,
-                headers,
-                max_response_bytes,
-                timeout_ms,
-            );
-        }
-        self.validate_target(target)?;
-        let ClientTarget::Url(url) = target else {
-            return Err(Self::error(
-                ErrorKind::InvalidInput,
-                "FACADE_UNSUPPORTED_FETCH",
-                "unix sockets require a dedicated transport",
-            ));
-        };
+    ) -> Result<RawExchange, DomainError> {
         let (scheme, authority, path) = Self::split_target(url)?;
         let ca_pem = self.tls.ca_pem.as_deref();
+        let client_pair = if scheme == OutboundScheme::Https {
+            match (&self.tls.client_cert_pem, &self.tls.client_key_pem) {
+                (Some(cert), Some(key)) => Some((cert.as_slice(), key.as_slice())),
+                (None, None) => None,
+                _ => {
+                    return Err(Self::error(
+                        ErrorKind::InvalidInput,
+                        "FACADE_TLS_CLIENT_CERT_INVALID",
+                        "client certificate and key must be configured as a pair",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         if scheme == OutboundScheme::Https && (ca_pem.is_none() || !https_available()) {
             return Err(Self::error(
                 ErrorKind::Forbidden,
@@ -205,11 +227,12 @@ impl OutboundHttpClient {
         let mut received: Vec<u8> = Vec::new();
         if scheme == OutboundScheme::Https {
             let sni = authority_host(&authority);
-            received = crate::client_fetch_io::https_roundtrip_pinned(
+            received = crate::client_fetch_io::https_roundtrip_pinned_mtls(
                 addresses[0],
                 &sni,
                 ca_pem,
                 self.tls.spki_pins.as_ref(),
+                client_pair,
                 timeout,
                 &wire,
                 total_cap,
@@ -236,75 +259,61 @@ impl OutboundHttpClient {
                 received.extend_from_slice(&chunk[..read]);
             }
         }
-        Self::finalize_response(&received, max_header_bytes, body_cap)
+        Self::parse_raw_exchange(&received, verb, max_header_bytes, body_cap)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "pinned request mirrors fetch_method plus the mutator policy")]
+    fn request_pinned_policy(
+        &self,
+        target: &ClientTarget,
+        verb: &str,
+        body: &[u8],
+        headers: &[(String, String)],
+        max_response_bytes: u64,
+        timeout_ms: u64,
+        mutator_policy: MutatorPolicy,
+    ) -> Result<Vec<u8>, DomainError> {
+        if let ClientTarget::Unix(socket_path) = target {
+            return self.fetch_unix_method(socket_path, verb, "/", body, headers, max_response_bytes, timeout_ms);
+        }
+        self.validate_target(target)?;
+        let ClientTarget::Url(url) = target else {
+            return Err(Self::error(ErrorKind::InvalidInput, "FACADE_UNSUPPORTED_FETCH", "unix sockets require a dedicated transport"));
+        };
+        let exchange = self.pinned_exchange(url, verb, body, headers, max_response_bytes, timeout_ms, mutator_policy)?;
+        if (300..400).contains(&exchange.status) {
+            if let Some(location) = exchange_header(&exchange.headers, "location")
+                && HeaderSanitize::validate_location(location).is_err()
+            {
+                return Err(Self::error(ErrorKind::Forbidden, "FACADE_LOCATION_UNSAFE", "outbound Location header rejected by sanitizer"));
+            }
+            return Err(Self::error(ErrorKind::Forbidden, "FACADE_REDIRECT_BLOCKED", "outbound redirect rejected by no-follow policy"));
+        }
+        if exchange.status != 200 {
+            return Err(Self::error(ErrorKind::Unavailable, "FACADE_HTTP_STATUS", "outbound response status is not 200"));
+        }
+        Self::decode_body(&exchange.headers, &exchange.body, exchange.body_cap, decode_impl::HtmlPolicy::Reject)
     }
 
     fn finalize_response(
         received: &[u8],
+        verb: &str,
         max_header_bytes: usize,
         body_cap: usize,
     ) -> Result<Vec<u8>, DomainError> {
-        let Some(split) = received
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-        else {
-            if received.len() > max_header_bytes {
-                return Err(Self::error(
-                    ErrorKind::InvalidInput,
-                    "FACADE_HEADER_TOO_LARGE",
-                    "outbound response headers exceed cap",
-                ));
-            }
-            return Err(Self::error(
-                ErrorKind::InvalidInput,
-                "FACADE_MALFORMED_RESPONSE",
-                "missing header terminator",
-            ));
-        };
-        if split > max_header_bytes {
-            return Err(Self::error(
-                ErrorKind::InvalidInput,
-                "FACADE_HEADER_TOO_LARGE",
-                "outbound response headers exceed cap",
-            ));
-        }
-        let head = String::from_utf8_lossy(&received[..split]);
-        let body = &received[split + 4..];
-        crate::client_fetch_io::validate_body_framing(&head, body)?;
-        let status = head
-            .split_whitespace()
-            .nth(1)
-            .ok_or_else(|| {
-                Self::error(ErrorKind::InvalidInput, "FACADE_MALFORMED_STATUS", "missing status code")
-            })?
-            .parse::<u16>()
-            .map_err(|_e| {
-                Self::error(ErrorKind::InvalidInput, "FACADE_MALFORMED_STATUS", "invalid status code")
-            })?;
-        if (300..400).contains(&status) {
-            if let Some(location) = Self::header_value(&head, "location")
+        let exchange = Self::parse_raw_exchange(received, verb, max_header_bytes, body_cap)?;
+        if (300..400).contains(&exchange.status) {
+            if let Some(location) = exchange_header(&exchange.headers, "location")
                 && HeaderSanitize::validate_location(location).is_err()
             {
-                return Err(Self::error(
-                    ErrorKind::Forbidden,
-                    "FACADE_LOCATION_UNSAFE",
-                    "outbound Location header rejected by sanitizer",
-                ));
+                return Err(Self::error(ErrorKind::Forbidden, "FACADE_LOCATION_UNSAFE", "outbound Location header rejected by sanitizer"));
             }
-            return Err(Self::error(
-                ErrorKind::Forbidden,
-                "FACADE_REDIRECT_BLOCKED",
-                "outbound redirect rejected by no-follow policy",
-            ));
+            return Err(Self::error(ErrorKind::Forbidden, "FACADE_REDIRECT_BLOCKED", "outbound redirect rejected by no-follow policy"));
         }
-        if status != 200 {
-            return Err(Self::error(
-                ErrorKind::Unavailable,
-                "FACADE_HTTP_STATUS",
-                "outbound response status is not 200",
-            ));
+        if exchange.status != 200 {
+            return Err(Self::error(ErrorKind::Unavailable, "FACADE_HTTP_STATUS", "outbound response status is not 200"));
         }
-        Self::decode_response(&head, &received[split + 4..], body_cap)
+        Self::decode_body(&exchange.headers, &exchange.body, exchange.body_cap, decode_impl::HtmlPolicy::Reject)
     }
 
     pub(crate) fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
@@ -313,70 +322,6 @@ impl OutboundHttpClient {
             .filter_map(|line| line.split_once(':'))
             .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
             .map(|(_, value)| value.trim())
-    }
-
-    fn decode_response(head: &str, body: &[u8], cap: usize) -> Result<Vec<u8>, DomainError> {
-        let content_type = Self::header_value(head, "content-type")
-            .unwrap_or("application/octet-stream");
-        if content_type.is_empty()
-            || content_type.len() > 128
-            || content_type.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
-        {
-            return Err(Self::error(
-                ErrorKind::InvalidInput,
-                "FACADE_CONTENT_TYPE_INVALID",
-                "outbound content-type header is invalid",
-            ));
-        }
-        let mime = content_type
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        if mime == "text/html" {
-            return Err(Self::error(
-                ErrorKind::Forbidden,
-                "FACADE_CONTENT_TYPE_REJECTED",
-                "outbound html response rejected",
-            ));
-        }
-        if Self::header_value(head, "content-encoding")
-            .is_some_and(|value| value.to_ascii_lowercase().contains("gzip"))
-        {
-            let input_cap = cap.saturating_add(16_384);
-            let mut decoder = GzipStreamDecoder::new(input_cap, 8);
-            decoder.push(body).map_err(|_e| {
-                Self::error(
-                    ErrorKind::InvalidInput,
-                    "FACADE_GZIP_REJECTED",
-                    "outbound gzip input exceeds cap",
-                )
-            })?;
-            let plain = decoder.finish().map_err(|_e| {
-                Self::error(
-                    ErrorKind::InvalidInput,
-                    "FACADE_GZIP_BOMB",
-                    "outbound gzip anti-bomb limit exceeded",
-                )
-            })?;
-            if plain.len() > cap {
-                return Err(Self::error(
-                    ErrorKind::InvalidInput,
-                    "FACADE_RESPONSE_TOO_LARGE",
-                    "outbound response exceeds cap",
-                ));
-            }
-            return Ok(plain);
-        }
-        if body.len() > cap {
-            return Err(Self::error(
-                ErrorKind::InvalidInput,
-                "FACADE_RESPONSE_TOO_LARGE",
-                "outbound response exceeds cap",
-            ));
-        }
-        Ok(body.to_vec())
     }
 
     pub(crate) fn split_url(url: &str) -> Result<(String, String), DomainError> {
@@ -442,6 +387,7 @@ fn dial_authority(authority: &str, scheme: OutboundScheme) -> String {
         .is_some_and(|(_, tail)| !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit()));
     match (has_port, scheme) {
         (false, OutboundScheme::Https) => format!("{authority}:443"),
+        (false, OutboundScheme::Http) => format!("{authority}:80"),
         _ => authority.to_owned(),
     }
 }
@@ -471,4 +417,25 @@ pub(crate) fn valid_header_value(value: &str) -> bool {
     !value.is_empty()
         && value == value.trim()
         && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+}
+
+/// Whether request mutators still have to run for this call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MutatorPolicy {
+    /// Run the registered request mutators.
+    Apply,
+    /// A logical caller already applied them (retry attempts).
+    AlreadyApplied,
+}
+
+/// One parsed pinned exchange before status policy and decoding.
+pub(crate) struct RawExchange {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
+    pub(crate) body_cap: usize,
+}
+
+pub(crate) fn exchange_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
 }

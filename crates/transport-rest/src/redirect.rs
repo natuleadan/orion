@@ -92,12 +92,12 @@ fn host_without_port(value: &str) -> String {
     }
 }
 
-/// Resolves a safe `Back()` target from a `Referer`, accepting same-origin only.
+/// Resolves a safe return target from a `Referer`, accepting same-origin only.
 ///
 /// Missing, control-bearing, userinfo, or cross-origin referrers yield [`None`],
 /// so callers fall back to a fixed destination instead of an open redirect.
 #[must_use]
-pub fn back_target_from_referer(referer: Option<&str>, host: &str) -> Option<String> {
+pub fn referer_return_target(referer: Option<&str>, host: &str) -> Option<String> {
     let raw = referer?;
     if raw.is_empty() || raw.bytes().any(|byte| byte.is_ascii_control()) {
         return None;
@@ -477,6 +477,8 @@ pub fn api_first_match<'a, H>(
         handler: fallback,
         params: BTreeMap::new(),
         policy: fallback_policy,
+        pattern: "",
+        name: None,
     })
 }
 

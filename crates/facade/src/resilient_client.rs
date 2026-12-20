@@ -1,4 +1,4 @@
-//! Opt-in resilient outbound endpoint pool combining `PairChoiceBalancer` and `ErrorPressureBreaker`.
+//! Opt-in resilient outbound endpoint pool combining pair-choice balancing and the pressure breaker.
 
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,7 +8,7 @@ use orion_resilience::{ErrorPressureBreaker, EndpointOutcome, PairChoiceBalancer
 
 use crate::client::{ClientTarget, OutboundHttpClient};
 
-/// Thread-safe endpoint selector with `P2C` EWMA load balancing and adaptive throttling.
+/// Thread-safe endpoint selector with pair-choice EWMA load balancing and pressure throttling.
 #[derive(Debug)]
 pub struct ResilientEndpointPool {
     balancer: Mutex<PairChoiceBalancer<String>>,
@@ -21,7 +21,7 @@ impl ResilientEndpointPool {
     pub fn new(endpoints: Vec<String>, seed: u64) -> Self {
         Self {
             balancer: Mutex::new(PairChoiceBalancer::new(endpoints, seed)),
-            breaker: Mutex::new(ErrorPressureBreaker::new(1.5, seed)),
+            breaker: Mutex::new(ErrorPressureBreaker::new(1.35, seed)),
         }
     }
 
@@ -38,7 +38,7 @@ impl ResilientEndpointPool {
         Ok(())
     }
 
-    /// Acquires the next healthy endpoint `(slot_idx, endpoint)` if the adaptive breaker allows it.
+    /// Acquires the next healthy endpoint `(slot_idx, endpoint)` if the pressure breaker allows it.
     ///
     /// # Errors
     ///
@@ -50,8 +50,8 @@ impl ResilientEndpointPool {
         brk.allow(now_ms).map_err(|_e| {
             DomainError::new(
                 ErrorKind::Unavailable,
-                "ADAPTIVE_BREAKER_OPEN",
-                "client-side adaptive throttling active",
+                "PRESSURE_BREAKER_OPEN",
+                "error-pressure breaker open",
             )
         })?;
         let mut bal = self.balancer.lock().map_err(|_e| {
@@ -102,7 +102,7 @@ fn now_ms() -> u64 {
         .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// Outbound HTTP client combining endpoint pooling, adaptive throttling, timeout, and trace propagation.
+/// Outbound HTTP client combining endpoint pooling, pressure throttling, timeout, and trace propagation.
 ///
 /// Endpoints are bare authorities (`host:port`) reached over plain HTTP;
 /// TLS upstreams should use [`OutboundHttpClient`] directly.
@@ -112,6 +112,7 @@ pub struct ResilientClient {
     pool: Arc<ResilientEndpointPool>,
     timeout_ms: u64,
     max_response_bytes: u64,
+    retry_policy: Option<orion_resilience::RetryPolicy>,
 }
 
 impl ResilientClient {
@@ -129,7 +130,17 @@ impl ResilientClient {
             pool: Arc::new(ResilientEndpointPool::new(endpoints, seed)),
             timeout_ms: timeout_ms.max(1),
             max_response_bytes,
+            retry_policy: None,
         }
+    }
+
+    /// Sets the per-request retry policy applied across pooled
+    /// endpoints (each attempt re-acquires an endpoint and records
+    /// its own pool outcome).
+    #[must_use]
+    pub fn with_retry_policy(mut self, policy: orion_resilience::RetryPolicy) -> Self {
+        self.retry_policy = Some(policy);
+        self
     }
 
     /// Returns the shared endpoint pool for watcher-driven endpoint updates.
@@ -153,7 +164,11 @@ impl ResilientClient {
         machine.next_delay_with_jitter_ms(&mut entropy)
     }
 
-    /// Performs one pooled request, injecting `traceparent` when supplied and absent.
+    /// Performs one pooled request, retrying transport failures
+    /// under the configured retry policy when one is set. Request
+    /// mutators registered on the inner client run exactly once,
+    /// before the first attempt, over a draft whose target is the
+    /// request path; retries replay the mutated draft.
     ///
     /// # Errors
     ///
@@ -165,6 +180,83 @@ impl ResilientClient {
         body: &[u8],
         headers: &[(String, String)],
         traceparent: Option<&str>,
+    ) -> Result<Vec<u8>, DomainError> {
+        self.fetch_with_cancellation(verb, path, body, headers, traceparent, &orion_contracts::CancellationToken::new()).await
+    }
+
+    /// Like [`Self::fetch`] with a cancellation token observed
+    /// between attempts (the pooled call itself is bounded by the
+    /// client timeout).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] on throttling, invalid path, transport failure, timeout, or cancellation.
+    pub async fn fetch_with_cancellation(
+        &self,
+        verb: &str,
+        path: &str,
+        body: &[u8],
+        headers: &[(String, String)],
+        traceparent: Option<&str>,
+        token: &orion_contracts::CancellationToken,
+    ) -> Result<Vec<u8>, DomainError> {
+        let mut wire_headers: Vec<(String, String)> = headers.to_vec();
+        if let Some(tp) = traceparent
+            && !wire_headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("traceparent"))
+        {
+            wire_headers.push((String::from("traceparent"), String::from(tp)));
+        }
+        let mut draft = crate::client_interceptors::OutboundRequestDraft {
+            verb: String::from(verb),
+            target: String::from(path),
+            headers: wire_headers,
+            body: body.to_vec(),
+        };
+        self.client.apply_request_mutators(&mut draft)?;
+        let mut attempt = 0_u32;
+        loop {
+            if token.is_cancelled() {
+                return Err(DomainError::new(ErrorKind::Cancelled, "RESILIENT_CLIENT_CANCELLED", "pooled call cancelled between attempts"));
+            }
+            let result = self
+                .fetch_once(&draft.verb, &draft.target, &draft.body, &draft.headers, crate::client_fetch::MutatorPolicy::AlreadyApplied)
+                .await;
+            let Some(policy) = self.retry_policy else { return result };
+            let Err(error) = &result else { return result };
+            let context = orion_resilience::RetryContext {
+                signal: orion_resilience::RetrySignal::Transport(error.kind()),
+                method_class: orion_resilience::method_class_for(&draft.verb),
+            };
+            let Some(delay) = policy.delay_for_attempt_with_entropy(attempt, now_ms() ^ u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                .filter(|_| orion_resilience::transport_kinds_predicate().should_retry(&context))
+            else {
+                return result;
+            };
+            attempt = attempt.saturating_add(1);
+            let mut remaining = delay;
+            while remaining > 0 {
+                if token.is_cancelled() {
+                    return Err(DomainError::new(ErrorKind::Cancelled, "RESILIENT_CLIENT_CANCELLED", "pooled call cancelled between attempts"));
+                }
+                let step = remaining.min(10);
+                tokio::time::sleep(std::time::Duration::from_millis(step)).await;
+                remaining -= step;
+            }
+        }
+    }
+
+    /// Performs one pooled request, injecting `traceparent` when supplied and absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] on throttling, invalid path, transport failure, or timeout.
+    async fn fetch_once(
+        &self,
+        verb: &str,
+        path: &str,
+        body: &[u8],
+        headers: &[(String, String)],
+        mutator_policy: crate::client_fetch::MutatorPolicy,
     ) -> Result<Vec<u8>, DomainError> {
         if !path.starts_with('/')
             || path
@@ -192,14 +284,7 @@ impl ResilientClient {
                 "pooled endpoint must be a bare authority (host:port)",
             ));
         }
-        let mut wire_headers: Vec<(String, String)> = headers.to_vec();
-        if let Some(tp) = traceparent
-            && !wire_headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("traceparent"))
-        {
-            wire_headers.push((String::from("traceparent"), String::from(tp)));
-        }
+        let wire_headers: Vec<(String, String)> = headers.to_vec();
         let target = ClientTarget::Url(format!("http://{endpoint}{path}"));
         let client = Arc::clone(&self.client);
         let verb = String::from(verb);
@@ -208,7 +293,7 @@ impl ResilientClient {
         let max_bytes = self.max_response_bytes;
         let started = std::time::Instant::now();
         let blocking = tokio::task::spawn_blocking(move || {
-            client.fetch_method(&target, &verb, &body, &wire_headers, max_bytes, timeout_ms)
+            client.fetch_method_with_mutator_policy(&target, &verb, &body, &wire_headers, max_bytes, timeout_ms, mutator_policy)
         });
         let outcome = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), blocking).await;
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);

@@ -22,8 +22,10 @@ mod builder_timeouts;
 #[cfg(all(feature = "resilience", feature = "rest"))]
 mod builder_fallback;
 pub mod client;
+pub mod client_interceptors;
 pub(crate) mod client_fetch;
 pub(crate) mod client_fetch_io;
+pub mod outbound_cookies;
 pub mod request_descriptor;
 pub mod dns_guard;
 pub mod header_sanitize;
@@ -284,7 +286,9 @@ pub use orion_security::CsrfCookieMode;
 pub use client::extract_unix_peer_credentials;
 #[cfg(feature = "outbound-sse")]
 pub use outbound::SseClient;
-pub use client::{ClientTarget, ClientTlsConfig, OutboundHttpClient};
+pub use client::{ClientTarget, ClientTlsConfig, OutboundDefaults, OutboundHttpClient, OutboundResponse, RedirectPolicy};
+pub use client_interceptors::{OutboundRequestDraft, OutboundRequestMutator, OutboundResponseDraft, OutboundResponseMutator};
+pub use outbound_cookies::OutboundCookieStore;
 pub use request_descriptor::{OutboundVerb, RequestDescriptor};
 pub use outbound::PinConfig;
 #[cfg(feature = "rest-formats")]

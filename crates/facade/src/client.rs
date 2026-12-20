@@ -1,12 +1,8 @@
 //! SSRF-guarded outbound clients, SPKI pinning, UDS peer credentials, and SSE client.
 
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 #[path = "client_trace.rs"]
 mod client_trace;
@@ -14,9 +10,9 @@ mod client_trace;
 pub use client_trace::{OutboundBreaker, OutboundBreakerState};
 
 use orion_contracts::{DomainError, ErrorKind};
+use orion_security::{SecurityError, SsrfPolicy};
 #[cfg(all(unix, feature = "uds"))]
 use orion_contracts::PeerCredentials;
-use orion_security::{HeaderSanitize, SecurityError, SsrfPolicy};
 use crate::outbound::PinConfig;
 
 use crate::audit_bridge::AuditBridge;
@@ -32,12 +28,117 @@ pub enum ClientTarget {
 }
 
 /// Sovereign outbound TLS configuration (never exposes `rustls` types).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ClientTlsConfig {
  /// Optional custom CA bundle PEM bytes.
     pub ca_pem: Option<Vec<u8>>,
  /// Optional SPKI pinning configuration.
     pub spki_pins: Option<PinConfig>,
+    /// Optional client certificate PEM bytes for mutual TLS. Must be
+    /// paired with [`Self::client_key_pem`]; exactly one of the pair
+    /// set is rejected at exchange time.
+    pub client_cert_pem: Option<Vec<u8>>,
+    /// Optional client private key PEM bytes for mutual TLS. Never
+    /// rendered by `Debug`.
+    pub client_key_pem: Option<Vec<u8>>,
+}
+
+impl core::fmt::Debug for ClientTlsConfig {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ClientTlsConfig")
+            .field("ca_pem", &self.ca_pem.as_ref().map(Vec::len))
+            .field("spki_pins", &self.spki_pins.is_some())
+            .field("client_cert_pem", &self.client_cert_pem.is_some())
+            .field("client_key_pem", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Complete outbound response retained for inspection: status,
+/// all received header values in wire order, and the decoded body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundResponse {
+    /// HTTP status code of the final response.
+    pub status: u16,
+    /// Received headers as `(name, value)` pairs in wire order with
+    /// original casing; repeated names are preserved.
+    pub headers: Vec<(String, String)>,
+    /// Response body after content-encoding decoding (gzip when the
+    /// peer sent it), bounded by the caller's cap.
+    pub body: Vec<u8>,
+}
+
+impl OutboundResponse {
+    /// Returns the first value received for `name` (case-insensitive).
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Returns every value received for `name` (case-insensitive) in
+    /// wire order; multi-valued headers such as `set-cookie` keep all
+    /// of their entries.
+    #[must_use]
+    pub fn header_values(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
+    /// Returns `true` when the status is in the 2xx range.
+    #[must_use]
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+}
+
+/// Client-level defaults merged under per-call values on the pinned
+/// HTTP path. An explicit per-call header or query pair always wins
+/// over the same-named default; `timeout_ms: 0` in a call selects
+/// `default_timeout_ms` when set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutboundDefaults {
+    /// Headers prepended to every pinned request.
+    pub headers: Vec<(String, String)>,
+    /// Query pairs appended to every pinned request target.
+    pub query_params: Vec<(String, String)>,
+    /// `User-Agent` value sent when the call declares none.
+    pub user_agent: Option<String>,
+    /// Timeout applied when a call passes `timeout_ms == 0`.
+    pub default_timeout_ms: u64,
+}
+
+/// How the pinned client treats `3xx` responses. The default
+    /// never follows: the historical fetch path errors instead.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RedirectPolicy {
+    /// Return or reject redirect responses without following them.
+    #[default]
+    NoFollow,
+    /// Follow at most `max_hops` redirects (re-validating and
+    /// re-pinning every hop); `max_hops: 0` behaves as `NoFollow`.
+    BoundedFollow {
+        /// Maximum number of redirects followed per logical call.
+        max_hops: u32,
+    },
+}
+
+impl RedirectPolicy {
+    /// Returns the hop budget, or `None` when redirects are not followed.
+    #[must_use]
+    pub const fn max_hops(&self) -> Option<u32> {
+        match self {
+            Self::NoFollow => None,
+            Self::BoundedFollow { max_hops } => Some(*max_hops),
+        }
+    }
 }
 
 /// SSRF-enforced outbound HTTP client configuration and pre-flight validator.
@@ -51,6 +152,10 @@ pub struct OutboundHttpClient {
     parent_baggage: Option<String>,
     audit: Arc<AuditBridge>,
     breaker: Arc<std::sync::Mutex<client_trace::OutboundBreaker>>,
+    pub(crate) defaults: OutboundDefaults,
+    pub(crate) interceptors: std::sync::Arc<crate::client_interceptors::OutboundInterceptors>,
+    pub(crate) cookie_store: Option<std::sync::Arc<crate::outbound_cookies::OutboundCookieStore>>,
+    pub(crate) redirect_policy: RedirectPolicy,
 }
 
 impl OutboundHttpClient {
@@ -65,7 +170,40 @@ impl OutboundHttpClient {
             parent_baggage: None,
             audit: Arc::new(AuditBridge::new()),
             breaker: Arc::new(std::sync::Mutex::new(client_trace::OutboundBreaker::default())),
+            defaults: OutboundDefaults::default(),
+            interceptors: std::sync::Arc::new(crate::client_interceptors::OutboundInterceptors::default()),
+            cookie_store: None,
+            redirect_policy: RedirectPolicy::default(),
         }
+    }
+
+    /// Installs the shared cookie store consulted and updated on
+    /// the pinned HTTP path (never on the Unix-socket path).
+    #[must_use]
+    pub fn with_cookie_store(mut self, store: std::sync::Arc<crate::outbound_cookies::OutboundCookieStore>) -> Self {
+        self.cookie_store = Some(store);
+        self
+    }
+
+    /// Sets how redirect responses are treated on the pinned path.
+    #[must_use]
+    pub const fn with_redirect_policy(mut self, policy: RedirectPolicy) -> Self {
+        self.redirect_policy = policy;
+        self
+    }
+
+    /// Replaces the client-level defaults merged under per-call values
+    /// on the pinned HTTP path (not applied to the Unix-socket path).
+    #[must_use]
+    pub fn with_defaults(mut self, defaults: OutboundDefaults) -> Self {
+        self.defaults = defaults;
+        self
+    }
+
+    /// Returns the client-level defaults currently configured.
+    #[must_use]
+    pub const fn defaults(&self) -> &OutboundDefaults {
+        &self.defaults
     }
 
  /// Explicitly permits [`ClientTarget::Unix`] local socket targets.
@@ -140,136 +278,7 @@ impl OutboundHttpClient {
         crate::dns_guard::validate_resolved(addresses, &self.ssrf, self.audit.as_ref())
     }
 
-    fn fetch_blocking(
-        target: &ClientTarget,
-        payload: &[u8],
-        headers: &BTreeMap<String, String>,
-        verb: &str,
-        policy: SsrfPolicy,
-        audit: &crate::audit_bridge::AuditBridge,
-    ) -> Result<(u16, Vec<u8>), DomainError> {
-        let ClientTarget::Url(url) = target else {
-            return Err(Self::error(
-                ErrorKind::InvalidInput,
-                "FACADE_UNSUPPORTED_FETCH",
-                "unix sockets require a dedicated transport",
-            ));
-        };
-        let (authority, path) = Self::split_url(url)?;
-        let addresses: Vec<SocketAddr> = authority.to_socket_addrs().map_err(|_io| {
-            Self::error(ErrorKind::Unavailable, "FACADE_DNS_FAILED", "outbound resolution failed")
-        })?.collect();
-        if addresses.is_empty() {
-            return Err(Self::error(
-                ErrorKind::Unavailable,
-                "FACADE_DNS_EMPTY",
-                "outbound resolution returned no addresses",
-            ));
-        }
-        crate::dns_guard::validate_resolved(&addresses, &policy, audit)?;
-        let timeout = Duration::from_millis(10_000);
-        let mut stream = TcpStream::connect_timeout(&addresses[0], timeout).map_err(|_io| {
-            Self::error(ErrorKind::Unavailable, "FACADE_CONNECT_FAILED", "outbound connect failed")
-        })?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
-        let mut request = format!(
-            "{verb} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nAccept: */*\r\n"
-        );
-        for (name, value) in headers {
-            request.push_str(name);
-            request.push_str(": ");
-            request.push_str(value);
-            request.push_str("\r\n");
-        }
-        let declared_length =
-            headers.keys().any(|name| name.eq_ignore_ascii_case("content-length"));
-        if !declared_length && (!payload.is_empty() || verb != "GET") {
-            let _ = write!(request, "Content-Length: {}\r\n", payload.len());
-        }
-        request.push_str("\r\n");
-        stream.write_all(request.as_bytes()).map_err(|_io| {
-            Self::error(ErrorKind::Unavailable, "FACADE_WRITE_FAILED", "outbound request failed")
-        })?;
-        if !payload.is_empty() {
-            stream.write_all(payload).map_err(|_io| {
-                Self::error(ErrorKind::Unavailable, "FACADE_WRITE_FAILED", "outbound request failed")
-            })?;
-        }
-        let mut received = Vec::new();
-        let mut chunk = [0_u8; 8192];
-        let cap = 4 * 1024 * 1024;
-        while received.len() < cap {
-            let read = stream.read(&mut chunk).map_err(|_io| {
-                Self::error(ErrorKind::Unavailable, "FACADE_READ_FAILED", "outbound response failed")
-            })?;
-            if read == 0 {
-                break;
-            }
-            received.extend_from_slice(&chunk[..read]);
-        }
-        if received.len() >= cap {
-            let mut extra = [0_u8; 1];
-            match stream.read(&mut extra) {
-                Ok(0) => {}
-                Ok(_) => {
-                    return Err(Self::error(
-                        ErrorKind::InvalidInput,
-                        "FACADE_RESPONSE_TOO_LARGE",
-                        "outbound response exceeds cap",
-                    ));
-                }
-                Err(_) => {
-                    return Err(Self::error(
-                        ErrorKind::Unavailable,
-                        "FACADE_READ_FAILED",
-                        "outbound response failed",
-                    ));
-                }
-            }
-        }
-        let split = received
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .ok_or_else(|| {
-                Self::error(ErrorKind::InvalidInput, "FACADE_MALFORMED_RESPONSE", "missing header terminator")
-            })?;
-        let head = String::from_utf8_lossy(&received[..split]);
-        let status = head
-            .split_whitespace()
-            .nth(1)
-            .ok_or_else(|| {
-                Self::error(ErrorKind::InvalidInput, "FACADE_MALFORMED_STATUS", "missing status code")
-            })?
-            .parse::<u16>()
-            .map_err(|_e| {
-                Self::error(ErrorKind::InvalidInput, "FACADE_MALFORMED_STATUS", "invalid status code")
-            })?;
-        if (300..400).contains(&status) {
-            if let Some(location) = Self::header_value(&head, "location")
-                && HeaderSanitize::validate_location(location).is_err()
-            {
-                return Err(Self::error(
-                    ErrorKind::Forbidden,
-                    "FACADE_LOCATION_UNSAFE",
-                    "outbound Location header rejected by sanitizer",
-                ));
-            }
-            return Err(Self::error(
-                ErrorKind::Forbidden,
-                "FACADE_REDIRECT_BLOCKED",
-                "outbound redirect rejected by no-follow policy",
-            ));
-        }
-        if status >= 500 {
-            return Err(Self::error(
-                ErrorKind::Unavailable,
-                "FACADE_HTTP_STATUS",
-                "outbound response status is a server failure",
-            ));
-        }
-        Ok((status, received[split + 4..].to_vec()))
-    }
+
 
     pub(crate) fn error(kind: ErrorKind, code: &'static str, message: &'static str) -> DomainError {
         DomainError::new(kind, code, message)

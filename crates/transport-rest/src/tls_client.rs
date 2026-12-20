@@ -213,6 +213,89 @@ pub fn https_exchange_blocking_with_peer_check<F>(
 where
     F: FnOnce(&[u8]) -> Result<(), RestError>,
 {
+    https_exchange_inner(addr, server_name, ca_pem, None, timeout, request, max_bytes, check_leaf_der)
+}
+
+/// Performs one blocking HTTPS exchange presenting a client
+/// certificate (mutual TLS) from PEM bytes: `CERTIFICATE` for the
+/// certificate chain and a PKCS#8 `PRIVATE KEY` for the key.
+///
+/// # Errors
+///
+/// Returns [`RestError::TlsConfigError`] on TLS setup/IO failures,
+/// including unparsable client certificate or key material.
+#[expect(clippy::too_many_arguments, reason = "exchange parameters mirror the peer-check variant plus the client pair")]
+pub fn https_exchange_blocking_with_client_cert(
+    addr: SocketAddr,
+    server_name: &str,
+    ca_pem: &[u8],
+    client_cert_pem: &[u8],
+    client_key_pem: &[u8],
+    timeout: Duration,
+    request: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, RestError> {
+    https_exchange_inner(
+        addr,
+        server_name,
+        ca_pem,
+        Some((client_cert_pem, client_key_pem)),
+        timeout,
+        request,
+        max_bytes,
+        |_leaf| Ok(()),
+    )
+}
+
+/// Performs one blocking HTTPS exchange presenting a client
+/// certificate pair and validating the peer leaf with
+/// `check_leaf_der` after the handshake.
+///
+/// # Errors
+///
+/// Returns [`RestError::TlsConfigError`] on TLS setup/IO failures,
+/// or any error returned by `check_leaf_der`.
+#[expect(clippy::too_many_arguments, reason = "exchange parameters mirror the peer-check variant plus the client pair")]
+pub fn https_exchange_blocking_with_client_cert_and_peer_check<F>(
+    addr: SocketAddr,
+    server_name: &str,
+    ca_pem: &[u8],
+    client_cert_pem: &[u8],
+    client_key_pem: &[u8],
+    timeout: Duration,
+    request: &[u8],
+    max_bytes: usize,
+    check_leaf_der: F,
+) -> Result<Vec<u8>, RestError>
+where
+    F: FnOnce(&[u8]) -> Result<(), RestError>,
+{
+    https_exchange_inner(
+        addr,
+        server_name,
+        ca_pem,
+        Some((client_cert_pem, client_key_pem)),
+        timeout,
+        request,
+        max_bytes,
+        check_leaf_der,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal exchange carries the peer-check variant plus the optional client pair")]
+fn https_exchange_inner<F>(
+    addr: SocketAddr,
+    server_name: &str,
+    ca_pem: &[u8],
+    client_pair: Option<(&[u8], &[u8])>,
+    timeout: Duration,
+    request: &[u8],
+    max_bytes: usize,
+    check_leaf_der: F,
+) -> Result<Vec<u8>, RestError>
+where
+    F: FnOnce(&[u8]) -> Result<(), RestError>,
+{
     let mut roots = rustls::RootCertStore::empty();
     for ca in CertificateDer::pem_slice_iter(ca_pem) {
         roots.add(ca.map_err(|_e| RestError::TlsConfigError)?).map_err(|_e| RestError::TlsConfigError)?;
@@ -220,11 +303,23 @@ where
     if roots.is_empty() {
         return Err(RestError::TlsConfigError);
     }
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|_e| RestError::TlsConfigError)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_root_certificates(roots);
+    let mut config = match client_pair {
+        Some((cert_pem, key_pem)) => {
+            let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_e| RestError::TlsConfigError)?;
+            if certs.is_empty() {
+                return Err(RestError::TlsConfigError);
+            }
+            let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|_e| RestError::TlsConfigError)?;
+            builder.with_client_auth_cert(certs, key).map_err(|_e| RestError::TlsConfigError)
+        }
+        None => Ok(builder.with_no_client_auth()),
+    }?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let name = ServerName::try_from(server_name.to_owned()).map_err(|_e| RestError::TlsConfigError)?;
     let mut connection = rustls::ClientConnection::new(Arc::new(config), name).map_err(|_e| RestError::TlsConfigError)?;
