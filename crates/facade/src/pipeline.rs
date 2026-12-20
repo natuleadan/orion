@@ -1,17 +1,12 @@
-//! Canonical seven-stage operation pipeline with typed short-circuit semantics.
-//!
-//! Stages mirror the fixed order declared by `orion-runtime`: edge validation,
-//! canonical routing, route-aware policies and authentication, authorization
-//! and post-auth quotas, extractors with a raw-body digest, resilience plus
-//! application dispatch, and error translation with safe output.
+//! Canonical seven-stage operation pipeline with typed short-circuit semantics, mirroring
+//! the fixed `orion-runtime` order: edge validation, canonical routing, route-aware policies
+//! and authentication, authorization and quotas, extractors, resilience plus dispatch, and
+//! safe error translation.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use self::stages::{cancelled, now_millis};
 use orion_contracts::{CallContext, DomainError, ErrorKind, OperationOutput};
-use orion_resilience::{
-    BruteForceProtector, Bulkhead, TripGate, FailurePolicy, GcraLimiter, IdempotencyGuard,
-    LoadShedder, RateLimiter, RetryPolicy, SlidingWindowLimiter, TokenBucketLimiter,
-};
+use orion_resilience::{BruteForceProtector, Bulkhead, TripGate, FailurePolicy, GcraLimiter, IdempotencyGuard, LoadShedder, RateLimiter, RetryPolicy, SlidingWindowLimiter, TokenBucketLimiter};
 use orion_runtime::{HookRegistry, PipelineStage, StageChain};
 use orion_security::AllowedHosts;
 use crate::pipeline_hooks::{StageHook, run_hooks_before, run_remaining_hooks};
@@ -19,12 +14,20 @@ use crate::route_policies::{RoutePolicy, RouteTable};
 use crate::shared::{Shared, SharedGuards};
 pub use crate::pipeline_request::PipelineRequest;
 use crate::transport_quotas::UniformQuota;
+#[path = "pipeline/builders_impl.rs"]
+mod builders_impl;
+mod csrf_stage;
 mod stages;
+#[path = "pipeline/idempotency_claim.rs"]
+mod idempotency_claim;
 mod quotas;
+pub use quotas::{QuotaRefundPolicy, RateLimitHeaderMode};
 pub(crate) mod quota_headers;
 mod error_chain;
 mod dispatch_budget;
 mod invoke;
+mod participants;
+pub(crate) use participants::Participant;
 mod pre_filter;
 pub(crate) mod panic_guard;
 mod guards;
@@ -36,64 +39,79 @@ mod response_policies;
 mod identity;
 mod minimal;
 pub use identity::AuthIdentity;
-/// Authentication hook used by stage 3.
-pub trait AuthHook: Send + Sync {
-    /// Resolves a subject from headers, returning `None` for public calls.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] when credentials are present but invalid.
-    fn authenticate(
-        &self,
-        headers: &BTreeMap<String, String>,
-    ) -> Result<Option<String>, DomainError>;
-    /// Resolves full identity metadata (subject, optional tenant, assigned roles).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] when credentials are present but invalid.
-    fn authenticate_identity(
-        &self,
-        headers: &BTreeMap<String, String>,
-    ) -> Result<Option<AuthIdentity>, DomainError> {
-        self.authenticate(headers).map(|opt| opt.map(AuthIdentity::new))
-    }
-    /// Verifies a fresh MFA step-up token for an authenticated subject.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] (`Forbidden`) when step-up is unavailable.
-    fn require_mfa_step_up(
-        &self,
-        _headers: &BTreeMap<String, String>,
-        _subject: &str,
-        _now_unix: u64,
-        _max_age_secs: u64,
-    ) -> Result<(), DomainError> {
-        Err(DomainError::new(ErrorKind::Forbidden, "AUTH_MFA_UNSUPPORTED", "step-up unavailable"))
-    }
-}
+#[path = "pipeline/auth_hook.rs"]
+mod auth_hook;
+pub use auth_hook::AuthHook;
+
 /// Shared live feature-flag evaluator used by route gates.
 type FeatureChecker = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// Whether panics caught by the pipeline boundary are reported to a log sink (no stable codes leak).
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum PanicReporting {
+    /// Panics convert to the fixed 500 silently (default, unchanged).
+    Silent,
+    /// Panics additionally emit one line per panic to the given sink.
+    LogToSink(std::sync::Arc<dyn orion_contracts::LogSink>),
+}
+
+impl std::fmt::Debug for PanicReporting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Silent => f.write_str("PanicReporting::Silent"),
+            Self::LogToSink(_) => f.write_str("PanicReporting::LogToSink(..)"),
+        }
+    }
+}
+
+/// Builder-level panic reporting switch ([`AppBuilder::with_panic_reporting`]).
+///
+/// [`AppBuilder::with_panic_reporting`]: crate::AppBuilder::with_panic_reporting
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum PanicReportingMode {
+    /// No panic reporting (default, unchanged).
+    #[default]
+    Silent,
+    /// Report panics to the application logger sink when one is configured;
+    /// without a logger this stays silent.
+    LogToSink,
+}
+
+/// Whether interceptor chains are skipped for unmatched requests (CORS preflight exempt); default off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum BypassUnmatchedRequests {
+    /// Interceptors run for every request (default).
+    #[default]
+    Off,
+    /// Unmatched requests bypass interceptor chains entirely.
+    On,
+}
+
+/// Whole-response error renderer: `Some(output)` replaces the error outcome.
+pub type ErrorRendererFn = Arc<dyn Fn(&CallContext, &DomainError) -> Option<OperationOutput> + Send + Sync>;
+
 /// Seven-stage pipeline composed from Sans-IO policies and the operation port.
 pub struct Pipeline {
-    allowed_hosts: Option<AllowedHosts>, allowed_origins: Option<Vec<String>>, skip_paths: Vec<String>,
+    allowed_hosts: Option<AllowedHosts>, allowed_origins: Option<Vec<String>>, skip_paths: Vec<String>, skip_rules: Vec<orion_runtime::SkipRule>,
     max_body_bytes: Option<u64>, max_response_bytes: Option<u64>, uniform_quota: Option<UniformQuota>,
-    pre_rate: Option<Shared<RateLimiter>>, pre_gcra: Option<Shared<GcraLimiter>>,
+    pre_rate: Option<Shared<RateLimiter>>, pre_gcra: Option<Shared<GcraLimiter>>, rate_limit_header_mode: RateLimitHeaderMode, quota_refund_policy: QuotaRefundPolicy, quota_grants: quotas::QuotaGrants,
     post_rate: Option<Shared<RateLimiter>>, token_bucket: Option<Shared<TokenBucketLimiter>>,
     #[cfg(feature = "resilience")]
     error_chain: crate::request_hooks::ErrorRecoveryChain,
-    window_limiter: Option<Shared<SlidingWindowLimiter>>, auth: Option<Box<dyn AuthHook>>, guard: Option<Box<dyn RouteGuard>>,
-    named_guards: BTreeMap<String, Arc<dyn RouteGuard>>,
-    exception_filters: Vec<Arc<dyn crate::interceptor::ErrorRecoverer>>,
+    window_limiter: Option<Shared<SlidingWindowLimiter>>, auth: Option<Box<dyn AuthHook>>,
+    participants: Vec<Participant>,
+    error_renderer: Option<ErrorRendererFn>, json_codec: Option<Arc<dyn orion_codec::JsonCodec>>, default_layout: Option<String>,
     idempotency: Option<Shared<IdempotencyGuard>>,
     breaker: Option<Shared<TripGate>>, route_breakers: std::collections::BTreeMap<String, Shared<TripGate>>, bulkhead: Option<Shared<Bulkhead>>, breaker_probe: Option<quota_headers::BreakerProbeGuard>,
     breaker_observer: Option<Arc<dyn orion_resilience::BreakerObserver>>,
     shedder: Option<LoadShedder>,
     bruteforce: Option<Shared<BruteForceProtector>>,
     retry: Option<RetryPolicy>,
+    retry_predicate: Option<orion_resilience::RetryPredicateFn>,
     failure_policy: FailurePolicy,
-    timeout_ms: Option<u64>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, rate_key_resolver: Option<crate::shared::RateKeyResolver>, rate_key_path_resolver: Option<crate::shared::RateKeyPathResolver>,
+    timeout_ms: Option<u64>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, rate_key_resolver: Option<crate::shared::RateKeyResolver>, rate_key_path_resolver: Option<crate::shared::RateKeyPathResolver>, app_state: Option<Arc<crate::state::AppState>>,
     pub(crate) route_table: Option<RouteTable>,
     features: BTreeSet<String>,
     feature_checker: Option<FeatureChecker>,
@@ -101,55 +119,36 @@ pub struct Pipeline {
     chain_valid: bool,
     hooks: Vec<Box<dyn StageHook>>,
     lifecycle_hooks: Option<std::sync::Arc<HookRegistry>>,
-    guard_denied_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    interceptors: Vec<Arc<dyn crate::interceptor::InvocationInterceptor>>,
-    route_interceptors: Vec<(String, Arc<dyn crate::interceptor::InvocationInterceptor>)>,
+    access_refused_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     stages: Vec<PipelineStage>,
     keepalive: HttpKeepAliveBuffer,
-    csrf_cookie_mode: Option<orion_security::CsrfCookieMode>, subject_slot: Option<Arc<std::sync::Mutex<Option<String>>>>,
-    dynamic_etag: bool,
-    outcome_metrics: bool,
+    csrf_cookie_mode: Option<orion_security::CsrfCookieMode>, csrf_signing_key: Option<[u8; 32]>, subject_slot: Option<Arc<std::sync::Mutex<Option<String>>>>, panic_reporting: PanicReporting, auth_challenge_mode: crate::route_policies::AuthChallengeMode,
+    dynamic_etag: bool, outcome_metrics: bool, bypass_unmatched_requests: BypassUnmatchedRequests,
 }
 impl Default for Pipeline {
     fn default() -> Self {
         Self {
-            allowed_hosts: None,
-            allowed_origins: None,
-            skip_paths: Vec::new(),
+            allowed_hosts: None, allowed_origins: None,
+            skip_paths: Vec::new(), skip_rules: Vec::new(),
             max_body_bytes: None, max_response_bytes: None, uniform_quota: None,
-            pre_rate: None, pre_gcra: None,
-            post_rate: None,
-            token_bucket: None,
+            pre_rate: None, pre_gcra: None, rate_limit_header_mode: RateLimitHeaderMode::RejectionOnly, quota_refund_policy: QuotaRefundPolicy::ServerErrorOnly, quota_grants: quotas::QuotaGrants::default(),
+            post_rate: None, token_bucket: None,
             #[cfg(feature = "resilience")]
             error_chain: crate::request_hooks::ErrorRecoveryChain::new(),
             window_limiter: None,
-            auth: None, guard: None,
-            named_guards: BTreeMap::new(),
-            exception_filters: Vec::new(),
-            idempotency: None,
-            breaker: None, breaker_probe: None,
+            auth: None,
+            participants: Vec::new(),
+            error_renderer: None, json_codec: None, default_layout: None,
+            idempotency: None, breaker: None, breaker_probe: None,
             route_breakers: std::collections::BTreeMap::new(), breaker_observer: None,
-            bulkhead: None,
-            shedder: None,
-            bruteforce: None,
-            retry: None,
+            bulkhead: None, shedder: None, bruteforce: None, retry: None, retry_predicate: None,
             failure_policy: FailurePolicy::FailClosed,
-            timeout_ms: None, request_scope: None, rate_key_resolver: None, rate_key_path_resolver: None,
-            route_table: None,
-            features: BTreeSet::new(),
-            feature_checker: None,
-            chain: None,
-            chain_valid: true,
-            hooks: Vec::new(),
-            lifecycle_hooks: None,
-            guard_denied_flag: None,
-            interceptors: Vec::new(),
-            route_interceptors: Vec::new(),
-            stages: Vec::new(),
+            timeout_ms: None, request_scope: None, rate_key_resolver: None, rate_key_path_resolver: None, app_state: None,
+            route_table: None, features: BTreeSet::new(), feature_checker: None, chain: None, chain_valid: true,
+            hooks: Vec::new(), lifecycle_hooks: None, access_refused_flag: None, stages: Vec::new(),
             keepalive: HttpKeepAliveBuffer::new(),
-            csrf_cookie_mode: None, subject_slot: None,
-            dynamic_etag: false,
-            outcome_metrics: false,
+            csrf_cookie_mode: None, csrf_signing_key: None, subject_slot: None, panic_reporting: PanicReporting::Silent, auth_challenge_mode: crate::route_policies::AuthChallengeMode::LegacyBasicOnly,
+            dynamic_etag: false, bypass_unmatched_requests: BypassUnmatchedRequests::Off, outcome_metrics: false,
         }
     }
 }
@@ -161,17 +160,16 @@ impl std::fmt::Debug for Pipeline {
             .finish_non_exhaustive()
     }
 }
-/// Ingress resolution: canonical path, skip flag, matched route and optional preflight.
+/// Ingress resolution: canonical path, skipped stages, matched route and optional preflight.
 type ResolvedRequest = (
     String,
-    bool,
+    Vec<orion_runtime::SkipStage>,
     Option<(String, RoutePolicy)>,
     Option<OperationOutput>,
 );
 /// Precomputed idempotency identity: body fingerprint plus canonical key.
 struct IdempotencyContext {
-    fingerprint: [u8; 32],
-    key: String,
+    fingerprint: [u8; 32], key: String,
 }
 impl Pipeline {
     /// Creates an empty pipeline with neutral defaults.
@@ -188,7 +186,7 @@ impl Pipeline {
     /// Applies a declarative runtime chain: stage presence, order and bypasses.
     #[must_use]
     pub fn with_chain(mut self, chain: &StageChain) -> Self {
-        self.chain_valid = chain.validate().is_ok(); self.skip_paths = chain.skip_paths().to_vec(); self.chain = Some(chain.clone()); self
+        self.chain_valid = chain.validate().is_ok(); self.skip_paths = chain.skip_paths().to_vec(); self.skip_rules = chain.skip_rules().to_vec(); self.chain = Some(chain.clone()); self
     }
     /// Registers behavior for a custom stage inserted into the chain.
     #[must_use]
@@ -196,7 +194,7 @@ impl Pipeline {
     /// Registers one onion call interceptor around handler invocation.
     /// Pre-handler failures become outcomes flowing through `after` phases and egress hooks like handler errors.
     #[must_use]
-    pub fn with_interceptor(mut self, interceptor: Arc<dyn crate::interceptor::InvocationInterceptor>) -> Self { self.interceptors.push(interceptor); self }
+    pub fn with_interceptor(mut self, interceptor: Arc<dyn crate::interceptor::InvocationInterceptor>) -> Self { self.register_participant(Participant::Interceptor(interceptor)); self }
     pub(super) fn allows(&self, stage: &str) -> bool {
         self.chain
             .as_ref()
@@ -267,12 +265,27 @@ impl Pipeline {
     /// Sets the authentication hook for stage 3.
     #[must_use]
     pub fn with_auth(mut self, auth: Box<dyn AuthHook>) -> Self { self.auth = Some(auth); self }
-    /// Registers one exception filter (outermost error recovery).
+    /// Registers one error recoverer; later registrations are consulted first.
     #[must_use]
-    pub fn with_exception_filter(mut self, filter: Arc<dyn crate::interceptor::ErrorRecoverer>) -> Self { self.exception_filters.push(filter); self }
+    pub fn with_error_recoverer(mut self, recoverer: Arc<dyn crate::interceptor::ErrorRecoverer>) -> Self { self.register_participant(Participant::ErrorRecoverer(recoverer)); self }
+    /// Installs a whole-response error renderer consulted after error recoverers.
+    #[must_use]
+    pub fn with_error_renderer(mut self, renderer: ErrorRendererFn) -> Self { self.error_renderer = Some(renderer); self }
+    /// Installs a pluggable body validator run before the handler (opt-in).
+    #[must_use]
+    pub fn with_body_checker(mut self, validator: Arc<dyn crate::interceptor::BodyChecker>) -> Self { self.register_participant(Participant::BodyChecker(validator)); self }
+    /// Installs a pluggable JSON codec for body-schema parsing (opt-in).
+    #[must_use]
+    pub fn with_json_codec(mut self, codec: Arc<dyn orion_codec::JsonCodec>) -> Self { self.json_codec = Some(codec); self }
+    /// Sets the default template layout applied when a view call passes none.
+    #[must_use]
+    pub fn with_default_layout(mut self, layout: impl Into<String>) -> Self { self.default_layout = Some(layout.into()); self }
     /// Sets the idempotency guard for stages 5 and 6.
     #[must_use]
     pub fn with_idempotency(mut self, guard: IdempotencyGuard) -> Self { self.idempotency = Some(Shared::Shared(Arc::new(std::sync::Mutex::new(guard)))); self }
+    /// Installs the application state bag exposed to stages and handlers (opt-in).
+    #[must_use]
+    pub fn with_app_state(mut self, state: Arc<crate::state::AppState>) -> Self { self.app_state = Some(state); self }
     /// Sets the circuit breaker for stage 6.
     #[must_use]
     pub fn with_breaker(mut self, breaker: TripGate) -> Self { self.breaker = Some(Shared::Shared(std::sync::Arc::new(std::sync::Mutex::new(breaker)))); self }
@@ -334,6 +347,9 @@ impl Pipeline {
     /// Sets the retry policy for failed handler invocations.
     #[must_use]
     pub fn with_retry(mut self, retry: RetryPolicy) -> Self { self.retry = Some(retry); self }
+    /// Sets the predicate consulted on handler failure signals before retrying.
+    #[must_use]
+    pub fn with_retry_predicate(mut self, predicate: orion_resilience::RetryPredicateFn) -> Self { self.retry_predicate = Some(predicate); self }
     /// Sets the failure policy gating retries when the breaker is open.
     #[must_use]
     pub fn with_failure_policy(mut self, policy: FailurePolicy) -> Self { self.failure_policy = policy; self }
@@ -374,39 +390,6 @@ impl Pipeline {
     /// Installs a preconfigured keep-alive buffer on the pipeline.
     #[must_use]
     pub fn with_keepalive(mut self, buffer: HttpKeepAliveBuffer) -> Self { self.keepalive = buffer; self }
-    /// Enables opt-in CSRF double-submit cookie issuance on safe requests and rotation on mutations.
-    #[must_use]
-    pub const fn with_csrf_cookie_issuance(mut self, mode: orion_security::CsrfCookieMode) -> Self { self.csrf_cookie_mode = Some(mode); self }
-    /// Records RED outcome counters at the `invoke` exit (opt-in).
-    ///
-    /// Off by default so the hot path pays no counter updates unless a
-    /// metrics consumer wants them; the application builder enables this
-    /// when a metrics surface is configured. Direct `Pipeline` users
-    /// (and custom factories that never call this) previously recorded
-    /// outcomes unconditionally and must now opt in explicitly.
-    #[must_use]
-    pub const fn with_outcome_metrics(mut self) -> Self { self.outcome_metrics = true; self }
-    /// Returns whether RED outcome recording is enabled for this pipeline.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn outcome_metrics_enabled(&self) -> bool { self.outcome_metrics }
-    /// Enables weak dynamic `ETag` on 200 GET/HEAD without one; matching `If-None-Match` answers 304.
-    #[must_use]
-    pub const fn with_dynamic_etag(mut self) -> Self { self.dynamic_etag = true; self }
-    /// Attaches request-scoped providers resolved once per call correlation.
-    #[must_use]
-    pub fn with_request_scope(mut self, registry: Arc<crate::scoped_providers::ScopedProviderRegistry>) -> Self { self.request_scope = Some(registry); self }
-    pub(crate) fn with_request_scope_opt(mut self, registry: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>) -> Self { if let Some(registry) = registry { self.request_scope = Some(registry); } self }
-    /// Installs a consumer rate-limit key resolver for this pipeline.
-    #[must_use]
-    pub fn with_rate_key_resolver(mut self, resolver: impl Fn(&orion_contracts::CallContext, &std::collections::BTreeMap<String, String>) -> Option<String> + Send + Sync + 'static) -> Self { self.rate_key_resolver = Some(Arc::new(resolver)); self }
-    /// Installs a consumer rate-limit key resolver receiving `(ctx, headers, path)`.
-    #[must_use]
-    pub fn with_rate_key_path_resolver(mut self, resolver: impl Fn(&orion_contracts::CallContext, &std::collections::BTreeMap<String, String>, &str) -> Option<String> + Send + Sync + 'static) -> Self { self.rate_key_path_resolver = Some(Arc::new(resolver)); self }
-    /// Registers an interceptor scoped to request paths matching `prefix`.
-    #[must_use]
-    pub fn with_route_interceptor(mut self, prefix: impl Into<String>, interceptor: Arc<dyn crate::interceptor::InvocationInterceptor>) -> Self { self.route_interceptors.push((prefix.into(), interceptor)); self }
-    pub(crate) fn with_subject_slot(mut self, slot: Option<Arc<std::sync::Mutex<Option<String>>>>) -> Self { self.subject_slot = slot; self }
     /// Runs all seven stages and returns the operation output.
     ///
     /// # Errors
@@ -414,8 +397,20 @@ impl Pipeline {
     /// Returns [`DomainError`] when any stage short-circuits or the operation
     /// fails. Server-side messages are reduced to the stable code in stage 7.
     pub async fn invoke(&mut self, req: PipelineRequest<'_>) -> Result<OperationOutput, DomainError> {
+        let req = match (&req.app_state(), &self.app_state) { (None, Some(state)) => req.with_app_state(Arc::clone(state)), _ => req };
+        let enhanced_ctx_storage;
+        let existing_extensions = req.ctx().extension_state::<crate::state::DispatchExtensions>();
+        let needs_merge = (self.app_state.is_some() && existing_extensions.as_ref().and_then(|e| e.app_state.clone()).is_none()) || (self.json_codec.is_some() && existing_extensions.as_ref().and_then(|e| e.json_codec.clone()).is_none()) || (self.default_layout.is_some() && existing_extensions.as_ref().is_none_or(|e| e.default_layout.is_none()));
+        let req = if needs_merge {
+            let merged = crate::state::DispatchExtensions { app_state: existing_extensions.as_ref().and_then(|e| e.app_state.clone()).or_else(|| self.app_state.clone()), namespaced_state: existing_extensions.as_ref().and_then(|e| e.namespaced_state.clone()).or_else(|| req.namespaced_state()), json_codec: existing_extensions.as_ref().and_then(|e| e.json_codec.clone()).or_else(|| self.json_codec.clone().map(crate::state::JsonCodecHandle)), max_ranges: existing_extensions.as_ref().map_or(0, |e| e.max_ranges), default_layout: existing_extensions.as_ref().and_then(|e| e.default_layout.clone()).or_else(|| self.default_layout.clone()) };
+            let erased: Arc<dyn std::any::Any + Send + Sync> = Arc::new(merged);
+            enhanced_ctx_storage = req.ctx().clone().with_extension_state(erased);
+            req.with_ctx_owned(&enhanced_ctx_storage)
+        } else { req };
+        self.quota_grants = quotas::QuotaGrants::default();
         let started = std::time::Instant::now();
         let max_resp = self.effective_max_response_bytes();
+        let call_ctx = req.ctx();
         let result = match (self.invoke_inner(req).await, max_resp) {
             (Ok(out), Some(cap)) if u64::try_from(out.payload.len()).unwrap_or(u64::MAX) > cap => {
                 Err(DomainError::new(
@@ -426,7 +421,9 @@ impl Pipeline {
             }
             (res, _) => res,
         };
+        let result = match result { Err(error) if !call_ctx.cancellation().is_cancelled() => match &self.error_renderer { Some(renderer) => match renderer(call_ctx, &error) { Some(output) if max_resp.is_none_or(|cap| u64::try_from(output.payload.len()).unwrap_or(u64::MAX) <= cap) => Ok(output), Some(_) => Err(DomainError::new(ErrorKind::PayloadTooLarge, "RESPONSE_CEILING_EXCEEDED", "response exceeded MaxResponseBytes")), None => Err(error) }, None => Err(error) }, other => other };
         let status = result.as_ref().map_or_else(|err| err.kind().http_status(), |out| out.status);
+        self.apply_quota_refund(&result);
         if self.outcome_metrics {
             crate::access_log::record_http_outcome(status, started);
         }
@@ -440,19 +437,14 @@ impl Pipeline {
         if req.ctx().cancellation().is_cancelled() { return Err(cancelled()); }
         if let Some(minimal) = self.invoke_minimal(&mut req, now_ms).await { return minimal; }
         let mut executed_hooks = BTreeSet::new();
-        let (_canonical, skip, route, preflight) = match self.resolve_request(&req) {
+        let (_canonical, skip_stages, route, preflight) = match self.resolve_request(&req) {
             Ok(resolved) => resolved,
             Err(err) => return self.recover_pre_handler(&req, None, now_ms, err).await,
         };
         if let Some(output) = preflight { return Ok(output); }
         let rv = route.as_ref().map(|(pattern, policy)| (pattern.as_ref(), policy));
-        let auth_skip = if skip {
-            pre_filter::AuthSkip::Bypass
-        } else {
-            pre_filter::AuthSkip::Enforce
-        };
         let (subject_owned, effective_ctx, idem, mut lease_guard) =
-            match self.run_pre_handler(&req, rv, auth_skip, now_ms, &mut executed_hooks) {
+            match self.run_pre_handler(&req, rv, &skip_stages, now_ms, &mut executed_hooks) {
                 Ok(pre_filter::PreHandlerOutcome::Early(output)) => return Ok(output),
                 Ok(pre_filter::PreHandlerOutcome::PostAuthErr { effective_ctx, error }) => {
                     let eff_req = req.with_ctx(&effective_ctx);
@@ -474,7 +466,7 @@ impl Pipeline {
             .await;
         // Filters see only the translated (redacted) error.
         let mut outcome = self.translate(outcome);
-        self.apply_exception_filters(&eff_req, &mut outcome).await;
+        self.apply_error_recoverers(&eff_req, &mut outcome).await;
         // Resolve the idempotency lease against the post-interceptor
         // outcome before any egress early return can abandon it.
         match &outcome {

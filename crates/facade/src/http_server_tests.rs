@@ -137,13 +137,13 @@ fn trusted_proxy_cidrs_gate_forwarded_headers() {
         is_http2: false,
     };
     assert_eq!(
-        effective_client_ip(peer, &request, &lan),
+        effective_client_ip(peer, &request, &lan, "x-forwarded-for"),
         "8.8.8.8",
         "rightmost untrusted hop wins when trusted"
     );
     let untrusted = parse_trusted_cidrs(&Vec::<String>::new());
     assert_eq!(
-        effective_client_ip(peer, &request, &untrusted),
+        effective_client_ip(peer, &request, &untrusted, "x-forwarded-for"),
         "10.0.0.5",
         "untrusted peers cannot spoof client ip"
     );

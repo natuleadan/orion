@@ -7,19 +7,28 @@ use crate::http_dispatch::{correlation_headers, error_body_correlated};
 use crate::http_io::ResponseBodyMode;
 
 impl H2Service {
+    #[expect(clippy::too_many_arguments, reason = "h2c finish wires outcome, headers and started instant")]
     pub(super) fn finish_h2c_response(
         &self,
         outcome: crate::http_dispatch::DispatchResult,
         accept_encoding: Option<&str>,
+        request_headers: &std::collections::BTreeMap<String, String>,
         req_id: &str,
         ts_ms: u64,
         body_mode: ResponseBodyMode,
+        started: std::time::Instant,
     ) -> (hyper::Response<OwnedBody>, u16, u64, Option<String>) {
         let is_head = matches!(body_mode, ResponseBodyMode::HeadOnly);
         match outcome {
             Ok((status, body, mut response_headers)) => {
                 for (k, v) in correlation_headers(req_id, ts_ms) {
                     response_headers.entry(k).or_insert(v);
+                }
+                if let Some((name, value)) = crate::http_dispatch::response_time_header(self.policies.response_time_header_mode, started) {
+                    response_headers.entry(String::from(name)).or_insert(value);
+                }
+                for (name, value) in self.policies.security_headers_for(if matches!(self.transport_security, crate::http_version::TransportSecurity::Tls) { orion_security::TransportPosture::Tls } else { orion_security::TransportPosture::Plain }) {
+                    response_headers.entry(name.clone()).or_insert_with(|| value.clone());
                 }
                 let status_forbids = crate::http_io::status_forbids_body(status);
                 let forbids_body = status_forbids || is_head;
@@ -30,6 +39,8 @@ impl H2Service {
                         Some(&self.policies),
                         status,
                         accept_encoding,
+                        request_headers.get("cache-control").map(String::as_str),
+                        request_headers.get("range").map(String::as_str),
                         &mut response_headers,
                         body,
                     )
@@ -159,7 +170,7 @@ mod tests {
     fn finish_head_suppresses_body_but_keeps_content_length() {
         let svc = service();
         let outcome: crate::http_dispatch::DispatchResult = Ok((200, b"hello world".to_vec(), BTreeMap::new()));
-        let (response, status, bytes, _) = svc.finish_h2c_response(outcome, None, "req", 0, crate::http_io::ResponseBodyMode::HeadOnly);
+        let (response, status, bytes, _) = svc.finish_h2c_response(outcome, None, &std::collections::BTreeMap::new(), "req", 0, crate::http_io::ResponseBodyMode::HeadOnly, std::time::Instant::now());
         assert_eq!(status, 200);
         assert_eq!(bytes, 11, "logged bytes stay the GET length");
         assert_eq!(
@@ -207,7 +218,7 @@ mod tests {
     fn finish_get_keeps_the_body() {
         let svc = service();
         let outcome: crate::http_dispatch::DispatchResult = Ok((200, b"hello world".to_vec(), BTreeMap::new()));
-        let (response, _, _, _) = svc.finish_h2c_response(outcome, None, "req", 0, crate::http_io::ResponseBodyMode::Normal);
+        let (response, _, _, _) = svc.finish_h2c_response(outcome, None, &std::collections::BTreeMap::new(), "req", 0, crate::http_io::ResponseBodyMode::Normal, std::time::Instant::now());
         assert_eq!(collect_body(response.into_body()), b"hello world".to_vec(), "GET body intact");
     }
 

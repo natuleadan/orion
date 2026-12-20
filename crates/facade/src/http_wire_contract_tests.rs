@@ -183,7 +183,7 @@ fn graceful_cancel_mid_request_closes_after_response() {
             is_http2: false,
         };
         let peer: std::net::SocketAddr = "127.0.0.1:4321".parse().expect("peer");
-        let disposition = crate::http_dispatch::finish_connection(
+        let disposition = Box::pin(crate::http_dispatch::finish_connection(
             &mut server,
             targets,
             crate::request_hooks::request_id_from(&req),
@@ -193,7 +193,7 @@ fn graceful_cancel_mid_request_closes_after_response() {
             ResponseVersion::Http11,
             None,
             &mut String::new(),
-        )
+        ))
         .await;
         assert!(matches!(disposition, ConnectionDisposition::Close), "cancel during request closes gracefully");
         let mut out = Vec::new();

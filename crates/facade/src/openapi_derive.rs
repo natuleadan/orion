@@ -13,7 +13,48 @@ use orion_codec::{
     parameters_from_schema,
 };
 
+use crate::openapi_adapter::{OpenApiAdapter, ReferenceUiConfig};
 use crate::route_policies::RouteTable;
+
+/// Which documentation UI a derived adapter serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OpenApiUi {
+    /// Built-in neutral page (no external assets).
+    Neutral,
+    /// Self-contained interactive reference UI.
+    Reference(ReferenceUiConfig),
+    /// Consumer-supplied HTML served verbatim at the UI path.
+    Consumer(String),
+}
+
+impl OpenApiUi {
+    pub(crate) fn build(self, document: &orion_codec::OpenApiDocument) -> Result<OpenApiAdapter, orion_codec::CodecError> {
+        match self {
+            Self::Neutral => OpenApiAdapter::try_with_neutral_ui(document),
+            Self::Reference(config) => OpenApiAdapter::try_with_reference_ui_config(document, &config),
+            Self::Consumer(html) => OpenApiAdapter::try_new(document, html),
+        }
+    }
+}
+
+/// Pending derived-document configuration consumed at `AppBuilder::build`.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct OpenApiDerivedConfig {
+    /// Document title.
+    pub title: String,
+    /// Document version.
+    pub version: String,
+    /// Route policy table the derivation reads schemas and auth modes from.
+    pub table: crate::route_policies::RouteTable,
+    /// Path prefixes (segment-boundary) excluded from the document.
+    pub hidden_prefixes: Vec<String>,
+    /// Documentation UI to serve.
+    pub ui: OpenApiUi,
+}
+
+
 
 fn extract_path_params(pattern: &str) -> (String, Vec<OperationParameter>) {
     let mut normalized_segments = Vec::new();
@@ -85,8 +126,29 @@ pub fn derive_openapi_document(
     routes: &[(&'static str, &'static str)],
     table: &RouteTable,
 ) -> OpenApiDocument {
+    derive_openapi_document_filtered(title, version, routes, table, &[])
+}
+
+/// Like [`derive_openapi_document`], excluding routes under any
+/// `hidden_prefixes` entry (segment-boundary match on the raw path).
+/// Filtering happens before any schema registration, so hidden routes
+/// contribute nothing to the document.
+#[must_use]
+pub fn derive_openapi_document_filtered(
+    title: impl Into<String>,
+    version: impl Into<String>,
+    routes: &[(&'static str, &'static str)],
+    table: &RouteTable,
+    hidden_prefixes: &[&str],
+) -> OpenApiDocument {
     let mut document = OpenApiDocument::new(title, version);
     for &(method, raw_path) in routes {
+        if hidden_prefixes
+            .iter()
+            .any(|prefix| orion_runtime::skip_prefix_matches(prefix, raw_path))
+        {
+            continue;
+        }
         let (path, path_params) = extract_path_params(raw_path);
         let matched = table
             .policy_for(raw_path)
@@ -176,4 +238,28 @@ pub fn derive_openapi_document(
         );
     }
     document
+}
+
+/// Builds a derived adapter from the mux's current route inventory and a
+/// pending builder config. Called at `AppBuilder::build` **before** the
+/// adapter is registered, so the document never contains itself.
+///
+/// # Errors
+///
+/// Returns [`DomainError`](orion_contracts::DomainError) when the derived
+/// document cannot be rendered.
+pub(crate) fn build_derived_adapter(
+    mux: &crate::mux::ProtocolMux,
+    config: &crate::openapi_adapter::OpenApiDerivedConfig,
+) -> Result<crate::openapi_adapter::OpenApiAdapter, orion_contracts::DomainError> {
+    let routes = mux.routes_metadata();
+    let hidden: Vec<&str> = config.hidden_prefixes.iter().map(String::as_str).collect();
+    let document = derive_openapi_document_filtered(
+        config.title.clone(),
+        config.version.clone(),
+        &routes,
+        &config.table,
+        &hidden,
+    );
+    Ok(config.ui.clone().build(&document)?)
 }

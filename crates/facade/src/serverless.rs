@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use orion_contracts::{CancellationToken, DomainError, OperationInvoker};
+use orion_contracts::{CancellationToken, DomainError, ErrorKind, OperationInvoker};
 
 use crate::access_log::{capture_log_fields, elapsed_ms, record_http_outcome, unix_ms_u64};
 use crate::admission::ConnectionAdmission;
@@ -23,7 +23,7 @@ use crate::http_dispatch::{correlation_headers, error_body_correlated, sanitize_
 use crate::http_server::HttpRequest;
 use crate::mux::ProtocolMux;
 use crate::pipeline::Pipeline;
-use crate::request_hooks::{emit_pre_dispatch_rejection, request_id_from};
+use crate::request_hooks::emit_pre_dispatch_rejection;
 use crate::route_policies::RoutePolicies;
 use crate::server_span::ServerSpanCapture;
 
@@ -67,7 +67,14 @@ pub struct ServerlessApp {
     policies: RoutePolicies,
     hooks: Option<Arc<orion_runtime::HookRegistry>>,
     admission: Option<ConnectionAdmission>,
+    services: Option<Arc<orion_runtime::ComponentEntry>>, services_boot: tokio::sync::Mutex<Option<Result<(), String>>>,
 }
+
+#[path = "serverless_boot.rs"]
+mod boot_impl;
+#[path = "serverless_test.rs"]
+mod test_impl;
+pub use test_impl::TestOptions;
 
 impl ServerlessApp {
     /// Creates an adapter over the given mux, invoker, and pipeline factory.
@@ -84,22 +91,60 @@ impl ServerlessApp {
             policies: RoutePolicies::default(),
             hooks: None,
             admission: None,
+            services: None,
+            services_boot: tokio::sync::Mutex::new(None),
         }
+    }
+
+    /// Builds an adapter from already-assembled parts (used by
+    /// `crate::app::App::to_serverless` so socket-built policies carry over).
+    pub(crate) fn from_parts(
+        mux: Arc<ProtocolMux>, invoker: Arc<dyn OperationInvoker>, factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
+        policies: RoutePolicies, hooks: Option<Arc<orion_runtime::HookRegistry>>, admission: Option<ConnectionAdmission>,
+        services: Option<Arc<orion_runtime::ComponentEntry>>,
+    ) -> Self {
+        Self {
+            mux,
+            invoker,
+            factory,
+            policies,
+            hooks,
+            admission,
+            services,
+            services_boot: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// Installs managed services booted lazily on the first modelled request.
+    #[must_use]
+    pub fn with_services(mut self, services: Arc<orion_runtime::ComponentEntry>) -> Self { self.services = Some(services); self }
+
+    /// Installs the application state bag published to handlers and
+    /// managed-service entries.
+    #[must_use]
+    pub fn with_app_state(mut self, state: Arc<crate::state::AppState>) -> Self { self.policies.app_state = Some(state); self }
+
+    /// Installs the namespaced backing state store exposed to handlers.
+    #[must_use]
+    pub fn with_shared_state_store(mut self, store: Arc<dyn orion_contracts::CacheStore>, prefix: impl Into<String>) -> Self {
+        self.policies.namespaced_state = Some(crate::state::NamespacedStateStore::new(store, prefix));
+        self
+    }
+
+    /// Installs a pluggable JSON codec used for inbound JSON parsing.
+    #[must_use]
+    pub fn with_json_codec(mut self, codec: Arc<dyn orion_codec::JsonCodec>) -> Self {
+        self.policies.json_codec = Some(crate::state::JsonCodecHandle(codec));
+        self
     }
 
     /// Sets the route policies evaluated for modelled requests.
     #[must_use]
-    pub fn with_policies(mut self, policies: RoutePolicies) -> Self {
-        self.policies = policies;
-        self
-    }
+    pub fn with_policies(mut self, policies: RoutePolicies) -> Self { self.policies = policies; self }
 
     /// Registers lifecycle hooks emitted around modelled serverless invocations.
     #[must_use]
-    pub fn with_hooks(mut self, hooks: Arc<orion_runtime::HookRegistry>) -> Self {
-        self.hooks = Some(hooks);
-        self
-    }
+    pub fn with_hooks(mut self, hooks: Arc<orion_runtime::HookRegistry>) -> Self { self.hooks = Some(hooks); self }
 
     /// Installs orthogonal request admission control for modelled invocations.
     #[must_use]
@@ -139,20 +184,74 @@ impl ServerlessApp {
         self
     }
 
-    /// Sets phase timeouts stored on the modelled route policies.
+    /// Honors the named forwarded-for header from trusted proxies
+    /// (default `x-forwarded-for`); invalid names are ignored.
     #[must_use]
-    pub const fn with_timeouts(mut self, timeouts: crate::server_config::ServerTimeouts) -> Self {
-        self.policies.timeouts = timeouts;
+    pub fn with_proxy_header(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        if crate::proxy_trust::valid_proxy_header_name(&name) {
+            self.policies.proxy_header = Some(name.to_ascii_lowercase());
+        }
         self
     }
+
+    /// Trusts loopback peers as proxies.
+    #[must_use]
+    pub const fn trust_loopback(mut self) -> Self {
+        self.policies.proxy_trust.include_loopback_ranges = true;
+        self
+    }
+
+    /// Trusts RFC 1918 / unique-local peers as proxies.
+    #[must_use]
+    pub const fn trust_private_networks(mut self) -> Self {
+        self.policies.proxy_trust.include_private_ranges = true;
+        self
+    }
+
+    /// Trusts link-local peers as proxies.
+    #[must_use]
+    pub const fn trust_link_local(mut self) -> Self {
+        self.policies.proxy_trust.include_link_local_ranges = true;
+        self
+    }
+
+    /// Sets phase timeouts stored on the modelled route policies.
+    #[must_use]
+    pub const fn with_timeouts(mut self, timeouts: crate::server_config::ServerTimeouts) -> Self { self.policies.timeouts = timeouts; self }
 
     /// Dispatches one modelled request through the pipeline.
     ///
     /// # Panics
     ///
-    /// Panics when the static loopback peer address fails to parse,
-    /// which cannot happen for the constant.
+    /// Panics when the static loopback peer address fails to parse (constant).
     pub async fn handle(&self, request: ServerlessRequest) -> ServerlessResponse {
+        self.handle_inner(request, CancellationToken::new()).await
+    }
+
+    /// Dispatches one modelled request with an explicit optional deadline.
+    /// `None` means no deadline (exactly [`Self::handle`]); expiry cancels
+    /// the request token before returning `Err`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::RequestTimeout`] when the deadline expires.
+    pub async fn handle_with_timeout(&self, request: ServerlessRequest, timeout: Option<std::time::Duration>) -> Result<ServerlessResponse, DomainError> {
+        let Some(deadline) = timeout else {
+            return Ok(self.handle(request).await);
+        };
+        let token = CancellationToken::new();
+        let child = token.child();
+        match tokio::time::timeout(deadline, self.handle_inner(request, child)).await {
+            Ok(response) => Ok(response),
+            Err(_elapsed) => {
+                token.cancel();
+                Err(DomainError::new(ErrorKind::RequestTimeout, "REQUEST_TIMEOUT", "serverless request timed out"))
+            }
+        }
+    }
+
+    async fn handle_inner(&self, request: ServerlessRequest, cancellation: CancellationToken) -> ServerlessResponse {
         let started = std::time::Instant::now();
         let ts_ms = unix_ms_u64();
         let mut http_request = HttpRequest {
@@ -168,41 +267,29 @@ impl ServerlessApp {
         };
         let accept_encoding = http_request.headers.get("accept-encoding").cloned();
         let policies = &self.policies;
-        let cancellation = CancellationToken::new();
         let peer: SocketAddr = "127.0.0.1:0".parse().expect("loopback peer parses");
-        let request_id = request_id_from(&http_request);
+        let request_id = crate::request_hooks::normalize_request_id(&mut http_request, self.policies.request_id_mode);
+        if self.services.is_some() && self.boot_services_once().await.is_err() {
+            let error = DomainError::new(ErrorKind::Unavailable, "SVC_BOOT_FAILED", "managed service boot failed");
+            let log_capture = policies.access_log.as_ref().map(|_| capture_log_fields(&http_request));
+            return self.reject_early(&error, &request_id, ts_ms, started, log_capture.as_ref(), None);
+        }
         let mut log_capture = policies.access_log.as_ref().map(|_| capture_log_fields(&http_request));
         if let Some(captured) = &mut log_capture { request_id.clone_into(&mut captured.request_id); }
-        let span_capture = policies
-            .span_exporter
-            .as_ref()
-            .map(|runtime| ServerSpanCapture::capture(&http_request, &self.mux, runtime.clone()));
+        let span_capture = policies.span_exporter.as_ref().map(|runtime| ServerSpanCapture::capture(&http_request, &self.mux, runtime.clone()));
         if let (Some(captured), Some(span)) = (&mut log_capture, &span_capture) {
             captured.span_id = crate::access_log::hex_bytes(&span.context().span_id);
             if captured.trace_id.is_empty() {
                 captured.trace_id = crate::access_log::hex_bytes(&span.context().trace_id);
             }
         }
-        let template = if policies.metrics_opt_ins.status {
-            crate::server_span::route_template(&self.mux, &http_request.method, &http_request.path)
-        } else {
-            None
-        };
+        let template = if policies.metrics_opt_ins.status { crate::server_span::route_template(&self.mux, &http_request.method, &http_request.path) } else { None };
         let path_has_template =
             template.is_some() || self.mux.has_route_template(&http_request.method, &http_request.path);
         let method_label = crate::server_span::static_method(&http_request.method);
         let _req_guard = match self.admission.as_ref().map(ConnectionAdmission::start_request) {
             Some(Ok(guard)) => Some(guard),
-            Some(Err(err)) => {
-                return self.reject_early(
-                    &err,
-                    &request_id,
-                    ts_ms,
-                    started,
-                    log_capture.as_ref(),
-                    span_capture.as_ref(),
-                );
-            }
+            Some(Err(err)) => return self.reject_early(&err, &request_id, ts_ms, started, log_capture.as_ref(), span_capture.as_ref()),
             None => None,
         };
         if let Err(err) = sanitize_inbound(&mut http_request, peer, policies) {
@@ -232,7 +319,7 @@ impl ServerlessApp {
             orion_contracts::record_unmatched();
         }
         let (response, response_bytes, error_code) =
-            self.finish_response(outcome, accept_encoding.as_deref(), &request_id, ts_ms);
+            self.finish_response(outcome, accept_encoding.as_deref(), &request_id, ts_ms, &http_request.headers, started);
         if let Some(runtime) = &policies.access_log {
             runtime.emit_captured(
                 log_capture.as_ref(),
@@ -254,16 +341,23 @@ impl ServerlessApp {
         accept_encoding: Option<&str>,
         request_id: &str,
         ts_ms: u64,
+        request_headers: &BTreeMap<String, String>,
+        started: std::time::Instant,
     ) -> (ServerlessResponse, u64, Option<String>) {
         match outcome {
             Ok((status, body, mut headers)) => {
                 for (name, value) in correlation_headers(request_id, ts_ms) {
                     headers.entry(name).or_insert(value);
                 }
+                if let Some((name, value)) = crate::http_dispatch::response_time_header(self.policies.response_time_header_mode, started) {
+                    headers.entry(String::from(name)).or_insert(value);
+                }
                 let body = crate::http_server::maybe_compress_response(
                     Some(&self.policies),
                     status,
                     accept_encoding,
+                    request_headers.get("cache-control").map(String::as_str),
+                    request_headers.get("range").map(String::as_str),
                     &mut headers,
                     body,
                 );
@@ -276,6 +370,17 @@ impl ServerlessApp {
                 let bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
                 let mut headers = correlation_headers(request_id, ts_ms);
                 headers.insert(String::from("content-type"), String::from("application/problem+json"));
+                if let Some((name, value)) = crate::http_dispatch::response_time_header(self.policies.response_time_header_mode, started) {
+                    headers.entry(String::from(name)).or_insert(value);
+                }
+                for (name, value) in crate::http_dispatch::auth_challenge_headers(
+                    self.policies.auth_challenge_mode,
+                    self.policies.basic_realm.as_deref(),
+                    request_headers,
+                    error.kind().http_status(),
+                ) {
+                    headers.insert(name, value);
+                }
                 (
                     ServerlessResponse {
                         status: error.kind().http_status(),

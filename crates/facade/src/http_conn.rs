@@ -1,6 +1,5 @@
 //! Persistent HTTP/1.1 connection loop, live WebSocket sessions, and live SSE streaming.
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use orion_contracts::CancellationToken;
@@ -20,14 +19,13 @@ use crate::http_io::{
 use crate::http_server::HttpRequest;
 use crate::http_targets::ConnectionTargets;
 use crate::pipeline::HttpKeepAliveBuffer;
+#[path = "http_conn_helpers.rs"]
+mod helpers_impl;
+pub(crate) use helpers_impl::{header_requests_close, rejection_version_for};
 
 /// Upper bound on sequential HTTP/1.1 requests served on one persistent socket.
 pub(crate) const MAX_KEEPALIVE_REQUESTS: usize = 1_000;
 
-fn header_requests_close(headers: &BTreeMap<String, String>) -> bool {
-    // Header names are lower-cased during parsing, so the direct lookup is exact.
-    headers.get("connection").is_some_and(|value| value.split(',').any(|token| token.trim().eq_ignore_ascii_case("close")))
-}
 
 /// Computes whether the persistent socket may remain open after this exchange.
 pub(crate) fn compute_disposition(
@@ -54,12 +52,16 @@ async fn write_correlated_error<S: tokio::io::AsyncWrite + Unpin>(
     log_capture: Option<&LogCapture>,
     started: std::time::Instant,
     targets: &ConnectionTargets,
+    request_headers: &std::collections::BTreeMap<String, String>,
     body_mode: ResponseBodyMode,
 ) {
     let ts_ms = unix_ms_u64();
     let body = error_body_correlated(error, req_id, ts_ms);
     let mut headers = correlation_headers(req_id, ts_ms);
     headers.insert(String::from("content-type"), String::from("application/problem+json"));
+    for (name, value) in crate::http_dispatch::auth_challenge_headers(targets.policies.auth_challenge_mode, targets.policies.basic_realm.as_deref(), request_headers, status) {
+        headers.insert(name, value);
+    }
     let options = crate::http_io::ResponseWriteOptions::http11(
         targets.transport_security,
         targets.policies.timeouts,
@@ -116,7 +118,7 @@ where
                 status,
                 &err,
             );
-            write_correlated_error(stream, status, &err, req_id, log_capture, started, targets, ResponseBodyMode::for_method(&request.method))
+            write_correlated_error(stream, status, &err, req_id, log_capture, started, targets, &request.headers, ResponseBodyMode::for_method(&request.method))
                 .await;
             return LiveProtocol::Handled;
         }
@@ -200,7 +202,7 @@ async fn try_handle_live_sse<S: tokio::io::AsyncWrite + Unpin>(
         let bearer = request
             .headers
             .get("authorization")
-            .and_then(|value| value.strip_prefix("Bearer "));
+            .and_then(|v| crate::pipeline_auth::bearer_scheme_token(v));
         let api_key = request.headers.get("x-api-key").map(String::as_str);
         let internal = request.headers.get("x-internal-token").map(String::as_str);
         if let Err(auth_err) = router.authenticate(bearer, None, api_key, internal, None, 0) {
@@ -220,6 +222,7 @@ async fn try_handle_live_sse<S: tokio::io::AsyncWrite + Unpin>(
                 log_capture.as_ref(),
                 started,
                 targets,
+                &request.headers,
                 ResponseBodyMode::for_method(&request.method),
             )
             .await;
@@ -246,6 +249,7 @@ async fn try_handle_live_sse<S: tokio::io::AsyncWrite + Unpin>(
                 &corr,
                 targets.transport_security,
                 targets.policies.timeouts,
+                targets.policies.security_headers_for(if matches!(targets.transport_security, crate::http_version::TransportSecurity::Tls) { orion_security::TransportPosture::Tls } else { orion_security::TransportPosture::Plain }),
                 targets.cancellation.clone(),
             )
             .await
@@ -273,6 +277,7 @@ async fn try_handle_live_sse<S: tokio::io::AsyncWrite + Unpin>(
                 log_capture.as_ref(),
                 started,
                 targets,
+                &request.headers,
                 ResponseBodyMode::for_method(&request.method),
             )
             .await;
@@ -364,14 +369,6 @@ struct ConnectionLoopState {
     connection_started: std::time::Instant,
 }
 
-/// Chooses the response version for a parse-time rejection (`HTTP/1.0` only when the buffer marked it).
-pub(crate) fn rejection_version_for(
-    buffer: &HttpKeepAliveBuffer,
-    err: &orion_contracts::DomainError,
-) -> ResponseVersion {
-    let _ = err;
-    buffer.last_http10()
-}
 
 async fn run_one_http_request<S>(
     stream: &mut S,
@@ -426,7 +423,7 @@ where
         return disposition;
     }
 
-    let req_id = crate::request_hooks::request_id_from(&request);
+    let req_id = crate::request_hooks::normalize_request_id(&mut request, targets.policies.request_id_mode);
     let Ok(request_guard) = admit_and_sanitize(stream, &mut request, &req_id, log_capture.as_ref(), started, peer, targets, state.keepalive_buffer.last_http10()).await else {
         return ConnectionDisposition::Close;
     };
@@ -455,7 +452,7 @@ where
         drop(request_guard);
         return actual;
     }
-    let actual = finish_connection(stream, targets.clone(), req_id, request, peer, requested, response_version, log_capture, &mut state.head_scratch).await;
+    let actual = Box::pin(finish_connection(stream, targets.clone(), req_id, request, peer, requested, response_version, log_capture, &mut state.head_scratch)).await;
     drop(request_guard);
     actual
 }
@@ -477,15 +474,7 @@ pub(crate) async fn handle_connection_loop<S>(
         connection_started: std::time::Instant::now(),
     };
     for request_count in 0..MAX_KEEPALIVE_REQUESTS {
-        if run_one_http_request(
-            &mut stream,
-            peer,
-            &targets,
-            version,
-            &mut state,
-            request_count,
-        )
-        .await
+        if Box::pin(run_one_http_request(&mut stream, peer, &targets, version, &mut state, request_count)).await
             == ConnectionDisposition::Close
         {
             break;

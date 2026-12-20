@@ -19,43 +19,16 @@ use std::time::Instant;
 use orion_contracts::{AccessLogMode, LogSink};
 use crate::http_server::HttpRequest;
 
+#[path = "access_log_format.rs"]
+mod format_impl;
+pub use format_impl::{AccessLogFormat, AccessLogSubjectMode, AccessLogExtraFieldProvider, RedirectLogLevel};
 
-/// Controls whether the authenticated subject is emitted in access-log lines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub enum AccessLogSubjectMode {
-    /// Omit `subject` from access-log lines (default, PII-safe).
-    #[default]
-    Omit,
-    /// Include `subject` when available on the captured request.
-    Include,
-}
+/// Skip predicate over captured request fields.
+pub type AccessLogExcluder = Arc<dyn Fn(&LogCapture) -> bool + Send + Sync>;
+/// Completion callback invoked after an emitted line with captured fields and status.
+pub type AccessLogCompletionHook = Arc<dyn Fn(&LogCapture, u16) + Send + Sync>;
 
-/// Log severity emitted for `3xx` redirect responses in access logs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub enum RedirectLogLevel {
-    /// Emit `info` (default).
-    #[default]
-    Info,
-    /// Emit `debug`.
-    Debug,
-    /// Emit `warn`.
-    Warn,
-    /// Emit `error`.
-    Error,
-}
 
-impl RedirectLogLevel {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Info => "info",
-            Self::Debug => "debug",
-            Self::Warn => "warn",
-            Self::Error => "error",
-        }
-    }
-}
 
 /// Runtime access-log configuration shared across connections.
 #[derive(Clone)]
@@ -64,10 +37,14 @@ pub(crate) struct AccessLogRuntime {
     mode: AccessLogMode,
     sample_permille: u32,
     subject_mode: AccessLogSubjectMode,
+    format: AccessLogFormat,
     redirect_level: RedirectLogLevel,
     slow_threshold_ms: Option<u64>,
     sse_slow_threshold_ms: Option<u64>,
     counter: Arc<AtomicU64>,
+    extra_fields: Vec<(String, AccessLogExtraFieldProvider)>,
+    excluder: Option<AccessLogExcluder>,
+    completion_hook: Option<AccessLogCompletionHook>,
 }
 
 impl fmt::Debug for AccessLogRuntime {
@@ -94,12 +71,18 @@ impl AccessLogRuntime {
     /// most `sample_permille` of every thousand eligible responses
     /// (values above 1000 behave as 1000).
     pub(crate) fn new(sink: Arc<dyn LogSink>, mode: AccessLogMode, sample_permille: u32) -> Self {
-        Self { sink, mode, sample_permille: sample_permille.min(1_000), subject_mode: AccessLogSubjectMode::Omit, redirect_level: RedirectLogLevel::Info, slow_threshold_ms: None, sse_slow_threshold_ms: None, counter: Arc::new(AtomicU64::new(0)) }
+        Self { sink, mode, sample_permille: sample_permille.min(1_000), subject_mode: AccessLogSubjectMode::Omit, format: AccessLogFormat::KeyValue, redirect_level: RedirectLogLevel::Info, slow_threshold_ms: None, sse_slow_threshold_ms: None, counter: Arc::new(AtomicU64::new(0)), extra_fields: Vec::new(), excluder: None, completion_hook: None }
     }
 
     /// Configures whether the authenticated subject is included in access logs.
     pub(crate) const fn with_subject_mode(mut self, subject_mode: AccessLogSubjectMode) -> Self {
         self.subject_mode = subject_mode;
+        self
+    }
+
+    /// Configures the line format (key=value default or JSON preset).
+    pub(crate) fn with_format(mut self, format: AccessLogFormat) -> Self {
+        self.format = format;
         self
     }
 
@@ -115,11 +98,7 @@ impl AccessLogRuntime {
     /// sampling still apply first: suppressed lines are never marked.
     /// SSE requests use the SSE threshold when set, falling back to
     /// the normal one.
-    pub(crate) const fn with_slow_thresholds(
-        mut self,
-        normal_ms: Option<u64>,
-        sse_ms: Option<u64>,
-    ) -> Self {
+    pub(crate) const fn with_slow_thresholds(mut self, normal_ms: Option<u64>, sse_ms: Option<u64>) -> Self {
         self.slow_threshold_ms = normal_ms;
         self.sse_slow_threshold_ms = sse_ms;
         self
@@ -140,6 +119,9 @@ impl AccessLogRuntime {
         error_code: Option<&str>,
     ) {
         use std::fmt::Write as _;
+        if self.excluder.as_ref().is_some_and(|skip| skip(captured)) {
+            return;
+        }
         if !self.mode.should_log(status) || self.sample_permille == 0 {
             return;
         }
@@ -158,6 +140,28 @@ impl AccessLogRuntime {
         let slow = slow_threshold.is_some_and(|threshold| duration_ms >= threshold);
         let base_level = level_for_status(status, self.redirect_level);
         let level = if slow && base_level == "info" { "warn" } else { base_level };
+        let access_line = format_impl::AccessLogLine {
+            captured,
+            status,
+            level,
+            duration_ms,
+            response_body_bytes,
+            error_code,
+            slow,
+            include_subject: matches!(self.subject_mode, AccessLogSubjectMode::Include),
+        };
+        if let AccessLogFormat::Template(pattern) = &self.format {
+            self.emit_template(pattern, &access_line, captured, status);
+            return;
+        }
+        if matches!(self.format, AccessLogFormat::Json) {
+            let line = format_impl::render_json_line(access_line);
+            self.sink.emit(&line);
+            if let Some(done) = &self.completion_hook {
+                done(captured, status);
+            }
+            return;
+        }
         // One-pass borrowed render: identical bytes to building typed fields
         // and formatting them (timestamp/duration excepted only by the clock),
         // without cloning captured fields or allocating per field.
@@ -209,6 +213,9 @@ impl AccessLogRuntime {
             text_field!("subject", captured.subject.as_deref().unwrap_or(""));
         }
         self.sink.emit(&line);
+        if let Some(done) = &self.completion_hook {
+            done(captured, status);
+        }
     }
 
     /// Flushes the wrapped sink (called once at application shutdown).
@@ -253,9 +260,10 @@ impl AccessLogRuntime {
 ///
 /// Captured before inbound sanitization so pre-dispatch rejections can
 /// be logged with the same shape as dispatched responses; values still
-/// pass through the redacting formatter in [`AccessLogRuntime::maybe_emit`].
+/// pass through the redacting formatter in the access-log runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LogCapture {
+#[non_exhaustive]
+pub struct LogCapture {
     /// Upper-case HTTP method token.
     pub(crate) method: String,
     /// Raw request path.

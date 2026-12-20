@@ -25,15 +25,12 @@ impl Pipeline {
     /// Returns a `422` failed validation (or body-not-JSON) before any
     /// interceptor or handler runs.
     pub(super) fn validate_route_body(
+        &self,
         req: &PipelineRequest<'_>,
         route: Option<(&str, &RoutePolicy)>,
     ) -> Result<(), DomainError> {
-        let Some((_, policy)) = route else {
-            return Ok(());
-        };
-        let Some(schema) = policy.body_schema else {
-            return Ok(());
-        };
+        let schema = route.and_then(|(_, policy)| policy.body_schema);
+        if let Some(schema) = schema {
         // A present non-JSON Content-Type is a media-type mismatch (415);
         // an absent one keeps the lenient parse path below.
         if let Some(content_type) = req.headers().iter().find(|(name, _)| name.eq_ignore_ascii_case("content-type")).map(|(_, value)| value.as_str())
@@ -42,11 +39,28 @@ impl Pipeline {
             return Err(DomainError::new(ErrorKind::UnsupportedMediaType, "VALIDATION_BODY_MEDIA_TYPE", "request body Content-Type is not JSON"));
         }
         let text = core::str::from_utf8(&req.call().payload).map_err(|_err| DomainError::new(ErrorKind::InvalidInput, "VALIDATION_BODY_JSON", "request body is not utf-8"))?;
-        let json = orion_codec::parse_json(text).map_err(|_err| DomainError::new(ErrorKind::InvalidInput, "VALIDATION_BODY_JSON", "request body is not valid JSON"))?;
-        orion_codec::validate::validate_json(&json, schema)
+        let json = match self.effective_json_codec(req.ctx()) {
+            Some(codec) => codec.decode(text).map_err(|e| DomainError::with_owned_message(ErrorKind::InvalidInput, "VALIDATION_BODY_JSON", format!("request body is not valid JSON: {e}")))?,
+            None => orion_codec::parse_json(text).map_err(|_err| DomainError::new(ErrorKind::InvalidInput, "VALIDATION_BODY_JSON", "request body is not valid JSON"))?,
+        };
+            orion_codec::validate::validate_json(&json, schema)?;
+        }
+        if let Some(validator) = &self.body_validator {
+            let body = &req.call().payload;
+            let header_skip = req.headers().iter().any(|(name, value)| name.eq_ignore_ascii_case("x-skip-body-validation") && value.trim() == "1");
+            if matches!(req.method(), "POST" | "PUT" | "PATCH" | "DELETE" | "QUERY") && !body.is_empty() && !header_skip && req.ctx().local("skip_body_validation") != Some("1") {
+                validator.validate_body(req.ctx(), body)?;
+            }
+        }
+        Ok(())
     }
 
-    /// Projects a successful output through the route output schema,
+    /// Effective codec: pipeline-configured, else the ctx-extension one.
+    pub(super) fn effective_json_codec(&self, ctx: &orion_contracts::CallContext) -> Option<std::sync::Arc<dyn orion_codec::JsonCodec>> {
+        self.json_codec.clone().or_else(|| ctx.extension_state::<crate::state::DispatchExtensions>().and_then(|ext| ext.json_codec.clone()).map(|h| std::sync::Arc::clone(&h.0)))
+    }
+
+    /// Projects a successful output through the route output schema (when configured).
     /// when declared, for the call's projection role.
     ///
     /// Empty payloads pass through untouched; a declared schema with
@@ -57,6 +71,7 @@ impl Pipeline {
     /// Returns `EGRESS_PROJECTION_FAILED` when the payload is not
     /// valid JSON for the declared schema or cannot be re-rendered.
     pub(super) fn project_route_output(
+        &self,
         req: &PipelineRequest<'_>,
         route: Option<(&str, &RoutePolicy)>,
         mut output: OperationOutput,
@@ -79,11 +94,9 @@ impl Pipeline {
         };
         let text =
             core::str::from_utf8(&output.payload).map_err(|_err| failed())?;
-        let json = orion_codec::parse_json(text).map_err(|_err| failed())?;
+        let json = match &self.json_codec { Some(codec) => codec.decode(text).map_err(|_err| failed())?, None => orion_codec::parse_json(text).map_err(|_err| failed())? };
         let projected = orion_codec::project_for_context(&json, schema, req.ctx());
-        output.payload = orion_codec::to_json_string(&projected)
-            .map_err(|_err| failed())?
-            .into_bytes();
+        output.payload = match self.effective_json_codec(req.ctx()) { Some(codec) => codec.encode(&projected).map_err(|_err| failed())?.into_bytes(), None => orion_codec::to_json_string(&projected).map_err(|_err| failed())?.into_bytes() };
         Ok(output)
     }
 
@@ -177,11 +190,13 @@ impl Pipeline {
         let err = DomainError::from(orion_resilience::ResilienceError::RateLimited);
         let mut metadata = BTreeMap::new();
         metadata.insert(String::from("Content-Type"), String::from("application/problem+json"));
-        metadata.insert(String::from("RateLimit"), format!("limit={limit}, remaining=0, reset={retry_seconds}"));
-        metadata.insert(String::from("RateLimit-Limit"), limit.to_string());
-        metadata.insert(String::from("RateLimit-Remaining"), String::from("0"));
-        metadata.insert(String::from("RateLimit-Reset"), retry_seconds.to_string());
-        metadata.insert(String::from("RateLimit-Policy"), format!("{limit};w={window_seconds};burst={limit}"));
+        if self.rate_limit_header_mode != super::RateLimitHeaderMode::Suppressed {
+            metadata.insert(String::from("RateLimit"), format!("limit={limit}, remaining=0, reset={retry_seconds}"));
+            metadata.insert(String::from("RateLimit-Limit"), limit.to_string());
+            metadata.insert(String::from("RateLimit-Remaining"), String::from("0"));
+            metadata.insert(String::from("RateLimit-Reset"), retry_seconds.to_string());
+            metadata.insert(String::from("RateLimit-Policy"), format!("{limit};w={window_seconds};burst={limit}"));
+        }
         metadata.insert(String::from("Retry-After"), retry_seconds.to_string());
         OperationOutput { status: 429, payload: crate::http_dispatch::error_body(&err), metadata }
     }
@@ -199,7 +214,7 @@ impl Pipeline {
         output: OperationOutput,
         _now_ms: u64,
     ) -> Result<OperationOutput, DomainError> {
-        match Self::project_route_output(req, route, output) {
+        match self.project_route_output(req, route, output) {
             Ok(projected) => Ok(projected),
             Err(error) => self.finish_chained(route, error),
         }
@@ -214,8 +229,15 @@ impl Pipeline {
         output: OperationOutput,
     ) -> Result<OperationOutput, DomainError> {
         let tail = (|| -> Result<OperationOutput, DomainError> {
-            let mut output = Self::project_route_output(req, route, output)?;
+            let mut output = self.project_route_output(req, route, output)?;
             self.attach_response_policies(req, route, &mut output)?; self.apply_dynamic_etag(req, &mut output);
+            if self.rate_limit_header_mode == super::RateLimitHeaderMode::SuccessAndRejection
+                && let Some(grant) = self.quota_grants.precedence()
+            {
+                output.metadata.entry(String::from("RateLimit-Limit")).or_insert_with(|| grant.limit.to_string());
+                output.metadata.entry(String::from("RateLimit-Remaining")).or_insert_with(|| grant.remaining.to_string());
+                output.metadata.entry(String::from("RateLimit-Reset")).or_insert_with(|| grant.reset_after_ms.div_ceil(1_000).to_string());
+            }
             self.check_uniform_egress(output.payload.len())?;
             self.check_parity()?;
             Ok(output)
@@ -239,7 +261,7 @@ impl Pipeline {
                 if req.ctx().cancellation().is_cancelled() {
                     break;
                 }
-                match super::panic_guard::catch_future(|| {
+                match super::panic_guard::catch_future_labeled("exception-filter", self.panic_sink(), || {
                     filter.filter_with_headers(req.ctx(), req.headers(), error)
                 })
                 .await
@@ -272,9 +294,7 @@ impl Pipeline {
         now_ms: u64,
         budget: DispatchBudget,
     ) -> Result<OperationOutput, DomainError> {
-        if let (Some(slot), Some(sub)) = (&self.subject_slot, subject)
-            && let Ok(mut guard) = slot.lock()
-        {
+        if let (Some(slot), Some(sub)) = (&self.subject_slot, subject) && let Ok(mut guard) = slot.lock() {
             *guard = Some(sub.to_owned());
         }
         let effective_ctx_storage;
@@ -286,10 +306,7 @@ impl Pipeline {
             }
             None => req.ctx(),
         };
-        let has_route_match = self
-            .route_interceptors
-            .iter()
-            .any(|(prefix, _)| req.path().starts_with(prefix.as_str()));
+        let has_route_match = self.route_interceptors.iter().any(|(prefix, _)| req.path().starts_with(prefix.as_str()));
         let active_interceptors: Vec<Arc<dyn crate::interceptor::InvocationInterceptor>> =
             if has_route_match {
                 let mut combined = self.interceptors.clone();
@@ -311,10 +328,12 @@ impl Pipeline {
             effective_ctx,
             req.call(),
             req.headers(),
+            self.panic_sink(),
         )
         .await;
+        let replaced_ctx_storage = before.ctx;
+        let effective_ctx: &CallContext = replaced_ctx_storage.as_ref().unwrap_or(effective_ctx);
         let mut charged = false;
-        let mut quota_refund_due = false;
         // Snapshot before the handler may take the owned call: the uniform
         // release below must not re-read a call that is already gone.
         let call_payload_len = req.call().payload.len();
@@ -327,7 +346,7 @@ impl Pipeline {
                 Err(error) => Err(error),
                 Ok(permit) => {
                     let core = match self.check_selected_breaker(budget.route_template.as_deref(), now_ms, budget.failure_policy) {
-                        Ok(Some(output)) => { quota_refund_due = true; Ok(output) }
+                        Ok(Some(output)) => { self.quota_grants.breaker_refused = true; Ok(output) }
                         Err(error) => Err(error),
                         Ok(None) => {
                         self.stages.push(PipelineStage::Handler);
@@ -356,7 +375,6 @@ impl Pipeline {
         if charged {
             self.release_uniform_ingress(call_payload_len);
         }
-        if quota_refund_due { self.release_quotas(req, subject); }
         crate::interceptor::run_after_chain(
             if has_route_match {
                 &active_interceptors
@@ -368,6 +386,7 @@ impl Pipeline {
             req.call(),
             req.headers(),
             &mut outcome,
+            self.panic_sink(),
         )
         .await;
         outcome
@@ -383,7 +402,7 @@ impl Pipeline {
         &mut self,
         req: &mut PipelineRequest<'_>,
         ctx: &CallContext,
-        subject: Option<&str>,
+        _subject: Option<&str>,
         now_ms: u64,
         budget: DispatchBudget,
     ) -> Result<OperationOutput, DomainError> {
@@ -411,15 +430,23 @@ impl Pipeline {
                 req.call().clone()
             };
             let responded = match budget.timeout_ms {
-                Some(ms) => match tokio::time::timeout(
-                    std::time::Duration::from_millis(ms),
-                    super::panic_guard::catch_future(|| req.invoker().invoke(ctx, call)),
-                )
-                .await
-                {
+                Some(ms) => {
+                    // Fresh child token per attempt: cancelling it on
+                    // timeout signals only this attempt's invocation,
+                    // never the shared parent context or later retries.
+                    let child = ctx.cancellation().child();
+                    let attempt_ctx = ctx.clone().with_cancellation(child.clone());
+                    match tokio::time::timeout(
+                        std::time::Duration::from_millis(ms),
+                        super::panic_guard::catch_future_labeled("handler", self.panic_sink(), || req.invoker().invoke(&attempt_ctx, call)),
+                    )
+                    .await
+                    {
                     Ok(Ok(outcome)) => outcome,
                     Ok(Err(panic_err)) => Err(panic_err),
-                    Err(_) => Err(match budget.timeout_kind {
+                    Err(_) => {
+                        child.cancel();
+                        Err(match budget.timeout_kind {
                         TimeoutOutcomeKind::Client408 => DomainError::new(
                             ErrorKind::RequestTimeout,
                             "PIPELINE_CLIENT_TIMEOUT",
@@ -430,9 +457,11 @@ impl Pipeline {
                             "PIPELINE_UPSTREAM_TIMEOUT",
                             "upstream response timeout",
                         ),
-                    }),
+                        })
+                    }
+                    }
                 },
-                None => match super::panic_guard::catch_future(|| req.invoker().invoke(ctx, call)).await {
+                None => match super::panic_guard::catch_future_labeled("handler", self.panic_sink(), || req.invoker().invoke(ctx, call)).await {
                     Ok(outcome) => outcome,
                     Err(panic_err) => Err(panic_err),
                 },
@@ -462,14 +491,10 @@ impl Pipeline {
                 None => break responded,
             }
         };
-        // Per-logical-call accounting: breaker and quota release see the
-        // final outcome once, so retries alone never trip the breaker.
-        if matches!(&outcome, Err(error) if error.kind().http_status() >= 500) {
-            self.release_quotas(req, subject);
-        }
+        // Per-logical-call accounting: breaker accounting sees the final
+        // outcome once; quota refunds are decided once at `invoke` exit.
         self.record_breaker_for(budget.route_template.as_deref(), &outcome, now_ms);
         outcome
     }
 }
-
 

@@ -1,4 +1,4 @@
-//! Pre-handler invocation phases and exception-filter recovery.
+//! Pre-handler invocation phases and error recovery.
 
 use std::collections::BTreeSet;
 
@@ -12,12 +12,6 @@ use super::identity::{AuthIdentity, AuthPresence, effective_call_context};
 use super::panic_guard::IdempotencyLeaseGuard;
 use super::stages::denied;
 use super::{IdempotencyContext, Pipeline, PipelineRequest};
-
-#[derive(Clone, Copy)]
-pub(super) enum AuthSkip {
-    Bypass,
-    Enforce,
-}
 
 pub(super) enum PreHandlerOutcome {
     Early(OperationOutput),
@@ -38,7 +32,7 @@ impl Pipeline {
         &mut self,
         req: &PipelineRequest<'_>,
         route: Option<(&str, &RoutePolicy)>,
-        auth_skip: AuthSkip,
+        skip_stages: &[orion_runtime::SkipStage],
         now_ms: u64,
         executed_hooks: &mut BTreeSet<String>,
     ) -> Result<PreHandlerOutcome, DomainError> {
@@ -62,6 +56,7 @@ impl Pipeline {
                         limit: burst,
                         remaining: 0,
                     },
+                    self.rate_limit_header_mode,
                 )));
             }
         }
@@ -84,16 +79,12 @@ impl Pipeline {
                 return Ok(PreHandlerOutcome::Early(output));
             }
             self.stages.push(PipelineStage::Auth);
-            identity = if matches!(auth_skip, AuthSkip::Bypass) {
-                None
-            } else {
-                match self.authenticate_stage(req, now_ms, route) {
-                    Ok(resolved) => resolved,
-                    Err(err) if err.code() == "RES_RATE_LIMITED" && err.kind() == ErrorKind::RateLimited && self.pre_rate.is_some() => {
-                        return Ok(PreHandlerOutcome::Early(self.rate_limited_output(req, now_ms)));
-                    }
-                    Err(err) => return Err(err),
+            identity = match self.authenticate_stage(req, now_ms, route, skip_stages) {
+                Ok(resolved) => resolved,
+                Err(err) if err.code() == "RES_RATE_LIMITED" && err.kind() == ErrorKind::RateLimited && self.pre_rate.is_some() => {
+                    return Ok(PreHandlerOutcome::Early(self.rate_limited_output(req, now_ms)));
                 }
+                Err(err) => return Err(err),
             };
         }
         let subject_owned = identity.as_ref().map(|id| id.subject.clone());
@@ -102,7 +93,7 @@ impl Pipeline {
         match self.post_auth_pre_handler(
             &eff_req,
             route,
-            auth_skip,
+            skip_stages,
             now_ms,
             subject_owned.as_deref(),
             executed_hooks,
@@ -117,6 +108,7 @@ impl Pipeline {
             Err(error) if error.kind() == ErrorKind::RateLimited && error.code() == "RES_RATE_LIMITED" => {
                 Ok(PreHandlerOutcome::Early(crate::pipeline::quota_headers::rate_limited_output_typed(
                     crate::pipeline::quota_headers::RateLimited { retry_after_ms: 1_000, limit: 0, remaining: 0 },
+                    self.rate_limit_header_mode,
                 )))
             }
             Err(error) => Ok(PreHandlerOutcome::PostAuthErr {
@@ -130,7 +122,7 @@ impl Pipeline {
         &mut self,
         eff_req: &PipelineRequest<'_>,
         route: Option<(&str, &RoutePolicy)>,
-        auth_skip: AuthSkip,
+        skip_stages: &[orion_runtime::SkipStage],
         now_ms: u64,
         subject: Option<&str>,
         executed_hooks: &mut BTreeSet<String>,
@@ -141,23 +133,39 @@ impl Pipeline {
                 return Ok((dummy_idem(), None, Some(output)));
             }
             self.stages.push(PipelineStage::AccessGate);
-            if matches!(auth_skip, AuthSkip::Enforce) {
-                match self.authorize_and_quota(eff_req, subject, now_ms, route) {
+            {
+                match self.authorize_and_quota(eff_req, subject, now_ms, route, skip_stages) {
                     Ok(()) => {}
                     Err(super::stages::QuotaAuthError::Quota(rejection)) => {
-                        return Ok((dummy_idem(), None, Some(crate::pipeline::quota_headers::rate_limited_output_typed(rejection))));
+                        return Ok((dummy_idem(), None, Some(crate::pipeline::quota_headers::rate_limited_output_typed(rejection, self.rate_limit_header_mode))));
                     }
                     Err(super::stages::QuotaAuthError::Domain(error)) => return Err(error),
                 }
                 // Token and sliding rejections arrive as typed quota errors above.
             }
         }
-        Self::validate_route_body(eff_req, route)?;
+        self.validate_route_body(eff_req, route)?;
         Self::validate_route_query_form(eff_req, route)?;
         let idem = if self.idempotency.is_some() {
-            IdempotencyContext {
-                fingerprint: self.fingerprint(eff_req),
-                key: self.idem_key(eff_req, subject),
+            match crate::idempotency::idempotency_participation(
+                eff_req.method(),
+                eff_req.headers().get("idempotency-key").map(String::as_str),
+            ) {
+                crate::idempotency::IdempotencyParticipation::Invalid => {
+                    return Err(DomainError::new(
+                        ErrorKind::InvalidInput,
+                        "IDEMPOTENCY_KEY_INVALID",
+                        "idempotency key must be non-empty and at most 256 bytes",
+                    ));
+                }
+                crate::idempotency::IdempotencyParticipation::Present(_) => IdempotencyContext {
+                    fingerprint: self.fingerprint(eff_req),
+                    key: self.idem_key(eff_req, subject),
+                },
+                crate::idempotency::IdempotencyParticipation::Skip
+                | crate::idempotency::IdempotencyParticipation::Absent => {
+                    IdempotencyContext { fingerprint: [0; 32], key: String::new() }
+                }
             }
         } else {
             IdempotencyContext { fingerprint: [0; 32], key: String::new() }
@@ -184,11 +192,11 @@ impl Pipeline {
         now_ms: u64,
         error: DomainError,
     ) -> Result<OperationOutput, DomainError> {
-        if self.exception_filters.is_empty() || req.ctx().cancellation().is_cancelled() {
+        if !self.has_error_recoverer_participants() || req.ctx().cancellation().is_cancelled() {
             return Err(error);
         }
         let mut outcome = self.translate(Err(error));
-        self.apply_exception_filters(req, &mut outcome).await;
+        self.apply_error_recoverers(req, &mut outcome).await;
         match outcome {
             Ok(output) => self.finish_early(req, route, output, now_ms),
             Err(filtered) => Err(filtered),

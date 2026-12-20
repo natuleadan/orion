@@ -62,14 +62,23 @@ pub struct StreamResponse {
     pub payload: Vec<u8>,
 }
 
+/// `Upgrade` request header value, looked up case-insensitively.
+fn upgrade_header(headers: &BTreeMap<String, String>) -> Option<&str> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("upgrade"))
+        .map(|(_, value)| value.as_str())
+}
+
 /// Edge HTTP adapter contract.
 pub trait HttpProtocolAdapter: Send + Sync {
  /// Adapter name.
     fn name(&self) -> &'static str;
  /// Evaluates whether this adapter handles `(method, path, upgrade_header)`.
     fn matches_http(&self, method: &str, path: &str, upgrade: Option<&str>) -> MatchPriority;
- /// Header-based match for content-type adapters.
- fn matches_http_headers(&self, _headers: &BTreeMap<String, String>) -> bool { false }
+ /// Header-based match for content-type adapters. Defaults to accepting
+ /// any headers so existing adapters keep matching by method/path/upgrade.
+ fn matches_http_headers(&self, _headers: &BTreeMap<String, String>) -> bool { true }
  /// Declares `(method, path)` pairs served by this adapter.
     fn routes_metadata(&self) -> &'static [(&'static str, &'static str)] {
         &[]
@@ -300,22 +309,44 @@ impl ProtocolMux {
         body: &[u8],
         headers: &BTreeMap<String, String>,
     ) -> Option<Result<HttpAdapterResponse, DomainError>> {
-        self.select_http(method, path)
-            .and_then(|adapter| adapter.handle_http(method, path, body, headers, None))
+        self.dispatch_http_with_headers_upgrade(method, path, upgrade_header(headers), body, headers, None)
     }
 
-    fn select_http(&self, method: &str, path: &str) -> Option<&dyn HttpProtocolAdapter> {
+    /// Dispatches to the highest-priority adapter matching method, path,
+    /// upgrade token, and headers (adapters declaring header conditions
+    /// via `matches_http_headers` only win when those hold).
+    pub fn dispatch_http_with_headers_upgrade(
+        &self,
+        method: &str,
+        path: &str,
+        upgrade: Option<&str>,
+        body: &[u8],
+        headers: &BTreeMap<String, String>,
+        invoker: Option<&dyn OperationInvoker>,
+    ) -> Option<Result<HttpAdapterResponse, DomainError>> {
+        self.select_http_with(method, path, upgrade, headers)
+            .and_then(|adapter| adapter.handle_http(method, path, body, headers, invoker))
+    }
+
+    fn select_http_with(
+        &self,
+        method: &str,
+        path: &str,
+        upgrade: Option<&str>,
+        headers: &BTreeMap<String, String>,
+    ) -> Option<&dyn HttpProtocolAdapter> {
         let mut best = MatchPriority::NoMatch;
         let mut selected = None;
         for adapter in &self.http {
-            let prio = adapter.matches_http(method, path, None);
-            if prio > best {
+            let prio = adapter.matches_http(method, path, upgrade);
+            if prio > best && adapter.matches_http_headers(headers) {
                 best = prio;
                 selected = Some(adapter.as_ref());
             }
         }
         selected
     }
+
 
  /// Dispatches HTTP with an operation invoker available to adapters.
     pub fn dispatch_http_with(
@@ -326,8 +357,7 @@ impl ProtocolMux {
         headers: &BTreeMap<String, String>,
         invoker: &dyn OperationInvoker,
     ) -> Option<Result<HttpAdapterResponse, DomainError>> {
-        self.select_http(method, path)
-            .and_then(|adapter| adapter.handle_http(method, path, body, headers, Some(invoker)))
+        self.dispatch_http_with_headers_upgrade(method, path, upgrade_header(headers), body, headers, Some(invoker))
     }
 
  /// Selects the matching [`StreamProtocolAdapter`] name for `prefix`.
@@ -464,20 +494,6 @@ pub fn adapter_boot_order(
     }
 }
 
-/// Computes unified adapter shutdown (drain) order: strict reverse of boot order.
-///
-/// # Errors
-///
-/// Returns [`DomainError`] (`Internal`) when the adapter graph contains a cycle.
-pub fn adapter_shutdown_order(
-    defs: &[(&'static str, &[&'static str])],
-) -> Result<Vec<&'static str>, DomainError> {
-    let mut order = adapter_boot_order(defs)?;
-    order.reverse();
-    Ok(order)
-}
-
-/// Fuzz-target entry helper for `fuzz_mux_preface`.
-pub fn fuzz_parse_mux(data: &[u8]) {
-    mux_fuzz::exercise(data);
-}
+#[path = "mux/lifecycle.rs"]
+mod lifecycle;
+pub use lifecycle::{adapter_shutdown_order, fuzz_parse_mux};

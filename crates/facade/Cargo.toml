@@ -9,7 +9,7 @@ description = "Ergonomic facade, ProtocolMux, SSRF-guarded outbound clients, UDS
 [features]
 default = []
 resilience = []
-rest = ["dep:orion-transport-rest"]
+rest = ["dep:orion-transport-rest", "orion-transport-rest?/assets", "orion-transport-rest?/multipart"]
 rest-formats = ["resilience", "rest", "orion-transport-rest?/sse", "orion-transport-rest?/multipart", "orion-transport-rest?/crypto"]
 tls = ["orion-transport-rest?/tls", "orion-transport-grpc?/tls"]
 wss = ["dep:orion-transport-wss", "resilience"]

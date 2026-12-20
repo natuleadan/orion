@@ -24,7 +24,7 @@ use response::FileRepresentation;
 #[path = "static_policy.rs"]
 mod policy;
 
-pub use policy::HiddenPathPolicy;
+pub use policy::{HiddenPathPolicy, StaticFallbackPolicy};
 
 /// Configuration for [`StaticFilesInvoker`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +36,7 @@ pub struct StaticFilesConfig {
     index_names: Vec<String>,
     browse: bool,
     download_attachment: bool,
-    hidden_path_policy: HiddenPathPolicy,
+    hidden_path_policy: HiddenPathPolicy, fallback: StaticFallbackPolicy,
 }
 
 impl StaticFilesConfig {
@@ -51,7 +51,7 @@ impl StaticFilesConfig {
             index_names: vec![String::from("index.html")],
             browse: false,
             download_attachment: false,
-            hidden_path_policy: HiddenPathPolicy::WellKnownOnly,
+            hidden_path_policy: HiddenPathPolicy::WellKnownOnly, fallback: StaticFallbackPolicy::None,
         }
     }
 
@@ -189,10 +189,19 @@ impl StaticFilesInvoker {
         let resolved = match self.resolve_safe_path(&canonical_root, &decoded) {
             Ok(path) => path,
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                let Some((variant_path, coding)) = self.resolve_missing_variant(&canonical_root, &decoded, &candidates) else {
-                    return Err(error);
-                };
-                return self.serve_loaded_file(Path::new(&decoded), &variant_path, Some(coding), mode, headers);
+                if let Some((variant_path, coding)) = self.resolve_missing_variant(&canonical_root, &decoded, &candidates) {
+                    return self.serve_loaded_file(Path::new(&decoded), &variant_path, Some(coding), mode, headers);
+                }
+                // SPA fallback: only a genuine miss reaches this arm;
+                // hidden/traversal were rejected above and oversize
+                // surfaces later from serve_loaded_file.
+                if self.config.fallback == StaticFallbackPolicy::SpaIndex {
+                    let index_name = self.config.index_names.first().map_or("index.html", String::as_str);
+                    if let Ok(index_path) = self.resolve_safe_path(&canonical_root, index_name) {
+                        return self.serve_loaded_file(Path::new(index_name), &index_path, None, mode, headers);
+                    }
+                }
+                return Err(error);
             }
             Err(error) => return Err(error),
         };
@@ -482,6 +491,7 @@ fn content_type_for(path: &Path) -> &'static str {
         Some("png") => "image/png",
         Some("txt") => "text/plain; charset=utf-8",
         Some("wasm") => "application/wasm",
+        Some("ico") => "image/x-icon",
         _ => "application/octet-stream",
     }
 }

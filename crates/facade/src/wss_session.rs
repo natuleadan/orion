@@ -97,7 +97,7 @@ pub(crate) fn resolve_upgrade_subject(
     let bearer = request
         .headers
         .get("authorization")
-        .and_then(|value| value.strip_prefix("Bearer "));
+        .and_then(|v| crate::pipeline_auth::bearer_scheme_token(v));
     let api_key = request.headers.get("x-api-key").map(String::as_str);
     let internal = request.headers.get("x-internal-token").map(String::as_str);
     if bearer.is_none() && api_key.is_none() && internal.is_none() {

@@ -57,7 +57,7 @@ pub async fn serve_http_unix_with_drain_ms(
     };
     let peer: SocketAddr = "127.0.0.1:0".parse().expect("synthetic peer");
     if let Some(hooks) = &hooks {
-        let _ready_emitted = hooks.emit_server_ready_once();
+        let _ready_emitted = hooks.emit_server_ready_once_with_addr(&path.display().to_string());
     }
     loop {
         tokio::select! {

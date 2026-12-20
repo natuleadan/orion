@@ -165,7 +165,7 @@ pub async fn serve_http_with_drain_ms(
         .await
         .map_err(|_err| internal("bind failed"))?;
     if let Some(hooks) = &hooks {
-        let _ready_emitted = hooks.emit_server_ready_once();
+        let _ready_emitted = hooks.emit_server_ready_once_with_addr(&addr.to_string());
     }
     loop {
         tokio::select! {

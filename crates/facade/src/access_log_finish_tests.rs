@@ -41,7 +41,7 @@ fn dispatch_populates_subject_and_builder_order_is_independent() {
         let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 12345));
         let req = crate::http_server::HttpRequest { method: String::from("GET"), path: String::from("/ok"), headers: std::collections::BTreeMap::new(), body: Vec::new(), is_http2: false };
         let capture = crate::access_log::capture_log_fields(&req);
-        let _ = crate::http_dispatch::finish_connection(&mut server_side, targets, crate::request_hooks::request_id_from(&req), req, peer, crate::http_io::ConnectionDisposition::Close, crate::http_io::ResponseVersion::Http11, Some(capture), &mut String::new()).await;
+        let _ = Box::pin(crate::http_dispatch::finish_connection(&mut server_side, targets, crate::request_hooks::request_id_from(&req), req, peer, crate::http_io::ConnectionDisposition::Close, crate::http_io::ResponseVersion::Http11, Some(capture), &mut String::new())).await;
         drop(server_side);
         let mut sink_buf = Vec::new();
         let _ = tokio::io::AsyncReadExt::read_to_end(&mut client_side, &mut sink_buf).await;
@@ -75,7 +75,7 @@ fn finish_connection_logs_the_caller_request_id() {
         let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 12345));
         let req = crate::http_server::HttpRequest { method: String::from("GET"), path: String::from("/ok"), headers: BTreeMap::new(), body: Vec::new(), is_http2: false };
         let capture = crate::access_log::capture_log_fields(&req);
-        let _ = crate::http_dispatch::finish_connection(&mut server_side, targets, String::from("req-custom-platinum"), req, peer, crate::http_io::ConnectionDisposition::Close, crate::http_io::ResponseVersion::Http11, Some(capture), &mut String::new()).await;
+        let _ = Box::pin(crate::http_dispatch::finish_connection(&mut server_side, targets, String::from("req-custom-platinum"), req, peer, crate::http_io::ConnectionDisposition::Close, crate::http_io::ResponseVersion::Http11, Some(capture), &mut String::new())).await;
         drop(server_side);
         let mut sink_buf = Vec::new(); let _ = tokio::io::AsyncReadExt::read_to_end(&mut client_side, &mut sink_buf).await;
     });
@@ -99,7 +99,7 @@ fn finish_connection_logs_the_generated_id_when_header_absent() {
         let generated = crate::request_hooks::request_id_from(&req);
         let capture = crate::access_log::capture_log_fields(&req);
         assert_eq!(capture.request_id, "", "raw capture holds no header token");
-        let _ = crate::http_dispatch::finish_connection(&mut server_side, targets, generated, req, peer, crate::http_io::ConnectionDisposition::Close, crate::http_io::ResponseVersion::Http11, Some(capture), &mut String::new()).await;
+        let _ = Box::pin(crate::http_dispatch::finish_connection(&mut server_side, targets, generated, req, peer, crate::http_io::ConnectionDisposition::Close, crate::http_io::ResponseVersion::Http11, Some(capture), &mut String::new())).await;
         drop(server_side);
         let mut sink_buf = Vec::new(); let _ = tokio::io::AsyncReadExt::read_to_end(&mut client_side, &mut sink_buf).await;
         response_text = String::from_utf8_lossy(&sink_buf).into_owned();

@@ -47,7 +47,7 @@ pub async fn serve_https_with_drain_ms(
         .await
         .map_err(|_err| internal("bind failed"))?;
     if let Some(ref registry) = hooks {
-        let _ = registry.emit_server_ready_once();
+        let _ = registry.emit_listener_ready_once_with_addr(&addr.to_string());
     }
     loop {
         tokio::select! {
@@ -99,7 +99,7 @@ pub async fn serve_https_with_drain_ms(
             }
             () = wait_cancelled(&cancellation) => {
                 if let Some(ref registry) = hooks {
-                    let _ = registry.emit_before_shutdown_once_with_signal("cancellation");
+                    let _ = registry.emit_pre_shutdown_once_with_signal("cancellation");
                 }
                 http_drain::drain(
                     &mux,
@@ -229,7 +229,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn https_emits_ready_before_shutdown_and_drops_rejected_pre_tls_silently() {
+    async fn https_emits_ready_pre_shutdown_and_drops_rejected_pre_tls_silently() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::io::AsyncReadExt;
 
@@ -242,14 +242,14 @@ mod tests {
         };
         let acceptor = orion_transport_rest::ReloadableTlsAcceptor::new(&initial).expect("acceptor");
         let ready = Arc::new(AtomicBool::new(false));
-        let before_shutdown = Arc::new(AtomicBool::new(false));
+        let pre_shutdown = Arc::new(AtomicBool::new(false));
         let ready_flag = Arc::clone(&ready);
-        let shutdown_flag = Arc::clone(&before_shutdown);
+        let shutdown_flag = Arc::clone(&pre_shutdown);
         let mut registry = HookRegistry::new();
-        registry.subscribe("ready", orion_runtime::LifecycleHook::ListenerReady, move |_| {
+        registry.subscribe("ready", orion_runtime::LifecycleEvent::ListenerReady, move |_| {
             ready_flag.store(true, Ordering::SeqCst);
         });
-        registry.subscribe("shutdown", orion_runtime::LifecycleHook::BeforeShutdown, move |_| {
+        registry.subscribe("shutdown", orion_runtime::LifecycleEvent::PreShutdown, move |_| {
             shutdown_flag.store(true, Ordering::SeqCst);
         });
         let hooks = Arc::new(registry);
@@ -275,7 +275,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(ready.load(Ordering::SeqCst), "ListenerReady must fire after HTTPS bind");
-        assert!(!before_shutdown.load(Ordering::SeqCst), "BeforeShutdown must not fire prematurely");
+        assert!(!pre_shutdown.load(Ordering::SeqCst), "PreShutdown must not fire prematurely");
 
         let mut client = tokio::net::TcpStream::connect(addr).await.expect("tcp connect");
         let mut bytes = Vec::new();
@@ -284,6 +284,6 @@ mod tests {
 
         token.cancel();
         server.await.expect("server task").expect("serve_https clean shutdown");
-        assert!(before_shutdown.load(Ordering::SeqCst), "BeforeShutdown must fire before HTTPS drain");
+        assert!(pre_shutdown.load(Ordering::SeqCst), "PreShutdown must fire before HTTPS drain");
     }
 }

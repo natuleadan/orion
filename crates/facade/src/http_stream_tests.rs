@@ -26,6 +26,9 @@
                     crate::http_io::ResponseBodyMode::HeadOnly,
                     crate::http_io::ResponseVersion::Http11,
                     crate::server_config::HeaderCasePolicy::Title,
+                    std::time::Instant::now(),
+                    crate::observability::ResponseTimeHeaderMode::Off,
+                    std::sync::Arc::from(Vec::<(String, String)>::new()),
                 );
                 sink.begin(StreamedOperationHead {
                     status: 200,
@@ -73,6 +76,9 @@
                     crate::http_io::ResponseBodyMode::Normal,
                     crate::http_io::ResponseVersion::Http10,
                     crate::server_config::HeaderCasePolicy::Title,
+                    std::time::Instant::now(),
+                    crate::observability::ResponseTimeHeaderMode::Off,
+                    std::sync::Arc::from(Vec::<(String, String)>::new()),
                 );
                 sink.begin(StreamedOperationHead {
                     status: 200,

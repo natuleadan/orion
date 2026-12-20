@@ -66,6 +66,7 @@ fn record_route_outcome(metrics: RouteMetrics, status: u16, recorded: u16, start
 }
 
 #[expect(clippy::too_many_arguments, reason = "finish carries targets, log capture and head scratch across dispatch")]
+#[expect(clippy::too_many_lines, reason = "finish_connection wires dispatch, logging and both finish branches")]
 pub(crate) async fn finish_connection<S>(
     stream: &mut S,
     targets: ConnectionTargets,
@@ -97,6 +98,12 @@ where
     let route_template = if record_status || record_duration { crate::server_span::route_template(&targets.mux, &request.method, &request.path) } else { None };
     let compression_policies = targets.policies.response_compression.then(|| targets.policies.clone());
     let accept_encoding = request.headers.get("accept-encoding").cloned();
+    let request_cache_control = request.headers.get("cache-control").cloned();
+    let request_range = request.headers.get("range").cloned();
+    let challenge_mode = targets.policies.auth_challenge_mode;
+    let response_time_mode = targets.policies.response_time_header_mode; let sec_headers = if matches!(transport_security, crate::http_version::TransportSecurity::Tls) { std::sync::Arc::clone(&targets.policies.security_headers_tls) } else { std::sync::Arc::clone(&targets.policies.security_headers_plain) };
+    let challenge_realm = targets.policies.basic_realm.clone();
+    let presented_authorization = request.headers.get("authorization").cloned(); let presented_api_key = request.headers.get("x-api-key").cloned();
     let path_has_template = route_template.is_some() || targets.mux.has_route_template(&request.method, &request.path);
     let request_method = crate::server_span::static_method(&request.method);
     let subject_slot = access_log.as_ref().is_some_and(crate::access_log::AccessLogRuntime::includes_subject).then(|| Arc::new(std::sync::Mutex::new(None)));
@@ -148,7 +155,13 @@ where
             for (name, value) in correlation_headers(&request_id, ts_ms) {
                 extra.entry(name).or_insert(value);
             }
-            let body = crate::http_server::maybe_compress_response(compression_policies.as_ref(), status, accept_encoding.as_deref(), &mut extra, body);
+            if let Some((name, value)) = crate::http_dispatch::response_time_header(response_time_mode, started) {
+                extra.entry(String::from(name)).or_insert(value);
+            }
+            for (name, value) in sec_headers.iter() {
+                extra.entry(name.clone()).or_insert_with(|| value.clone());
+            }
+            let body = crate::http_server::maybe_compress_response(compression_policies.as_ref(), status, accept_encoding.as_deref(), request_cache_control.as_deref(), request_range.as_deref(), &mut extra, body);
             let options = ResponseWriteOptions { disposition: actual, ..write_options };
             if crate::http_io::write_response_with_version_scratch(stream, status, &body, &extra, options, head_scratch).await.is_err() {
                 actual = ConnectionDisposition::Close;
@@ -159,8 +172,18 @@ where
         Err(err) => {
             outcome_error_code = Some(err.code().to_owned());
             let body = error_body_correlated(&err, &request_id, ts_ms);
-            let mut headers = correlation_headers(&request_id, ts_ms);
-            headers.insert(String::from("content-type"), String::from("application/problem+json"));
+            let headers = crate::http_dispatch::error_finish_headers(
+                &request_id,
+                ts_ms,
+                err.kind().http_status(),
+                challenge_mode,
+                challenge_realm.as_deref(),
+                presented_authorization.as_deref(),
+                presented_api_key.as_deref(),
+                response_time_mode,
+                started,
+                &sec_headers,
+            );
             if err.kind().http_status() >= 500 {
                 actual = ConnectionDisposition::Close;
             }

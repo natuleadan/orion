@@ -31,10 +31,17 @@ pub fn validate_edge(
         return Err(DomainError::from(orion_security::SecurityError::UntrustedHost));
     }
     if let Some(hosts) = allowed_hosts {
-        if let (Some(req_host), Some(hdr_host)) = (request.host(), header_host)
-            && !req_host.eq_ignore_ascii_case(hdr_host)
-        {
-            return Err(DomainError::from(orion_security::SecurityError::UntrustedHost));
+        if let (Some(req_host), Some(hdr_host)) = (request.host(), header_host) {
+            let mismatch = match (
+                orion_security::parse_host_authority(req_host),
+                orion_security::parse_host_authority(hdr_host),
+            ) {
+                (Ok(a), Ok(b)) => a != b,
+                _ => !req_host.eq_ignore_ascii_case(hdr_host),
+            };
+            if mismatch {
+                return Err(DomainError::from(orion_security::SecurityError::UntrustedHost));
+            }
         }
         if let Some(host) = request.host() {
             hosts.validate(host).map_err(DomainError::from)?;

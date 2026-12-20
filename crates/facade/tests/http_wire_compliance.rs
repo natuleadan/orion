@@ -2,8 +2,11 @@
 #![allow(missing_docs, reason = "integration test")]
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use orion_facade::{append_set_cookie, write_response};
+use orion_facade::serverless::ServerlessRequest;
+
+use orion_facade::{AppBuilder, RestRouterInvoker, StartMode, append_set_cookie, write_response};
 use tokio::io::AsyncReadExt as _;
 
 #[tokio::test]
@@ -34,4 +37,72 @@ async fn wire_emits_standard_reason_phrases_rfc_204_and_multiple_set_cookies() {
     assert!(!out_204.contains("content-type:"), "204 omits content-type: {out_204}");
     assert!(!out_204.contains("content-length:"), "204 omits content-length: {out_204}");
     assert!(out_204.ends_with("\r\n\r\n"), "204 carries no body: {out_204}");
+}
+
+#[tokio::test]
+async fn flash_and_old_input_roundtrip_through_cookies() {
+    let invoker = RestRouterInvoker::new()
+        .post("/set", |_req| {
+            let input = std::collections::BTreeMap::from([(String::from("lang"), String::from("es"))]);
+            let more = std::collections::BTreeMap::from([(String::from("page"), String::from("2"))]);
+            Box::pin(async move {
+                Ok(orion_facade::respond::Reply::status(200)
+                    .flash("notice", "hola")
+                    .with_input(&input)
+                    .with_input(&more)
+                    .text("set")
+                    .build())
+            })
+        })
+        .get("/read", |req| {
+            let text = format!(
+                "{}|{}|{}",
+                req.flash_value("notice").unwrap_or_default(),
+                req.previous_input("lang").unwrap_or_default(),
+                req.previous_input("page").unwrap_or_default()
+            );
+            Box::pin(async move { Ok(orion_facade::respond::text(200, &text)) })
+        });
+    let app = AppBuilder::default()
+        .with_mode(StartMode::Embedded)
+        .with_invoker(Arc::new(invoker))
+        .build()
+        .expect("embedded app builds");
+    let serverless = app.to_serverless().expect("bridge converts");
+
+    let set = serverless.handle(ServerlessRequest::new("POST", "/set")).await;
+    assert_eq!(set.status, 200);
+    let cookies = set.headers.get("set-cookie").cloned().unwrap_or_default();
+    assert!(cookies.contains("flash_notice=hola"), "flash cookie written at build: {cookies}");
+    assert!(cookies.contains("lang=es") && cookies.contains("page=2"), "old input accumulates both calls: {cookies}");
+
+    let mut back = ServerlessRequest::new("GET", "/read");
+    back.headers
+        .insert(String::from("cookie"), String::from("flash_notice=hola; old_input=lang=es&page=2"));
+    let read = serverless.handle(back).await;
+    assert_eq!(read.body, b"hola|es|2", "flash and old input read back from cookies");
+}
+
+#[tokio::test]
+async fn custom_constraints_via_facade_constructor_gate_routes() {
+    let table = std::collections::BTreeMap::from([(
+        String::from("even"),
+        orion_facade::ConstraintPredicate::simple(|value: &str| value.parse::<i64>().is_ok_and(|n| n % 2 == 0)),
+    )]);
+    let invoker = RestRouterInvoker::with_constraints(table).get("/e/:n{even}", |req| {
+        let n = req.param("n").unwrap_or("?").to_string();
+        Box::pin(async move { Ok(orion_facade::respond::text(200, &n)) })
+    });
+    let app = AppBuilder::default()
+        .with_mode(StartMode::Embedded)
+        .with_invoker(Arc::new(invoker))
+        .build()
+        .expect("embedded app builds");
+    let serverless = app.to_serverless().expect("bridge converts");
+
+    let hit = serverless.handle(ServerlessRequest::new("GET", "/e/4")).await;
+    assert_eq!(hit.status, 200, "custom constraint passes even numbers");
+    assert_eq!(hit.body, b"4");
+    let miss = serverless.handle(ServerlessRequest::new("GET", "/e/5")).await;
+    assert_eq!(miss.status, 404, "custom constraint gates odd numbers");
 }

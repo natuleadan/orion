@@ -45,7 +45,22 @@ impl Pipeline {
             };
             let key = self.resolved_rate_key(req, fallback);
             match self.pre_rate.as_mut() {
-                Some(shared) => shared.lock().check_and_consume(&key, now_ms).is_err(),
+                Some(shared) => {
+                    let mut limiter = shared.lock();
+                    match limiter.check_and_consume(&key, now_ms) {
+                        Ok(remaining) => {
+                            self.quota_grants.pre_rate = Some(super::quotas::QuotaGrant {
+                                key: key.clone(),
+                                window_start: limiter.current_window_start(&key).unwrap_or(0),
+                                limit: u64::from(limiter.effective_limit(&key)),
+                                remaining: u64::from(remaining),
+                                reset_after_ms: limiter.window_resets_in_ms(&key, now_ms),
+                            });
+                            false
+                        }
+                        Err(_) => true,
+                    }
+                }
                 None => false,
             }
         } else {
@@ -73,7 +88,7 @@ impl Pipeline {
         // Eligibility guarantees no retry and no interceptors, so an owned
         // call can move straight into the invoker; borrowed views clone.
         let call = req.take_call().unwrap_or_else(|| req.call().clone());
-        let outcome = match super::panic_guard::catch_future(|| {
+        let outcome = match super::panic_guard::catch_future_labeled("handler", self.panic_sink(), || {
             req.invoker().invoke(req.ctx(), call)
         })
         .await
@@ -81,11 +96,8 @@ impl Pipeline {
             Ok(outcome) => outcome,
             Err(panic_error) => Err(panic_error),
         };
-        // Mirror `invoke_with_resilience`: a server failure refunds the
-        // pre-rate permit consumed above (post-rate is excluded here).
-        if matches!(&outcome, Err(error) if error.kind().http_status() >= 500) {
-            self.release_quotas(req, None);
-        }
+        // Quota refunds are decided once at `Pipeline::invoke` exit from
+        // the recorded grants (this path also flows through it).
         match self.translate(outcome) {
             Ok(output) => Some(self.finish_output(req, None, output)),
             Err(error) => Some(self.finish_chained(None, error)),
@@ -108,12 +120,12 @@ impl Pipeline {
     /// and CSRF verification would be a no-op for this request.
     ///
     /// Invariants for the fields not consulted here: `lifecycle_hooks`,
-    /// `guard_denied_flag` and `subject_slot` are only written by guard
+    /// `access_refused_flag` and `subject_slot` are only written by guard
     /// denial emission and subject propagation, both unreachable while
     /// `guard`/`named_guards`/`auth` stay unset (checked below);
     /// `keepalive` is never read on the invoke path.
     fn minimal_eligible(&self, req: &PipelineRequest<'_>) -> bool {
-        let csrf_bites = req.headers().contains_key("cookie")
+        let csrf_bites = (req.headers().contains_key("cookie") || req.headers().contains_key("origin"))
             && !matches!(req.method(), "GET" | "HEAD" | "OPTIONS");
         #[cfg(feature = "resilience")]
         let error_chain_clear = self.error_chain.route_status().is_none()
@@ -126,6 +138,7 @@ impl Pipeline {
             && self.allowed_hosts.is_none()
             && self.allowed_origins.is_none()
             && self.skip_paths.is_empty()
+            && self.skip_rules.is_empty()
             && self.max_response_bytes.is_none()
             && self.uniform_quota.is_none()
             && self.pre_gcra.is_none()
@@ -133,9 +146,12 @@ impl Pipeline {
             && self.token_bucket.is_none()
             && self.window_limiter.is_none()
             && self.auth.is_none()
-            && self.guard.is_none()
-            && self.named_guards.is_empty()
-            && self.exception_filters.is_empty()
+            && !self.has_guard_participant()
+            && !self.has_named_guard_participants()
+            && !self.has_error_recoverer_participants()
+            && self.error_renderer.is_none()
+            && !self.has_body_checker_participant()
+            && self.json_codec.is_none()
             && self.idempotency.is_none()
             && self.breaker.is_none()
             && self.breaker_probe.is_none()
@@ -155,9 +171,9 @@ impl Pipeline {
             && self.feature_checker.is_none()
             && self.chain.is_none()
             && self.hooks.is_empty()
-            && self.interceptors.is_empty()
-            && self.route_interceptors.is_empty()
+            && !self.has_interceptor_participants()
             && self.csrf_cookie_mode.is_none()
+            && self.csrf_signing_key.is_none()
             && !self.dynamic_etag
             && matches!(self.failure_policy, FailurePolicy::FailClosed)
             && error_chain_clear

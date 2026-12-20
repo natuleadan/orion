@@ -310,10 +310,10 @@ mod tests {
         let ctx = context();
         let request = call();
         let headers = BTreeMap::new();
-        let before = run_before_chain(&chain, &ctx, &request, &headers).await;
+        let before = run_before_chain(&chain, &ctx, &request, &headers, None).await;
         assert_eq!(before.entered, 1, "pair interceptor entered on the way in");
         let mut outcome = Ok(output(200));
-        run_after_chain(&chain, before.entered, &ctx, &request, &headers, &mut outcome).await;
+        run_after_chain(&chain, before.entered, &ctx, &request, &headers, &mut outcome, None).await;
         let transformed = outcome.expect("outcome stays successful");
         assert_eq!(transformed.status, 201, "outbound closure transformed the status");
         assert_eq!(transformed.payload, b"transformed", "outbound closure transformed the payload");
@@ -342,10 +342,10 @@ mod tests {
         let ctx = context();
         let request = call();
         let headers = BTreeMap::new();
-        let before = run_before_chain(&chain, &ctx, &request, &headers).await;
+        let before = run_before_chain(&chain, &ctx, &request, &headers, None).await;
         assert_eq!(before.entered, 1, "short-circuiting pair is entered");
         let mut outcome = Ok(before.short_circuit.expect("short-circuit output"));
-        run_after_chain(&chain, before.entered, &ctx, &request, &headers, &mut outcome).await;
+        run_after_chain(&chain, before.entered, &ctx, &request, &headers, &mut outcome, None).await;
         let transformed = outcome.expect("short-circuit outcome survives the unwind");
         assert_eq!(transformed.payload, b"cached", "after closure transformed the short-circuit");
         assert_eq!(
@@ -367,9 +367,9 @@ mod tests {
         let ctx = context();
         let request = call();
         let headers = BTreeMap::new();
-        let before = run_before_chain(&chain, &ctx, &request, &headers).await;
+        let before = run_before_chain(&chain, &ctx, &request, &headers, None).await;
         let mut outcome = Ok(output(200));
-        run_after_chain(&chain, before.entered, &ctx, &request, &headers, &mut outcome).await;
+        run_after_chain(&chain, before.entered, &ctx, &request, &headers, &mut outcome, None).await;
         assert_eq!(
             outcome.expect_err("after failure replaces outcome").code(),
             "AFTER_FAIL",
@@ -392,9 +392,9 @@ mod tests {
         let ctx = context();
         let request = call();
         let headers = BTreeMap::new();
-        let before = run_before_chain(&chain, &ctx, &request, &headers).await;
+        let before = run_before_chain(&chain, &ctx, &request, &headers, None).await;
         let mut outcome = Ok(output(200));
-        run_after_chain(&chain, before.entered, &ctx, &request, &headers, &mut outcome).await;
+        run_after_chain(&chain, before.entered, &ctx, &request, &headers, &mut outcome, None).await;
         let out = outcome.expect("around ok");
         assert_eq!(out.metadata.get("op_len").map(String::as_str), Some("13"));
     }

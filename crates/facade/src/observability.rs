@@ -14,6 +14,8 @@ pub use orion_contracts::metrics_registry::{
     MetricCounter, MetricGauge, MetricHistogram, InstrumentCatalog,
 };
 
+pub use orion_contracts::ResponseTimeHeaderMode;
+
 /// Reference in-memory email sink recording every sent message.
 ///
 /// Development and test wiring only: messages stay in process memory
@@ -178,6 +180,72 @@ impl crate::builder::AppBuilder {
         self
     }
 
+    /// Selects the response-time header emitted at finish sites (default
+    /// `Off`). Values are whole-request totals computed before the head is
+    /// written; a handler-set header of the same name wins.
+    #[must_use]
+    pub fn with_response_time_header(mut self, mode: ResponseTimeHeaderMode) -> Self {
+        self.response_time_header_mode = mode;
+        self
+    }
+
+    /// Selects the access-log line format (default key=value; JSON is an
+    /// opt-in preset with identical fields and redaction).
+    #[cfg(feature = "resilience")]
+    #[must_use]
+    pub fn with_access_log_format(mut self, format: crate::access_log::AccessLogFormat) -> Self {
+        self.access_log_format = format.clone();
+        if let Some(rt) = self.access_log.take() {
+            self.access_log = Some(rt.with_format(format));
+        }
+        self
+    }
+
+    /// Selects a template access-log format with `${field}` placeholders.
+    #[cfg(feature = "resilience")]
+    #[must_use]
+    pub fn with_access_log_template(self, pattern: impl Into<String>) -> Self {
+        self.with_access_log_format(crate::access_log::AccessLogFormat::Template(pattern.into()))
+    }
+
+    /// Adds one custom access-log tag provider evaluated over captured fields.
+    #[cfg(feature = "resilience")]
+    #[must_use]
+    pub fn with_access_log_extra_field(
+        mut self,
+        name: impl Into<String>,
+        provider: crate::access_log::AccessLogExtraFieldProvider,
+    ) -> Self {
+        let name = name.into();
+        self.access_log_extra_fields.push((name.clone(), std::sync::Arc::clone(&provider)));
+        if let Some(rt) = self.access_log.take() {
+            self.access_log = Some(rt.with_custom_tag(name, provider));
+        }
+        self
+    }
+
+    /// Installs an access-log skip predicate over captured fields.
+    #[cfg(feature = "resilience")]
+    #[must_use]
+    pub fn with_access_log_excluder(mut self, excluder: crate::access_log::AccessLogExcluder) -> Self {
+        self.access_log_excluder = Some(std::sync::Arc::clone(&excluder));
+        if let Some(rt) = self.access_log.take() {
+            self.access_log = Some(rt.with_excluder(excluder));
+        }
+        self
+    }
+
+    /// Installs an access-log completion callback invoked after emitted lines.
+    #[cfg(feature = "resilience")]
+    #[must_use]
+    pub fn with_access_log_completion_hook(mut self, completion_hook: crate::access_log::AccessLogCompletionHook) -> Self {
+        self.access_log_completion_hook = Some(std::sync::Arc::clone(&completion_hook));
+        if let Some(rt) = self.access_log.take() {
+            self.access_log = Some(rt.with_completion_hook(completion_hook));
+        }
+        self
+    }
+
     /// Configures whether authenticated subjects are included in access-log lines.
     #[must_use]
     pub fn with_access_log_subject_mode(mut self, mode: AccessLogSubjectMode) -> Self {
@@ -231,9 +299,13 @@ impl crate::builder::AppBuilder {
     pub fn with_access_log(mut self, sink: Arc<dyn LogSink>, mode: AccessLogMode) -> Self {
         self.access_log = Some(
             crate::access_log::AccessLogRuntime::new(sink, mode, 1_000)
+                .with_format(self.access_log_format.clone())
                 .with_subject_mode(self.access_log_subject_mode)
                 .with_redirect_level(self.access_log_redirect_level)
-                .with_slow_thresholds(self.access_log_slow_threshold_ms, self.access_log_sse_slow_threshold_ms),
+                .with_slow_thresholds(self.access_log_slow_threshold_ms, self.access_log_sse_slow_threshold_ms)
+                .with_extra_fields(self.access_log_extra_fields.clone())
+                .with_excluder_opt(self.access_log_excluder.clone())
+                .with_completion_hook_opt(self.access_log_completion_hook.clone()),
         );
         self
     }
@@ -250,9 +322,13 @@ impl crate::builder::AppBuilder {
     ) -> Self {
         self.access_log = Some(
             crate::access_log::AccessLogRuntime::new(sink, mode, sample_permille)
+                .with_format(self.access_log_format.clone())
                 .with_subject_mode(self.access_log_subject_mode)
                 .with_redirect_level(self.access_log_redirect_level)
-                .with_slow_thresholds(self.access_log_slow_threshold_ms, self.access_log_sse_slow_threshold_ms),
+                .with_slow_thresholds(self.access_log_slow_threshold_ms, self.access_log_sse_slow_threshold_ms)
+                .with_extra_fields(self.access_log_extra_fields.clone())
+                .with_excluder_opt(self.access_log_excluder.clone())
+                .with_completion_hook_opt(self.access_log_completion_hook.clone()),
         );
         self
     }

@@ -115,29 +115,86 @@ fn ensure_vary_accept_encoding(extra: &mut BTreeMap<String, String>) {
     }
 }
 
+/// Whether a `Cache-Control` value carries the `no-transform` directive.
+fn cache_control_has_token(value: Option<&str>, token: &str) -> bool {
+    value.is_some_and(|v| {
+        v.split(',')
+            .any(|part| part.trim().split('=').next().unwrap_or("").trim().eq_ignore_ascii_case(token))
+    })
+}
+
+/// Whether the response media type is already compressed or not worth it.
+fn content_type_denied(extra: &BTreeMap<String, String>) -> bool {
+    let Some(content_type) = extra
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.as_str())
+    else {
+        return false;
+    };
+    let mime = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    mime == "text/event-stream"
+        || mime.starts_with("image/png")
+        || mime.starts_with("image/jpeg")
+        || mime.starts_with("image/gif")
+        || mime.starts_with("image/webp")
+        || mime.starts_with("image/avif")
+        || mime.starts_with("video/")
+        || mime.starts_with("audio/")
+        || mime == "application/zip"
+        || mime == "application/gzip"
+        || mime == "application/x-gzip"
+        || mime == "application/zstd"
+        || mime == "application/x-bzip2"
+}
+
 /// Compresses `body` with gzip when enabled, negotiated (`q > 0`), and worthwhile.
+///
+/// Skips `Range` requests, `no-transform` directives, already-encoded
+/// bodies, denied media types, and bodies at or below the configured
+/// threshold; the `Content-Encoding` header is inserted only when the
+/// compressed form is strictly smaller.
 pub(crate) fn maybe_compress_response(
     policies: Option<&RoutePolicies>,
     status: u16,
     accept_encoding: Option<&str>,
+    request_cache_control: Option<&str>,
+    request_range: Option<&str>,
     extra: &mut BTreeMap<String, String>,
     body: Vec<u8>,
 ) -> Vec<u8> {
     if !policies.is_some_and(|policies| policies.response_compression)
         || !(200..300).contains(&status)
+        || (204..=206).contains(&status)
     {
         return body;
     }
     ensure_vary_accept_encoding(extra);
-    if body.len() < MIN_COMPRESS_BYTES || negotiated_coding(accept_encoding).is_none() {
+    if request_range.is_some()
+        || cache_control_has_token(request_cache_control, "no-transform")
+        || cache_control_has_token(extra.get("cache-control").map(String::as_str), "no-transform")
+    {
+        return body;
+    }
+    let threshold = policies
+        .and_then(|policies| policies.gzip_threshold_bytes)
+        .unwrap_or(MIN_COMPRESS_BYTES);
+    if body.len() < threshold || negotiated_coding(accept_encoding).is_none() {
         return body;
     }
     if extra.keys().any(|name| name.eq_ignore_ascii_case("content-encoding")) {
         return body;
     }
-    extra.insert(String::from("content-encoding"), String::from("gzip"));
+    if content_type_denied(extra) {
+        return body;
+    }
     let level = policies.map_or(orion_codec::CompressionLevel::Default, |p| p.compression_level);
-    orion_codec::gzip_compress_with_level(&body, level)
+    let compressed = orion_codec::gzip_compress_with_level(&body, level);
+    if compressed.len() >= body.len() {
+        return body;
+    }
+    extra.insert(String::from("content-encoding"), String::from("gzip"));
+    compressed
 }
 
 #[cfg(feature = "resilience")]
@@ -197,13 +254,13 @@ mod tests {
         let policies = RoutePolicies { response_compression: true, ..RoutePolicies::default() };
         let small = vec![b'a'; MIN_COMPRESS_BYTES - 1];
         let mut headers = BTreeMap::new();
-        let out = maybe_compress_response(Some(&policies), 200, Some("gzip"), &mut headers, small);
+        let out = maybe_compress_response(Some(&policies), 200, Some("gzip"), None, None, &mut headers, small);
         assert_eq!(out.len(), MIN_COMPRESS_BYTES - 1, "small body stays identity");
         assert_eq!(headers.get("vary").map(String::as_str), Some("Accept-Encoding"));
         assert!(!headers.contains_key("content-encoding"), "no encoding on small body");
         let mut headers = BTreeMap::from([(String::from("vary"), String::from("Origin"))]);
         let body = vec![b'a'; MIN_COMPRESS_BYTES + 64];
-        let out = maybe_compress_response(Some(&policies), 200, Some("gzip"), &mut headers, body);
+        let out = maybe_compress_response(Some(&policies), 200, Some("gzip"), None, None, &mut headers, body);
         assert_eq!(headers.get("vary").map(String::as_str), Some("Origin, Accept-Encoding"));
         assert_eq!(headers.get("content-encoding").map(String::as_str), Some("gzip"));
         assert!(out.len() < MIN_COMPRESS_BYTES, "compressed body is smaller");
@@ -214,11 +271,11 @@ mod tests {
         let policies = RoutePolicies { response_compression: true, ..RoutePolicies::default() };
         let body = vec![b'a'; MIN_COMPRESS_BYTES + 64];
         let mut headers = BTreeMap::new();
-        let out = maybe_compress_response(None, 200, Some("gzip"), &mut headers, body.clone());
+        let out = maybe_compress_response(None, 200, Some("gzip"), None, None, &mut headers, body.clone());
         assert_eq!(out.len(), body.len(), "no policy keeps identity");
         assert!(headers.is_empty(), "no vary without policy");
         let mut headers = BTreeMap::new();
-        let out = maybe_compress_response(Some(&policies), 404, Some("gzip"), &mut headers, body);
+        let out = maybe_compress_response(Some(&policies), 404, Some("gzip"), None, None, &mut headers, body);
         assert!(!headers.contains_key("content-encoding"), "non-2xx not compressed: {out:?}");
     }
 
@@ -228,11 +285,40 @@ mod tests {
         let policies = RoutePolicies { response_compression: true, compression_level: orion_codec::CompressionLevel::Best, ..RoutePolicies::default() };
         let payload = b"orion-compression-level-check-".repeat(40);
         let mut extra = BTreeMap::new();
-        let compressed = maybe_compress_response(Some(&policies), 200, Some("gzip"), &mut extra, payload.clone());
+        let compressed = maybe_compress_response(Some(&policies), 200, Some("gzip"), None, None, &mut extra, payload.clone());
         assert_eq!(extra.get("content-encoding").map(String::as_str), Some("gzip"), "level still negotiates gzip");
         assert!(compressed.len() < payload.len(), "best effort output stays compact");
         let decoded = orion_codec::gzip_decompress_bounded(&compressed, payload.len() + 1).expect("roundtrip");
         assert_eq!(decoded, payload, "configured level round-trips the payload");
+    }
+
+    #[test]
+    fn range_no_transform_partial_denied_type_and_ratio_guard_skip() {
+        let policies = RoutePolicies { response_compression: true, ..RoutePolicies::default() };
+        let body = vec![b'a'; 1024];
+        let mut headers = BTreeMap::new();
+        let out = maybe_compress_response(Some(&policies), 200, Some("gzip"), None, Some("bytes=0-1"), &mut headers, body.clone());
+        assert_eq!(out, body, "Range requests stay identity");
+        assert!(!headers.contains_key("content-encoding"));
+        let mut headers = BTreeMap::new();
+        let out = maybe_compress_response(Some(&policies), 200, Some("gzip"), Some("public, no-transform"), None, &mut headers, body.clone());
+        assert_eq!(out, body, "request no-transform stays identity");
+        let mut headers = BTreeMap::from([(String::from("cache-control"), String::from("no-transform"))]);
+        let out = maybe_compress_response(Some(&policies), 200, Some("gzip"), None, None, &mut headers, body.clone());
+        assert_eq!(out, body, "response no-transform stays identity");
+        let mut headers = BTreeMap::new();
+        let out = maybe_compress_response(Some(&policies), 206, Some("gzip"), None, Some("bytes=0-1"), &mut headers, body.clone());
+        assert_eq!(out, body, "206 partial content is never gzipped");
+        let mut headers = BTreeMap::from([(String::from("content-type"), String::from("image/png"))]);
+        let out = maybe_compress_response(Some(&policies), 200, Some("gzip"), None, None, &mut headers, body);
+        assert_eq!(out.len(), 1024, "already-compressed media stays identity");
+        assert!(!headers.contains_key("content-encoding"));
+        let mut state = 0x2545_F491_u32;
+        let noise: Vec<u8> = (0..1024).map(|_| { state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); u8::try_from((state >> 24) & 0xff).expect("masked byte") }).collect();
+        let mut headers = BTreeMap::new();
+        let out = maybe_compress_response(Some(&policies), 200, Some("gzip"), None, None, &mut headers, noise.clone());
+        assert_eq!(out, noise, "ratio guard serves identity when gzip would grow the body");
+        assert!(!headers.contains_key("content-encoding"), "no encoding header on identity");
     }
 
     #[test]

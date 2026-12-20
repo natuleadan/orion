@@ -1,7 +1,6 @@
 //! Per-stage implementations for the canonical seven-stage pipeline.
 //!
-//! Holds the stage helpers behind `Pipeline::invoke` so the pipeline root
-//! stays within the repository module size; behavior is unchanged.
+//! Holds the stage helpers behind `Pipeline::invoke`.
 
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,13 +8,11 @@ use std::vec::Vec;
 
 use orion_contracts::{DomainError, ErrorKind, OperationOutput, TenantScope};
 use orion_crypto::sha256;
-use orion_resilience::{BulkheadPermit, FailurePolicy, IdempotentReplay, RateLimitDimension, decide};
+use orion_resilience::{BulkheadPermit, FailurePolicy, RateLimitDimension, decide};
 use orion_runtime::PipelineStage;
-use orion_security::{
-    AuthTransport, CsrfBody, CsrfRoute, HeaderSanitize, canonicalize_path, verify_csrf_request,
-};
+use orion_security::{HeaderSanitize, canonicalize_path};
 
-use crate::route_policies::{CsrfEnforcement, RoutePolicy};
+use crate::route_policies::RoutePolicy;
 use crate::transport_profile::has_parity_stages;
 use super::{AuthIdentity, IdempotencyContext, Pipeline, PipelineRequest, ResolvedRequest};
 
@@ -29,39 +26,15 @@ pub(super) enum QuotaAuthError {
 }
 
 
-impl Pipeline {    /// Skips one consumed quota permit per limiter after a server failure.
-    pub(super)fn release_quotas(&mut self, req: &PipelineRequest<'_>, subject: Option<&str>) {
-        let pre_key = {
-            let fallback = match req.client_ip() {
-                Some(ip) => RateLimitDimension::Ip.scoped_key(ip),
-                None => String::from("global"),
-            };
-            self.resolved_rate_key(req, fallback)
-        };
-        if let Some(shared) = self.pre_rate.as_mut() { shared.lock().release(&pre_key); }
-        let post_key = {
-            let fallback = match subject {
-                Some(sub) => RateLimitDimension::Identity.scoped_key(sub),
-                None => match req.client_ip() {
-                    Some(ip) => RateLimitDimension::Ip.scoped_key(ip),
-                    None => String::from("global"),
-                },
-            };
-            self.resolved_rate_key(req, fallback)
-        };
-        if let Some(shared) = self.post_rate.as_mut() { shared.lock().release(&post_key); }
-    }
+impl Pipeline {
 
-    /// Resolves the canonical path, skip flag, route policy and preflight.
+    /// Resolves the canonical path, skipped stages, route policy and preflight.
     ///
     /// Runs once at ingress: a single shared canonicalization whose output
     /// every later stage reuses, so guards never diverge across path forms.
     pub(super)fn resolve_request(&self, req: &PipelineRequest<'_>) -> Result<ResolvedRequest, DomainError> {
         let canonical = canonicalize_path(req.path())?;
-        let skip = self
-            .skip_paths
-            .iter()
-            .any(|prefix| canonical.starts_with(prefix));
+        let skip = self.skip_stages_for(&canonical);
         let route: Option<(String, RoutePolicy)> = self
             .route_table
             .as_ref()
@@ -104,7 +77,8 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
             return Ok((Some(output), None));
         }
         self.stages.push(PipelineStage::Resilience);
-        if let Some(replay) = self.claim_idempotency(&idem.key, &idem.fingerprint, now_ms)? {
+        let claimable = !idem.key.is_empty();
+        if claimable && let Some(replay) = self.claim_idempotency(&idem.key, &idem.fingerprint, now_ms, req.ctx().cancellation())? {
             if self.allows("egress") {
                 if let Some(output) =
                     self.run_stage_hooks("egress", req.ctx(), executed_hooks)?
@@ -125,8 +99,8 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
                 None,
             ));
         }
-        let lease_guard = match self.idempotency.as_ref() {
-            Some(crate::shared::Shared::Shared(arc)) => {
+        let lease_guard = match (claimable, self.idempotency.as_ref()) {
+            (true, Some(crate::shared::Shared::Shared(arc))) => {
                 Some(super::panic_guard::IdempotencyLeaseGuard::new(
                     std::sync::Arc::clone(arc),
                     idem.key.clone(),
@@ -174,7 +148,23 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
             };
             let pre_key = self.resolved_rate_key(req, fallback);
             if let Some(shared) = self.pre_rate.as_mut() {
-                shared.lock().check_and_consume(&pre_key, now_ms)?;
+                let grant = {
+                    let mut limiter = shared.lock();
+                    let remaining = limiter.check_and_consume(&pre_key, now_ms)?;
+                    (
+                        limiter.current_window_start(&pre_key).unwrap_or(0),
+                        u64::from(limiter.effective_limit(&pre_key)),
+                        limiter.window_resets_in_ms(&pre_key, now_ms),
+                        remaining,
+                    )
+                };
+                self.quota_grants.pre_rate = Some(super::quotas::QuotaGrant {
+                    key: pre_key,
+                    window_start: grant.0,
+                    limit: grant.1,
+                    reset_after_ms: grant.2,
+                    remaining: u64::from(grant.3),
+                });
             }
         }
         let cap = route
@@ -196,40 +186,6 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
                 ));
             }
         }
-        let csrf = match route {
-            Some((_, policy)) => policy.csrf,
-            None => CsrfEnforcement::Enforce,
-        };
-        if !matches!(csrf, CsrfEnforcement::Disabled) {
-            let headers = req.headers();
-            let transport = if headers.contains_key("cookie") {
-                AuthTransport::Cookie
-            } else {
-                AuthTransport::HeaderToken
-            };
-            let content_type = headers.get("content-type").map(String::as_str);
-            let body_kind = if content_type.is_some_and(|ct| {
-                ct.split(';')
-                    .next()
-                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
-            }) {
-                CsrfBody::Json
-            } else {
-                CsrfBody::Other
-            };
-            // Never-exempt pattern: per-route opt-out is `CsrfEnforcement::Disabled`,
-            // so no path may self-exempt by matching its own route prefix.
-            verify_csrf_request(
-                req.method(),
-                transport,
-                super::identity::csrf_cookie(headers),
-                headers.get("x-csrf-token").map(String::as_str),
-                body_kind,
-                content_type,
-                CsrfRoute::new(req.path(), "\0"),
-            )
-            .map_err(|_verify| denied(ErrorKind::Forbidden))?;
-        }
         Ok(())
     }
     /// Enforces route `auth_modes`: at least one listed credential kind must be present.
@@ -241,13 +197,11 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
             return Ok(());
         }
         let headers = req.headers();
-        let bearer = headers
-            .get("authorization")
-            .is_some_and(|value| value.starts_with("Bearer "));
+        let scheme_is = |expected: &str| headers.get("authorization").is_some_and(|value| value.split_once(' ').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(expected)));
         for mode in &policy.auth_modes {
             let present = match mode.as_str() {
-                "bearer" => bearer,
-                "basic" => headers.get("authorization").is_some_and(|v| v.starts_with("Basic ")),
+                "bearer" => scheme_is("bearer"),
+                "basic" => scheme_is("basic"),
                 "api_key" => headers.contains_key("x-api-key"),
                 "cookie" => headers.contains_key("cookie"),
                 "internal" => headers.contains_key("x-internal-token"),
@@ -261,38 +215,78 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
     }
     pub(super)fn authenticate(&self, req: &PipelineRequest<'_>) -> Result<Option<AuthIdentity>, DomainError> {
         match self.auth.as_ref() {
-            Some(hook) => hook.authenticate_identity(req.headers()),
+            Some(hook) => super::panic_guard::catch_sync("auth-hook", self.panic_sink(), || {
+                hook.authenticate_identity(req.headers())
+            })
+            .and_then(|result| result),
             None => Ok(None),
         }
     }
     /// Runs auth pre-policies, the brute-force gate, authentication and auth modes.
-    pub(super)fn authenticate_stage(&mut self, req: &PipelineRequest<'_>, now_ms: u64, route: Option<(&str, &RoutePolicy)>) -> Result<Option<AuthIdentity>, DomainError> {
-        self.apply_pre_policies(req, now_ms, route)?;
-        if let Some(shared) = self.bruteforce.as_mut() {
-            let protector = shared.lock();
-            let actor = req.client_ip().unwrap_or("anon");
-            protector
-                .check(&req.call().operation, actor, now_ms)
-                .map_err(DomainError::from)?;
+    pub(super)fn authenticate_stage(&mut self, req: &PipelineRequest<'_>, now_ms: u64, route: Option<(&str, &RoutePolicy)>, skip: &[orion_runtime::SkipStage]) -> Result<Option<AuthIdentity>, DomainError> {
+        let skip_authn = skip.contains(&orion_runtime::SkipStage::Authn);
+        let skip_csrf = skip.contains(&orion_runtime::SkipStage::Csrf);
+        let skip_quota = skip.contains(&orion_runtime::SkipStage::Quota);
+        let skip_mfa = skip.contains(&orion_runtime::SkipStage::Mfa);
+        if !skip_quota {
+            self.apply_pre_policies(req, now_ms, route)?;
         }
-        #[cfg(feature = "auth")]
-        let auth_outcome = match route.and_then(|(_, policy)| policy.jwt_issuer.as_ref()) {
-            Some(issuer) => super::identity::authenticate_with_issuer(issuer, req, now_ms),
-            None => self.authenticate(req),
-        };
-        #[cfg(not(feature = "auth"))]
-        let auth_outcome = self.authenticate(req);
-        if let Some(shared) = self.bruteforce.as_mut() {
-            let mut protector = shared.lock();
-            let actor = req.client_ip().unwrap_or("anon");
-            match &auth_outcome {
-                Ok(Some(_)) => protector.record_success(&req.call().operation, actor),
-                Err(_) => protector.record_failure(&req.call().operation, actor, now_ms),
-                Ok(None) => {}
+        let mut identity = None;
+        if !skip_authn {
+            if let Some(shared) = self.bruteforce.as_mut() {
+                let protector = shared.lock();
+                let actor = req.client_ip().unwrap_or("anon");
+                protector
+                    .check(&req.call().operation, actor, now_ms)
+                    .map_err(DomainError::from)?;
+            }
+            #[cfg(feature = "auth")]
+            let auth_outcome = match route.and_then(|(_, policy)| policy.jwt_issuer.as_ref()) {
+                Some(issuer) => super::identity::authenticate_with_issuer(issuer, req, now_ms),
+                None => self.authenticate(req),
+            };
+            #[cfg(not(feature = "auth"))]
+            let auth_outcome = self.authenticate(req);
+            if let Some(shared) = self.bruteforce.as_mut() {
+                let mut protector = shared.lock();
+                let actor = req.client_ip().unwrap_or("anon");
+                match &auth_outcome {
+                    Ok(Some(_)) => protector.record_success(&req.call().operation, actor),
+                    Err(_) => protector.record_failure(&req.call().operation, actor, now_ms),
+                    Ok(None) => {}
+                }
+            }
+            identity = match auth_outcome {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    #[cfg(all(feature = "resilience", feature = "auth"))]
+                    if crate::pipeline_auth::presented_malformed(req.headers(), self.auth_challenge_mode) {
+                        return Err(DomainError::new(
+                            ErrorKind::BadRequest,
+                            "AUTH_INVALID_REQUEST",
+                            "malformed credential",
+                        ));
+                    }
+                    return Err(error);
+                }
+            };
+            #[cfg(all(feature = "resilience", feature = "auth"))]
+            if identity.is_none()
+                && crate::pipeline_auth::presented_malformed(req.headers(), self.auth_challenge_mode)
+            {
+                return Err(DomainError::new(
+                    ErrorKind::BadRequest,
+                    "AUTH_INVALID_REQUEST",
+                    "malformed credential",
+                ));
             }
         }
-        let identity = auth_outcome?;
-        if let Some(max_age_secs) = route.and_then(|(_, policy)| policy.mfa_step_up_max_age_secs) {
+        if !skip_csrf {
+            self.apply_csrf_stage(req, route, identity.as_ref())?;
+        }
+        if !skip_mfa
+            && let Some(max_age_secs) = route.and_then(|(_, policy)| policy.mfa_step_up_max_age_secs)
+        {
             let authenticated = identity
                 .as_ref()
                 .map(|id| id.subject.as_str())
@@ -301,33 +295,60 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
                 .auth
                 .as_ref()
                 .ok_or_else(|| denied(ErrorKind::Forbidden))?;
-            hook.require_mfa_step_up(req.headers(), authenticated, now_ms / 1_000, max_age_secs)?;
+            super::panic_guard::catch_sync("mfa-hook", self.panic_sink(), || {
+                hook.require_mfa_step_up(req.headers(), authenticated, now_ms / 1_000, max_age_secs)
+            })??;
         }
-        Self::check_auth_modes(req, route)?;
+        if !skip_authn {
+            Self::check_auth_modes(req, route)?;
+        }
         Ok(identity)
     }
-    pub(super)fn authorize_and_quota(&mut self, req: &PipelineRequest<'_>, subject: Option<&str>, now_ms: u64, route: Option<(&str, &RoutePolicy)>) -> Result<(), QuotaAuthError> {
-        if let Some(ref guard) = self.guard
-            && let Err(error) = guard.authorize_ctx(req.ctx(), subject, &req.call().operation)
+    pub(super)fn authorize_and_quota(&mut self, req: &PipelineRequest<'_>, subject: Option<&str>, now_ms: u64, route: Option<(&str, &RoutePolicy)>, skip: &[orion_runtime::SkipStage]) -> Result<(), QuotaAuthError> {
+        let skip_guard = skip.contains(&orion_runtime::SkipStage::Guard);
+        let skip_quota = skip.contains(&orion_runtime::SkipStage::Quota);
+        if !skip_guard
+            && let Some(guard) = self.participant_guard()
+            && let Err(error) = match super::panic_guard::catch_sync("guard-hook", self.panic_sink(), || {
+                guard.authorize_ctx(req.ctx(), subject, &req.call().operation)
+            }) {
+                Ok(result) => result,
+                Err(panic_error) => Err(panic_error),
+            }
         {
             if error.kind() == ErrorKind::Forbidden {
-                self.emit_guard_denied("<global>");
+                self.emit_access_refused("<global>");
             }
-            return Err(QuotaAuthError::Domain(DomainError::with_owned_message(error.kind(), error.code(), String::from("route guard denied access"))));
+            return Err(QuotaAuthError::Domain(DomainError::with_owned_message(error.kind(), error.code(), String::from("guard refused this route"))));
         }
-        self.check_named_guards(req.ctx(), route, subject, &req.call().operation).map_err(QuotaAuthError::Domain)?;
+        if !skip_guard {
+            self.check_named_guards(req.ctx(), route, subject, &req.call().operation).map_err(QuotaAuthError::Domain)?;
+        }
+        if skip_quota {
+            return Ok(());
+        }
         // Anonymous routes have no authenticated subject and omit post-auth quotas.
         let resolved_post = match post_auth_key(subject) {
             Some(fallback) => Some(self.resolved_rate_key(req, fallback)),
             None => self.custom_rate_key(req),
         };
-        if let Some(shared) = self.post_rate.as_mut() && let Some(key) = resolved_post {
+        if let Some(shared) = self.post_rate.as_mut() && let Some(key) = &resolved_post {
             let mut guard = shared.lock();
-            if guard.check_post_auth(&key, now_ms).is_err() {
+            let post_outcome = guard.check_post_auth(key, now_ms);
+            if post_outcome.is_ok() {
+                self.quota_grants.post_rate = Some(super::quotas::QuotaGrant {
+                    key: key.clone(),
+                    window_start: guard.current_window_start(key).unwrap_or(0),
+                    limit: u64::from(guard.effective_limit(key)),
+                    remaining: u64::from(post_outcome.as_ref().ok().copied().unwrap_or(0)),
+                    reset_after_ms: guard.window_resets_in_ms(key, now_ms),
+                });
+            }
+            if post_outcome.is_err() {
                 return Err(QuotaAuthError::Quota(crate::pipeline::quota_headers::RateLimited {
-                    retry_after_ms: guard.window_resets_in_ms(&key, now_ms),
-                    limit: u64::from(guard.effective_limit(&key)),
-                    remaining: u64::from(guard.remaining_post_auth(&key, now_ms)),
+                    retry_after_ms: guard.window_resets_in_ms(key, now_ms),
+                    limit: u64::from(guard.effective_limit(key)),
+                    remaining: u64::from(guard.remaining_post_auth(key, now_ms)),
                 }));
             }
         }
@@ -361,12 +382,6 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
         let subject = subject.unwrap_or("public");
         let supplied = req.headers().get("idempotency-key").map_or("public", String::as_str);
         format!("{}:{}|{}:{}|{}:{}|{}:{}|{}:{}", req.method().len(), req.method(), path.len(), path, tenant.len(), tenant, subject.len(), subject, supplied.len(), supplied)
-    }
-    pub(super)fn claim_idempotency(&mut self, key: &str, fingerprint: &[u8; 32], now_ms: u64) -> Result<Option<IdempotentReplay>, DomainError> {
-        match self.idempotency.as_mut() {
-            Some(shared) => shared.lock().acquire_replay(key, *fingerprint, now_ms).map_err(DomainError::from),
-            None => Ok(None),
-        }
     }
     pub(super)fn acquire_concurrency(&mut self) -> Result<Option<BulkheadPermit>, DomainError> {
         if let Some(ref shedder) = self.shedder {
@@ -439,26 +454,6 @@ impl Pipeline {    /// Skips one consumed quota permit per limiter after a serve
             let translated = DomainError::with_owned_message(err.kind(), err.code(), message);
             match err.backtrace() { Some(trace) => translated.with_backtrace_text(trace.to_owned()), None => translated }
         })
-    }
-    pub(super)fn complete_idempotency(&mut self, key: &str, fingerprint: &[u8; 32], output: &OperationOutput, now_ms: u64) {
-        if let Some(shared) = self.idempotency.as_mut() {
-            shared.lock().complete_replay(
-                key,
-                *fingerprint,
-                IdempotentReplay {
-                    status: output.status,
-                    payload: output.payload.clone(),
-                    metadata: output.metadata.clone(),
-                },
-                now_ms,
-            );
-        }
-    }
-    /// Releases an in-flight lease without storing a response (error path).
-    pub(super)fn release_idempotency(&mut self, key: &str) {
-        if let Some(shared) = self.idempotency.as_mut() {
-            shared.lock().release(key);
-        }
     }
 }
 pub(super) fn now_millis() -> u64 {

@@ -1,7 +1,7 @@
 //! Response policies: CORS preflight short-circuit and egress headers.
 //!
 //! Pure policy helpers behind `Pipeline`; the child module shares the parent
-//! root so the split stays under the repository module size.
+//! root for internal access.
 
 use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
@@ -91,8 +91,16 @@ impl Pipeline {
                 }
             }
         }
+        let private_network = req
+            .headers()
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("access-control-request-private-network"))
+            .map(|(_, value)| value.trim());
         let mut metadata = BTreeMap::new();
-        for (name, value) in cors.response_headers(&validated) {
+        for (name, value) in cors.preflight_response_headers(&validated, private_network) {
+            metadata.insert(String::from(name), value);
+        }
+        if let Some((name, value)) = cors.private_network_grant(&validated, private_network) {
             metadata.insert(String::from(name), value);
         }
         Ok(Some(OperationOutput {
@@ -143,14 +151,21 @@ impl Pipeline {
                     csp.clone(),
                 );
             }
+            #[cfg(feature = "rest")]
+            if let Some(ref notice) = policy.deprecation {
+                for (name, value) in notice.headers() {
+                    output.metadata.entry(name).or_insert(value);
+                }
+            }
         }
         if let Some(mode) = self.csrf_cookie_mode {
-            Self::apply_csrf_cookie(mode, req, route, output);
+            self.apply_csrf_cookie(mode, req, route, output);
         }
         Ok(())
     }
 
     fn apply_csrf_cookie(
+        &self,
         mode: CsrfCookieMode,
         req: &PipelineRequest<'_>,
         route: Option<(&str, &RoutePolicy)>,
@@ -164,6 +179,33 @@ impl Pipeline {
             return;
         }
         let existing = csrf_cookie(req.headers());
+        if let Some(key) = self.csrf_signing_key {
+            let now_secs = crate::access_log::unix_ms_u64() / 1000;
+            let valid_existing = existing
+                .is_some_and(|tok| orion_security::verify_signed_csrf_token(&key, tok, now_secs));
+            if valid_existing {
+                return;
+            }
+            let seq = CSRF_SEQ.fetch_add(1, Ordering::Relaxed);
+            let now_ms = crate::access_log::unix_ms_u64();
+            let nonce_mac = orion_crypto::hmac_sha256(&key, format!("{seq}|{now_ms}").as_bytes());
+            let mut nonce = [0u8; 16];
+            nonce.copy_from_slice(&nonce_mac[..16]);
+            let exp = now_secs + orion_security::CSRF_TOKEN_TTL_SECS;
+            let token = orion_security::mint_signed_csrf_token(&key, &nonce, exp);
+            if let Ok(cookie) = orion_security::issue_csrf_cookie_with_max_age(
+                &token,
+                mode,
+                Some(orion_security::CSRF_TOKEN_TTL_SECS),
+            ) {
+                match output.metadata.iter_mut().find(|(key, _)| key.eq_ignore_ascii_case("set-cookie")) {
+                    Some((_, existing)) => { existing.push('\n'); existing.push_str(&cookie); }
+                    None => { output.metadata.insert(String::from("set-cookie"), cookie); }
+                }
+                output.metadata.entry(String::from("x-csrf-token")).or_insert(token);
+            }
+            return;
+        }
         let needs_token = if is_safe_http_method(req.method()) {
             existing.is_none_or(|tok| tok.len() < 16 || orion_security::has_crlf_or_nul(tok))
         } else {
@@ -174,7 +216,15 @@ impl Pipeline {
         }
         let token = mint_csrf_token(existing);
         if let Ok(cookie) = issue_csrf_cookie_with_mode(&token, mode) {
-            output.metadata.entry(String::from("set-cookie")).or_insert(cookie);
+            match output.metadata.iter_mut().find(|(key, _)| key.eq_ignore_ascii_case("set-cookie")) {
+                Some((_, existing)) => {
+                    existing.push('\n');
+                    existing.push_str(&cookie);
+                }
+                None => {
+                    output.metadata.insert(String::from("set-cookie"), cookie);
+                }
+            }
             output.metadata.entry(String::from("x-csrf-token")).or_insert(token);
         }
     }
@@ -193,13 +243,12 @@ fn weak_etag_for(payload: &[u8]) -> String {
     out
 }
 
-fn opaque_tag(value: &str) -> &str {
-    let trimmed = value.trim();
-    let weak = trimmed.strip_prefix("W/").or_else(|| trimmed.strip_prefix("w/")).unwrap_or(trimmed);
-    weak.trim_matches('"')
+#[cfg(feature = "rest")]
+fn if_none_match_matches(header: &str, etag: &str) -> bool {
+    orion_transport_rest::router::etag_matches(Some(header), etag)
 }
 
-fn if_none_match_matches(header: &str, etag: &str) -> bool {
-    let target = opaque_tag(etag);
-    header.split(',').any(|candidate| candidate.trim() == "*" || opaque_tag(candidate) == target)
+#[cfg(not(feature = "rest"))]
+fn if_none_match_matches(_header: &str, _etag: &str) -> bool {
+    false
 }

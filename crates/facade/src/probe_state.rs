@@ -12,6 +12,7 @@ pub struct KubeProbeState {
     started: Arc<AtomicBool>,
     live: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
+    format_json: Arc<AtomicBool>,
 }
 
 impl Default for KubeProbeState {
@@ -28,6 +29,36 @@ impl KubeProbeState {
             started: Arc::new(AtomicBool::new(false)),
             live: Arc::new(AtomicBool::new(true)),
             draining: Arc::new(AtomicBool::new(false)),
+            format_json: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Switches probe payloads between plain words (default) and
+    /// `{"status":"<word>"}` JSON documents.
+    pub fn enable_format_json(&self) {
+        self.format_json.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` when probe payloads are JSON-formatted.
+    #[must_use]
+    pub fn format_json(&self) -> bool {
+        self.format_json.load(Ordering::Acquire)
+    }
+
+    fn probe_payload(&self, word: &[u8]) -> (Vec<u8>, &'static str) {
+        if self.format_json.load(Ordering::Acquire) {
+            let text = String::from_utf8_lossy(word);
+            let mut escaped = String::with_capacity(text.len());
+            for ch in text.chars() {
+                match ch {
+                    '"' => escaped.push_str("\\\""),
+                    '\\' => escaped.push_str("\\\\"),
+                    _ => escaped.push(ch),
+                }
+            }
+            (format!("{{\"status\":\"{escaped}\"}}").into_bytes(), "application/json")
+        } else {
+            (word.to_vec(), "text/plain")
         }
     }
 
@@ -55,9 +86,18 @@ impl KubeProbeState {
     #[must_use]
     pub fn startup_response(&self) -> OperationOutput {
         if self.started.load(Ordering::Acquire) {
-            probe_ok(b"started")
+            self.probe_response(200, b"started")
         } else {
-            probe_down(b"starting")
+            self.probe_response(503, b"starting")
+        }
+    }
+
+    fn probe_response(&self, status: u16, word: &[u8]) -> OperationOutput {
+        let (payload, content_type) = self.probe_payload(word);
+        OperationOutput {
+            status,
+            payload,
+            metadata: BTreeMap::from([(String::from("content-type"), String::from(content_type))]),
         }
     }
 
@@ -65,9 +105,9 @@ impl KubeProbeState {
     #[must_use]
     pub fn live_response(&self) -> OperationOutput {
         if self.live.load(Ordering::Acquire) {
-            probe_ok(b"alive")
+            self.probe_response(200, b"alive")
         } else {
-            probe_down(b"unhealthy")
+            self.probe_response(503, b"unhealthy")
         }
     }
 
@@ -95,26 +135,10 @@ impl KubeProbeState {
             && self.live.load(Ordering::Acquire)
             && !self.draining.load(Ordering::Acquire);
         if ready {
-            probe_ok(b"ready")
+            self.probe_response(200, b"ready")
         } else {
-            probe_down(b"not_ready")
+            self.probe_response(503, b"not_ready")
         }
-    }
-}
-
-fn probe_ok(body: &[u8]) -> OperationOutput {
-    OperationOutput {
-        status: 200,
-        payload: body.to_vec(),
-        metadata: BTreeMap::from([(String::from("content-type"), String::from("text/plain"))]),
-    }
-}
-
-fn probe_down(body: &[u8]) -> OperationOutput {
-    OperationOutput {
-        status: 503,
-        payload: body.to_vec(),
-        metadata: BTreeMap::from([(String::from("content-type"), String::from("text/plain"))]),
     }
 }
 
@@ -142,4 +166,18 @@ mod tests {
         probes.mark_live();
         assert_eq!(probes.live_response().status, 200);
     }
+    #[test]
+    fn json_format_wraps_probe_words() {
+        let probes = KubeProbeState::new();
+        probes.mark_started();
+        assert_eq!(probes.ready_response().payload, b"ready");
+        probes.enable_format_json();
+        let ready = probes.ready_response();
+        assert_eq!(ready.payload, br#"{"status":"ready"}"#);
+        assert_eq!(ready.metadata.get("content-type").map(String::as_str), Some("application/json"));
+        let starting = KubeProbeState::new();
+        starting.enable_format_json();
+        assert_eq!(starting.startup_response().payload, br#"{"status":"starting"}"#);
+    }
+
 }

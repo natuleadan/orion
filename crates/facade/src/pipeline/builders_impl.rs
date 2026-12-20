@@ -1,0 +1,84 @@
+//! Pipeline builder setters that only stamp configuration fields.
+
+use std::sync::Arc;
+
+use super::Pipeline;
+
+impl Pipeline {
+    /// Enables opt-in CSRF double-submit cookie issuance on safe requests and rotation on mutations.
+    #[must_use]
+    pub const fn with_csrf_cookie_issuance(mut self, mode: orion_security::CsrfCookieMode) -> Self { self.csrf_cookie_mode = Some(mode); self }
+
+    /// Installs the CSRF signing key: enables signed expiring tokens.
+    #[must_use]
+    pub const fn with_csrf_signing_key(mut self, key: [u8; 32]) -> Self { self.csrf_signing_key = Some(key); self }
+    /// Records RED outcome counters at the `invoke` exit (opt-in).
+    ///
+    /// Off by default so the hot path pays no counter updates unless a
+    /// metrics consumer wants them; the application builder enables this
+    /// when a metrics surface is configured. Direct `Pipeline` users
+    /// (and custom factories that never call this) previously recorded
+    /// outcomes unconditionally and must now opt in explicitly.
+    #[must_use]
+    pub const fn with_outcome_metrics(mut self) -> Self { self.outcome_metrics = true; self }
+    /// Returns whether RED outcome recording is enabled for this pipeline.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn outcome_metrics_enabled(&self) -> bool { self.outcome_metrics }
+    /// Enables weak dynamic `ETag` on 200 GET/HEAD without one; matching `If-None-Match` answers 304.
+    #[must_use]
+    pub const fn with_dynamic_etag(mut self) -> Self { self.dynamic_etag = true; self }
+    /// Attaches request-scoped providers resolved once per call correlation.
+    #[must_use]
+    pub fn with_request_scope(mut self, registry: Arc<crate::scoped_providers::ScopedProviderRegistry>) -> Self { self.request_scope = Some(registry); self }
+    pub(crate) fn with_request_scope_opt(mut self, registry: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>) -> Self { if let Some(registry) = registry { self.request_scope = Some(registry); } self }
+    /// Installs a consumer rate-limit key resolver for this pipeline.
+    #[must_use]
+    pub fn with_rate_key_resolver(mut self, resolver: impl Fn(&orion_contracts::CallContext, &std::collections::BTreeMap<String, String>) -> Option<String> + Send + Sync + 'static) -> Self { self.rate_key_resolver = Some(Arc::new(resolver)); self }
+    /// Installs a consumer rate-limit key resolver receiving `(ctx, headers, path)`.
+    #[must_use]
+    pub fn with_rate_key_path_resolver(mut self, resolver: impl Fn(&orion_contracts::CallContext, &std::collections::BTreeMap<String, String>, &str) -> Option<String> + Send + Sync + 'static) -> Self { self.rate_key_path_resolver = Some(Arc::new(resolver)); self }
+    /// Registers an interceptor scoped to request paths matching `prefix`.
+    #[must_use]
+    pub fn with_route_interceptor(mut self, prefix: impl Into<String>, interceptor: Arc<dyn crate::interceptor::InvocationInterceptor>) -> Self { self.route_interceptors.push((prefix.into(), interceptor)); self }
+    pub(crate) fn with_subject_slot(mut self, slot: Option<Arc<std::sync::Mutex<Option<String>>>>) -> Self { self.subject_slot = slot; self }
+}
+
+impl Pipeline {
+    /// Sets panic reporting for the boundary (default `Silent`).
+    #[must_use]
+    pub fn with_panic_reporting(mut self, reporting: super::PanicReporting) -> Self {
+        self.panic_reporting = reporting;
+        self
+    }
+
+    pub(super) fn panic_sink(&self) -> Option<&Arc<dyn orion_contracts::LogSink>> {
+        match &self.panic_reporting {
+            super::PanicReporting::LogToSink(sink) => Some(sink),
+            super::PanicReporting::Silent => None,
+        }
+    }
+}
+
+impl Pipeline {
+    /// Adds a typed bypass rule: for paths under the rule prefix
+    /// (segment-boundary match on the canonical path), the listed
+    /// protections are skipped. Skipping `Authn` alone does not skip
+    /// CSRF; include `SkipStage::Csrf` explicitly for that.
+    #[must_use]
+    pub fn with_skip_rule(mut self, rule: orion_runtime::SkipRule) -> Self {
+        if rule.prefix().starts_with('/') {
+            self.skip_rules.push(rule);
+        }
+        self
+    }
+}
+
+impl Pipeline {
+    /// Sets the 401 challenge mode evaluated during authentication.
+    #[must_use]
+    pub fn with_auth_challenge_mode(mut self, mode: crate::route_policies::AuthChallengeMode) -> Self {
+        self.auth_challenge_mode = mode;
+        self
+    }
+}

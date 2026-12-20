@@ -8,9 +8,9 @@ use orion_contracts::{
     ProjectionRole, ReadConsistency, TenantScope, Uuid,
 };
 
-use crate::builder::missing;
+use crate::builder_transports::missing;
 #[cfg(any(not(feature = "http3"), all(unix, not(feature = "uds"))))]
-use crate::builder::unsupported;
+use crate::builder_transports::unsupported;
 use crate::http_server::serve_http_with_drain_ms;
 use crate::mux::ProtocolMux;
 use crate::pipeline::{Pipeline, PipelineRequest};
@@ -34,18 +34,21 @@ impl std::fmt::Debug for App {
 
 /// Runnable application assembled by [`crate::AppBuilder`].
 pub struct App {
-    pub(crate) mode: StartMode,
+    pub(crate) mode: StartMode, pub(crate) started_at: std::time::Instant,
     pub(crate) bind: Option<BindAddress>,
     pub(crate) admin_bind: Option<SocketAddr>,
     pub(crate) probe_config: Option<crate::mux::ProbeConfig>,
     pub(crate) admission: Option<crate::admission::ConnectionAdmission>,
     #[cfg(feature = "auth")]
     pub(crate) auth: Option<Arc<orion_auth::AuthRouter>>,
+    #[cfg(feature = "auth")]
+    pub(crate) basic_realm: Option<String>, pub(crate) auth_challenge_mode: crate::route_policies::AuthChallengeMode, pub(crate) request_id_mode: crate::route_policies::RequestIdMode, pub(crate) response_time_header_mode: orion_contracts::ResponseTimeHeaderMode,
+    pub(crate) gzip_threshold_bytes: Option<usize>,
     #[cfg(feature = "wss")]
     pub(crate) wss: Option<Arc<crate::wss_gateway::WssGateway>>,
     pub(crate) https_policy: HttpsPolicy,
     pub(crate) metrics: Option<Arc<crate::admission::ProviderVitals>>,
-    #[cfg(feature = "rest-formats")] pub(crate) formats_policy: crate::formats_policy::FormatsPolicy,
+    #[cfg(feature = "rest-formats")] pub(crate) formats_policy: crate::formats_policy::FormatsPolicy, #[cfg(feature = "rest")] pub(crate) redirects: orion_transport_rest::redirect::RedirectTable, #[cfg(feature = "rest")] pub(crate) rewrites: orion_transport_rest::rewrite::RewriteTable, pub(crate) security_headers: Option<orion_security::SecurityHeadersPolicy>, #[cfg(feature = "rest")] pub(crate) ip_filter: Option<crate::ip_filter::SharedIpFilterPolicy>, pub(crate) state_bag: Option<Arc<crate::state::AppState>>, pub(crate) services: Option<Arc<orion_runtime::ComponentEntry>>, pub(crate) shared_state_store: Option<crate::state::NamespacedStateStore>, pub(crate) proxy_header: Option<String>, pub(crate) proxy_trust: crate::proxy_trust::ProxyTrustConfig, pub(crate) json_codec: Option<crate::state::JsonCodecHandle>, pub(crate) service_lifecycle: tokio::sync::Mutex<()>,
     pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>,
     pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
     pub(crate) logger: Option<crate::app_logger::AppLogger>,
@@ -86,6 +89,8 @@ pub struct App {
     #[cfg(feature = "rest")]
     pub(crate) method_not_allowed_handler: Option<crate::route_policies::HandlerSlot<crate::route_policies::MethodNotAllowedHandlerFn>>,
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
+    pub(crate) operational_config: Option<crate::config_reload::OperationalConfig>,
+    #[cfg(all(feature = "resilience", feature = "toml-config"))]
     pub(crate) config_center: Option<(
         Arc<orion_runtime::LiveConfig<crate::config_reload::OperationalConfig>>,
         Arc<crate::config_reload::FlagGateGuard>,
@@ -94,18 +99,105 @@ pub struct App {
 
 impl App {
     /// Returns the selected start mode.
-    pub const fn mode(&self) -> StartMode {
-        self.mode
-    }
+    pub const fn mode(&self) -> StartMode { self.mode }
 
     /// Returns a handle to the shared cancellation token.
-    pub fn cancellation(&self) -> CancellationToken {
-        self.cancellation.clone()
+    pub fn cancellation(&self) -> CancellationToken { self.cancellation.clone() }
+
+    /// Returns the installed application state bag, when configured.
+    #[must_use] pub fn app_state(&self) -> Option<&Arc<crate::state::AppState>> { self.state_bag.as_ref() }
+
+    /// Returns the namespaced backing state store, when configured.
+    #[must_use] pub fn shared_state_store(&self) -> Option<&crate::state::NamespacedStateStore> { self.shared_state_store.as_ref() }
+
+    /// Returns the managed-service registry, when services were registered.
+    #[must_use] pub fn services(&self) -> Option<&Arc<orion_runtime::ComponentEntry>> { self.services.as_ref() }
+
+    fn service_context(token: CancellationToken) -> CallContext {
+        let bytes: [u8; 16] = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_nanos()).to_le_bytes();
+        CallContext::new(TenantScope::Global, CorrelationId::new(Uuid::from_bytes(bytes)), token, ReadConsistency::Primary, ProjectionRole::Public)
     }
 
     /// Returns the selected listener address.
-    pub const fn bind(&self) -> Option<&BindAddress> {
-        self.bind.as_ref()
+    pub const fn bind(&self) -> Option<&BindAddress> { self.bind.as_ref() }
+
+    /// Builds the shared [`crate::route_policies::RoutePolicies`] from this
+    /// app's fields (single construction site for every serve path).
+    pub(crate) fn route_policies(&self) -> crate::route_policies::RoutePolicies {
+        let (sec_plain, sec_tls) = match &self.security_headers {
+            Some(policy) => (std::sync::Arc::from(policy.render_headers_for_transport(orion_security::TransportPosture::Plain)), std::sync::Arc::from(policy.render_headers_for_transport(orion_security::TransportPosture::Tls))),
+            None => (std::sync::Arc::default(), std::sync::Arc::default()),
+        };
+        crate::route_policies::RoutePolicies {
+            #[cfg(feature = "auth")]
+            auth: self.auth.clone(),
+            #[cfg(feature = "auth")]
+            basic_realm: self.basic_realm.clone(), auth_challenge_mode: self.auth_challenge_mode, request_id_mode: self.request_id_mode, response_time_header_mode: self.response_time_header_mode, security_headers: self.security_headers.clone(), security_headers_plain: sec_plain, security_headers_tls: sec_tls, #[cfg(feature = "rest")] ip_filter: self.ip_filter.clone(), app_state: self.state_bag.clone(), namespaced_state: self.shared_state_store.clone(), json_codec: self.json_codec.clone(),
+            #[cfg(not(feature = "auth"))]
+            basic_realm: None,
+            gzip_threshold_bytes: self.gzip_threshold_bytes,
+            #[cfg(feature = "wss")]
+            wss: self.wss.clone(),
+            https_policy: self.https_policy,
+            access_log: self.access_log.clone(),
+            span_exporter: self.span_exporter.clone(),
+            metrics_opt_ins: self.metrics_opt_ins, red_metrics: self.metrics_opt_ins.red || self.metrics_opt_ins.status || self.metrics_opt_ins.duration || self.metrics_registry.is_some(), response_compression: self.response_compression, compression_level: self.compression_level, accept_control: self.accept_control.clone(), tcp_accept_options: self.tcp_accept_options,
+            health_probes: self.health_probes.clone(),
+            #[cfg(all(feature = "resilience", feature = "toml-config"))]
+            trusted_proxies: self.trusted_proxies.clone(),
+            #[cfg(all(feature = "resilience", feature = "toml-config"))]
+            trusted_cidrs: crate::proxy_trust::parse_trusted_cidrs(&self.trusted_proxies),
+            #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
+            trusted_proxies: Vec::new(),
+            #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
+            trusted_cidrs: orion_security::TrustedCidrs::default(),
+            live_trusted_proxies: self.live_trusted_proxies.clone(), proxy_header: self.proxy_header.clone(), proxy_trust: self.proxy_trust,
+            timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,
+            timeout_exempt_paths: self.timeout_exempt_paths.clone(),
+            h2_settings: self.h2_settings,
+            #[cfg(feature = "rest-formats")]
+            formats_policy: self.formats_policy.clone(),
+            #[cfg(feature = "rest-formats")]
+            sse_hub: self.sse_hub.clone(),
+            kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), streaming_invoker: self.streaming_invoker.clone(), #[cfg(feature = "rest")] redirects: self.redirects.clone(), #[cfg(feature = "rest")] rewrites: self.rewrites.clone(), #[cfg(feature = "rest")] not_found_handler: self.not_found_handler.clone(), #[cfg(feature = "rest")] method_not_allowed_handler: self.method_not_allowed_handler.clone(),
+            ..crate::route_policies::RoutePolicies::default()
+        }
+    }
+
+    /// Socket-serve policies with proxy trust cleared: UDS peers
+    /// authenticate by credentials, so `X-Forwarded-For` is never trusted.
+    pub(crate) fn route_policies_unix(&self) -> crate::route_policies::RoutePolicies {
+        let mut policies = self.route_policies();
+        policies.trusted_proxies = Vec::new();
+        policies.trusted_cidrs = orion_security::TrustedCidrs::default();
+        policies.live_trusted_proxies = None;
+        policies.proxy_header = None;
+        policies.proxy_trust = crate::proxy_trust::ProxyTrustConfig::default();
+        policies
+    }
+
+    /// Builds a socket-free [`crate::serverless::ServerlessApp`] over this
+    /// app's mux, invoker, factory, hooks, admission, and route policies.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `missing` dependency error when the app was built
+    /// without an operation invoker.
+    #[cfg(feature = "serverless")]
+    pub fn to_serverless(&self) -> Result<crate::serverless::ServerlessApp, DomainError> {
+        let invoker = self
+            .invoker
+            .clone()
+            .ok_or_else(|| missing("operation invoker"))?;
+        Ok(crate::serverless::ServerlessApp::from_parts(
+            std::sync::Arc::clone(&self.mux),
+            invoker,
+            std::sync::Arc::clone(&self.factory),
+            self.route_policies(),
+            self.hooks.clone(),
+            self.admission.clone(),
+            self.services.clone(),
+        ))
     }
 
     /// Runs the selected start mode until cancellation.
@@ -113,13 +205,42 @@ impl App {
     /// # Errors
     /// Returns [`DomainError`] when the listener or worker fails.
     pub async fn run(&self) -> Result<(), DomainError> {
-        if let Some(hooks) = &self.hooks {
-            // Pre-ready startup hooks only: `ListenerReady` is emitted
-            // by the serving path after the listener is bound.
-            let clock = orion_runtime::SystemClock::new();
-            for hook in &orion_runtime::PRE_READY_STARTUP_HOOKS {
-                let _report = hooks.emit_isolated(hook, hooks.shutdown_timeout_ms(), &clock);
+        Box::pin(self.run_inner()).await
+    }
+
+    async fn boot_services(&self) -> Result<(), DomainError> {
+        let _guard = self.service_lifecycle.lock().await;
+        if let Some(registry) = &self.services {
+            let boot_registry = Arc::clone(registry);
+            let ctx = Self::service_context(self.cancellation.clone());
+            let joined = tokio::spawn(async move { boot_registry.activate_all(&ctx).await }).await;
+            match joined { Ok(Ok(())) => {}, Ok(Err(error)) => return Err(error), Err(_panic) => return Err(DomainError::new(orion_contracts::ErrorKind::Internal, "SVC_PANIC", "managed service boot panicked")) }
+            if let Some(state) = &self.state_bag {
+                for service in registry.services() { state.set(format!("service:{}", service.name()), Arc::clone(service)); }
             }
+        }
+        Ok(())
+    }
+
+    async fn deactivate_services(&self) {
+        let _guard = self.service_lifecycle.lock().await;
+        if let Some(registry) = &self.services {
+            let shutdown_registry = Arc::clone(registry);
+            let ctx = Self::service_context(CancellationToken::new());
+            let joined = tokio::spawn(async move { shutdown_registry.deactivate_all(&ctx).await }).await;
+            let outcome = match joined { Ok(result) => result, Err(_panic) => Err(DomainError::new(orion_contracts::ErrorKind::Internal, "SVC_PANIC", "managed service shutdown panicked")) };
+            if let Err(error) = outcome && let Some(logger) = &self.logger {
+                logger.error(&format!("managed service shutdown failed: {}", error.message()), &[]);
+            }
+            if let Some(state) = &self.state_bag { for name in registry.names() { state.delete(&format!("service:{name}")); } }
+        }
+    }
+
+    async fn run_inner(&self) -> Result<(), DomainError> {
+        if let Some(hooks) = &self.hooks {
+            // Pre-ready startup hooks only: `ListenerReady` is emitted by the serving path after bind.
+            let clock = orion_runtime::SystemClock::new();
+            for hook in &orion_runtime::PRE_READY_STARTUP_HOOKS { let _report = hooks.emit_isolated(hook, hooks.shutdown_timeout_ms(), &clock); }
         }
         if let Some(probes) = &self.kube_probes {
             probes.mark_started();
@@ -158,15 +279,17 @@ impl App {
         #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
         let reload_task: crate::app_reload::ReloadTask = Vec::new();
         crate::app_signal::spawn_shutdown(self.cancellation.clone());
-        let result = match self.mode {
+        let boot_error = self.boot_services().await.err();
+        let result = if let Some(error) = boot_error { Err(error) } else { match self.mode {
             StartMode::Embedded => Ok(()),
             StartMode::WorkOnly => self.run_work().await,
-            StartMode::Serve => self.run_serve().await,
+            StartMode::Serve => Box::pin(self.run_serve()).await,
             StartMode::ServeAndWork | StartMode::All => {
-                tokio::select! {
-                    result = self.run_serve() => result,
+            tokio::select! {
+                    result = Box::pin(self.run_serve()) => result,
                     result = self.run_work() => result,
                 }
+            }
             }
         };
         if let Some(probes) = &self.kube_probes {
@@ -183,6 +306,7 @@ impl App {
         crate::app_reload::abort(reload_task);
         #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
         let _ = reload_task;
+        self.deactivate_services().await;
         if let Some(hooks) = &self.hooks {
             // Isolated teardown: a panicking or timed-out observer
             // never blocks the remaining hooks or the flush below.
@@ -212,7 +336,7 @@ impl App {
         match bind {
             BindAddress::Tcp(addr) => self.serve_tcp(*addr).await,
             #[cfg(feature = "http3")]
-            BindAddress::Udp(addr) => self.serve_udp(*addr).await,
+            BindAddress::Udp(addr) => Box::pin(self.serve_udp(*addr)).await,
             #[cfg(not(feature = "http3"))]
             BindAddress::Udp(_) => Err(unsupported("udp listener")),
             #[cfg(all(feature = "uds", unix))]
@@ -223,27 +347,7 @@ impl App {
                     Arc::clone(self.invoker.as_ref().ok_or_else(|| missing("operation invoker"))?),
                     Arc::clone(&self.factory),
                     self.admission.clone(),
-                    crate::route_policies::RoutePolicies {
-                        #[cfg(feature = "auth")]
-                        auth: self.auth.clone(),
-                        #[cfg(feature = "wss")]
-                        wss: self.wss.clone(),
-                        https_policy: self.https_policy,
-                        access_log: self.access_log.clone(),
-                        span_exporter: self.span_exporter.clone(),
-                        metrics_opt_ins: self.metrics_opt_ins, red_metrics: self.metrics_opt_ins.red || self.metrics_opt_ins.status || self.metrics_opt_ins.duration || self.metrics_registry.is_some(), response_compression: self.response_compression, compression_level: self.compression_level, accept_control: self.accept_control.clone(), tcp_accept_options: self.tcp_accept_options,
-                        health_probes: self.health_probes.clone(),
-                        timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,
-                        timeout_exempt_paths: self.timeout_exempt_paths.clone(),
-                        h2_settings: self.h2_settings,
-                        #[cfg(feature = "rest-formats")]
-                        formats_policy: self.formats_policy.clone(),
-                        #[cfg(feature = "rest-formats")]
-                        sse_hub: self.sse_hub.clone(),
-                        kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), streaming_invoker: self.streaming_invoker.clone(), #[cfg(feature = "rest")] not_found_handler: self.not_found_handler.clone(), #[cfg(feature = "rest")] method_not_allowed_handler: self.method_not_allowed_handler.clone(),
-                        // UDS peers use credentials; XFF is never trusted here.
-                        ..crate::route_policies::RoutePolicies::default()
-                    },
+                    self.route_policies_unix(),
                     self.cancellation.clone(),
                     self.uds_peer_policy.clone(),
                     self.hooks.clone(),
@@ -258,40 +362,11 @@ impl App {
 
     #[cfg(feature = "http3")]
     async fn serve_udp(&self, addr: SocketAddr) -> Result<(), DomainError> {
-        let policies = crate::route_policies::RoutePolicies {
-            #[cfg(feature = "auth")]
-            auth: self.auth.clone(),
-            #[cfg(feature = "wss")]
-            wss: self.wss.clone(),
-            https_policy: self.https_policy,
-            access_log: self.access_log.clone(),
-            span_exporter: self.span_exporter.clone(),
-            metrics_opt_ins: self.metrics_opt_ins,
-            red_metrics: self.metrics_opt_ins.red || self.metrics_opt_ins.status || self.metrics_opt_ins.duration || self.metrics_registry.is_some(),
-            response_compression: self.response_compression,
-            compression_level: self.compression_level,
-            health_probes: self.health_probes.clone(),
-            #[cfg(all(feature = "resilience", feature = "toml-config"))]
-            trusted_proxies: self.trusted_proxies.clone(),
-            #[cfg(all(feature = "resilience", feature = "toml-config"))]
-            trusted_cidrs: crate::proxy_trust::parse_trusted_cidrs(&self.trusted_proxies),
-            #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
-            trusted_proxies: Vec::new(),
-            #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
-            trusted_cidrs: orion_security::TrustedCidrs::default(),
-            live_trusted_proxies: self.live_trusted_proxies.clone(),
-            timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,
-            timeout_exempt_paths: self.timeout_exempt_paths.clone(),
-            h2_settings: self.h2_settings,
-            #[cfg(feature = "rest-formats")]
-            formats_policy: self.formats_policy.clone(),
-            #[cfg(feature = "rest-formats")]
-            sse_hub: self.sse_hub.clone(),
-            kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), streaming_invoker: self.streaming_invoker.clone(), #[cfg(feature = "rest")] not_found_handler: self.not_found_handler.clone(), #[cfg(feature = "rest")] method_not_allowed_handler: self.method_not_allowed_handler.clone(),
-            ..crate::route_policies::RoutePolicies::default()
-        };
+        let mut policies = self.route_policies();
+        policies.accept_control = None;
+        policies.tcp_accept_options = crate::tcp_accept::TcpAcceptOptions::default();
         let invoker = Arc::clone(self.invoker.as_ref().ok_or_else(|| missing("operation invoker"))?);
-        self.run_with_optional_admin(crate::h3_server::serve_h3_with_drain_ms(
+        self.run_with_optional_admin(Box::pin(crate::h3_server::serve_h3_with_drain_ms(
             addr,
             self.h3_tls.clone(),
             Arc::clone(&self.mux),
@@ -302,40 +377,12 @@ impl App {
             self.cancellation.clone(),
             self.hooks.clone(),
             self.shutdown_drain_ms,
-        ))
+        )))
         .await
     }
 
     async fn serve_tcp(&self, addr: SocketAddr) -> Result<(), DomainError> {
-        let policies = crate::route_policies::RoutePolicies {
-            #[cfg(feature = "auth")]
-            auth: self.auth.clone(),
-            #[cfg(feature = "wss")]
-            wss: self.wss.clone(),
-            https_policy: self.https_policy,
-            access_log: self.access_log.clone(),
-            span_exporter: self.span_exporter.clone(),
-            metrics_opt_ins: self.metrics_opt_ins, red_metrics: self.metrics_opt_ins.red || self.metrics_opt_ins.status || self.metrics_opt_ins.duration || self.metrics_registry.is_some(), response_compression: self.response_compression, compression_level: self.compression_level, accept_control: self.accept_control.clone(), tcp_accept_options: self.tcp_accept_options,
-            health_probes: self.health_probes.clone(),
-            #[cfg(all(feature = "resilience", feature = "toml-config"))]
-            trusted_proxies: self.trusted_proxies.clone(),
-            #[cfg(all(feature = "resilience", feature = "toml-config"))]
-            trusted_cidrs: crate::proxy_trust::parse_trusted_cidrs(&self.trusted_proxies),
-            #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
-            trusted_proxies: Vec::new(),
-            #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
-            trusted_cidrs: orion_security::TrustedCidrs::default(),
-            live_trusted_proxies: self.live_trusted_proxies.clone(),
-            timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,
-            timeout_exempt_paths: self.timeout_exempt_paths.clone(),
-            h2_settings: self.h2_settings,
-            #[cfg(feature = "rest-formats")]
-            formats_policy: self.formats_policy.clone(),
-            #[cfg(feature = "rest-formats")]
-            sse_hub: self.sse_hub.clone(),
-            kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), streaming_invoker: self.streaming_invoker.clone(), #[cfg(feature = "rest")] not_found_handler: self.not_found_handler.clone(), #[cfg(feature = "rest")] method_not_allowed_handler: self.method_not_allowed_handler.clone(),
-            ..crate::route_policies::RoutePolicies::default()
-        };
+        let policies = self.route_policies();
         let invoker = Arc::clone(self.invoker.as_ref().ok_or_else(|| missing("operation invoker"))?);
         #[cfg(all(feature = "rest", feature = "tls"))]
         let serve_fut: orion_contracts::BoxFuture<'_, Result<(), DomainError>> = if let Some(tls) = &self.tls {
@@ -401,7 +448,8 @@ impl App {
                     live_trusted_proxies: self.live_trusted_proxies.clone(),
                     timeouts: Some(self.timeouts),
                     accept_control: self.accept_control.clone(),
-                    tcp_accept_options: self.tcp_accept_options,
+                    tcp_accept_options: self.tcp_accept_options, started_at: Some(self.started_at), #[cfg(all(feature = "resilience", feature = "toml-config"))] operational_config: self.operational_config.clone(), #[cfg(all(feature = "resilience", feature = "toml-config"))] operational_gate: self.config_center.as_ref().map(|(_, gate)| std::sync::Arc::clone(gate)),
+                    profile_last_capture_secs: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 };
                 tokio::select! {
                     result = serve_fut => result,
@@ -427,6 +475,11 @@ impl App {
                 ReadConsistency::Primary,
                 ProjectionRole::Public,
             );
+            let ctx = crate::state::attach_dispatch_extensions(
+                ctx,
+                crate::state::DispatchExtensions { app_state: self.state_bag.clone(), namespaced_state: self.shared_state_store.clone(), json_codec: self.json_codec.clone() },
+                0,
+            );
             let call = OperationCall {
                 operation: String::from("work.tick"),
                 payload: Vec::new(),
@@ -434,6 +487,10 @@ impl App {
             };
             let headers = std::collections::BTreeMap::new();
             let request = PipelineRequest::new(&ctx, &call, invoker.as_ref(), &headers, "WORK", "/work");
+            let request = match &self.state_bag {
+                Some(state) => request.with_app_state(Arc::clone(state)),
+                None => request,
+            };
             let _ = (self.factory)().invoke(request).await?;
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }

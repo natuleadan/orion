@@ -22,7 +22,6 @@ use crate::mux::ProtocolMux;
 use crate::pipeline::Pipeline;
 use crate::request_hooks::{
     dispatch_with_hooks_tracked, emit_panicked_dispatch_once, emit_pre_dispatch_rejection,
-    request_id_from,
 };
 use crate::route_policies::RoutePolicies;
 use crate::server_span::{ServerSpanCapture, route_template, static_method};
@@ -116,7 +115,7 @@ pub(crate) async fn serve_h3_with_drain_ms(
     let server = Arc::new(QuicServer::bind(&quic_cfg, &cert_pem, &key_pem)?);
     let bound_port = server.local_addr().port();
     if let Some(ref registry) = hooks {
-        let _ = registry.emit_server_ready_once();
+        let _ = registry.emit_listener_ready_once_with_addr(&server.local_addr().to_string());
     }
     let state = H3ServeState {
         mux, invoker, factory, admission,
@@ -147,7 +146,7 @@ pub(crate) async fn serve_h3_with_drain_ms(
             }
             () = wait_cancelled(&cancellation) => {
                 if let Some(ref registry) = hooks {
-                    let _ = registry.emit_before_shutdown_once_with_signal("cancellation");
+                    let _ = registry.emit_pre_shutdown_once_with_signal("cancellation");
                 }
                 http_drain::drain(&state.mux, #[cfg(feature = "wss")] policies.wss.as_deref(), shutdown_drain_ms).await;
                 wait_active_streams(&state.active_streams, &state.stream_done, shutdown_drain_ms).await;
@@ -268,7 +267,7 @@ where
         body: Vec::new(),
         is_http2: true,
     };
-    let req_id = request_id_from(&req_probe);
+    let req_id = crate::request_hooks::request_id_from_mode(&req_probe, state.policies.request_id_mode);
     let max_body = (state.factory)().effective_max_body_bytes(&path_probe);
     let incoming = match read_h3_request(
         stream,
@@ -303,7 +302,7 @@ where
         body: incoming.body,
         is_http2: true,
     };
-    let req_id = request_id_from(&http_request);
+    let req_id = crate::request_hooks::normalize_request_id(&mut http_request, state.policies.request_id_mode);
     if let Err(error) = sanitize_inbound(&mut http_request, peer, &state.policies) {
         let status = error.kind().http_status();
         record_http_outcome(status, started);
@@ -475,7 +474,13 @@ async fn handle_h3_stream<S>(
         Ok((status, body, mut response_headers)) => {
             response_headers.entry(String::from("x-request-id")).or_insert_with(|| req_id.clone());
             response_headers.entry(String::from("x-timestamp-ms")).or_insert_with(|| ts_ms.to_string());
-            let body = maybe_compress_response(Some(&state.policies), status, accept_encoding.as_deref(), &mut response_headers, body);
+            if let Some((name, value)) = crate::http_dispatch::response_time_header(state.policies.response_time_header_mode, started) {
+                response_headers.entry(String::from(name)).or_insert(value);
+            }
+            for (name, value) in state.policies.security_headers_for(orion_security::TransportPosture::Tls) {
+                response_headers.entry(name.clone()).or_insert_with(|| value.clone());
+            }
+            let body = maybe_compress_response(Some(&state.policies), status, accept_encoding.as_deref(), http_request.headers.get("cache-control").map(String::as_str), http_request.headers.get("range").map(String::as_str), &mut response_headers, body);
             h3_security_headers(&mut response_headers, &state.alt_svc);
             let wire_body: &[u8] = head_suppressed_body(&body, &mut response_headers, crate::http_io::ResponseBodyMode::for_method(&http_request.method));
             let _ = send_h3_response(&mut stream, status, &response_headers, wire_body).await;

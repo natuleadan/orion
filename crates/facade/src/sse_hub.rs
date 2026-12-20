@@ -9,6 +9,34 @@ use orion_contracts::{DomainError, ErrorKind};
 use orion_transport_rest::sse::{ReplayError, ReplayWindow, SseEvent, SseReplayGuard};
 use tokio::sync::mpsc;
 
+/// Idle keep-alive policy for SSE streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HeartbeatPolicy {
+    /// Emit `: ping` comment frames every interval milliseconds.
+    /// `Enabled(0)` is normalized to [`HeartbeatPolicy::Disabled`] by
+    /// the setters (never a busy loop).
+    Enabled(u64),
+    /// Never emit keep-alive frames.
+    Disabled,
+}
+
+impl HeartbeatPolicy {
+    fn normalized(self) -> Self {
+        match self {
+            Self::Enabled(0) => Self::Disabled,
+            other => other,
+        }
+    }
+
+    pub(crate) fn interval_ms(self) -> Option<u64> {
+        match self.normalized() {
+            Self::Enabled(ms) => Some(ms),
+            Self::Disabled => None,
+        }
+    }
+}
+
 /// Configuration for [`SseHub`] replay retention, channel cap and keep-alive cadence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -18,7 +46,12 @@ pub struct SseHubConfig {
     /// Maximum number of recent events retained per channel for `Last-Event-ID` replay.
     pub replay_capacity: usize,
     /// Interval in milliseconds between idle `: ping` keep-alive frames.
+    /// Kept in sync with `heartbeat`; prefer `with_heartbeat_policy`.
     pub keepalive_ms: u64,
+    /// Idle keep-alive policy (default `Enabled(23_000)`).
+    pub heartbeat: HeartbeatPolicy,
+    /// Initial `retry:` reconnection delay in milliseconds, when set.
+    pub retry_ms: Option<u64>,
     /// Bounded subscriber inbox capacity per active stream.
     pub subscriber_buffer: usize,
 }
@@ -29,6 +62,8 @@ impl Default for SseHubConfig {
             max_channels: 128,
             replay_capacity: 64,
             keepalive_ms: 23_000,
+            heartbeat: HeartbeatPolicy::Enabled(23_000),
+            retry_ms: None,
             subscriber_buffer: 64,
         }
     }
@@ -50,9 +85,26 @@ impl SseHubConfig {
     }
 
     /// Sets the idle keep-alive `: ping` interval in milliseconds.
+    /// `0` disables heartbeats (normalized to `Disabled`).
     #[must_use]
-    pub const fn with_keepalive_ms(mut self, keepalive_ms: u64) -> Self {
+    pub fn with_keepalive_ms(mut self, keepalive_ms: u64) -> Self {
         self.keepalive_ms = keepalive_ms;
+        self.heartbeat = HeartbeatPolicy::Enabled(keepalive_ms).normalized();
+        self
+    }
+
+    /// Sets the idle keep-alive policy. `Enabled(0)` means disabled.
+    #[must_use]
+    pub fn with_heartbeat_policy(mut self, policy: HeartbeatPolicy) -> Self {
+        self.heartbeat = policy.normalized();
+        self.keepalive_ms = self.heartbeat.interval_ms().unwrap_or(0);
+        self
+    }
+
+    /// Sets the initial `retry:` reconnection delay frame (milliseconds).
+    #[must_use]
+    pub const fn with_retry_ms(mut self, retry_ms: u64) -> Self {
+        self.retry_ms = Some(retry_ms);
         self
     }
 
@@ -79,7 +131,8 @@ impl Drop for SseChannelLease {
 pub(crate) struct SseSubscription {
     pub(crate) replay_frames: Vec<String>,
     pub(crate) receiver: mpsc::Receiver<String>,
-    pub(crate) keepalive_ms: u64,
+    pub(crate) heartbeat: HeartbeatPolicy,
+    pub(crate) retry_ms: Option<u64>,
     pub(crate) _lease: SseChannelLease,
 }
 
@@ -288,8 +341,44 @@ impl SseHub {
         Ok(SseSubscription {
             replay_frames,
             receiver: rx,
-            keepalive_ms: self.config.keepalive_ms,
+            heartbeat: self.config.heartbeat.normalized(),
+            retry_ms: self.config.retry_ms,
             _lease: lease,
         })
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::{HeartbeatPolicy, SseHub, SseHubConfig};
+
+    #[test]
+    fn heartbeat_policy_mapping_and_normalization() {
+        assert_eq!(SseHubConfig::default().heartbeat, HeartbeatPolicy::Enabled(23_000));
+        assert_eq!(SseHubConfig::default().keepalive_ms, 23_000);
+        let disabled = SseHubConfig::default().with_keepalive_ms(0);
+        assert_eq!(disabled.heartbeat, HeartbeatPolicy::Disabled, "zero interval disables instead of busy-looping");
+        let zero = SseHubConfig::default().with_heartbeat_policy(HeartbeatPolicy::Enabled(0));
+        assert_eq!(zero.heartbeat, HeartbeatPolicy::Disabled);
+        assert_eq!(zero.keepalive_ms, 0);
+        let short = SseHubConfig::default().with_heartbeat_policy(HeartbeatPolicy::Enabled(10));
+        assert_eq!(short.keepalive_ms, 10);
+        let legacy = SseHubConfig::default().with_keepalive_ms(250);
+        assert_eq!(legacy.heartbeat, HeartbeatPolicy::Enabled(250));
+    }
+
+    #[test]
+    fn subscription_carries_heartbeat_and_retry_policy() {
+        let hub = SseHub::new(
+            SseHubConfig::default()
+                .with_heartbeat_policy(HeartbeatPolicy::Disabled)
+                .with_retry_ms(1_500),
+        );
+        hub.register_channel("/events/orders", "tenant-a");
+        let subscription = hub
+            .subscribe("/events/orders", None)
+            .expect("subscribe");
+        assert_eq!(subscription.heartbeat, HeartbeatPolicy::Disabled);
+        assert_eq!(subscription.retry_ms, Some(1_500));
     }
 }

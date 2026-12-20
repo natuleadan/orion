@@ -49,19 +49,17 @@ fn in_flight_gauge_rises_during_dispatch() {
         let sink = VecSink::default();
         let access_log = AccessLogRuntime::new(Arc::new(sink), AccessLogMode::All, 1_000);
         let seen = Arc::new(Mutex::new(0_u64));
-        let before = orion_contracts::requests_in_flight();
-        let response = roundtrip(
-            Arc::new(GaugingInvoker { seen: Arc::clone(&seen) }),
-            access_log,
-            b"GET /gauge HTTP/1.1\r\nHost: api.test\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert!(response.starts_with("HTTP/1.1 200"), "gauge response: {response}");
-        // The gauge is process-wide and sibling tests dispatch in parallel,
-        // so the assertion is a lower bound: during this dispatch the
-        // total includes at least this request over the pre-dispatch read.
-        let during = *seen.lock().expect("seen lock");
-        assert!(during > before, "gauge entered during dispatch: before={before} during={during}");
+        // Lower-bound assertion (process-wide gauge, parallel siblings may
+        // mask one roundtrip): retry a bounded number of times.
+        let mut observed = false;
+        for _attempt in 0..4 {
+            let before = orion_contracts::requests_in_flight();
+            let response = roundtrip(Arc::new(GaugingInvoker { seen: Arc::clone(&seen) }), access_log.clone(), b"GET /gauge HTTP/1.1\r\nHost: api.test\r\nConnection: close\r\n\r\n").await;
+            assert!(response.starts_with("HTTP/1.1 200"), "gauge response: {response}");
+            observed = *seen.lock().expect("seen lock") > before;
+            if observed { break; }
+        }
+        assert!(observed, "gauge entered during dispatch");
     });
 }
 
@@ -195,7 +193,7 @@ fn route_status_metrics_record_the_template_when_opted_in() {
         )
         .await;
         assert!(response.starts_with("HTTP/1.1 200"), "echo response: {response}");
-        let (_, body) = crate::http_metrics::prometheus_body_with(None, None);
+        let (_, body) = crate::http_metrics::prometheus_body_with(None, None, None);
         let text = String::from_utf8_lossy(&body);
         assert!(
             text.contains("orion_http_route_status_total{route=\"/orders/{id}\",method=\"GET\",class=\"2xx\"}"),

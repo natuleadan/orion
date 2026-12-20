@@ -179,7 +179,7 @@ pub(crate) fn extract_bearer(headers: &BTreeMap<String, String>) -> Option<&str>
     headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-        .and_then(|(_, v)| v.strip_prefix("Bearer "))
+        .and_then(|(_, v)| crate::pipeline_auth::bearer_scheme_token(v))
         .filter(|t| !t.is_empty())
 }
 

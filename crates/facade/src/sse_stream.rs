@@ -28,27 +28,27 @@ pub(crate) async fn serve_sse_stream<S: tokio::io::AsyncWrite + Unpin>(
     extra: &BTreeMap<String, String>,
     security: TransportSecurity,
     timeouts: ServerTimeouts,
+    policy_headers: &[(String, String)],
     cancellation: CancellationToken,
 ) -> Result<u64, DomainError> {
     let mut head = String::from(
-        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-store\r\nconnection: close\r\n",
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-store\r\nconnection: close\r\nx-accel-buffering: no\r\n",
     );
     if !extra.keys().any(|name| name.eq_ignore_ascii_case("date")) {
         let _ = crate::http_io::with_cached_http_date(|date| write!(head, "date: {date}\r\n"));
     }
-    let defaults = orion_security::SecurityHeadersPolicy {
-        hsts_max_age_secs: matches!(security, TransportSecurity::Tls).then_some(31_536_000),
-        ..orion_security::SecurityHeadersPolicy::default()
-    };
-    for (sec_name, sec_value) in defaults.render_headers() {
-        if extra.keys().any(|name| name.eq_ignore_ascii_case(&sec_name)) {
+    let defaults = orion_security::SecurityHeadersPolicy { hsts_max_age_secs: matches!(security, TransportSecurity::Tls).then_some(31_536_000), ..orion_security::SecurityHeadersPolicy::default() };
+    let rendered_owned: Vec<(String, String)>;
+    let rendered: &[(String, String)] = if policy_headers.is_empty() { rendered_owned = defaults.render_headers(); &rendered_owned } else { policy_headers };
+    for (sec_name, sec_value) in rendered {
+        if extra.keys().any(|name| name.eq_ignore_ascii_case(sec_name)) {
             continue;
         }
         let _ = write!(
             head,
             "{}: {}\r\n",
             sec_name.to_ascii_lowercase(),
-            HeaderSanitize::sanitize_component(&sec_value)
+            HeaderSanitize::sanitize_component(sec_value)
         );
     }
     for (name, value) in extra {
@@ -78,6 +78,13 @@ pub(crate) async fn serve_sse_stream<S: tokio::io::AsyncWrite + Unpin>(
         .map_err(|_err| internal("sse head flush failed"))?;
 
     let mut written_bytes = 0_u64;
+    if let Some(retry_ms) = subscription.retry_ms {
+        let frame = format!("retry: {retry_ms}\n\n");
+        if write_frame(stream, frame.as_bytes(), write_budget).await.is_err() {
+            return Ok(written_bytes);
+        }
+        written_bytes = written_bytes.saturating_add(u64::try_from(frame.len()).unwrap_or(u64::MAX));
+    }
     for frame in subscription.replay_frames.drain(..) {
         if write_frame(stream, frame.as_bytes(), write_budget).await.is_err() {
             return Ok(written_bytes);
@@ -85,7 +92,10 @@ pub(crate) async fn serve_sse_stream<S: tokio::io::AsyncWrite + Unpin>(
         written_bytes = written_bytes.saturating_add(u64::try_from(frame.len()).unwrap_or(u64::MAX));
     }
 
-    let ping_interval = Duration::from_millis(subscription.keepalive_ms.max(1));
+    let ping_interval = subscription
+        .heartbeat
+        .interval_ms()
+        .map(Duration::from_millis);
     loop {
         tokio::select! {
             maybe_frame = subscription.receiver.recv() => {
@@ -99,7 +109,12 @@ pub(crate) async fn serve_sse_stream<S: tokio::io::AsyncWrite + Unpin>(
                     None => break,
                 }
             }
-            () = tokio::time::sleep(ping_interval) => {
+            () = async {
+                match ping_interval {
+                    Some(interval) => tokio::time::sleep(interval).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
                 if write_frame(stream, SSE_PING.as_bytes(), write_budget).await.is_err() {
                     break;
                 }

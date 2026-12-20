@@ -57,6 +57,8 @@ impl std::fmt::Debug for OpenApiAdapter {
     }
 }
 
+pub use crate::openapi_derive::{OpenApiDerivedConfig, OpenApiUi};
+
 impl OpenApiAdapter {
     /// Creates an adapter serving `document` with consumer-supplied UI HTML.
     ///

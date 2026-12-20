@@ -22,6 +22,9 @@ pub enum ProbeKind {
     Health,
     /// Alias readiness probe (`/_readiness` by default).
     Readiness,
+    /// Profiling snapshot (`/_profile` by default; admin listener only,
+    /// answered by the admin surface, never by the public probe matcher).
+    Profile,
 }
 
 /// Routes for administrative probes, each individually disableable or overridable.
@@ -33,6 +36,7 @@ pub struct ProbeConfig {
     ready: Option<String>,
     health: Option<String>,
     readiness: Option<String>,
+    profile: Option<String>,
     version: Option<&'static str>,
     version_json: Option<&'static str>,
 }
@@ -46,6 +50,7 @@ impl Default for ProbeConfig {
             ready: Some("/_ready".to_owned()),
             health: Some("/_health".to_owned()),
             readiness: Some("/_readiness".to_owned()),
+            profile: Some("/_profile".to_owned()),
             version: None,
             version_json: None,
         }
@@ -68,6 +73,7 @@ impl ProbeConfig {
             ProbeKind::Ready => &mut self.ready,
             ProbeKind::Health => &mut self.health,
             ProbeKind::Readiness => &mut self.readiness,
+            ProbeKind::Profile => &mut self.profile,
         };
         *slot = path.map(str::to_owned);
     }
@@ -77,6 +83,20 @@ impl ProbeConfig {
     pub fn with(mut self, kind: ProbeKind, path: Option<&str>) -> Self {
         self.set(kind, path);
         self
+    }
+
+    /// Returns the configured path for `kind`, or `None` when disabled.
+    #[must_use]
+    pub fn path_for(&self, kind: ProbeKind) -> Option<&str> {
+        match kind {
+            ProbeKind::Startup => self.startup.as_deref(),
+            ProbeKind::Live => self.live.as_deref(),
+            ProbeKind::Ping => self.ping.as_deref(),
+            ProbeKind::Ready => self.ready.as_deref(),
+            ProbeKind::Health => self.health.as_deref(),
+            ProbeKind::Readiness => self.readiness.as_deref(),
+            ProbeKind::Profile => self.profile.as_deref(),
+        }
     }
 
     /// Injects the metadata served at `/_version` (admin listener only).
@@ -116,6 +136,8 @@ impl ProbeConfig {
             ProbeKind::Ready => &self.ready,
             ProbeKind::Health => &self.health,
             ProbeKind::Readiness => &self.readiness,
+            // Profile is answered only by the admin surface, never here.
+            ProbeKind::Profile => return false,
         };
         slot.as_deref() == Some(path)
     }

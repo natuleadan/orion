@@ -1,8 +1,6 @@
 //! Opt-in HTTP-to-HTTP proxy adapter forwarding under a path prefix.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
-#[cfg(all(feature = "grpc", feature = "resilience"))]
 use std::sync::Arc;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -12,7 +10,45 @@ use orion_contracts::{DomainError, ErrorKind};
 #[cfg(all(feature = "grpc", feature = "resilience"))]
 use orion_transport_grpc::EndpointResolver;
 
+use crate::dns_guard::{ProxyUpstreamPolicy, validate_resolved_policy};
 use crate::mux::{HttpAdapterResponse, HttpProtocolAdapter, MatchPriority};
+
+#[path = "http_proxy_parse.rs"]
+mod parse_impl;
+use parse_impl::parse_response;
+
+#[path = "http_proxy_tls.rs"]
+mod tls_impl;
+
+#[path = "http_proxy_ext.rs"]
+mod ext;
+
+pub use ext::{ProxyExchange, ProxyRequestModifier, ProxyResponseModifier};
+
+/// Hop-by-hop request/response header names never forwarded by the proxy.
+const HOP_BY_HOP: [&str; 10] = [
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+];
+
+/// Parses `Connection:` header tokens (capped) for hop-by-hop stripping.
+/// Whether a remainder path (query already split off) is safe to forward:
+/// rooted, no backslash or empty segments, and canonicalizable (dot
+/// segments and encoded traversals are rejected, never normalized away).
+fn remainder_path_safe(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains("//")
+        && orion_security::canonicalize_path(path).is_ok()
+}
 
 /// Forwards matching requests to an upstream authority (plain HTTP).
 ///
@@ -30,6 +66,12 @@ pub struct HttpProxyAdapter {
     prefix: String,
     timeout_ms: u64,
     max_response_bytes: usize,
+    upstream_policy: ProxyUpstreamPolicy,
+    tls_ca: Option<Vec<u8>>,
+    rotating_pool: Option<(Vec<String>, Arc<std::sync::atomic::AtomicUsize>)>,
+    virtual_host: Option<String>,
+    outbound_hook: Option<ProxyRequestModifier>,
+    inbound_hook: Option<ProxyResponseModifier>,
     #[cfg(all(feature = "grpc", feature = "resilience"))]
     resolver: Option<Arc<dyn EndpointResolver>>,
     #[cfg(all(feature = "grpc", feature = "resilience"))]
@@ -106,6 +148,12 @@ impl HttpProxyAdapter {
             prefix: normalize_prefix(&prefix.into()),
             timeout_ms: timeout_ms.max(1),
             max_response_bytes: max_response_bytes.max(1),
+            upstream_policy: ProxyUpstreamPolicy::PublicOnly,
+            tls_ca: None,
+            rotating_pool: None,
+            virtual_host: None,
+            outbound_hook: None,
+            inbound_hook: None,
             #[cfg(all(feature = "grpc", feature = "resilience"))]
             resolver: None,
             #[cfg(all(feature = "grpc", feature = "resilience"))]
@@ -140,9 +188,53 @@ impl HttpProxyAdapter {
             prefix: normalize_prefix(&prefix.into()),
             timeout_ms: timeout_ms.max(1),
             max_response_bytes: max_response_bytes.max(1),
+            upstream_policy: ProxyUpstreamPolicy::PublicOnly,
+            tls_ca: None,
+            rotating_pool: None,
+            virtual_host: None,
+            outbound_hook: None,
+            inbound_hook: None,
             resolver: Some(resolver),
             service_key,
         })
+    }
+
+    /// Creates an HTTPS proxy forwarding `prefix` to `upstream`
+    /// (`host:port`) over TLS with the given CA bundle (PEM). The whole
+    /// resolved address set is validated against the upstream policy and
+    /// the exchange dials the validated addresses in order; only
+    /// idempotent methods retry across addresses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] (`HTTP_PROXY_UPSTREAM_INVALID`) when the
+    /// authority is malformed or the CA bundle is empty.
+    pub fn new_https(
+        upstream: impl Into<String>,
+        prefix: impl Into<String>,
+        timeout_ms: u64,
+        max_response_bytes: usize,
+        ca_pem: Vec<u8>,
+    ) -> Result<Self, DomainError> {
+        let mut adapter = Self::new(upstream, prefix, timeout_ms, max_response_bytes)?;
+        if ca_pem.is_empty() {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "HTTP_PROXY_TLS_INVALID",
+                "https upstream requires a non-empty ca bundle",
+            ));
+        }
+        adapter.tls_ca = Some(ca_pem);
+        Ok(adapter)
+    }
+
+    /// Sets the upstream address policy (default `PublicOnly`). Every
+    /// resolved address is validated against it before connecting; any
+    /// blocked address rejects the whole exchange.
+    #[must_use]
+    pub fn with_upstream_policy(mut self, policy: ProxyUpstreamPolicy) -> Self {
+        self.upstream_policy = policy;
+        self
     }
 
     fn remainder(&self, path: &str) -> Option<String> {
@@ -164,6 +256,33 @@ impl HttpProxyAdapter {
         body: &[u8],
         headers: &BTreeMap<String, String>,
     ) -> Result<HttpAdapterResponse, DomainError> {
+        let original_real_ip = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-real-ip"))
+            .map(|(_, value)| value.clone());
+        let mut owned_exchange;
+        let (method, target_path, body, headers) = match &self.outbound_hook {
+            Some(modifier) => {
+                owned_exchange = ProxyExchange {
+                    method: String::from(method),
+                    target_path: String::from(target_path),
+                    headers: headers.clone(),
+                    body: body.to_vec(),
+                };
+                modifier(&mut owned_exchange)?;
+                owned_exchange.headers.retain(|name, _| !name.eq_ignore_ascii_case("x-real-ip"));
+                if let Some(real_ip) = &original_real_ip {
+                    owned_exchange.headers.insert(String::from("x-real-ip"), real_ip.clone());
+                }
+                (
+                    owned_exchange.method.as_str(),
+                    owned_exchange.target_path.as_str(),
+                    owned_exchange.body.as_slice(),
+                    &owned_exchange.headers,
+                )
+            }
+            None => (method, target_path, body, headers),
+        };
         let invalid_request = || {
             DomainError::new(
                 ErrorKind::InvalidInput,
@@ -173,8 +292,10 @@ impl HttpProxyAdapter {
         };
         let method_ok = !method.is_empty()
             && method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-');
+        let (path_head, _query) = target_path.split_once('?').unwrap_or((target_path, ""));
         let target_ok = target_path.starts_with('/')
-            && target_path.bytes().all(|b| b > 0x20 && b != 0x7F);
+            && target_path.bytes().all(|b| b > 0x20 && b != 0x7F)
+            && remainder_path_safe(path_head);
         if !method_ok || !target_ok {
             return Err(invalid_request());
         }
@@ -188,9 +309,31 @@ impl HttpProxyAdapter {
         }
         #[cfg(all(feature = "grpc", feature = "resilience"))]
         if self.resolver.is_some() {
-            return self.forward_resolved(method, target_path, body, headers);
+            let mut response = self.forward_resolved(method, target_path, body, headers)?;
+            self.apply_response_modifier(&mut response)?;
+            return Ok(response);
         }
-        self.forward_to(&self.upstream, method, target_path, body, headers)
+        let authorities = self.rotating_authorities();
+        let idempotent = matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE" | "QUERY" | "PUT" | "DELETE");
+        let mut last_err = upstream_unavailable();
+        let mut response = None;
+        for authority in &authorities {
+            match self.forward_to(authority, method, target_path, body, headers) {
+                Ok(found) => {
+                    response = Some(found);
+                    break;
+                }
+                Err(error) => {
+                    last_err = error;
+                    if !idempotent {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut response = response.ok_or(last_err)?;
+        self.apply_response_modifier(&mut response)?;
+        Ok(response)
     }
 
     #[cfg(all(feature = "grpc", feature = "resilience"))]
@@ -218,7 +361,7 @@ impl HttpProxyAdapter {
         // dead authority. Resolver order is the operator's preference order.
         // Only idempotent methods retry after a partial exchange; a POST or
         // PATCH gets exactly one attempt so it can never execute twice.
-        let idempotent = matches!(method, "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE");
+        let idempotent = matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE" | "QUERY" | "PUT" | "DELETE");
         let mut last_err = upstream_unavailable();
         for authority in &endpoints {
             match self.forward_to(authority.trim(), method, target_path, body, headers) {
@@ -243,29 +386,47 @@ impl HttpProxyAdapter {
         headers: &BTreeMap<String, String>,
     ) -> Result<HttpAdapterResponse, DomainError> {
         let started = std::time::Instant::now();
-        let addr = upstream
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut addrs| addrs.next())
-            .ok_or_else(upstream_unavailable)?;
+        let addresses: Vec<std::net::SocketAddr> = match upstream.to_socket_addrs() {
+            Ok(addrs) => addrs.collect(),
+            Err(_) => Vec::new(),
+        };
+        if addresses.is_empty() {
+            return Err(upstream_unavailable());
+        }
+        // SSRF guard: validate the whole resolved set, then dial the
+        // validated addresses in order (rebinding-safe pinning). The
+        // `Host:` header below keeps the original authority.
+        let audit = crate::audit_bridge::AuditBridge::new();
+        if validate_resolved_policy(&addresses, &self.upstream_policy, &audit).is_err() {
+            return Err(DomainError::new(
+                ErrorKind::Forbidden,
+                "HTTP_PROXY_UPSTREAM_BLOCKED",
+                "upstream address rejected by policy",
+            ));
+        }
+        if self.tls_ca.is_some() {
+            return self.forward_tls(upstream, &addresses, method, target_path, body, headers);
+        }
         let timeout = Duration::from_millis(self.timeout_ms);
-        let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|_err| upstream_unavailable())?;
+        let mut stream = None;
+        let mut last_connect_error = upstream_unavailable();
+        for addr in &addresses {
+            match TcpStream::connect_timeout(addr, timeout) {
+                Ok(connected) => {
+                    stream = Some(connected);
+                    break;
+                }
+                Err(err) => {
+                    last_connect_error = upstream_unavailable();
+                    let _ = err;
+                }
+            }
+        }
+        let mut stream = stream.ok_or(last_connect_error)?;
         stream.set_read_timeout(Some(timeout)).map_err(|_err| upstream_unavailable())?;
         stream.set_write_timeout(Some(timeout)).map_err(|_err| upstream_unavailable())?;
-        let mut request = format!("{method} {target_path} HTTP/1.1\r\nHost: {upstream}\r\n");
-        for (name, value) in headers {
-            let lower = name.to_ascii_lowercase();
-            if lower == "host" || lower == "connection" || lower == "content-length" {
-                continue;
-            }
-            let _ignored = writeln!(request, "{lower}: {value}\r");
-        }
-        if !body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
-            let _ignored = writeln!(request, "Content-Length: {}\r", body.len());
-        }
-        request.push_str("Connection: close\r\n\r\n");
-        stream.write_all(request.as_bytes()).map_err(|_err| upstream_unavailable())?;
-        stream.write_all(body).map_err(|_err| upstream_unavailable())?;
+        let wire = parse_impl::build_wire_request(method, target_path, upstream, headers, body);
+        stream.write_all(&wire).map_err(|_err| upstream_unavailable())?;
         let cap = self.max_response_bytes.saturating_add(64 * 1024);
         let mut raw = Vec::new();
         let mut chunk = [0_u8; 8192];
@@ -294,89 +455,22 @@ impl HttpProxyAdapter {
     }
 }
 
-fn parse_response(raw: &[u8]) -> Result<HttpAdapterResponse, DomainError> {
-    let invalid = || DomainError::new(ErrorKind::Internal, "HTTP_PROXY_BAD_RESPONSE", "upstream response is malformed");
-    let head_end = raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(invalid)?;
-    let head = core::str::from_utf8(&raw[..head_end]).map_err(|_err| invalid())?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().ok_or_else(invalid)?;
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .ok_or_else(invalid)?;
-    let mut headers = BTreeMap::new();
-    let mut chunked = false;
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            let lower = name.trim().to_ascii_lowercase();
-            if lower == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
-                chunked = true;
-            }
-            if matches!(
-                lower.as_str(),
-                "connection"
-                    | "keep-alive"
-                    | "proxy-authenticate"
-                    | "proxy-authorization"
-                    | "te"
-                    | "trailer"
-                    | "transfer-encoding"
-                    | "upgrade"
-                    | "content-length"
-            ) {
-                continue;
-            }
-            headers.insert(lower, value.trim().to_owned());
-        }
-    }
-    let mut body = raw[head_end + 4..].to_vec();
-    if chunked {
-        body = decode_chunked(&body).ok_or_else(invalid)?;
-    }
-    Ok(HttpAdapterResponse {
-        status,
-        body,
-        headers,
-    })
-}
-
-fn decode_chunked(data: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut pos = 0_usize;
-    loop {
-        let line_end = data[pos..].windows(2).position(|w| w == b"\r\n")? + pos;
-        let size_text = core::str::from_utf8(&data[pos..line_end]).ok()?.trim();
-        let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
-        pos = line_end + 2;
-        if size == 0 {
-            return Some(out);
-        }
-        let end = pos.checked_add(size)?;
-        out.extend_from_slice(data.get(pos..end)?);
-        pos = end;
-        if data.get(pos..pos + 2)? != b"\r\n" {
-            return None;
-        }
-        pos += 2;
-    }
-}
-
 impl HttpProtocolAdapter for HttpProxyAdapter {
     fn name(&self) -> &'static str {
         "http-proxy"
     }
 
     fn matches_http(&self, method: &str, path: &str, _upgrade: Option<&str>) -> MatchPriority {
-        let known = matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS");
+        let known = matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "TRACE" | "CONNECT" | "QUERY");
         if known && self.remainder(path).is_some() {
             MatchPriority::Fallback
         } else {
             MatchPriority::NoMatch
         }
+    }
+
+    fn matches_http_headers(&self, headers: &BTreeMap<String, String>) -> bool {
+        self.virtual_host.as_ref().is_none_or(|domain| ext::host_matches_domain(headers, domain))
     }
 
     fn handle_http(
@@ -387,10 +481,14 @@ impl HttpProtocolAdapter for HttpProxyAdapter {
         headers: &BTreeMap<String, String>,
         _invoker: Option<&dyn orion_contracts::OperationInvoker>,
     ) -> Option<Result<HttpAdapterResponse, DomainError>> {
+        if self.virtual_host.as_ref().is_some_and(|domain| !ext::host_matches_domain(headers, domain)) {
+            return None;
+        }
         let target_path = self.remainder(path)?;
         Some(self.forward(method, &target_path, body, headers))
     }
 }
+
 
 #[cfg(test)]
 #[path = "http_proxy_tests.rs"]

@@ -70,6 +70,9 @@ struct ChunkedSocketSink<'a, S> {
     body_mode: ResponseBodyMode,
     version: ResponseVersion,
     header_case: HeaderCasePolicy,
+    started: std::time::Instant,
+    response_time_mode: orion_contracts::ResponseTimeHeaderMode,
+    security_headers: std::sync::Arc<[(String, String)]>,
 }
 
 impl<'a, S: AsyncWrite + Unpin + Send> ChunkedSocketSink<'a, S> {
@@ -85,6 +88,9 @@ impl<'a, S: AsyncWrite + Unpin + Send> ChunkedSocketSink<'a, S> {
         body_mode: ResponseBodyMode,
         version: ResponseVersion,
         header_case: HeaderCasePolicy,
+        started: std::time::Instant,
+        response_time_mode: orion_contracts::ResponseTimeHeaderMode,
+        security_headers: std::sync::Arc<[(String, String)]>,
     ) -> Self {
         Self {
             stream,
@@ -99,6 +105,9 @@ impl<'a, S: AsyncWrite + Unpin + Send> ChunkedSocketSink<'a, S> {
             body_mode,
             version,
             header_case,
+            started,
+            response_time_mode,
+            security_headers,
         }
     }
 
@@ -109,6 +118,12 @@ impl<'a, S: AsyncWrite + Unpin + Send> ChunkedSocketSink<'a, S> {
         });
         for (k, v) in correlation_headers(&self.req_id, self.ts_ms) {
             head.metadata.entry(k).or_insert(v);
+        }
+        if let Some((name, value)) = crate::http_dispatch::response_time_header(self.response_time_mode, self.started) {
+            head.metadata.entry(String::from(name)).or_insert(value);
+        }
+        for (name, value) in self.security_headers.iter() {
+            head.metadata.entry(name.clone()).or_insert_with(|| value.clone());
         }
         let raw = format_response_head_styled(
             head.status,
@@ -270,6 +285,9 @@ async fn handle_streaming_failure<S: AsyncWrite + Unpin>(
             let body = error_body_correlated(error, req_id, ts_ms);
             let mut headers = correlation_headers(req_id, ts_ms);
             headers.insert(String::from("content-type"), String::from("application/problem+json"));
+            if let Some((name, value)) = crate::http_dispatch::response_time_header(targets.policies.response_time_header_mode, started) {
+                headers.entry(String::from(name)).or_insert(value);
+            }
             let mut options = crate::http_io::ResponseWriteOptions::http11(
                 targets.transport_security,
                 targets.policies.timeouts,
@@ -339,6 +357,7 @@ where
     if let Some(creds) = &targets.peer_credentials {
         ctx = ctx.with_peer_credentials(*creds);
     }
+    ctx = crate::state::attach_dispatch_extensions(ctx, crate::state::DispatchExtensions { app_state: targets.policies.app_state.clone(), namespaced_state: targets.policies.namespaced_state.clone(), json_codec: targets.policies.json_codec.clone() }, targets.policies.timeouts.request_ms);
     let call = OperationCall {
         operation: format!("{} {}", request.method, request.path),
         payload: request.body.clone(),
@@ -358,6 +377,9 @@ where
         ResponseBodyMode::for_method(&request.method),
         version,
         targets.policies.header_case,
+        started,
+        targets.policies.response_time_header_mode,
+        if matches!(targets.transport_security, TransportSecurity::Tls) { std::sync::Arc::clone(&targets.policies.security_headers_tls) } else { std::sync::Arc::clone(&targets.policies.security_headers_plain) },
     );
     let mut bounded = BoundedChunkSink::new(&mut socket_sink, max_bytes);
     let req_budget = Duration::from_millis(targets.policies.timeouts.request_ms.max(1));

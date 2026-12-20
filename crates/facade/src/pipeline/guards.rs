@@ -54,7 +54,13 @@ impl Pipeline {
                     format!("route guard is not registered: {name}"),
                 ));
             };
-            if let Err(error) = guard.authorize_ctx(ctx, subject, operation) {
+            let guard_outcome = match super::panic_guard::catch_sync("guard-hook", self.panic_sink(), || {
+                guard.authorize_ctx(ctx, subject, operation)
+            }) {
+                Ok(result) => result,
+                Err(panic_error) => Err(panic_error),
+            };
+            if let Err(error) = guard_outcome {
                 if error.kind() == ErrorKind::Forbidden {
                     self.emit_guard_denied(name);
                 }

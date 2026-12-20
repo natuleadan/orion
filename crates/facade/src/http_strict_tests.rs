@@ -288,7 +288,7 @@ async fn http10_response_uses_10_line_and_closes_even_with_a_second_request_queu
         client.write_all(payload).await.expect("write");
         let peer: std::net::SocketAddr = "127.0.0.1:4321".parse().expect("peer");
         let server_task = tokio::spawn(async move {
-            crate::http_conn::handle_connection_loop(server, peer, targets, crate::HttpTransportVersion::Http1, None).await;
+            Box::pin(crate::http_conn::handle_connection_loop(server, peer, targets, crate::HttpTransportVersion::Http1, None)).await;
         });
         let mut out = Vec::new();
         let _ = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut out)).await;
@@ -305,7 +305,7 @@ async fn finish_connection_forces_close_for_http10_even_when_keepalive_requested
         let (mut client, mut server) = tokio::io::duplex(4_096);
         let request = HttpRequest { method: String::from("GET"), path: String::from("/"), headers: BTreeMap::new(), body: Vec::new(), is_http2: false };
         let peer: std::net::SocketAddr = "127.0.0.1:4321".parse().expect("peer");
-        let disposition = crate::http_dispatch::finish_connection(&mut server, targets, crate::request_hooks::request_id_from(&request), request, peer, ConnectionDisposition::KeepAlive, ResponseVersion::Http10, None, &mut String::new()).await;
+        let disposition = Box::pin(crate::http_dispatch::finish_connection(&mut server, targets, crate::request_hooks::request_id_from(&request), request, peer, ConnectionDisposition::KeepAlive, ResponseVersion::Http10, None, &mut String::new())).await;
         assert_eq!(disposition, ConnectionDisposition::Close, "HTTP/1.0 forces close despite keep-alive request");
         let mut out = Vec::new();
         let _ = tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut out)).await;
@@ -319,7 +319,7 @@ async fn finish_connection_honors_the_caller_request_id() {
         let (mut client, mut server) = tokio::io::duplex(4_096);
         let request = HttpRequest { method: String::from("GET"), path: String::from("/"), headers: BTreeMap::new(), body: Vec::new(), is_http2: false };
         let peer: std::net::SocketAddr = "127.0.0.1:4321".parse().expect("peer");
-        let _disposition = crate::http_dispatch::finish_connection(&mut server, targets, String::from("req-custom-platinum"), request, peer, ConnectionDisposition::Close, ResponseVersion::Http11, None, &mut String::new()).await;
+        let _disposition = Box::pin(crate::http_dispatch::finish_connection(&mut server, targets, String::from("req-custom-platinum"), request, peer, ConnectionDisposition::Close, ResponseVersion::Http11, None, &mut String::new())).await;
         drop(server);
         let mut out = Vec::new();
         let _ = tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut out)).await;

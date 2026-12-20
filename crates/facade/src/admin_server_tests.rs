@@ -1,0 +1,246 @@
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+
+use super::serve_admin;
+
+#[test]
+fn stalled_admin_client_does_not_block_concurrent_metrics_scrape() {
+    let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe listener");
+    let addr = probe.local_addr().expect("probe addr");
+    drop(probe);
+    let cancellation = orion_contracts::CancellationToken::new();
+    let server_token = cancellation.clone();
+    let server = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        runtime.block_on(serve_admin(addr, server_token, None))
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut stalled = loop {
+        match TcpStream::connect(addr) {
+            Ok(s) => break s,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => panic!("connect stalled client: {err}"),
+        }
+    };
+    stalled
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n")
+        .expect("partial head");
+
+    let mut fast = TcpStream::connect(addr).expect("connect fast client");
+    fast.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .expect("timeout");
+    fast.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .expect("write");
+    let mut out = Vec::new();
+    fast.read_to_end(&mut out)
+        .expect("fast scrape finishes without waiting on stalled client");
+    assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 200"));
+    drop(stalled);
+    cancellation.cancel();
+    assert!(server.join().expect("join").is_ok());
+}
+
+#[test]
+fn version_probe_negotiates_json_and_plain_text_content_type() {
+    for (payload, expected_ct) in [
+        ("0.2.0", "content-type: text/plain; charset=utf-8"),
+        ("{\"version\":\"0.2.0\"}", "content-type: application/json; charset=utf-8"),
+    ] {
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe listener");
+        let addr = probe.local_addr().expect("probe addr");
+        drop(probe);
+        let cancellation = orion_contracts::CancellationToken::new();
+        let server_token = cancellation.clone();
+        let config = crate::mux::ProbeConfig::default().with_version_json(payload);
+        let server = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt");
+            runtime.block_on(super::serve_admin_with_config(
+                addr,
+                server_token,
+                None,
+                Some(&config),
+            ))
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut client = loop {
+            match TcpStream::connect(addr) {
+                Ok(s) => break s,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => panic!("connect client: {err}"),
+            }
+        };
+        client.write_all(b"GET /_version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").expect("write");
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).expect("read");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.starts_with("HTTP/1.1 200"), "200 ok: {text}");
+        assert!(text.to_ascii_lowercase().contains(expected_ct), "expected {expected_ct} in {text}");
+        cancellation.cancel();
+        assert!(server.join().expect("join").is_ok());
+    }
+}
+
+#[cfg(feature = "profiling")]
+#[test]
+fn profile_endpoint_serves_snapshot_only_behind_the_feature() {
+    let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe listener");
+    let addr = probe.local_addr().expect("probe addr");
+    drop(probe);
+    let cancellation = orion_contracts::CancellationToken::new();
+    let server_token = cancellation.clone();
+    let server = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        runtime.block_on(super::serve_admin(addr, server_token, None))
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut client = loop {
+        match TcpStream::connect(addr) {
+            Ok(s) => break s,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => panic!("connect client: {err}"),
+        }
+    };
+    client
+        .write_all(b"GET /_profile HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .expect("write");
+    let mut out = Vec::new();
+    client.read_to_end(&mut out).expect("read profile");
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.starts_with("HTTP/1.1 200"), "profile snapshot served: {text:.120}");
+
+    // Second capture inside the 60 s cooldown is refused with 429.
+    let mut client2 = TcpStream::connect(addr).expect("connect second");
+    client2
+        .write_all(b"GET /_profile HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .expect("write second");
+    let mut out2 = Vec::new();
+    client2.read_to_end(&mut out2).expect("read cooldown");
+    let text2 = String::from_utf8_lossy(&out2);
+    assert!(text2.starts_with("HTTP/1.1 429"), "cooldown refuses recapture: {text2:.120}");
+    assert!(text2.to_ascii_lowercase().contains("retry-after: 60"), "retry-after present: {text2:.160}");
+    cancellation.cancel();
+    assert!(server.join().expect("join").is_ok());
+}
+
+#[cfg(feature = "profiling")]
+#[test]
+fn profile_path_is_renameable_and_disableable_via_probe_config() {
+    use crate::mux::{ProbeConfig, ProbeKind};
+    let mut config = ProbeConfig::new();
+    assert_eq!(config.path_for(ProbeKind::Profile), Some("/_profile"));
+    config.set(ProbeKind::Profile, Some("/_diag"));
+    assert_eq!(config.path_for(ProbeKind::Profile), Some("/_diag"));
+    config.set(ProbeKind::Profile, None);
+    assert_eq!(config.path_for(ProbeKind::Profile), None, "disabled profile has no path");
+}
+
+#[cfg(not(feature = "profiling"))]
+#[test]
+fn profile_endpoint_is_absent_without_the_feature() {
+    let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe listener");
+    let addr = probe.local_addr().expect("probe addr");
+    drop(probe);
+    let cancellation = orion_contracts::CancellationToken::new();
+    let server_token = cancellation.clone();
+    let server = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        runtime.block_on(super::serve_admin(addr, server_token, None))
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut client = loop {
+        match TcpStream::connect(addr) {
+            Ok(s) => break s,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => panic!("connect client: {err}"),
+        }
+    };
+    client
+        .write_all(b"GET /_profile HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .expect("write");
+    let mut out = Vec::new();
+    client.read_to_end(&mut out).expect("read profile");
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.starts_with("HTTP/1.1 404"), "no profile surface without the feature: {text:.120}");
+    cancellation.cancel();
+    assert!(server.join().expect("join").is_ok());
+}
+
+#[cfg(all(feature = "resilience", feature = "toml-config"))]
+#[tokio::test]
+async fn config_endpoint_renders_effective_fields_only_when_installed() {
+    use super::AdminRuntimeConfig;
+    use super::render::render_admin_response;
+    use crate::config_reload::OperationalConfig;
+    use crate::http_server::HttpRequest;
+    use std::collections::BTreeMap;
+
+    let config = OperationalConfig::try_new(
+        128,
+        64,
+        600,
+        vec![String::from("feature-x")],
+        vec![String::from("https://app.example.com")],
+        vec![String::from("10.0.0.0/8")],
+        String::from("info"),
+    )
+    .expect("valid operational config");
+    let runtime = AdminRuntimeConfig {
+        operational_config: Some(config),
+        ..AdminRuntimeConfig::default()
+    };
+    let request = |method: &str| HttpRequest {
+        method: String::from(method),
+        path: String::from("/_config"),
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+        is_http2: false,
+    };
+    let (status, headers, body) =
+        render_admin_response(&request("GET"), &runtime, &orion_contracts::CancellationToken::new()).await;
+    assert_eq!(status, 200);
+    assert!(headers.iter().any(|(n, v)| n == "content-type" && v == "application/json"), "{headers:?}");
+    assert!(headers.iter().any(|(n, v)| n == "cache-control" && v == "no-store"), "{headers:?}");
+    let text = String::from_utf8_lossy(&body);
+    for key in [
+        "\"max_connections\":128",
+        "\"max_concurrent_requests\":64",
+        "\"rate_limit_per_minute\":600",
+        "\"disabled_features\":[\"feature-x\"]",
+        "\"cors_origins\":[\"https://app.example.com\"]",
+        "\"trusted_proxies\":[\"10.0.0.0/8\"]",
+        "\"log_level\":\"info\"",
+    ] {
+        assert!(text.contains(key), "missing {key} in {text}");
+    }
+    assert_eq!(text.matches(",\"").count(), 6, "exactly the seven effective fields: {text}");
+
+    let (status, _, _) =
+        render_admin_response(&request("POST"), &runtime, &orion_contracts::CancellationToken::new()).await;
+    assert_eq!(status, 405);
+
+    let bare = AdminRuntimeConfig::default();
+    let (status, _, _) =
+        render_admin_response(&request("GET"), &bare, &orion_contracts::CancellationToken::new()).await;
+    assert_eq!(status, 404, "no installed config means no /_config surface");
+}

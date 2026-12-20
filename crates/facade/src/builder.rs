@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use orion_contracts::{
-    BoxFuture, CancellationToken, DomainError, ErrorKind, OperationInvoker, OperationOutput,
+    BoxFuture, CancellationToken, DomainError, OperationInvoker, OperationOutput,
 };
 use crate::route_policies::HttpsPolicy;
 use crate::server_config::{BindAddress, StartMode};
@@ -30,12 +30,19 @@ impl std::fmt::Debug for AppBuilder {
     }
 }
 
+#[path = "builder_auth_ext.rs"]
+mod auth_ext_impl;
+
 /// Explicit composition root for an Orion application.
 pub struct AppBuilder {
     mode: StartMode, bind: Option<BindAddress>, admin_bind: Option<SocketAddr>,
     probe_config: Option<crate::mux::ProbeConfig>, admission: Option<crate::admission::ConnectionAdmission>,
     #[cfg(feature = "auth")]
     auth: Option<Arc<orion_auth::AuthRouter>>,
+    #[cfg(feature = "auth")]
+    basic_realm: Option<String>,
+    csrf_signing_key: Option<[u8; 32]>, pub(crate) panic_reporting_mode: crate::pipeline::PanicReportingMode, auth_challenge_mode: crate::route_policies::AuthChallengeMode, request_id_mode: crate::route_policies::RequestIdMode, #[cfg(feature = "openapi")] pub(crate) openapi_derived: Option<crate::openapi_adapter::OpenApiDerivedConfig>, pub(crate) response_time_header_mode: orion_contracts::ResponseTimeHeaderMode,
+    gzip_threshold_bytes: Option<usize>,
     #[cfg(feature = "wss")]
     wss: Option<Arc<crate::wss_gateway::WssGateway>>,
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
@@ -43,9 +50,9 @@ pub struct AppBuilder {
     https_policy: HttpsPolicy,
     metrics: Option<Arc<crate::admission::ProviderVitals>>,
     #[cfg(feature = "resilience")]
-    pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>, #[cfg(feature = "resilience")] pub(crate) access_log_subject_mode: crate::access_log::AccessLogSubjectMode, #[cfg(feature = "resilience")] pub(crate) access_log_redirect_level: crate::access_log::RedirectLogLevel,
+    pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>, #[cfg(feature = "resilience")] pub(crate) access_log_subject_mode: crate::access_log::AccessLogSubjectMode, #[cfg(feature = "resilience")] pub(crate) access_log_format: crate::access_log::AccessLogFormat, #[cfg(feature = "resilience")] pub(crate) access_log_redirect_level: crate::access_log::RedirectLogLevel, pub(crate) access_log_extra_fields: Vec<(String, crate::access_log::AccessLogExtraFieldProvider)>, pub(crate) access_log_excluder: Option<crate::access_log::AccessLogExcluder>, pub(crate) access_log_completion_hook: Option<crate::access_log::AccessLogCompletionHook>,
     #[cfg(feature = "rest")]
-    pub(crate) not_found_handler: Option<crate::route_policies::HandlerSlot<crate::route_policies::NotFoundHandlerFn>>,
+    pub(crate) not_found_handler: Option<crate::route_policies::HandlerSlot<crate::route_policies::NotFoundHandlerFn>>, #[cfg(feature = "rest")] pub(crate) redirects: Option<orion_transport_rest::redirect::RedirectTable>, #[cfg(feature = "rest")] pub(crate) rewrites: Option<orion_transport_rest::rewrite::RewriteTable>, pub(crate) security_headers: Option<orion_security::SecurityHeadersPolicy>, #[cfg(feature = "rest")] pub(crate) ip_filter: Option<crate::ip_filter::SharedIpFilterPolicy>, pub(crate) app_state: Option<Arc<crate::state::AppState>>, pub(crate) services: Vec<Arc<dyn orion_runtime::ManagedComponent>>, pub(crate) shared_state_store: Option<crate::state::NamespacedStateStore>, pub(crate) proxy_header: Option<String>, pub(crate) proxy_trust: crate::proxy_trust::ProxyTrustConfig, pub(crate) json_codec: Option<crate::state::JsonCodecHandle>,
     #[cfg(feature = "rest")]
     pub(crate) method_not_allowed_handler: Option<crate::route_policies::HandlerSlot<crate::route_policies::MethodNotAllowedHandlerFn>>,
     #[cfg(feature = "resilience")]
@@ -87,15 +94,19 @@ impl Default for AppBuilder {
             probe_config: None, admission: None, https_policy: HttpsPolicy::Optional, metrics: None,
             #[cfg(feature = "auth")]
             auth: None,
+            #[cfg(feature = "auth")]
+            basic_realm: None,
+            csrf_signing_key: None, panic_reporting_mode: crate::pipeline::PanicReportingMode::Silent, auth_challenge_mode: crate::route_policies::AuthChallengeMode::LegacyBasicOnly, request_id_mode: crate::route_policies::RequestIdMode::HonorClient, #[cfg(feature = "openapi")] openapi_derived: None, response_time_header_mode: orion_contracts::ResponseTimeHeaderMode::Off,
+            gzip_threshold_bytes: None,
             #[cfg(feature = "wss")]
             wss: None,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             operational: None,
             admin_bind: None,
             #[cfg(feature = "resilience")]
-            access_log: None, #[cfg(feature = "resilience")] access_log_subject_mode: crate::access_log::AccessLogSubjectMode::Omit, #[cfg(feature = "resilience")] access_log_redirect_level: crate::access_log::RedirectLogLevel::Info,
+            access_log: None, #[cfg(feature = "resilience")] access_log_subject_mode: crate::access_log::AccessLogSubjectMode::Omit, access_log_format: crate::access_log::AccessLogFormat::KeyValue, #[cfg(feature = "resilience")] access_log_redirect_level: crate::access_log::RedirectLogLevel::Info, access_log_extra_fields: Vec::new(), access_log_excluder: None, access_log_completion_hook: None,
             #[cfg(feature = "rest")]
-            not_found_handler: None,
+            not_found_handler: None, #[cfg(feature = "rest")] redirects: None, #[cfg(feature = "rest")] rewrites: None, security_headers: None, #[cfg(feature = "rest")] ip_filter: None, app_state: None, services: Vec::new(), shared_state_store: None, json_codec: None, proxy_header: None, proxy_trust: crate::proxy_trust::ProxyTrustConfig::default(),
             #[cfg(feature = "rest")]
             method_not_allowed_handler: None,
             #[cfg(feature = "resilience")]
@@ -153,14 +164,6 @@ impl AppBuilder {
     /// Installs orthogonal socket and in-flight request limits.
     #[must_use]
     pub fn with_admission(mut self, admission: crate::admission::ConnectionAdmission) -> Self { self.admission = Some(admission); self }
-
-    /// Registers the auth router enforced before format dispatch.
-    #[cfg(feature = "auth")]
-    #[must_use]
-    pub fn with_auth_router(mut self, auth: Arc<orion_auth::AuthRouter>) -> Self {
-        self.auth = Some(auth);
-        self
-    }
 
     /// Registers the WSS upgrade gateway enforced before format dispatch.
     #[cfg(feature = "wss")]
@@ -317,7 +320,7 @@ impl AppBuilder {
         }
         let base_factory = Arc::clone(&self.factory);
         let (unshared_factory, admission, trusted_proxies, live_trusted_proxies, mut shared_guards) =
-            self.compose_guards_and_config(base_factory);
+            self.compose_guards_and_config(base_factory); #[cfg(all(feature = "resilience", feature = "toml-config"))] let operational_snapshot = self.operational.clone().or_else(|| self.live_config.clone().map(|gate| gate.config())).or_else(|| self.reload.as_ref().and_then(|cfg| cfg.config.as_ref().map(|(_, gate)| gate.config())));
         if let Some(family) = self.transport_family {
             let profile = crate::transport_profile::TransportProfile::for_family(family);
             shared_guards.fill_missing(profile.shared_guards());
@@ -326,20 +329,31 @@ impl AppBuilder {
         let outcome_metrics = self.metrics_opt_ins.red || self.metrics_opt_ins.status || self.metrics_opt_ins.duration || self.metrics_registry.is_some();
         let family_factory = crate::transport_quotas::apply_family(unshared_factory, self.transport_family);
         let request_scope = self.request_scope.clone();
+        let csrf_signing_key = self.csrf_signing_key; let auth_challenge_mode = self.auth_challenge_mode; let factory_app_state = self.app_state.clone(); let factory_json_codec = self.json_codec.clone();
+        let panic_sink = match self.panic_reporting_mode { crate::pipeline::PanicReportingMode::LogToSink => self.logger.as_ref().map(crate::app_logger::AppLogger::sink), crate::pipeline::PanicReportingMode::Silent => None };
         let factory: Arc<dyn Fn() -> Pipeline + Send + Sync> = Arc::new(move || {
             let pipeline = family_factory().with_shared_bundle(&shared).with_request_scope_opt(request_scope.clone());
+            let pipeline = match csrf_signing_key { Some(key) => pipeline.with_csrf_signing_key(key), None => pipeline };
+            let pipeline = pipeline.with_auth_challenge_mode(auth_challenge_mode);
+            let pipeline = match &factory_app_state { Some(state) => pipeline.with_app_state(Arc::clone(state)), None => pipeline };
+            let pipeline = match &factory_json_codec { Some(codec) => pipeline.with_json_codec(Arc::clone(&codec.0)), None => pipeline };
+            let pipeline = match &panic_sink { Some(sink) => pipeline.with_panic_reporting(crate::pipeline::PanicReporting::LogToSink(Arc::clone(sink))), None => pipeline };
             if outcome_metrics { pipeline.with_outcome_metrics() } else { pipeline }
         });
+        #[cfg(feature = "openapi")] if let Some(derived) = self.openapi_derived.take() { self.extra_http.push(Box::new(crate::openapi_derive::build_derived_adapter(&self.mux, &derived)?)); }
         let mut mux = self.mux;
         crate::http_adapters::register_extra(&mut mux, self.extra_http);
         Ok(App {
-            mode: self.mode,
+            started_at: std::time::Instant::now(), #[cfg(all(feature = "resilience", feature = "toml-config"))] operational_config: operational_snapshot, mode: self.mode,
             bind: self.bind,
             admin_bind: self.admin_bind,
             probe_config: self.probe_config,
             admission,
             #[cfg(feature = "auth")]
             auth: self.auth,
+            #[cfg(feature = "auth")]
+            basic_realm: self.basic_realm, auth_challenge_mode: self.auth_challenge_mode, request_id_mode: self.request_id_mode, response_time_header_mode: self.response_time_header_mode,
+            gzip_threshold_bytes: self.gzip_threshold_bytes,
             #[cfg(feature = "wss")]
             wss: self.wss,
             metrics: self.metrics,
@@ -364,8 +378,8 @@ impl AppBuilder {
             uds_peer_policy: self.uds_peer_policy,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             reload: self.reload,
-            trusted_proxies,
-            live_trusted_proxies, kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), #[cfg(feature = "rest")] not_found_handler: self.not_found_handler.clone(), #[cfg(feature = "rest")] method_not_allowed_handler: self.method_not_allowed_handler.clone(), #[cfg(all(feature = "resilience", feature = "toml-config"))] config_center: self.config_center.clone(),
+            trusted_proxies, proxy_header: self.proxy_header.clone(), proxy_trust: self.proxy_trust,
+            live_trusted_proxies, kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), #[cfg(feature = "rest")] redirects: self.redirects.clone().unwrap_or_default(), #[cfg(feature = "rest")] rewrites: self.rewrites.clone().unwrap_or_default(), security_headers: self.security_headers.clone(), #[cfg(feature = "rest")] ip_filter: self.ip_filter.clone(), #[cfg(feature = "rest")] not_found_handler: self.not_found_handler.clone(), state_bag: self.app_state.clone(), services: if self.services.is_empty() { None } else { Some(Arc::new(orion_runtime::ComponentEntry::from_services(std::mem::take(&mut self.services)))) }, shared_state_store: self.shared_state_store.clone(), json_codec: self.json_codec.clone(), service_lifecycle: tokio::sync::Mutex::new(()), #[cfg(feature = "rest")] method_not_allowed_handler: self.method_not_allowed_handler.clone(), #[cfg(all(feature = "resilience", feature = "toml-config"))] config_center: self.config_center.clone(),
         })
     }
 
@@ -470,15 +484,8 @@ impl AppBuilder {
 }
 
 pub use crate::app::App;
+use crate::builder_transports::missing;
 
-pub(crate) fn missing(what: &'static str) -> DomainError {
-    DomainError::new(ErrorKind::InvalidInput, "APP_MISSING_DEPENDENCY", what)
-}
-
-#[cfg(any(not(feature = "http3"), all(unix, not(feature = "uds"))))]
-pub(crate) fn unsupported(what: &'static str) -> DomainError {
-    DomainError::new(ErrorKind::Unavailable, "APP_UNSUPPORTED_BIND", what)
-}
 
 /// Type alias for a boxed invoker future used by custom work loops.
 pub type BoxedInvocation<'a> = BoxFuture<'a, Result<OperationOutput, DomainError>>;

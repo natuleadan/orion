@@ -45,12 +45,22 @@ pub struct AppLogger {
     output_format: LogOutputFormat,
 }
 
+impl AppLogger {
+    /// Returns the underlying sink (for wiring reporting consumers).
+    #[must_use]
+    pub fn sink(&self) -> Arc<dyn LogSink> {
+        Arc::clone(&self.sink)
+    }
+}
+
 const fn level_to_u8(level: LogLevel) -> u8 {
     match level {
         LogLevel::Trace => 0,
         LogLevel::Debug => 1,
         LogLevel::Info => 2,
         LogLevel::Warn => 3,
+        LogLevel::Fatal => 5,
+        LogLevel::Panic => 6,
         LogLevel::Error | _ => 4,
     }
 }
@@ -61,7 +71,9 @@ const fn u8_to_level(raw: u8) -> LogLevel {
         1 => LogLevel::Debug,
         2 => LogLevel::Info,
         3 => LogLevel::Warn,
-        _ => LogLevel::Error,
+        4 => LogLevel::Error,
+        5 => LogLevel::Fatal,
+        _ => LogLevel::Panic,
     }
 }
 
@@ -217,6 +229,27 @@ impl AppLogger {
         self.log(LogLevel::Error, message, fields);
     }
 
+    /// Emits a `fatal`-level record and flushes the sink.
+    ///
+    /// Unlike process-terminating loggers, this does not exit the process:
+    /// the embedding application decides how to stop after logging.
+    pub fn fatal(&self, message: &str, fields: &[(&str, LogValue)]) {
+        self.log(LogLevel::Fatal, message, fields);
+        self.sink.flush();
+    }
+
+    /// Emits a `panic`-level record, flushes the sink, then panics with
+    /// `message`.
+    ///
+    /// # Panics
+    ///
+    /// Always panics with `message` after emitting the record.
+    pub fn panic(&self, message: &str, fields: &[(&str, LogValue)]) -> ! {
+        self.log(LogLevel::Panic, message, fields);
+        self.sink.flush();
+        panic!("{message}");
+    }
+
     /// Flushes the underlying sink.
     pub fn flush(&self) {
         self.sink.flush();
@@ -225,5 +258,74 @@ impl AppLogger {
     /// Closes the underlying sink.
     pub fn close(&self) {
         self.sink.close();
+    }
+}
+
+static GLOBAL_LOGGER: std::sync::OnceLock<Arc<AppLogger>> = std::sync::OnceLock::new();
+
+/// Installs the process-wide default logger. Returns `true` when this call
+/// installed it (first call wins; later calls are no-ops).
+pub fn set_global_logger(logger: AppLogger) -> bool {
+    GLOBAL_LOGGER.set(Arc::new(logger)).is_ok()
+}
+
+/// Returns the process-wide default logger, when installed.
+#[must_use]
+pub fn global_logger() -> Option<Arc<AppLogger>> {
+    GLOBAL_LOGGER.get().cloned()
+}
+
+/// Emits a `trace` record through the global logger, when installed.
+pub fn log_trace(message: &str, fields: &[(&str, LogValue)]) {
+    if let Some(logger) = global_logger() {
+        logger.trace(message, fields);
+    }
+}
+
+/// Emits a `debug` record through the global logger, when installed.
+pub fn log_debug(message: &str, fields: &[(&str, LogValue)]) {
+    if let Some(logger) = global_logger() {
+        logger.debug(message, fields);
+    }
+}
+
+/// Emits an `info` record through the global logger, when installed.
+pub fn log_info(message: &str, fields: &[(&str, LogValue)]) {
+    if let Some(logger) = global_logger() {
+        logger.info(message, fields);
+    }
+}
+
+/// Emits a `warn` record through the global logger, when installed.
+pub fn log_warn(message: &str, fields: &[(&str, LogValue)]) {
+    if let Some(logger) = global_logger() {
+        logger.warn(message, fields);
+    }
+}
+
+/// Emits an `error` record through the global logger, when installed.
+pub fn log_error(message: &str, fields: &[(&str, LogValue)]) {
+    if let Some(logger) = global_logger() {
+        logger.error(message, fields);
+    }
+}
+
+/// Emits a `fatal` record (and flushes) through the global logger, when installed.
+pub fn log_fatal(message: &str, fields: &[(&str, LogValue)]) {
+    if let Some(logger) = global_logger() {
+        logger.fatal(message, fields);
+    }
+}
+
+/// Emits a `panic` record through the global logger (when installed), then
+/// panics with `message`.
+///
+/// # Panics
+///
+/// Always panics with `message`, after logging when a logger is installed.
+pub fn log_panic(message: &str, fields: &[(&str, LogValue)]) -> ! {
+    match global_logger() {
+        Some(logger) => logger.panic(message, fields),
+        None => panic!("{message}"),
     }
 }

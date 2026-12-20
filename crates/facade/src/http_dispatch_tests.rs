@@ -146,19 +146,19 @@ fn xff_three_proxy_chain_walks_right_to_left_skipping_trusted_only() {
         String::from("10.0.0.2/32"),
     ]);
     let req = req_with_xff("203.0.113.9, 198.51.100.7, 10.0.0.2, 10.0.0.3");
-    assert_eq!(effective_client_ip(peer, &req, &three_trusted), "198.51.100.7");
+    assert_eq!(effective_client_ip(peer, &req, &three_trusted, "x-forwarded-for"), "198.51.100.7");
 
     // Only the direct peer (1 of 3) is trusted -> stops at rightmost untrusted proxy 10.0.0.3.
     let one_trusted = crate::proxy_trust::parse_trusted_cidrs(&[String::from("10.0.0.4/32")]);
-    assert_eq!(effective_client_ip(peer, &req, &one_trusted), "10.0.0.3");
+    assert_eq!(effective_client_ip(peer, &req, &one_trusted, "x-forwarded-for"), "10.0.0.3");
 
     // Untrusted peer ignores X-Forwarded-For completely.
     let untrusted_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 50)), 8080);
-    assert_eq!(effective_client_ip(untrusted_peer, &req, &three_trusted), "192.0.2.50");
+    assert_eq!(effective_client_ip(untrusted_peer, &req, &three_trusted, "x-forwarded-for"), "192.0.2.50");
 
     // Malformed hop fails closed to peer IP.
     let malformed = req_with_xff("not-an-ip, 10.0.0.3");
-    assert_eq!(effective_client_ip(peer, &malformed, &three_trusted), "10.0.0.4");
+    assert_eq!(effective_client_ip(peer, &malformed, &three_trusted, "x-forwarded-for"), "10.0.0.4");
 }
 
 #[test]
@@ -213,7 +213,7 @@ fn transport_budget_exempts_upgrade_sse_and_declared_prefixes() {
 
 #[tokio::test]
 async fn dispatch_early_uses_custom_not_found_handler_only_when_registered() {
-    let request = HttpRequest {
+    let mut request = HttpRequest {
         method: String::from("GET"),
         path: String::from("/missing"),
         headers: BTreeMap::new(),
@@ -227,26 +227,26 @@ async fn dispatch_early_uses_custom_not_found_handler_only_when_registered() {
     // Adapter-less mux: fallthrough to the invoker plane is preserved
     // even with handlers registered (matched invoker routes stay live).
     let empty_mux = ProtocolMux::new();
-    let plain = super::dispatch_early(&empty_mux, &invoker, &request, &policies, &cancel).await;
+    let plain = super::dispatch_early(&empty_mux, &invoker, &mut request, &policies, &cancel, "127.0.0.1:9".parse().expect("peer"), None).await;
     assert!(plain.is_none(), "adapter-less fallthrough preserved: {plain:?}");
 
     let mut mux = ProtocolMux::new();
     mux.register_http(Box::new(ApiProbe));
-    let custom = super::dispatch_early(&mux, &invoker, &request, &policies, &cancel)
+    let custom = super::dispatch_early(&mux, &invoker, &mut request, &policies, &cancel, "127.0.0.1:9".parse().expect("peer"), None)
         .await
         .expect("dispatch outcome")
         .expect("custom reply");
     assert_eq!(custom.0, 404);
     assert_eq!(custom.1, b"custom-missing:/missing");
 
-    let post = HttpRequest {
+    let mut post = HttpRequest {
         method: String::from("POST"),
         path: String::from("/data"),
         headers: BTreeMap::new(),
         body: Vec::new(),
         is_http2: false,
     };
-    let wrong_method = super::dispatch_early(&mux, &invoker, &post, &policies, &cancel)
+    let wrong_method = super::dispatch_early(&mux, &invoker, &mut post, &policies, &cancel, "127.0.0.1:9".parse().expect("peer"), None)
         .await
         .expect("dispatch outcome")
         .expect("custom 405 reply");
@@ -258,14 +258,14 @@ async fn dispatch_early_uses_custom_not_found_handler_only_when_registered() {
         wrong_method.2
     );
 
-    let ok_req = HttpRequest {
+    let mut ok_req = HttpRequest {
         method: String::from("GET"),
         path: String::from("/data"),
         headers: BTreeMap::new(),
         body: Vec::new(),
         is_http2: false,
     };
-    let ok = super::dispatch_early(&mux, &invoker, &ok_req, &policies, &cancel)
+    let ok = super::dispatch_early(&mux, &invoker, &mut ok_req, &policies, &cancel, "127.0.0.1:9".parse().expect("peer"), None)
         .await
         .expect("dispatch outcome")
         .expect("matched reply");
@@ -298,14 +298,14 @@ async fn dispatch_early_custom_405_covers_templated_routes_and_head() {
             },
         ),
     ] {
-        let post_templated = HttpRequest {
+        let mut post_templated = HttpRequest {
             method: String::from("POST"),
             path: String::from("/orders/42"),
             headers: BTreeMap::new(),
             body: Vec::new(),
             is_http2: false,
         };
-        let resp = super::dispatch_early(&templated_mux, &invoker, &post_templated, &policies, &cancel)
+        let resp = super::dispatch_early(&templated_mux, &invoker, &mut post_templated, &policies, &cancel, "127.0.0.1:9".parse().expect("peer"), None)
             .await
             .expect("outcome")
             .expect("custom 405 reply");
@@ -321,14 +321,14 @@ async fn dispatch_early_custom_405_covers_templated_routes_and_head() {
 
     let mut mux = ProtocolMux::new();
     mux.register_http(Box::new(ApiProbe));
-    let head = HttpRequest {
+    let mut head = HttpRequest {
         method: String::from("HEAD"),
         path: String::from("/data"),
         headers: BTreeMap::new(),
         body: Vec::new(),
         is_http2: false,
     };
-    let head_resp = super::dispatch_early(&mux, &invoker, &head, &policies, &cancel)
+    let head_resp = super::dispatch_early(&mux, &invoker, &mut head, &policies, &cancel, "127.0.0.1:9".parse().expect("peer"), None)
         .await
         .expect("outcome")
         .expect("head reply");

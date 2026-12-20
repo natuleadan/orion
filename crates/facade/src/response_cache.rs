@@ -34,7 +34,10 @@ use tokio::sync::watch;
 use orion_contracts::{
     BoxFuture, CacheStore, CallContext, DomainError, OperationCall, OperationOutput, TenantScope,
 };
-use orion_runtime::{HttpCacheKey, HttpCacheMetadata, is_http_response_cacheable};
+use orion_runtime::{
+    HttpCacheKey, HttpCacheMetadata, cache_read_bypassed, effective_cache_ttl_ms,
+    is_http_response_cacheable, parse_cache_control, vary_blocks_storage,
+};
 
 use crate::interceptor::{InvocationInterceptor, InterceptDecision};
 
@@ -46,6 +49,9 @@ struct InFlightLeader {
 
 type ShortCircuitKey = (String, [u8; 16]);
 
+/// Conditional-invalidation predicate over a downstream output.
+type InvalidationFn = Arc<dyn Fn(&OperationOutput) -> bool + Send + Sync>;
+
 /// Response cache interceptor bound to one route prefix.
 #[derive(Clone)]
 pub struct ResponseCache {
@@ -56,6 +62,7 @@ pub struct ResponseCache {
     in_flight: Arc<Mutex<BTreeMap<String, InFlightLeader>>>,
     short_circuit_hits: Arc<Mutex<BTreeMap<ShortCircuitKey, usize>>>,
     coalesce_timeout_ms: u64,
+    max_bytes: usize, invalidator: Option<InvalidationFn>,
 }
 
 impl std::fmt::Debug for ResponseCache {
@@ -98,6 +105,8 @@ impl ResponseCache {
             in_flight: Arc::new(Mutex::new(BTreeMap::new())),
             short_circuit_hits: Arc::new(Mutex::new(BTreeMap::new())),
             coalesce_timeout_ms: 5_000,
+            max_bytes: 1_048_576,
+            invalidator: None,
         }
     }
 
@@ -135,6 +144,25 @@ impl ResponseCache {
     #[must_use]
     pub const fn with_coalesce_timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.coalesce_timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Caps the encoded entry size worth storing; larger
+    /// responses are served but never stored. Zero disables
+    /// the cap. Default 1 MiB.
+    #[must_use]
+    pub const fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Conditional invalidator: `true` drops this prefix and skips storage (runs credentialed too).
+    #[must_use]
+    pub fn with_invalidation_predicate<F>(mut self, predicate: F) -> Self
+    where
+        F: Fn(&OperationOutput) -> bool + Send + Sync + 'static,
+    {
+        self.invalidator = Some(Arc::new(predicate));
         self
     }
 
@@ -224,15 +252,10 @@ impl ResponseCache {
     }
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    out
-}
+#[path = "response_cache_envelope.rs"]
+mod envelope;
+
+use envelope::{decode_output_with_age, encode_output, hex_encode};
 
 fn has_header(metadata: &std::collections::BTreeMap<String, String>, name: &str) -> bool {
     metadata.keys().any(|key| key.eq_ignore_ascii_case(name))
@@ -273,62 +296,6 @@ fn joined_header_values(
         .join(",")
 }
 
-const ENVELOPE_VERSION: u8 = 1;
-
-fn encode_output(output: &OperationOutput) -> Option<Vec<u8>> {
-    let count = u16::try_from(output.metadata.len()).ok()?;
-    let mut bytes = Vec::with_capacity(5usize.saturating_add(output.payload.len()));
-    bytes.push(ENVELOPE_VERSION);
-    bytes.extend_from_slice(&output.status.to_be_bytes());
-    bytes.extend_from_slice(&count.to_be_bytes());
-    for (key, value) in &output.metadata {
-        let key_len = u16::try_from(key.len()).ok()?;
-        let value_len = u16::try_from(value.len()).ok()?;
-        bytes.extend_from_slice(&key_len.to_be_bytes());
-        bytes.extend_from_slice(key.as_bytes());
-        bytes.extend_from_slice(&value_len.to_be_bytes());
-        bytes.extend_from_slice(value.as_bytes());
-    }
-    bytes.extend_from_slice(&output.payload);
-    Some(bytes)
-}
-
-fn read_u16(bytes: &[u8], offset: usize) -> Option<(u16, usize)> {
-    let head = bytes.get(offset..offset.saturating_add(2))?;
-    let (pair, _) = head.split_first_chunk::<2>()?;
-    Some((u16::from_be_bytes(*pair), offset.saturating_add(2)))
-}
-
-fn decode_output(bytes: &[u8]) -> Option<OperationOutput> {
-    let (version, rest) = bytes.split_first()?;
-    if *version != ENVELOPE_VERSION {
-        return None;
-    }
-    let (status, used) = read_u16(rest, 0)?;
-    if status >= 400 {
-        return None;
-    }
-    let (count, mut offset) = read_u16(rest, used)?;
-    let mut metadata = std::collections::BTreeMap::new();
-    for _ in 0..count {
-        let (key_len, next) = read_u16(rest, offset)?;
-        offset = next;
-        let key_end = offset.saturating_add(usize::from(key_len));
-        let key = core::str::from_utf8(rest.get(offset..key_end)?).ok()?;
-        offset = key_end;
-        let (value_len, next) = read_u16(rest, offset)?;
-        offset = next;
-        let value_end = offset.saturating_add(usize::from(value_len));
-        let value = core::str::from_utf8(rest.get(offset..value_end)?).ok()?;
-        offset = value_end;
-        metadata.insert(String::from(key), String::from(value));
-    }
-    Some(OperationOutput {
-        status,
-        payload: rest.get(offset..)?.to_vec(),
-        metadata,
-    })
-}
 
 impl InvocationInterceptor for ResponseCache {
     fn before<'a>(
@@ -344,10 +311,23 @@ impl InvocationInterceptor for ResponseCache {
             if has_credential(headers, &call.metadata) {
                 return Ok(InterceptDecision::Continue);
             }
+            // A client forbidding reuse (`no-cache`, `no-store`, or
+            // `max-age=0`) skips the read and goes straight downstream.
+            let request_cc = format!(
+                "{},{}",
+                joined_header_values(headers, "cache-control"),
+                joined_header_values(&call.metadata, "cache-control")
+            );
+            if cache_read_bypassed(&request_cc) {
+                return Ok(InterceptDecision::Continue);
+            }
             let key = self.key(ctx, call, headers);
             if let Ok(Some(bytes)) = self.store.get(&key).await
-                && let Some(output) = decode_output(&bytes)
+                && let Some((mut output, age)) = decode_output_with_age(&bytes)
             {
+                if let Some(age_secs) = age {
+                    output.metadata.insert(String::from("age"), age_secs.to_string());
+                }
                 self.record_short_circuit(key, ctx);
                 return Ok(InterceptDecision::ShortCircuit(output));
             }
@@ -380,8 +360,11 @@ impl InvocationInterceptor for ResponseCache {
                 )
                 .await;
                 if let Ok(Some(bytes)) = self.store.get(&key).await
-                    && let Some(output) = decode_output(&bytes)
+                    && let Some((mut output, age)) = decode_output_with_age(&bytes)
                 {
+                    if let Some(age_secs) = age {
+                        output.metadata.insert(String::from("age"), age_secs.to_string());
+                    }
                     self.record_short_circuit(key, ctx);
                     return Ok(InterceptDecision::ShortCircuit(output));
                 }
@@ -419,7 +402,15 @@ impl InvocationInterceptor for ResponseCache {
             let from_short_circuit = key
                 .as_deref()
                 .is_some_and(|cache_key| self.consume_short_circuit(cache_key, ctx));
-            if !from_short_circuit
+            // Invalidation runs on every outcome, credentialed or not; a panicking predicate means no-invalidation.
+            let invalidated = !from_short_circuit && outcome.as_ref().is_ok_and(|output| {
+                self.invalidator.as_ref().is_some_and(|predicate| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| predicate(output))).unwrap_or(false))
+            });
+            if invalidated {
+                let _ = self.invalidate_prefix().await;
+            }
+            if !invalidated
+                && !from_short_circuit
                 && let Ok(output) = outcome
                 && let Some(cache_key) = key.as_deref()
             {
@@ -431,10 +422,21 @@ impl InvocationInterceptor for ResponseCache {
                     cache_control: &joined_cache_control,
                     status: output.status,
                 };
-                if is_http_response_cacheable(meta)
+                let request_cc = format!(
+                    "{},{}",
+                    joined_header_values(headers, "cache-control"),
+                    joined_header_values(&call.metadata, "cache-control")
+                );
+                let request_no_store = parse_cache_control(&request_cc).no_store;
+                let vary = joined_header_values(&output.metadata, "vary");
+                if !request_no_store
+                    && !vary_blocks_storage(&vary)
+                    && is_http_response_cacheable(meta)
+                    && let Some(ttl_ms) =
+                        effective_cache_ttl_ms(self.route_ttl_ms(&call.operation), &joined_cache_control)
                     && let Some(encoded) = encode_output(output)
+                    && (self.max_bytes == 0 || encoded.len() <= self.max_bytes)
                 {
-                    let ttl_ms = self.route_ttl_ms(&call.operation);
                     let _ = self.store.set(cache_key, &encoded, ttl_ms).await;
                 }
             }
@@ -459,7 +461,7 @@ mod tests {
 
     use orion_contracts::OperationOutput;
 
-    use super::{decode_output, encode_output};
+    use super::envelope::{decode_output, encode_output};
 
     fn output() -> OperationOutput {
         OperationOutput {
@@ -486,9 +488,10 @@ mod tests {
         assert_eq!(decode_output(&[1, 0]), None, "truncated status");
         let legacy = [0_u8, 200, b'r', b'o'];
         assert_eq!(decode_output(&legacy), None, "pre-version envelope rejected");
-        let mut error_status = encode_output(&output()).expect("encodable");
-        error_status[1] = 1;
-        error_status[2] = 244;
+        let mut error_status = Vec::from([2_u8]);
+        error_status.extend_from_slice(&0_u64.to_be_bytes());
+        error_status.extend_from_slice(&500_u16.to_be_bytes());
+        error_status.extend_from_slice(&0_u16.to_be_bytes());
         assert_eq!(decode_output(&error_status), None, "status >= 400 never served");
         let truncated_meta = [1_u8, 0, 200, 0, 1, 0, 5, b'a'];
         assert_eq!(decode_output(&truncated_meta), None, "truncated metadata");

@@ -29,15 +29,21 @@ pub(crate) fn rate_limited_rejection(rejection: RateLimited) -> DomainError {
 }
 
 /// Renders the terminal `429` output from a typed quota rejection.
-pub(crate) fn rate_limited_output_typed(rejection: RateLimited) -> OperationOutput {
+/// `Suppressed` omits the `RateLimit-*` family (Retry-After stays).
+pub(crate) fn rate_limited_output_typed(
+    rejection: RateLimited,
+    mode: crate::pipeline::RateLimitHeaderMode,
+) -> OperationOutput {
     let error = rate_limited_rejection(rejection);
     let retry_seconds = rejection.retry_after_ms.div_ceil(1_000).max(1);
     let mut metadata = BTreeMap::new();
     metadata.insert(String::from("Content-Type"), String::from("application/problem+json"));
     metadata.insert(String::from("Retry-After"), retry_seconds.to_string());
-    metadata.insert(String::from("RateLimit-Limit"), rejection.limit.to_string());
-    metadata.insert(String::from("RateLimit-Remaining"), rejection.remaining.to_string());
-    metadata.insert(String::from("RateLimit-Reset"), retry_seconds.to_string());
+    if mode != crate::pipeline::RateLimitHeaderMode::Suppressed {
+        metadata.insert(String::from("RateLimit-Limit"), rejection.limit.to_string());
+        metadata.insert(String::from("RateLimit-Remaining"), rejection.remaining.to_string());
+        metadata.insert(String::from("RateLimit-Reset"), retry_seconds.to_string());
+    }
     OperationOutput { status: 429, payload: crate::http_dispatch::error_body(&error), metadata }
 }
 
@@ -122,7 +128,7 @@ mod tests {
     #[test]
     fn rate_limit_headers_use_ceiling_seconds() {
         let rejection = RateLimited { retry_after_ms: 1_500, limit: 60, remaining: 0 };
-        let output = rate_limited_output_typed(rejection);
+        let output = rate_limited_output_typed(rejection, crate::pipeline::RateLimitHeaderMode::RejectionOnly);
         assert_eq!(output.status, 429, "rate limit maps to 429");
         assert_eq!(output.metadata.get("Retry-After").map(String::as_str), Some("2"), "1500ms ceils to 2s");
         assert_eq!(output.metadata.get("RateLimit-Limit").map(String::as_str), Some("60"), "limit rendered");

@@ -80,3 +80,31 @@ impl HiddenPathPolicy {
         true
     }
 }
+
+/// What happens when no static candidate matches the request path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum StaticFallbackPolicy {
+    /// Missing candidates stay `404` (default, unchanged).
+    #[default]
+    None,
+    /// Serve the configured index file for missing candidates (SPA
+    /// client-side routing). Hidden, traversal, and oversize outcomes
+    /// never fall back.
+    SpaIndex,
+}
+
+impl super::StaticFilesConfig {
+    /// Sets the missing-candidate fallback (default `None`).
+    #[must_use]
+    pub const fn with_spa_fallback(mut self, fallback: StaticFallbackPolicy) -> Self {
+        self.fallback = fallback;
+        self
+    }
+
+    /// Returns the configured missing-candidate fallback.
+    #[must_use]
+    pub const fn fallback_policy(&self) -> StaticFallbackPolicy {
+        self.fallback
+    }
+}

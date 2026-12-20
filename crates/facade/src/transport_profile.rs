@@ -447,7 +447,10 @@ mod tests {
                 payload: b"same".to_vec(),
                 metadata: BTreeMap::new(),
             };
-            let headers = BTreeMap::new();
+            let headers = BTreeMap::from([(
+                String::from("idempotency-key"),
+                String::from("profile-1"),
+            )]);
             let first =
                 crate::PipelineRequest::new(&ctx, &call, &Echo, &headers, "POST", "/orders");
             let out = pipeline.invoke(first).await.expect("first");

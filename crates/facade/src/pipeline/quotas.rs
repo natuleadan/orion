@@ -8,6 +8,11 @@ use orion_resilience::{SlidingWindowLimiter, TokenBucketLimiter};
 use crate::shared::Shared;
 use crate::transport_quotas::UniformQuota;
 
+#[path = "quota_grants.rs"]
+mod grants_impl;
+pub use grants_impl::{QuotaRefundPolicy, RateLimitHeaderMode};
+pub(super) use grants_impl::{QuotaGrant, QuotaGrants, bound_rate_key};
+
 impl Pipeline {
     /// Installs the uniform bandwidth, memory and response quota triple.
     ///
@@ -87,17 +92,17 @@ impl Pipeline {
         if let Some(resolver) = self.rate_key_path_resolver.as_ref()
             && let Some(value) = resolver(req.ctx(), req.headers(), req.path()).filter(|v| !v.is_empty())
         {
-            return Some(format!("custom:{value}"));
+            return Some(bound_rate_key(format!("custom:{value}")));
         }
         let resolver = self.rate_key_resolver.as_ref()?;
         resolver(req.ctx(), req.headers())
             .filter(|value| !value.is_empty())
-            .map(|value| format!("custom:{value}"))
+            .map(|value| bound_rate_key(format!("custom:{value}")))
     }
 
     /// Applies the custom rate key resolver over a dimension-derived fallback.
     pub(super) fn resolved_rate_key(&self, req: &super::PipelineRequest<'_>, fallback: String) -> String {
-        self.custom_rate_key(req).unwrap_or(fallback)
+        self.custom_rate_key(req).unwrap_or_else(|| bound_rate_key(fallback))
     }
 
     /// Consumes one token-bucket permit for the subject, if configured.
@@ -114,7 +119,17 @@ impl Pipeline {
             (Some(bucket), Some(key)) => {
                 let mut guard = bucket.lock();
                 match guard.check_and_consume(&key, now_ms) {
-                    Ok(_) => Ok(()),
+                    Ok(_) => {
+                        let grant = QuotaGrant {
+                            key: key.clone(),
+                            window_start: 0,
+                            limit: u64::from(guard.burst().get()),
+                            remaining: u64::from(guard.remaining(&key, now_ms)),
+                            reset_after_ms: guard.retry_after_ms(&key, now_ms),
+                        };
+                        self.quota_grants.token = Some(grant);
+                        Ok(())
+                    }
                     Err(_) => Err(crate::pipeline::quota_headers::RateLimited {
                         retry_after_ms: guard.retry_after_ms(&key, now_ms),
                         limit: u64::from(guard.burst().get()),
@@ -140,7 +155,17 @@ impl Pipeline {
             (Some(window), Some(key)) => {
                 let mut guard = window.lock();
                 match guard.check_and_consume(&key, now_ms) {
-                    Ok(_) => Ok(()),
+                    Ok(_) => {
+                        let grant = QuotaGrant {
+                            key: key.clone(),
+                            window_start: 0,
+                            limit: u64::from(guard.limit()),
+                            remaining: u64::from(guard.remaining(&key, now_ms)),
+                            reset_after_ms: guard.retry_after_ms(&key, now_ms),
+                        };
+                        self.quota_grants.sliding = Some(grant);
+                        Ok(())
+                    }
                     Err(_) => Err(crate::pipeline::quota_headers::RateLimited {
                         retry_after_ms: guard.retry_after_ms(&key, now_ms),
                         limit: u64::from(guard.limit()),

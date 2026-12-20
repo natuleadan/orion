@@ -24,6 +24,31 @@ pub(crate) async fn dispatch_probe_paths(
     cancellation: &CancellationToken,
 ) -> Option<Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError>> {
     #[cfg(feature = "resilience")]
+    if path == "/readyz" && !policies.health_probes.0.is_empty() {
+        // Combined readiness: the static kube gate decides first (a
+        // not-yet-started instance stays unready even with healthy
+        // indicators); only then do registered indicators aggregate.
+        if let Some(probes) = policies.kube_probes.as_ref() {
+            let ready = probes.ready_response();
+            if ready.status != 200 {
+                return Some(Ok((ready.status, ready.payload, ready.metadata)));
+            }
+        }
+        if cancellation.is_cancelled() {
+            return Some(Ok((503, b"draining".to_vec(), BTreeMap::new())));
+        }
+        let refs: Vec<(&str, &dyn orion_contracts::HealthProbe)> = policies
+            .health_probes
+            .0
+            .iter()
+            .map(|(name, indicator)| -> (&str, &dyn orion_contracts::HealthProbe) {
+                (name.as_str(), &**indicator)
+            })
+            .collect();
+        let (status, text) = crate::http_probe::readiness_report_indicators(&refs, 2_000).await;
+        return Some(Ok((status, text.into_bytes(), BTreeMap::new())));
+    }
+    #[cfg(feature = "resilience")]
     if let Some((status, text)) =
         crate::http_server::evaluate_registered_probe(path, cancellation, &policies.health_probes).await
     {
@@ -47,7 +72,9 @@ pub(crate) async fn dispatch_probe_paths(
 /// Eligibility is deliberately narrow: Kubernetes probes must be configured
 /// (the existing opt-in), the method must be `GET` on HTTP/1.x, the parsed
 /// body must be empty, and neither `Transfer-Encoding` nor `Upgrade` may be
-/// present. Any other request returns `None` and keeps the full dispatch
+/// present; CORS-shaped requests (`Origin` or
+/// `Access-Control-Request-Method`) also keep the full path. Any other
+/// request returns `None` and keeps the full dispatch
 /// path, so request hooks, sanitization, admission, dispatch isolation,
 /// correlation headers, spans, and the invoker are only bypassed for these
 /// exact lifecycle probes when the consumer opted in via
@@ -65,7 +92,16 @@ pub(crate) fn fast_get_probe_response(
     if request.headers.contains_key("transfer-encoding") || request.headers.contains_key("upgrade") {
         return None;
     }
+    if cors_shaped_request(&request.headers) {
+        return None;
+    }
+    if request.path == "/readyz" && !policies.health_probes.0.is_empty() {
+        return None;
+    }
     let probes = policies.kube_probes.as_ref()?;
+    if probes.format_json() {
+        return None;
+    }
     let (status, body) = probes.fast_probe_parts(&request.path)?;
     let mut metadata = BTreeMap::new();
     metadata.insert(String::from("content-type"), String::from("text/plain"));
@@ -230,7 +266,10 @@ where
         return None;
     }
     #[cfg(feature = "rest")]
-    if targets.policies.redirects.response_for(&request.path).is_some() {
+    if targets.policies.redirects.response_for_method(&request.path, &request.method).is_some() {
+        return None;
+    }
+    if targets.policies.security_headers.is_some() {
         return None;
     }
     let (status, body, _extra) = crate::http_probe::fast_get_probe_response(request, &targets.policies)?;
@@ -260,6 +299,18 @@ where
     Some(if written.is_ok() { requested } else { ConnectionDisposition::Close })
 }
 
+/// Returns `true` when the request carries CORS negotiation headers
+/// (`Origin` or `Access-Control-Request-Method`). Such requests keep
+/// the full CORS path and never receive a bare probe response, on
+/// either the fast or the slow probe dispatch.
+#[must_use]
+pub(crate) fn cors_shaped_request(headers: &BTreeMap<String, String>) -> bool {
+    headers.keys().any(|name| {
+        name.eq_ignore_ascii_case("origin")
+            || name.eq_ignore_ascii_case("access-control-request-method")
+    })
+}
+
 /// Returns `true` for probe paths exempt from load shedding.
 pub(crate) fn is_probe_path(path: &str) -> bool {
     matches!(
@@ -279,160 +330,8 @@ pub(crate) fn is_probe_path(path: &str) -> bool {
 }
 
 #[cfg(all(test, feature = "resilience"))]
-mod fast_path_tests {
-    use super::*;
-    use crate::probe_state::KubeProbeState;
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-
-    fn request(method: &str, path: &str, body: &[u8], headers: &[(&str, &str)]) -> HttpRequest {
-        HttpRequest {
-            method: method.to_owned(),
-            path: path.to_owned(),
-            headers: headers
-                .iter()
-                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                .collect::<BTreeMap<String, String>>(),
-            body: body.to_vec(),
-            is_http2: false,
-        }
-    }
-
-    fn policies_with_probes() -> crate::route_policies::RoutePolicies {
-        crate::route_policies::RoutePolicies {
-            kube_probes: Some(Arc::new(KubeProbeState::new())),
-            ..crate::route_policies::RoutePolicies::default()
-        }
-    }
-
-    #[test]
-    fn fast_probe_write_honors_the_configured_header_casing() {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime").block_on(async {
-            let mut policies = policies_with_probes();
-            policies.header_case = crate::server_config::HeaderCasePolicy::Title;
-            let targets = crate::http_targets::ConnectionTargets {
-                mux: Arc::new(crate::mux::ProtocolMux::new()),
-                invoker: Arc::new(crate::harness_stub::StubInvoker::new(orion_contracts::OperationOutput { status: 200, payload: Vec::new(), metadata: BTreeMap::new() })),
-                factory: Arc::new(crate::pipeline::Pipeline::new),
-                admission: None,
-                policies,
-                cancellation: orion_contracts::CancellationToken::new(),
-                hooks: None,
-                transport_security: crate::http_version::TransportSecurity::Plain,
-                peer_credentials: None,
-            };
-            // invoker slot only needs a value; the fast path never calls it.
-            let req = request("GET", "/livez", b"", &[]);
-            let (client, mut server) = tokio::io::duplex(4_096);
-            let mut client = client;
-            let outcome = try_handle_fast_probe(&mut server, &req, &targets, 1, None, std::time::Instant::now(), std::time::Instant::now()).await;
-            assert!(outcome.is_some(), "fast probe handled");
-            drop(server);
-            let mut bytes = Vec::new();
-            tokio::io::AsyncReadExt::read_to_end(&mut client, &mut bytes).await.expect("drain probe response");
-            let text = String::from_utf8_lossy(&bytes);
-            assert!(text.contains("Content-Type:"), "title casing reaches the probe fast path: {text}");
-            assert!(!text.contains("content-type:"), "lowercase leaks nowhere: {text}");
-        });
-    }
-
-    #[test]
-    fn fast_path_accepts_only_bare_get_probes_with_configured_state() {
-        let policies = policies_with_probes();
-        let live = request("GET", "/livez", b"", &[]);
-        let out = fast_get_probe_response(&live, &policies).expect("live probe takes the fast path");
-        assert_eq!(out.0, 200, "live probe status");
-        assert_eq!(out.1, b"alive", "live probe payload");
-        assert!(
-            fast_get_probe_response(&request("GET", "/livez", b"x", &[]), &policies).is_none(),
-            "a probe with a body must keep the full path"
-        );
-        assert!(
-            fast_get_probe_response(
-                &request("GET", "/livez", b"", &[("transfer-encoding", "chunked")]),
-                &policies
-            )
-            .is_none(),
-            "a chunked probe must keep the full path"
-        );
-        assert!(
-            fast_get_probe_response(
-                &request("GET", "/livez", b"", &[("upgrade", "websocket")]),
-                &policies
-            )
-            .is_none(),
-            "an upgrade-shaped probe must keep the full path"
-        );
-        assert!(
-            fast_get_probe_response(&request("HEAD", "/livez", b"", &[]), &policies).is_none(),
-            "HEAD probes keep the full path"
-        );
-        assert!(
-            fast_get_probe_response(&request("GET", "/other", b"", &[]), &policies).is_none(),
-            "non-probe paths keep the full path"
-        );
-        assert!(
-            fast_get_probe_response(&live, &crate::route_policies::RoutePolicies::default()).is_none(),
-            "without configured probes the invoker keeps receiving /livez"
-        );
-    }
-
-    #[test]
-    fn cached_probe_response_matches_the_generic_renderer() {
-        use crate::http_io::ConnectionDisposition;
-        use crate::http_version::TransportSecurity;
-        use crate::server_config::HeaderCasePolicy;
-
-        let extra = BTreeMap::from([(String::from("content-type"), String::from("text/plain"))]);
-        for (status, body) in [(200_u16, b"alive".as_slice()), (503_u16, b"unhealthy".as_slice())] {
-            let expected_head = crate::http_io::format_response_head_styled(
-                status,
-                Some(body.len()),
-                &extra,
-                TransportSecurity::Plain,
-                ConnectionDisposition::KeepAlive,
-                crate::http_io::ResponseVersion::Http11,
-                HeaderCasePolicy::Lowercase,
-                crate::http_io::ResponseBodyMode::Normal,
-            );
-            let mut expected = expected_head.into_bytes();
-            expected.extend_from_slice(body);
-            let rendered = cached_probe_response(
-                status,
-                body,
-                TransportSecurity::Plain,
-                HeaderCasePolicy::Lowercase,
-                ConnectionDisposition::KeepAlive,
-            );
-            assert_eq!(rendered[..], expected[..], "pre-rendered bytes equal the generic head plus body");
-            let again = cached_probe_response(
-                status,
-                body,
-                TransportSecurity::Plain,
-                HeaderCasePolicy::Lowercase,
-                ConnectionDisposition::KeepAlive,
-            );
-            assert!(std::sync::Arc::ptr_eq(&rendered, &again), "second call hits the cache entry");
-        }
-        for (security, casing, disposition) in [
-            (TransportSecurity::Tls, HeaderCasePolicy::Title, ConnectionDisposition::Close),
-            (TransportSecurity::Tls, HeaderCasePolicy::Lowercase, ConnectionDisposition::KeepAlive),
-        ] {
-            let body = b"alive".as_slice();
-            let expected_head = crate::http_io::format_response_head_styled(
-                200,
-                Some(body.len()),
-                &extra,
-                security,
-                disposition,
-                crate::http_io::ResponseVersion::Http11,
-                casing,
-                crate::http_io::ResponseBodyMode::Normal,
-            );
-            let mut expected = expected_head.into_bytes();
-            expected.extend_from_slice(body);
-            let rendered = cached_probe_response(200, body, security, casing, disposition);
-            assert_eq!(rendered[..], expected[..], "variant {security:?}/{casing:?}/{disposition:?} matches the generic renderer");
-        }
-    }
-}
+#[path = "probe_dispatch_fast_tests.rs"]
+mod fast_path_tests;
+#[cfg(all(test, feature = "resilience"))]
+#[path = "probe_dispatch_readyz_tests.rs"]
+mod readyz_tests;

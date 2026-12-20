@@ -412,7 +412,7 @@ impl H2Service {
             .map_or("/", |p| p.as_str())
             .to_owned();
         let req_id_probe = HttpRequest { method: parts.method.as_str().to_owned(), path: path.clone(), headers: headers.clone(), body: Vec::new(), is_http2: true };
-        let req_id = crate::request_hooks::request_id_from(&req_id_probe);
+        let req_id = crate::request_hooks::request_id_from_mode(&req_id_probe, self.policies.request_id_mode);
         let max_bytes = (self.factory)().effective_max_body_bytes(&path);
         let body = match self.collect_request_body(body, &mut headers, &req_id, &req_id_probe, max_bytes, started, ts_ms).await {
             Ok(body) => body,
@@ -425,7 +425,7 @@ impl H2Service {
             body,
             is_http2: true,
         };
-        let req_id = crate::request_hooks::request_id_from(&http_request);
+        let req_id = crate::request_hooks::normalize_request_id(&mut http_request, self.policies.request_id_mode);
         if let Err(error) = crate::http_dispatch::sanitize_inbound(&mut http_request, self.peer, &self.policies) {
             let status = error.kind().http_status();
             crate::access_log::record_http_outcome(status, started);
@@ -473,7 +473,7 @@ impl H2Service {
         };
         crate::load_shedder::complete_permit(shed_permit.take(), crate::load_shedder::outcome_status(&outcome), u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         let (response, status, response_bytes, error_code) =
-            self.finish_h2c_response(outcome, accept_encoding.as_deref(), &req_id, ts_ms, crate::http_io::ResponseBodyMode::for_method(&http_request.method));
+            self.finish_h2c_response(outcome, accept_encoding.as_deref(), &http_request.headers, &req_id, ts_ms, crate::http_io::ResponseBodyMode::for_method(&http_request.method), started);
         self.finish_observability(&observability, started, status, response_bytes, error_code.as_deref());
         response
     }

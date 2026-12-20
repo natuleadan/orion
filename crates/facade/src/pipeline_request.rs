@@ -32,6 +32,7 @@ pub struct PipelineRequest<'a> {
     query: &'a str,
     host: Option<&'a str>,
     client_ip: Option<&'a str>,
+    app_state: Option<std::sync::Arc<crate::state::AppState>>,
 }
 
 impl std::fmt::Debug for PipelineRequest<'_> {
@@ -65,6 +66,7 @@ impl<'a> PipelineRequest<'a> {
             query: "",
             host: None,
             client_ip: None,
+            app_state: None,
         }
     }
 
@@ -88,6 +90,7 @@ impl<'a> PipelineRequest<'a> {
             query: "",
             host: None,
             client_ip: None,
+            app_state: None,
         }
     }
 
@@ -111,6 +114,13 @@ impl<'a> PipelineRequest<'a> {
         self
     }
 
+    /// Attaches the application state bag for stages and handlers.
+    #[must_use]
+    pub fn with_app_state(mut self, state: std::sync::Arc<crate::state::AppState>) -> Self {
+        self.app_state = Some(state);
+        self
+    }
+
     /// Attaches the real client IP extracted from trusted proxies.
     #[must_use]
     pub const fn with_client_ip(mut self, ip: &'a str) -> Self {
@@ -126,6 +136,25 @@ impl<'a> PipelineRequest<'a> {
     /// Returns the validated `Host`, when present.
     pub const fn host(&self) -> Option<&'a str> {
         self.host
+    }
+
+    /// Returns the application state bag attached to this request or to
+    /// the call context, when configured.
+    #[must_use]
+    pub fn app_state(&self) -> Option<std::sync::Arc<crate::state::AppState>> {
+        self.ctx
+            .extension_state::<crate::state::DispatchExtensions>()
+            .and_then(|extensions| extensions.app_state.clone())
+            .or_else(|| self.app_state.clone())
+    }
+
+    /// Returns the namespaced backing state store attached to the call
+    /// context, when configured.
+    #[must_use]
+    pub fn namespaced_state(&self) -> Option<crate::state::NamespacedStateStore> {
+        self.ctx
+            .extension_state::<crate::state::DispatchExtensions>()
+            .and_then(|extensions| extensions.namespaced_state.clone())
     }
 
     /// Returns the trusted real client IP, when present.
@@ -166,7 +195,7 @@ impl<'a> PipelineRequest<'a> {
         self.headers
     }
 
-    /// Returns the request method.
+    /// HTTP method token carried by this view.
     pub const fn method(&self) -> &'a str {
         self.method
     }
@@ -177,7 +206,7 @@ impl<'a> PipelineRequest<'a> {
     }
 
     /// Clones this request view with an updated effective [`CallContext`].
-    pub(crate) const fn with_ctx<'b>(&'b self, ctx: &'b CallContext) -> PipelineRequest<'b> {
+    pub(crate) fn with_ctx<'b>(&'b self, ctx: &'b CallContext) -> PipelineRequest<'b> {
         PipelineRequest {
             ctx,
             call: CallSource::Borrowed(self.call()),
@@ -188,6 +217,7 @@ impl<'a> PipelineRequest<'a> {
             query: self.query,
             host: self.host,
             client_ip: self.client_ip,
+            app_state: self.app_state.clone(),
         }
     }
 
@@ -207,6 +237,7 @@ impl<'a> PipelineRequest<'a> {
             query: self.query,
             host: self.host,
             client_ip: self.client_ip,
+            app_state: self.app_state.clone(),
         }
     }
 }

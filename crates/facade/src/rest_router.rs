@@ -3,17 +3,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use orion_contracts::{
-    BoxFuture, CallContext, DomainError, ErrorKind, OperationCall, OperationInvoker,
-    OperationOutput,
-};
+use orion_contracts::{BoxFuture, CallContext, DomainError, ErrorKind, OperationCall, OperationInvoker, OperationOutput};
 use orion_transport_rest::Router;
 use orion_transport_rest::router::RouteResolution;
 
 use crate::extractors::CallExtractor;
 
 /// Handler input carrying matched `:param` captures, query parameters, and headers.
-#[derive(Debug)]
+#[non_exhaustive]
 pub struct RestRequest<'a> {
     /// Execution context for the current invocation.
     pub ctx: &'a CallContext,
@@ -27,6 +24,14 @@ pub struct RestRequest<'a> {
     pub headers: BTreeMap<String, String>,
     /// Raw request payload bytes.
     pub body: &'a [u8],
+    /// Named route patterns visible to this router, for URL generation.
+    pub route_names: std::sync::Arc<BTreeMap<String, String>>,
+    /// Application state bag attached by the router, when configured.
+    pub app_state: Option<std::sync::Arc<crate::state::AppState>>,
+    /// Named custom binders registered on the router.
+    pub binders: std::sync::Arc<BTreeMap<String, crate::binder::NamedSourceFn>>,
+    /// Optional validator applied to bound value maps.
+    pub bind_validator: Option<crate::binder::ValueMapValidatorFn>,
 }
 
 impl RestRequest<'_> {
@@ -51,6 +56,59 @@ impl RestRequest<'_> {
             .map(|(_, v)| v.as_str())
     }
 
+    /// Returns a captured path parameter, or `default` when absent.
+    #[must_use]
+    pub fn param_or<'s>(&'s self, name: &str, default: &'s str) -> &'s str {
+        self.param(name).unwrap_or(default)
+    }
+
+    /// Returns a query parameter, or `default` when absent.
+    #[must_use]
+    pub fn query_or<'s>(&'s self, name: &str, default: &'s str) -> &'s str {
+        self.query_param(name).unwrap_or(default)
+    }
+
+    /// Returns an inbound header, or `default` when absent.
+    #[must_use]
+    pub fn header_or<'s>(&'s self, name: &str, default: &'s str) -> &'s str {
+        self.header(name).unwrap_or(default)
+    }
+
+    /// Returns the value of cookie `name` from the `Cookie` header.
+    ///
+    /// Names match case-sensitively; a bare cookie name yields `""`.
+    #[must_use]
+    pub fn cookie(&self, name: &str) -> Option<&str> {
+        orion_transport_rest::extract::cookie_pair_value(self.header("cookie")?, name)
+    }
+
+    /// Returns the media type of the `Content-Type` header, without parameters.
+    ///
+    /// A present-but-empty value yields `Some("")`.
+    #[must_use]
+    pub fn content_type(&self) -> Option<&str> {
+        self.header("content-type")
+            .map(|value| value.split(';').next().unwrap_or(value).trim())
+    }
+
+    /// Whether the request declares a JSON media type.
+    ///
+    /// True for `application/json` and structured `+json` suffix types
+    /// (case-insensitive); `text/json` is deliberately not JSON here.
+    #[must_use]
+    pub fn is_json(&self) -> bool {
+        let Some(media_type) = self.content_type() else {
+            return false;
+        };
+        if media_type.eq_ignore_ascii_case("application/json") {
+            return true;
+        }
+        let bytes = media_type.as_bytes();
+        bytes.len() >= 6
+            && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b"+json")
+            && media_type[..media_type.len() - 5].contains('/')
+    }
+
     /// Runs a [`CallExtractor`] extractor over this request's context, call, and headers.
     ///
     /// # Errors
@@ -61,11 +119,8 @@ impl RestRequest<'_> {
     }
 }
 
-type BoxRestHandler = Arc<
-    dyn for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>>
-        + Send
-        + Sync,
->;
+type BoxRestHandler = Arc<dyn for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync>;
+
 
 /// Code-first REST router bridging HTTP dispatch, path parameters, and [`CallExtractor`].
 #[derive(Clone)]
@@ -73,6 +128,11 @@ pub struct RestRouterInvoker {
     router: Router<BoxRestHandler>,
     declared: Vec<(String, String)>,
     trailing_slash_redirects: Vec<(String, String)>,
+    names: Arc<BTreeMap<String, String>>,
+    app_state: Option<Arc<crate::state::AppState>>,
+    binders: Arc<BTreeMap<String, crate::binder::NamedSourceFn>>,
+    bind_validator: Option<crate::binder::ValueMapValidatorFn>,
+    hooks: Option<Arc<orion_runtime::HookRegistry>>,
 }
 
 impl Default for RestRouterInvoker {
@@ -81,6 +141,11 @@ impl Default for RestRouterInvoker {
             router: Router::new(),
             declared: Vec::new(),
             trailing_slash_redirects: Vec::new(),
+            names: Arc::new(BTreeMap::new()),
+            app_state: None,
+            binders: Arc::new(BTreeMap::new()),
+            bind_validator: None,
+            hooks: None,
         }
     }
 }
@@ -113,6 +178,7 @@ impl RestRouterInvoker {
         let upper = method.to_ascii_uppercase();
         self.declared.push((upper.clone(), String::from(pattern)));
         self.router.add_route(&upper, pattern, Arc::new(handler));
+        self.emit_route_registered(&upper, pattern);
         self
     }
 
@@ -135,6 +201,7 @@ impl RestRouterInvoker {
             transport_policy = transport_policy.with_trailing_slash_redirect();
         }
         self.router.add_route_with_policy(&upper, pattern, Arc::new(handler), transport_policy);
+        self.emit_route_registered(&upper, pattern);
         self
     }
 
@@ -211,6 +278,12 @@ impl RestRouterInvoker {
     }
 }
 
+#[path = "rest_router_registration.rs"]
+mod ext;
+#[path = "rest_request_accessors_ext.rs"]
+mod request_ext;
+pub use ext::RestGroup;
+
 fn split_operation(operation: &str) -> (&str, &str, &str) {
     let (method, target) = operation
         .split_once(' ')
@@ -282,6 +355,10 @@ impl OperationInvoker for RestRouterInvoker {
                     query,
                     headers,
                     body: &call.payload,
+                    route_names: Arc::clone(&self.names),
+                    app_state: self.app_state.clone(),
+                    binders: Arc::clone(&self.binders),
+                    bind_validator: self.bind_validator.clone(),
                 };
                 return (matched.handler)(req).await;
             }
@@ -296,6 +373,10 @@ impl OperationInvoker for RestRouterInvoker {
                             query,
                             headers,
                             body: &call.payload,
+                        route_names: Arc::clone(&self.names),
+                        app_state: self.app_state.clone(),
+                        binders: Arc::clone(&self.binders),
+                        bind_validator: self.bind_validator.clone(),
                         };
                         let mut out = (matched.handler)(req).await?;
                         let len = out.payload.len().to_string();

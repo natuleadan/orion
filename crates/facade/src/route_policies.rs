@@ -65,6 +65,35 @@ pub type MethodNotAllowedHandlerFn =
     pub(crate) status: bool, pub(crate) duration: bool, pub(crate) red: bool,
 }
 
+/// Which `WWW-Authenticate` scheme finish sites emit on 401 responses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum AuthChallengeMode {
+    /// Historical behaviour: a `Basic` challenge only when the request
+    /// actually presented Basic credentials (default, unchanged).
+    #[default]
+    LegacyBasicOnly,
+    /// Always challenge with `Bearer realm="..."` on 401.
+    BearerRealm,
+    /// Always challenge with `ApiKey realm="..."` on 401 (nonstandard
+    /// scheme name kept for parity with existing API-key deployments).
+    ApiKeyRealm,
+}
+
+/// How the effective `x-request-id` is derived at ingress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum RequestIdMode {
+    /// Honor the client header after sanitization, with the historical
+    /// deterministic fallback (default, unchanged).
+    #[default]
+    HonorClient,
+    /// Accept only trimmed visible-ASCII ids of at most 128 bytes; otherwise
+    /// mint one and write it back at ingress. Honoring a valid client id
+    /// still permits correlation fixation, bounded by charset and length.
+    Strict,
+}
+
 /// Auth and WebSocket upgrade policies applied before ordinary dispatch.
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
@@ -81,6 +110,20 @@ pub struct RoutePolicies {
     pub(crate) trusted_proxies: Vec<String>,
     /// Pre-parsed form of `trusted_proxies` (empty when parsing failed or unset).
     pub(crate) trusted_cidrs: TrustedCidrs,
+    /// Forwarded-for header name honored from trusted proxies (default
+    /// `x-forwarded-for`).
+    pub(crate) proxy_header: Option<String>,
+    /// Opt-in trust shorthands (loopback/private/link-local) merged into
+    /// the trusted proxy set.
+    pub(crate) proxy_trust: crate::proxy_trust::ProxyTrustConfig,
+    /// Realm for `WWW-Authenticate` challenges on 401 responses.
+    pub(crate) basic_realm: Option<String>,
+    /// Scheme selection for 401 challenges at finish sites (see enum).
+    pub(crate) auth_challenge_mode: AuthChallengeMode,
+    /// Request-id derivation mode applied at ingress (see enum).
+    pub(crate) request_id_mode: RequestIdMode, pub(crate) response_time_header_mode: orion_contracts::ResponseTimeHeaderMode,
+    /// Minimum response size worth gzipping (default 512 when unset).
+    pub(crate) gzip_threshold_bytes: Option<usize>,
     /// Access-log runtime emitted after dispatched responses.
     #[cfg(feature = "resilience")]
     pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>,
@@ -124,7 +167,7 @@ pub struct RoutePolicies {
     pub(crate) formats_policy: crate::formats_policy::FormatsPolicy,
     /// Declarative redirects applied before REST dispatch.
     #[cfg(feature = "rest")]
-    pub(crate) redirects: RedirectTable,
+    pub(crate) redirects: RedirectTable, #[cfg(feature = "rest")] pub(crate) rewrites: orion_transport_rest::rewrite::RewriteTable, pub(crate) security_headers: Option<orion_security::SecurityHeadersPolicy>, #[cfg(feature = "rest")] pub(crate) ip_filter: Option<crate::ip_filter::SharedIpFilterPolicy>, pub(crate) app_state: Option<std::sync::Arc<crate::state::AppState>>, pub(crate) namespaced_state: Option<crate::state::NamespacedStateStore>, pub(crate) json_codec: Option<crate::state::JsonCodecHandle>, pub(crate) security_headers_plain: std::sync::Arc<[(String, String)]>, pub(crate) security_headers_tls: std::sync::Arc<[(String, String)]>,
     /// Optional additive streaming operation invoker (`O(1)` chunked HTTP/1.1 egress).
     pub(crate) streaming_invoker: Option<StreamingInvokerSlot>,
     /// Cloud-native probe state served on `/startupz`, `/livez`, `/readyz` when set.
@@ -153,13 +196,25 @@ impl RoutePolicies {
         Self::default()
     }
 
+    /// Selects request-id derivation at ingress (see `RequestIdMode`).
+    #[must_use] pub fn with_request_id_mode(mut self, mode: RequestIdMode) -> Self { self.request_id_mode = mode; self }
+
+    /// Selects which scheme finish sites challenge with on 401 responses.
+    #[must_use] pub fn with_auth_challenge_mode(mut self, mode: AuthChallengeMode) -> Self { self.auth_challenge_mode = mode; self }
+    /// Selects the response-time header emitted at finish sites (see enum).
+    #[must_use] pub fn with_response_time_header_mode(mut self, mode: orion_contracts::ResponseTimeHeaderMode) -> Self { self.response_time_header_mode = mode; self }
+
     /// Sets the declarative redirect table applied before REST dispatch.
     #[cfg(feature = "rest")]
     #[must_use]
-    pub fn with_redirects(mut self, redirects: RedirectTable) -> Self {
-        self.redirects = redirects;
-        self
-    }
+    pub fn with_redirects(mut self, redirects: RedirectTable) -> Self { self.redirects = redirects; self }
+    /// Sets the rewrite table applied once before redirect and routing.
+    #[cfg(feature = "rest")]
+    #[must_use]
+    pub fn with_rewrites(mut self, rewrites: orion_transport_rest::rewrite::RewriteTable) -> Self { self.rewrites = rewrites; self }
+    /// Sets the security-headers policy injected at finish sites (pre-rendered per transport).
+    #[must_use] pub fn with_security_headers(mut self, policy: orion_security::SecurityHeadersPolicy) -> Self { self.security_headers_plain = std::sync::Arc::from(policy.render_headers_for_transport(orion_security::TransportPosture::Plain)); self.security_headers_tls = std::sync::Arc::from(policy.render_headers_for_transport(orion_security::TransportPosture::Tls)); self.security_headers = Some(policy); self } pub(crate) fn security_headers_for(&self, posture: orion_security::TransportPosture) -> &[(String, String)] { match posture { orion_security::TransportPosture::Tls => &self.security_headers_tls, _ => &self.security_headers_plain } }
+
 
     /// Sets the per-socket options applied to every accepted TCP connection.
     #[must_use]
@@ -192,6 +247,9 @@ pub struct RoutePolicy {
     pub csp: Option<String>,
     /// Accepted credential kinds (`bearer`, `api_key`, `cookie`, `internal`); empty = any.
     pub auth_modes: Vec<String>,
+    /// Deprecation signal emitted on responses for this route, when set.
+    #[cfg(feature = "rest")]
+    pub deprecation: Option<orion_transport_rest::versioning::DeprecationNotice>,
     /// Per-route request body cap in bytes (overrides the pipeline default).
     pub max_bytes: Option<u64>,
     /// Per-route upstream timeout in milliseconds (overrides the pipeline default).
@@ -261,6 +319,17 @@ impl RoutePolicy {
     /// Restricts the route to the given credential kinds.
     #[must_use]
     pub fn with_auth_modes(mut self, modes: &[&str]) -> Self { self.auth_modes = modes.iter().map(|mode| String::from(*mode)).collect(); self }
+
+    /// Attaches a deprecation signal emitted on this route's responses.
+    #[cfg(feature = "rest")]
+    #[must_use]
+    pub fn with_deprecation(
+        mut self,
+        notice: orion_transport_rest::versioning::DeprecationNotice,
+    ) -> Self {
+        self.deprecation = Some(notice);
+        self
+    }
 
     /// Sets the per-route JWT issuer verification (rotation grace included).
     ///
@@ -427,62 +496,5 @@ impl crate::pipeline::Pipeline {
 }
 
 #[cfg(all(test, feature = "rest"))]
-mod tests {
-    use super::{RoutePolicy, RouteTable, TimeoutStatus};
-
-    #[test]
-    fn per_route_timeout_keeps_408_and_504_distinct() {
-        let request = RoutePolicy::new()
-            .with_timeout_ms(2_000)
-            .with_timeout_status(TimeoutStatus::RequestTimeout);
-        assert_eq!(request.timeout_ms, Some(2_000));
-        assert_eq!(request.timeout_error().status_code(), 408);
-        let gateway = RoutePolicy::new().with_timeout_ms(120_000);
-        assert_eq!(gateway.timeout_status, TimeoutStatus::GatewayTimeout);
-        assert_eq!(gateway.timeout_error().status_code(), 504);
-        let table = RouteTable::new()
-            .group("price", request)
-            .route("/price", "price");
-        let (_, policy) = table.policy_for("/price/current").expect("group");
-        assert_eq!(policy.timeout_error().status_code(), 408);
-    }
-    #[test]
-    fn route_table_lists_routes_groups_and_inventory() {
-        let table = RouteTable::new()
-            .group("api", RoutePolicy::new())
-            .group("web", RoutePolicy::new())
-            .route("/api/orders", "api")
-            .route("/web/home", "web")
-            .route("/api/users", "api");
-
-        assert_eq!(
-            table.routes(),
-            [
-                (String::from("/api/orders"), String::from("api")),
-                (String::from("/web/home"), String::from("web")),
-                (String::from("/api/users"), String::from("api")),
-            ]
-        );
-        assert_eq!(table.group_names(), vec!["api", "web"]);
-        assert_eq!(
-            table.inventory(),
-            vec![
-                super::RouteInventoryEntry { prefix: String::from("/api/orders"), group: String::from("api") },
-                super::RouteInventoryEntry { prefix: String::from("/web/home"), group: String::from("web") },
-                super::RouteInventoryEntry { prefix: String::from("/api/users"), group: String::from("api") },
-            ]
-        );
-    }
-    #[cfg(feature = "resilience")]
-    #[test]
-    fn pipeline_route_inventory_reflects_the_attached_table() {
-        let table = RouteTable::new()
-            .group("api", RoutePolicy::new())
-            .route("/api/orders", "api")
-            .route("/api/users", "api")
-            .route("/web/home", "api");
-        let pipeline = crate::pipeline::Pipeline::new().with_route_table(table);
-        assert_eq!(pipeline.route_inventory().len(), 3);
-        assert_eq!(crate::pipeline::Pipeline::new().route_inventory().len(), 0);
-    }
-}
+#[path = "route_policies_tests.rs"]
+mod tests;

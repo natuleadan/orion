@@ -72,6 +72,7 @@ fn slow_drain_metric_line() -> String {
 pub(crate) fn prometheus_body_with(
     registry: Option<&InstrumentCatalog>,
     slo: Option<SloWindow>,
+    app_start: Option<std::time::Instant>,
 ) -> (u16, Vec<u8>) {
     let (status, mut body) = prometheus_body();
     if let Some(registry) = registry {
@@ -83,7 +84,25 @@ pub(crate) fn prometheus_body_with(
     }
     body.extend_from_slice(render_route_duration().as_bytes());
     body.extend_from_slice(slow_drain_metric_line().as_bytes());
+    body.extend_from_slice(runtime_gauges_line(app_start).as_bytes());
     (status, body)
+}
+
+static FIRST_RENDER_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Runtime gauges: application uptime (since app build, falling back to
+/// the first metrics render when no build instant was threaded) and the
+/// std-reported available parallelism.
+fn runtime_gauges_line(app_start: Option<std::time::Instant>) -> String {
+    let start = app_start.unwrap_or_else(|| *FIRST_RENDER_START.get_or_init(std::time::Instant::now));
+    let elapsed = start.elapsed();
+    let parallelism = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    format!(
+        "# HELP orion_process_uptime_seconds Seconds since application build (fallback: first metrics render).\n# TYPE orion_process_uptime_seconds gauge\norion_process_uptime_seconds {}.{:03}\n# HELP orion_runtime_available_parallelism Available CPU parallelism reported by std.\n# TYPE orion_runtime_available_parallelism gauge\norion_runtime_available_parallelism {}\n",
+        elapsed.as_secs(),
+        elapsed.subsec_millis(),
+        parallelism
+    )
 }
 
 static SLOW_DRAIN_CLOSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -150,7 +169,7 @@ mod drain_tests {
         let opened_before = connections_opened();
         record_connection_opened();
         record_connection_closed();
-        let (_, body) = prometheus_body_with(None, None);
+        let (_, body) = prometheus_body_with(None, None, None);
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("orion_http_connections_opened_total"), "opened family rendered: {text}");
         assert!(connections_opened() > opened_before, "opened counter advances");
@@ -286,13 +305,13 @@ mod tests {
         let registry = Arc::new(InstrumentCatalog::new());
         let counter = registry.counter("orders_placed_total", "Orders placed").expect("valid name");
         counter.inc_by(3);
-        let (status, body) = prometheus_body_with(Some(&registry), None);
+        let (status, body) = prometheus_body_with(Some(&registry), None, None);
         assert_eq!(status, 200, "admin exposition status");
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("orion_http_requests_total"), "base families kept: {text}");
         assert!(text.contains("orders_placed_total 3\n"), "custom family appended: {text}");
 
-        let (_, bare) = prometheus_body_with(None, None);
+        let (_, bare) = prometheus_body_with(None, None, None);
         let bare_text = String::from_utf8_lossy(&bare);
         assert!(!bare_text.contains("orders_placed_total"), "no registry, no custom family: {bare_text}");
     }
@@ -352,5 +371,34 @@ mod tests {
             rendered.contains("orion_http_route_duration_ms_count{route=\"/orders/{id}\",method=\"POST\"} 2\n"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn runtime_gauges_report_uptime_since_build_and_parallelism() {
+        let start = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(2)).expect("instant arithmetic");
+        let (_, body) = prometheus_body_with(None, None, Some(start));
+        let text = String::from_utf8_lossy(&body);
+        let uptime = text
+            .lines()
+            .find(|line| line.starts_with("orion_process_uptime_seconds "))
+            .expect("uptime gauge present");
+        let value: f64 = uptime
+            .strip_prefix("orion_process_uptime_seconds ")
+            .expect("prefix")
+            .trim()
+            .parse()
+            .expect("uptime parses");
+        assert!(value >= 2.0, "uptime since build >= 2s: {value}");
+        let parallelism = text
+            .lines()
+            .find(|line| line.starts_with("orion_runtime_available_parallelism "))
+            .expect("parallelism gauge present");
+        let level: usize = parallelism
+            .strip_prefix("orion_runtime_available_parallelism ")
+            .expect("prefix")
+            .trim()
+            .parse()
+            .expect("parallelism parses");
+        assert!(level >= 1, "parallelism at least 1: {level}");
     }
 }

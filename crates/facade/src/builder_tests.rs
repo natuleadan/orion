@@ -200,3 +200,30 @@ fn redirect_responses_use_configured_redirect_log_level() {
     let recorded = lines.lock().expect("log lock");
     assert!(recorded[0].contains("level=info ") && recorded[1].contains("level=warn "));
 }
+
+#[test]
+fn builder_redirect_table_reaches_route_policies() {
+    let mut table = orion_transport_rest::redirect::RedirectTable::new();
+    table
+        .insert("/old", orion_transport_rest::redirect::RedirectStatus::TemporaryRedirect, "/new")
+        .expect("rule");
+    let app = AppBuilder::default()
+        .with_mode(crate::server_config::StartMode::Embedded)
+        .with_invoker(Arc::new(Echo))
+        .with_redirects(table)
+        .build()
+        .expect("app builds");
+    let policies = app.route_policies();
+    assert!(
+        policies.redirects.rule_for("/old").is_some(),
+        "builder redirect table must survive into route_policies()"
+    );
+    assert_eq!(
+        policies.redirects.response_for_method("/old", "GET").map(|reply| reply.0),
+        Some(307)
+    );
+    assert!(
+        policies.redirects.response_for_method("/old", "POST").is_none(),
+        "unrestricted rules keep the table default method policy (GET/HEAD)"
+    );
+}

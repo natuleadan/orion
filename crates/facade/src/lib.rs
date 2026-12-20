@@ -75,15 +75,17 @@ pub(crate) mod http_redirect;
 pub mod http_probe;
 pub(crate) mod http_gunzip;
 pub mod http_proxy;
+pub mod ip_filter;
 #[cfg(feature = "profiling")]
 pub mod profiling;
 pub mod stats_reporter;
 pub use stats_reporter::{StatsReporter, StatsSnapshot};
-pub use http_proxy::HttpProxyAdapter;
+pub use http_proxy::{HttpProxyAdapter, ProxyExchange, ProxyRequestModifier, ProxyResponseModifier};
 #[cfg(feature = "resilience")]
 pub(crate) mod http_io;
 pub mod cooperative;
 pub mod runtime_metrics;
+pub mod respond;
 pub mod runtime_tuning;
 #[cfg(feature = "resilience")]
 pub mod http_envelopes;
@@ -105,6 +107,16 @@ mod mcp_wiring;
 #[cfg(feature = "resilience")]
 mod http_adapters;
 pub mod mux;
+#[cfg(feature = "rest")]
+pub mod binder;
+pub mod net_consts;
+pub mod state;
+#[cfg(feature = "rest")]
+pub mod templates;
+#[cfg(feature = "rest")]
+pub use templates::DirTemplateEngine;
+pub use state::{AppState, DispatchExtensions, JsonCodecHandle, NamespacedStateStore};
+pub use net_consts::{NET_TCP, NET_TCP4, NET_TCP6, NET_UDP, NET_UDP4, NET_UDP6, NET_UNIX};
 pub mod mux_dispatch;
 pub mod mux_guard;
 #[cfg(feature = "udp")]
@@ -213,12 +225,19 @@ pub mod observability;
 #[cfg(feature = "resilience")]
 pub mod app_logger;
 #[cfg(feature = "resilience")]
-pub use app_logger::{AppLogger, LogOutputFormat};
+pub use access_log::{AccessLogCompletionHook, AccessLogExcluder, AccessLogExtraFieldProvider, LogCapture};
+#[cfg(feature = "resilience")]
+pub use app_logger::{
+    AppLogger, LogOutputFormat, global_logger, log_debug, log_error, log_fatal, log_info,
+    log_panic, log_trace, log_warn, set_global_logger,
+};
 #[cfg(feature = "resilience")]
 pub mod file_log_sink;
 #[cfg(feature = "resilience")] pub mod health_probes;
 #[cfg(feature = "serverless")]
 pub mod serverless;
+#[cfg(feature = "serverless")]
+pub use serverless::TestOptions;
 #[cfg(feature = "serverless")]
 pub mod serverless_runtime;
 #[cfg(all(test, feature = "resilience"))]
@@ -247,7 +266,7 @@ pub use server_config::{BindAddress, StartMode};
 pub use audit_bridge::AuditBridge;
 #[cfg(feature = "auth")]
 pub use auth_audit::record_auth_failure;
-pub use dns_guard::validate_resolved;
+pub use dns_guard::{ProxyUpstreamPolicy, validate_resolved, validate_resolved_policy};
 pub use header_sanitize::sanitize_inbound_headers;
 pub use webhook_ingress::{VerifiedWebhook, verify_ingress, verify_webhook_http};
 #[cfg(feature = "resilience")]
@@ -258,7 +277,8 @@ pub use wss_gateway::{WssGateway, WssUpgrade};
 #[cfg(feature = "wss")]
 pub use wss_session::WssMessageHandler;
 #[cfg(feature = "rest-formats")]
-pub use sse_hub::{SseHub, SseHubConfig};
+pub use sse_hub::{HeartbeatPolicy, SseHub, SseHubConfig};
+pub use ip_filter::{ClientIpSource, IpFilterPolicy, SharedIpFilterPolicy, UnixSocketAdmission};
 pub use orion_security::CsrfCookieMode;
 #[cfg(all(unix, feature = "uds"))]
 pub use client::extract_unix_peer_credentials;
@@ -302,7 +322,9 @@ pub use https_server::serve_https;
 pub use request_hooks::{ErrorRecoveryChain, GuardOutcome, dispatch_with_hooks};
 pub use route_policies::RoutePolicies;
 #[cfg(feature = "resilience")]
-pub use route_policies::{CsrfEnforcement, RouteInventoryEntry, RoutePolicy, RouteTable};
+pub use route_policies::{
+    AuthChallengeMode, CsrfEnforcement, RequestIdMode, RouteInventoryEntry, RoutePolicy, RouteTable,
+};
 pub use mcp::{
     JsonRpcErrorCode, McpOriginGuard, ToolAccess, ToolCallKind, ToolPolicy,
     is_jsonrpc_notification,
@@ -351,9 +373,12 @@ pub use identity_store::{
     PasswordHashGenerator,
 };
 #[cfg(feature = "resilience")]
-pub use pipeline::{AuthHook, AuthIdentity, RouteGuard, Pipeline};
+pub use pipeline::{
+    AuthHook, AuthIdentity, ErrorRendererFn, RouteGuard, PanicReporting, PanicReportingMode, Pipeline,
+    QuotaRefundPolicy, RateLimitHeaderMode,
+};
 #[cfg(feature = "resilience")]
-pub use interceptor::{InvocationInterceptor, ErrorRecoverer, InterceptDecision, intercept_around_fn, intercept_both_fn, intercept_fn};
+pub use interceptor::{BodyChecker, InvocationInterceptor, ErrorRecoverer, InterceptDecision, intercept_around_fn, intercept_both_fn, intercept_fn};
 pub use job_routes::JobRoutes;
 #[cfg(feature = "resilience")]
 pub use body_encryption::{BodyEncryption, SealingErrorRecoverer};
@@ -361,7 +386,8 @@ pub use body_encryption::{BodyEncryption, SealingErrorRecoverer};
 pub use response_cache::ResponseCache;
 #[cfg(feature = "openapi")]
 pub use openapi_adapter::{
-    NEUTRAL_UI_HTML, OPENAPI_JSON_PATH, OPENAPI_UI_PATH, OpenApiAdapter, ReferenceUiConfig,
+    NEUTRAL_UI_HTML, OPENAPI_JSON_PATH, OPENAPI_UI_PATH, OpenApiAdapter, OpenApiDerivedConfig,
+    OpenApiUi, ReferenceUiConfig,
 };
 #[cfg(feature = "resilience")]
 pub use pipeline_hooks::StageHook;
@@ -374,16 +400,18 @@ pub use reload::{
 pub use server_config::{ConnectionLifetime, DispatchProfile, HeaderCasePolicy, HttpLimits, HttpVersionPolicy, HostSettings, ServerListener, ServerTimeouts, TlsPaths};
 pub use orion_codec::CompressionLevel;
 pub use orion_contracts::{AuthPrincipal, error_codes};
-pub use orion_runtime::HookEvent;
+pub use orion_runtime::{HookEvent, ManagedComponent, ComponentEntry};
 pub use deterministic::order_jobs_for_tick;
 pub mod extractors;
 pub use extractors::{
     BearerToken, CallExtractor, JsonPayload, PageParams, PrincipalExtractor, TenantExtractor, extract,
 };
 #[cfg(feature = "rest")]
+pub use extractors::{SourceExtractor, resolve_source_chain};
+#[cfg(feature = "rest")]
 pub mod rest_router;
 #[cfg(feature = "rest")]
-pub use rest_router::{RestRequest, RestRouterInvoker};
+pub use rest_router::{RestGroup, RestRequest, RestRouterInvoker};
 pub mod idempotency;
 pub use idempotency::{IdempotencyConfig, IdempotencyInvoker};
 #[cfg(any(feature = "resilience", feature = "rest"))]
@@ -391,7 +419,9 @@ mod http_date;
 #[cfg(feature = "rest")]
 pub mod static_files;
 #[cfg(feature = "rest")]
-pub use static_files::{HiddenPathPolicy, StaticFilesConfig, StaticFilesInvoker};
+pub use static_files::{
+    HiddenPathPolicy, StaticFallbackPolicy, StaticFilesConfig, StaticFilesInvoker,
+};
 pub use test_client::TestClient;
 pub use harness_stub::{RecordedCall, StubInvoker};
 pub use harness_response::FromJsonValue;

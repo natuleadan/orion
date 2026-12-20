@@ -13,7 +13,7 @@ use orion_contracts::{
     CallContext, CancellationToken, CorrelationId, DomainError, ErrorKind, OperationCall,
     OperationInvoker, PeerCredentials, ProjectionRole, ReadConsistency, TenantScope, Uuid,
 };
-use orion_security::{HeaderSanitize, ProxyTrust};
+use orion_security::ProxyTrust;
 use crate::header_sanitize::sanitize_inbound_map;
 use crate::http_server::HttpRequest;
 #[path = "http_finish.rs"]
@@ -32,9 +32,10 @@ pub(crate) fn effective_client_ip(
     peer: SocketAddr,
     request: &HttpRequest,
     cidrs: &orion_security::TrustedCidrs,
+    header_name: &str,
 ) -> String {
-    if !is_trusted_proxy(peer.ip(), cidrs) { return peer.ip().to_string(); }
-    if let Some(forwarded) = request.headers.get("x-forwarded-for") {
+    if peer.port() == 0 || !is_trusted_proxy(peer.ip(), cidrs) { return peer.ip().to_string(); }
+    if let Some(forwarded) = request.headers.get(header_name) {
         for hop in forwarded.rsplit(',').map(str::trim).filter(|h| !h.is_empty()) {
             let Ok(ip) = hop.parse::<IpAddr>() else { return peer.ip().to_string(); };
             if !is_trusted_proxy(ip, cidrs) { return ip.to_string(); }
@@ -56,13 +57,32 @@ pub(crate) fn parse_traceparent(header: Option<&str>) -> Option<Uuid> {
 /// proxies keep their headers so `X-Forwarded-For` survives for client-IP
 /// resolution downstream.
 pub(crate) fn sanitize_inbound(request: &mut HttpRequest, peer: SocketAddr, policies: &RoutePolicies) -> Result<(), DomainError> {
-    let cidrs = trusted_cidrs(policies);
-    let trust = if is_trusted_proxy(peer.ip(), &cidrs) { ProxyTrust::Trusted } else { ProxyTrust::Untrusted };
+    let trust = if crate::proxy_trust::peer_is_trusted(peer, policies) { ProxyTrust::Trusted } else { ProxyTrust::Untrusted };
+    if trust == ProxyTrust::Untrusted {
+        let custom = crate::proxy_trust::proxy_header_name(policies);
+        if !custom.eq_ignore_ascii_case("x-forwarded-for") {
+            request.headers.remove(custom);
+        }
+    }
     if let Err(error) = sanitize_inbound_map(&mut request.headers, trust) {
         // Match the previous take-and-abandon flow: a rejected request
         // carries no headers into downstream logging.
         request.headers.clear();
         return Err(error);
+    }
+    // Early-data gate: the header only survives stripping for trusted
+    // peers, so its presence here means a trusted terminator marked this
+    // request 0-RTT. Replayable early data may only carry safe methods.
+    if trust == ProxyTrust::Trusted
+        && request.headers.get("early-data").is_some_and(|v| v.trim() == "1")
+        && !request.method.eq_ignore_ascii_case("GET")
+        && !request.method.eq_ignore_ascii_case("HEAD")
+    {
+        return Err(DomainError::new(
+            orion_contracts::ErrorKind::TooEarly,
+            "TOO_EARLY",
+            "early data rejected for non-safe method",
+        ));
     }
     Ok(())
 }
@@ -240,7 +260,16 @@ async fn dispatch_inner(
     peer_credentials: Option<PeerCredentials>,
 ) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
     let started = std::time::Instant::now();
-    if let Some(early) = dispatch_early(mux, invoker, request, policies, cancellation).await {
+    inject_server_real_ip(request, peer, policies);
+    if crate::proxy_trust::peer_is_trusted(peer, policies)
+        && let Some(forwarded_host) = request.headers.get("x-forwarded-host").cloned()
+    {
+        let first = forwarded_host.split(',').next().unwrap_or("").trim();
+        if orion_security::parse_host_authority(first).is_ok() {
+            request.headers.insert(String::from("host"), String::from(first));
+        }
+    }
+    if let Some(early) = dispatch_early(mux, invoker, request, policies, cancellation, peer, peer_credentials.as_ref()).await {
         let status = match &early {
             Ok((status, _, _)) => *status,
             Err(error) => error.kind().http_status(),
@@ -248,7 +277,10 @@ async fn dispatch_inner(
         if policies.red_metrics { crate::access_log::record_http_outcome(status, started); }
         return early;
     }
-    let correlation = if let Some(trace_id) = parse_traceparent(request.headers.get("traceparent").map(String::as_str)) {
+    let strict_correlation = strict_correlation_id(request, policies.request_id_mode);
+    let correlation = if let Some(strict) = strict_correlation {
+        strict
+    } else if let Some(trace_id) = parse_traceparent(request.headers.get("traceparent").map(String::as_str)) {
         CorrelationId::new(trace_id)
     } else {
         // Hash only when no traceparent supplies the correlation id.
@@ -257,24 +289,13 @@ async fn dispatch_inner(
         id_bytes[..8].copy_from_slice(&digest.to_le_bytes());
         CorrelationId::new(Uuid::from_bytes(id_bytes))
     };
-    let mut ctx = CallContext::new(
-        TenantScope::Global,
-        correlation,
-        cancellation.child(),
-        ReadConsistency::Primary,
-        ProjectionRole::Public,
-    );
-    if let Some(creds) = peer_credentials {
-        ctx = ctx.with_peer_credentials(creds);
-    }
-    let call = OperationCall {
-        operation: format!("{} {}", request.method, request.path),
-        payload: std::mem::take(&mut request.body),
-        metadata: crate::extractors::populate_call_metadata(&request.path, &request.headers),
-    };
+    let mut ctx = CallContext::new(TenantScope::Global, correlation, cancellation.child(), ReadConsistency::Primary, ProjectionRole::Public);
+    if let Some(creds) = peer_credentials { ctx = ctx.with_peer_credentials(creds); }
+    ctx = crate::state::attach_dispatch_extensions(ctx, crate::state::DispatchExtensions { app_state: policies.app_state.clone(), namespaced_state: policies.namespaced_state.clone(), json_codec: policies.json_codec.clone() }, policies.timeouts.request_ms);
     let cidrs = trusted_cidrs(policies);
-    let ip = effective_client_ip(peer, request, &cidrs);
-    let view = pipeline_view(&ctx, call, invoker, request, &ip);
+    let call = OperationCall { operation: format!("{} {}", request.method, request.path), payload: std::mem::take(&mut request.body), metadata: crate::extractors::populate_call_metadata(&request.path, &request.headers) };
+    let ip = effective_client_ip(peer, request, &cidrs, crate::proxy_trust::proxy_header_name(policies));
+    let view = pipeline_view(&ctx, call, invoker, request, &ip, policies.app_state.as_ref());
     let mut pipeline = factory();
     let max_resp = pipeline.effective_max_response_bytes();
     let output = pipeline.invoke(view).await?;
@@ -294,11 +315,14 @@ async fn dispatch_inner(
 async fn dispatch_early(
     mux: &ProtocolMux,
     invoker: &dyn OperationInvoker,
-    request: &HttpRequest,
+    request: &mut HttpRequest,
     policies: &RoutePolicies,
-    cancellation: &CancellationToken,
+    cancellation: &CancellationToken, peer: SocketAddr,
+    peer_credentials: Option<&PeerCredentials>,
 ) -> Option<Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError>> {
     let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+    #[cfg(feature = "rest")] if !policies.rewrites.is_empty() && let Some(rewritten) = policies.rewrites.resolve(&request.path) { request.path = rewritten; }
+    #[cfg(feature = "rest")] if let Some(policy) = &policies.ip_filter && let Err(error) = crate::ip_filter::enforce(policy, &request.path, &request.headers, peer, peer_credentials, policies) { return Some(Err(error)); }
     #[cfg(feature = "wss")]
     if let Some(gateway) = policies.wss.as_deref()
         && let Some(upgrade) = gateway.dispatch_upgrade(request, now_ms)
@@ -310,7 +334,7 @@ async fn dispatch_early(
         return Some(reply);
     }
     #[cfg(feature = "rest")]
-    if let Some(reply) = crate::http_redirect::apply_table(&request.path, &policies.redirects) {
+    if let Some(reply) = crate::http_redirect::apply_table(&request.path, &request.method, &policies.redirects) {
         return Some(Ok(reply));
     }
     #[cfg(feature = "rest")]
@@ -321,7 +345,8 @@ async fn dispatch_early(
         ]);
         return Some(Ok((307, Vec::new(), extra)));
     }
-    if let Some(reply) = crate::http_probe::dispatch_probe_paths(&request.path, policies, cancellation).await {
+    if !crate::http_probe::cors_shaped_request(&request.headers)
+        && let Some(reply) = crate::http_probe::dispatch_probe_paths(&request.path, policies, cancellation).await {
         return Some(reply);
     }
     if let Some(error) = mux.observe_h2_frame(&request.body, now_ms) {
@@ -450,17 +475,12 @@ fn facade_pattern_matches(pattern: &str, path: &str) -> bool {
     }
 }
 
-fn pipeline_view<'a>(
-    ctx: &'a CallContext,
-    call: OperationCall,
-    invoker: &'a dyn OperationInvoker,
-    request: &'a HttpRequest,
-    ip: &'a str,
-) -> PipelineRequest<'a> {
+fn pipeline_view<'a>(ctx: &'a CallContext, call: OperationCall, invoker: &'a dyn OperationInvoker, request: &'a HttpRequest, ip: &'a str, app_state: Option<&Arc<crate::state::AppState>>) -> PipelineRequest<'a> {
     let host = request.headers.get("host").map(String::as_str);
     let view = PipelineRequest::new_owned(ctx, call, invoker, &request.headers, &request.method, &request.path)
         .with_query(request.path.split_once('?').map_or("", |(_, q)| q))
         .with_client_ip(ip);
+    let view = match app_state { Some(state) => view.with_app_state(Arc::clone(state)), None => view };
     match host {
         Some(host) => view.with_host(host),
         None => view,
@@ -468,33 +488,11 @@ fn pipeline_view<'a>(
 }
 
 pub(crate) type DispatchResult = Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError>;
-pub(crate) fn correlation_headers(request_id: &str, timestamp_ms: u64) -> BTreeMap<String, String> { BTreeMap::from([(String::from("x-request-id"), HeaderSanitize::sanitize_component(request_id)), (String::from("x-request-timestamp"), timestamp_ms.to_string())]) }
+#[path = "http_dispatch_errors.rs"]
+mod errors_impl;
+pub(crate) use errors_impl::{
+    auth_challenge_headers, correlation_headers, error_body, error_body_correlated, internal,
+    error_finish_headers, inject_server_real_ip, response_time_header, strict_correlation_id,
+};
 
-fn format_error_json(err: &DomainError, correlation: Option<(&str, u64)>) -> Vec<u8> {
-    let status = err.kind().http_status();
-    let (title, detail, code) = if status >= 500 {
-        ("Internal Server Error", "internal server error", "internal_error")
-    } else {
-        ("Domain Error", err.message(), err.code())
-    };
-    let title = orion_security::escape_json_string(title);
-    let detail = orion_security::escape_json_string(&HeaderSanitize::sanitize_component_cow(detail));
-    let code = orion_security::escape_json_string(&HeaderSanitize::sanitize_component_cow(code));
-    let corr_part = match correlation {
-        Some((request_id, ts_ms)) => {
-            let req_id = orion_security::escape_json_string(&HeaderSanitize::sanitize_component_cow(request_id));
-            format!(",\"request_id\":\"{req_id}\",\"timestamp_ms\":{ts_ms}")
-        }
-        None => String::new(),
-    };
-    let backtrace_part = if cfg!(debug_assertions) {
-        err.backtrace().map_or_else(String::new, |trace| format!(",\"backtrace\":\"{}\"", orion_security::escape_json_string(trace)))
-    } else { String::new() };
-    format!("{{\"type\":\"about:blank\",\"title\":\"{title}\",\"status\":{status},\"detail\":\"{detail}\",\"code\":\"{code}\"{corr_part}{backtrace_part}}}").into_bytes()
-}
-pub(crate) fn error_body_correlated(err: &DomainError, request_id: &str, timestamp_ms: u64) -> Vec<u8> {
-    format_error_json(err, Some((request_id, timestamp_ms)))
-}
-pub(crate) fn error_body(err: &DomainError) -> Vec<u8> { format_error_json(err, None) }
-pub(crate) fn internal(message: &'static str) -> DomainError { DomainError::new(ErrorKind::Unavailable, "HTTP_SERVER", message) }
 #[cfg(test)] #[path = "http_dispatch_tests.rs"] mod tests;
