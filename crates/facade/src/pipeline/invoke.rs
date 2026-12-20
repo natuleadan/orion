@@ -1,5 +1,8 @@
 //! Handler invocation with timeout, bounded retries and breaker accounting.
 
+#[path = "retry_sleep.rs"]
+mod retry_sleep;
+use retry_sleep::retry_backoff_sleep;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -479,14 +482,10 @@ impl Pipeline {
             if decide(state, budget.failure_policy).is_err() {
                 break responded;
             }
-            match self
-                .retry
-                .as_ref()
-                .and_then(|policy| policy.delay_for_attempt(attempt))
-            {
-                Some(delay_ms) => {
+            let failure_status = responded.as_ref().err().map_or(0, |error| error.kind().http_status());
+            match retry_backoff_sleep(self, failure_status, attempt, req.method(), ctx.cancellation(), now_ms).await {
+                Some(()) => {
                     attempt = attempt.saturating_add(1);
-                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                 }
                 None => break responded,
             }
@@ -497,4 +496,3 @@ impl Pipeline {
         outcome
     }
 }
-

@@ -2,64 +2,25 @@
 //! additional verb helpers, named routes, nested groups, constraint and
 //! case-sensitivity pass-throughs, and mounting.
 
+#[path = "rest_router_mount.rs"]
+mod mount_impl;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use orion_contracts::{BoxFuture, DomainError, OperationCall, OperationInvoker, OperationOutput};
+use orion_contracts::{BoxFuture, DomainError, OperationOutput};
 
-use super::{BoxRestHandler, RestRequest, RestRouterInvoker, split_operation};
-
-macro_rules! verb_routers {
-    () => {
-        /// Registers a `HEAD` handler for `pattern`.
-        #[must_use]
-        pub fn head<F>(self, pattern: &str, handler: F) -> Self
-        where
-            F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static,
-        {
-            self.route("HEAD", pattern, handler)
-        }
-
-        /// Registers a `CONNECT` handler for `pattern`.
-        #[must_use]
-        pub fn connect<F>(self, pattern: &str, handler: F) -> Self
-        where
-            F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static,
-        {
-            self.route("CONNECT", pattern, handler)
-        }
-
-        /// Registers an `OPTIONS` handler for `pattern`.
-        #[must_use]
-        pub fn options<F>(self, pattern: &str, handler: F) -> Self
-        where
-            F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static,
-        {
-            self.route("OPTIONS", pattern, handler)
-        }
-
-        /// Registers a `TRACE` handler for `pattern`.
-        #[must_use]
-        pub fn trace<F>(self, pattern: &str, handler: F) -> Self
-        where
-            F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static,
-        {
-            self.route("TRACE", pattern, handler)
-        }
-
-        /// Registers a `QUERY` handler for `pattern`.
-        #[must_use]
-        pub fn query<F>(self, pattern: &str, handler: F) -> Self
-        where
-            F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static,
-        {
-            self.route("QUERY", pattern, handler)
-        }
-    };
-}
-
+use super::{BoxRestHandler, RestRequest, RestRouterInvoker};
 
 impl RestRouterInvoker {
+
+    /// Creates an invoker whose router carries a fixed custom constraint
+    /// table (see [`orion_transport_rest::Router::with_constraints`]).
+    /// Configure constraints here, before registering routes.
+    #[must_use]
+    pub fn with_constraints(constraints: crate::ConstraintRegistry) -> Self {
+        Self { router: orion_transport_rest::Router::with_constraints(constraints), ..Self::default() }
+    }
+
     /// Registers a handler under a stable `name` for URL generation.
     ///
     /// # Panics
@@ -67,18 +28,15 @@ impl RestRouterInvoker {
     /// Panics on a duplicate route name or pattern (see `Router::add_route_named`).
     #[must_use]
     pub fn route_named<F>(mut self, method: &str, name: &str, pattern: &str, handler: F) -> Self
-    where
-        F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>>
-            + Send
-            + Sync
-            + 'static,
-    {
+    where F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static {
         let upper = method.to_ascii_uppercase();
         self.declared.push((upper.clone(), String::from(pattern)));
+        self.declared_names.push(Some(String::from(name)));
         assert!(!self.names.contains_key(name), "duplicate route name: {name}");
         Arc::make_mut(&mut self.names).insert(String::from(name), String::from(pattern));
         self.router.add_route_named(&upper, pattern, name, Arc::new(handler));
         self.emit_route_registered(&upper, pattern);
+        self.emit_route_named(&upper, pattern, name);
         self
     }
 
@@ -92,37 +50,12 @@ impl RestRouterInvoker {
     /// Registers `handler` for an explicit `method` token (alias of [`Self::route`]).
     #[must_use]
     pub fn add<F>(self, method: &str, pattern: &str, handler: F) -> Self
-    where
-        F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>>
-            + Send
-            + Sync
-            + 'static,
-    {
+    where F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static {
         self.route(method, pattern, handler)
     }
 
-    /// Registers `handler` for every standard method.
-    #[must_use]
-    pub fn all<F>(mut self, pattern: &str, handler: F) -> Self
-    where
-        F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>>
-            + Send
-            + Sync
-            + 'static,
-    {
-        let shared: BoxRestHandler = Arc::new(handler);
-        for method in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "OPTIONS", "TRACE", "QUERY"] {
-            self.declared.push((String::from(method), String::from(pattern)));
-            self.router.add_route(method, pattern, Arc::clone(&shared));
-            self.emit_route_registered(method, pattern);
-        }
-        self
-    }
 
-    verb_routers!();
-
-
-    /// Registers a named custom binder usable through ` binder().from_named(name)`.
+    /// Registers a named custom binder usable through `binder().bind_from(BindingSource::named(name))`.
     #[must_use]
     pub fn register_named_source(mut self, name: &str, source: crate::binder::NamedSourceFn) -> Self {
         Arc::make_mut(&mut self.binders).insert(String::from(name), source);
@@ -149,29 +82,38 @@ impl RestRouterInvoker {
     #[must_use]
     pub fn with_hooks(mut self, hooks: Arc<orion_runtime::HookRegistry>) -> Self {
         self.hooks = Some(hooks);
-        for (method, pattern) in self.declared.clone() { self.emit_route_registered(&method, &pattern); }
+        for ((method, pattern), name) in self.declared.clone().into_iter().zip(self.declared_names.clone()) {
+            let synthetic = name.is_none()
+                && self.mount_prefixes.iter().any(|(mount_method, prefix)| mount_method == &method && (pattern == *prefix || pattern == format!("{prefix}/*rest")));
+            if synthetic { continue; }
+            self.emit_route_registered(&method, &pattern);
+            if let Some(name) = &name { self.emit_route_named(&method, &pattern, name); }
+        }
         self
     }
 
     pub(super) fn emit_route_registered(&self, method: &str, pattern: &str) {
         if let Some(hooks) = &self.hooks {
-            let event = orion_runtime::HookEvent::new(orion_runtime::LifecycleHook::RouteDeclared).with_route_template(pattern).with_module(method);
+            let event = orion_runtime::HookEvent::new(orion_runtime::LifecycleEvent::RouteDeclared).with_route_template(pattern).with_module(method);
             let _caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hooks.emit_event(&event)));
         }
     }
 
-    pub(super) fn emit_registration(&self, hook: orion_runtime::LifecycleHook, detail: &str) {
+    pub(super) fn emit_route_named(&self, method: &str, pattern: &str, name: &str) {
+        if let Some(hooks) = &self.hooks {
+            let event = orion_runtime::HookEvent::new(orion_runtime::LifecycleEvent::RouteNamed)
+                .with_route_template(pattern)
+                .with_route_name(name)
+                .with_module(method);
+            let _caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hooks.emit_event(&event)));
+        }
+    }
+
+    pub(super) fn emit_registration(&self, hook: orion_runtime::LifecycleEvent, detail: &str) {
         if let Some(hooks) = &self.hooks {
             let event = orion_runtime::HookEvent::new(hook).with_group_path(detail);
             let _caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hooks.emit_event(&event)));
         }
-    }
-
-    /// Registers a named constraint predicate usable as `:param<name>`.
-    #[must_use]
-    pub fn register_constraint<F>(mut self, name: &str, predicate: F) -> Self
-    where F: Fn(&str) -> bool + Send + Sync + 'static {
-        self.router.register_constraint(name, predicate); self
     }
 
     /// Switches literal matching to ASCII case-insensitive (before registering routes).
@@ -181,43 +123,8 @@ impl RestRouterInvoker {
     /// Opens a nested group registrar rooted at `prefix`.
     #[must_use]
     pub fn group(&mut self, prefix: &str) -> RestGroup<'_> {
-        self.emit_registration(orion_runtime::LifecycleHook::GroupDeclared, &join_group_prefix("", prefix));
-        RestGroup { invoker: self, prefix: join_group_prefix("", prefix) }
-    }
-
-    /// Mounts `inner` under `prefix`: matching requests are delegated with
-    /// the prefix stripped by segment count, for every standard method plus
-    /// any custom method declared by `inner`. Named routes of `inner` are
-    /// merged into this router's name table with prefixed patterns.
-    #[must_use]
-    #[expect(clippy::needless_pass_by_value, reason = "owned Arc<T> is the mounting builder style")]
-    pub fn mount(mut self, prefix: &str, inner: Arc<RestRouterInvoker>) -> Self {
-        let prefix = format!("/{}", prefix.trim_matches('/'));
-        {
-            let names = inner.route_names().clone();
-            for (name, pattern) in &names {
-                let joined = join_group_prefix(&prefix, pattern);
-                Arc::make_mut(&mut self.names).insert(name.clone(), joined);
-            }
-        }
-        let mut methods: Vec<String> = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "OPTIONS", "TRACE", "QUERY"]
-            .iter()
-            .map(|m| String::from(*m))
-            .collect();
-        for (method, _pattern) in inner.routes() {
-            if !methods.contains(method) {
-                methods.push(method.clone());
-            }
-        }
-        for method in methods {
-            self.declared.push((method.clone(), prefix.clone()));
-            self.router.add_route(&method, &prefix, mount_handler(Arc::clone(&inner), prefix.clone()));
-            let tail_pattern = format!("{prefix}/*rest");
-            self.declared.push((method.clone(), tail_pattern.clone()));
-            self.router.add_route(&method, &tail_pattern, mount_handler(Arc::clone(&inner), prefix.clone()));
-        }
-        self.emit_registration(orion_runtime::LifecycleHook::MountDeclared, &prefix);
-        self
+        self.emit_registration(orion_runtime::LifecycleEvent::GroupDeclared, &join_group_prefix("", prefix));
+        RestGroup { invoker: self, prefix: join_group_prefix("", prefix), host_pattern: None }
     }
 
     /// Returns the named-route table (name -> pattern) declared on this router.
@@ -227,42 +134,7 @@ impl RestRouterInvoker {
     }
 }
 
-fn mount_handler(inner: Arc<RestRouterInvoker>, prefix: String) -> super::BoxRestHandler {
-    Arc::new(move |request: RestRequest<'_>| {
-        let inner = Arc::clone(&inner);
-        let prefix = prefix.clone();
-        Box::pin(async move { delegate_mount(request, &prefix, (*inner).clone()).await })
-    })
-}
-
-async fn delegate_mount(
-    request: RestRequest<'_>,
-    prefix: &str,
-    inner: RestRouterInvoker,
-) -> Result<OperationOutput, DomainError> {
-    let (method, path, query) = split_operation(&request.call.operation);
-    let skip = prefix.trim_matches('/').split('/').filter(|seg| !seg.is_empty()).count();
-    let segments: Vec<&str> = path.trim_matches('/').split('/').filter(|seg| !seg.is_empty()).collect();
-    let rest = segments.get(skip..).unwrap_or(&[]);
-    let remainder = if rest.is_empty() {
-        String::from("/")
-    } else {
-        format!("/{}", rest.join("/"))
-    };
-    let target = if query.is_empty() {
-        remainder
-    } else {
-        format!("{remainder}?{query}")
-    };
-    let call = OperationCall {
-        operation: format!("{method} {target}"),
-        payload: request.body.to_vec(),
-        metadata: request.call.metadata.clone(),
-    };
-    inner.invoke(request.ctx, call).await
-}
-
-fn join_group_prefix(prefix: &str, pattern: &str) -> String {
+pub(super) fn join_group_prefix(prefix: &str, pattern: &str) -> String {
     let left = prefix.trim_matches('/');
     let right = pattern.trim_start_matches('/');
     match (left.is_empty(), right.is_empty()) {
@@ -274,8 +146,9 @@ fn join_group_prefix(prefix: &str, pattern: &str) -> String {
 
 /// Nested group registrar over a borrowed [`RestRouterInvoker`].
 pub struct RestGroup<'a> {
-    invoker: &'a mut RestRouterInvoker,
-    prefix: String,
+    pub(super) invoker: &'a mut RestRouterInvoker,
+    pub(super) prefix: String,
+    pub(super) host_pattern: Option<String>,
 }
 
 impl<'a> RestGroup<'a> {
@@ -342,12 +215,41 @@ impl<'a> RestGroup<'a> {
         self.route("HEAD", pattern, handler)
     }
 
+    /// Registers a `QUERY` handler under this group's prefix.
+    pub fn query<F>(&mut self, pattern: &str, handler: F) -> &mut Self
+    where F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static {
+        self.route("QUERY", pattern, handler)
+    }
+
+    /// Registers an `OPTIONS` handler under this group's prefix.
+    pub fn options<F>(&mut self, pattern: &str, handler: F) -> &mut Self
+    where F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static {
+        self.route("OPTIONS", pattern, handler)
+    }
+
+    /// Registers a `TRACE` handler under this group's prefix.
+    pub fn trace<F>(&mut self, pattern: &str, handler: F) -> &mut Self
+    where F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static {
+        self.route("TRACE", pattern, handler)
+    }
+
+    /// Registers a `CONNECT` handler under this group's prefix.
+    pub fn connect<F>(&mut self, pattern: &str, handler: F) -> &mut Self
+    where F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static {
+        self.route("CONNECT", pattern, handler)
+    }
+
+
+
+
+
+
     /// Opens a nested registrar under an additional `prefix`.
     #[must_use]
     pub fn group(&mut self, prefix: &str) -> RestGroup<'_> {
         let joined = join_group_prefix(&self.prefix, prefix);
-        self.invoker.emit_registration(orion_runtime::LifecycleHook::GroupDeclared, &joined);
-        RestGroup { invoker: &mut *self.invoker, prefix: joined }
+        self.invoker.emit_registration(orion_runtime::LifecycleEvent::GroupDeclared, &joined);
+        RestGroup { invoker: &mut *self.invoker, prefix: joined, host_pattern: self.host_pattern.clone() }
     }
 
     /// Returns the underlying router invoker.
@@ -400,13 +302,13 @@ impl RestRequest<'_> {
     /// Returns a per-request local by key (set by interceptors or pre-seeded
     /// on the call context).
     #[must_use]
-    pub fn local(&self, key: &str) -> Option<&str> {
+    pub fn stored_value(&self, key: &str) -> Option<&str> {
         self.ctx.local(key)
     }
 
     /// Returns the per-request locals snapshot.
     #[must_use]
-    pub fn locals(&self) -> &BTreeMap<String, String> {
+    pub fn stored_values(&self) -> &BTreeMap<String, String> {
         self.ctx.locals()
     }
 
@@ -426,7 +328,7 @@ impl RestRequest<'_> {
 
     /// Reads one old-input value queued by [`crate::respond::Reply::with_input`].
     #[must_use]
-    pub fn old_input(&self, key: &str) -> Option<String> {
+    pub fn previous_input(&self, key: &str) -> Option<String> {
         let raw = self.cookie("old_input")?;
         for pair in raw.split('&') {
             if let Some((name, value)) = pair.split_once('=')
@@ -440,36 +342,81 @@ impl RestRequest<'_> {
 
 }
 
-impl RestRequest<'_> {
-    /// Renders template `name` through `engine` with `data` merged over the
-    /// request locals (data wins on conflicts), as an HTML response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] when the engine fails to render.
-    pub fn present_view(
-        &self,
-        engine: &dyn orion_transport_rest::templates::TemplateEngine,
-        name: &str,
-        data: &orion_codec::JsonValue,
-    ) -> Result<OperationOutput, DomainError> {
-        self.present_view_with_layouts(engine, name, data, &[])
+/// View context for [`RestRequest::render_page`]: page data plus the
+/// layout chain to wrap it in (innermost first; empty means the
+/// configured default layout, if any).
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct PageView<'a> {
+    /// Page data merged over the explicit view locals when supplied
+    /// via `PageView::with_locals` (page data wins on conflicts).
+    pub data: &'a orion_codec::JsonValue,
+    /// Layouts to wrap the page in, innermost first.
+    pub layouts: &'a [&'a str],
+    /// Explicit locals merged under `data`, when supplied.
+    pub locals: Option<&'a std::collections::BTreeMap<String, String>>,
+}
+
+impl<'a> PageView<'a> {
+    /// A view without explicit layouts or locals.
+    #[must_use]
+    pub const fn new(data: &'a orion_codec::JsonValue) -> Self {
+        Self { data, layouts: &[], locals: None }
     }
 
-    /// Renders template `name` wrapped in `layouts` (innermost first).
+    /// A view wrapped in `layouts` (innermost first).
+    #[must_use]
+    pub const fn with_layouts(data: &'a orion_codec::JsonValue, layouts: &'a [&'a str]) -> Self {
+        Self { data, layouts, locals: None }
+    }
+
+    /// A view whose template context merges `locals` under `data`
+    /// (page data wins on conflicts). Locals enter the render only
+    /// through this explicit opt-in, never implicitly.
+    #[must_use]
+    pub const fn with_locals(data: &'a orion_codec::JsonValue, locals: &'a std::collections::BTreeMap<String, String>) -> Self {
+        Self { data, layouts: &[], locals: Some(locals) }
+    }
+
+    /// A view with explicit `locals` and `layouts` combined: locals
+    /// merge under `data` (page data wins), then layouts wrap.
+    #[must_use]
+    pub const fn with_locals_and_layouts(data: &'a orion_codec::JsonValue, layouts: &'a [&'a str], locals: &'a std::collections::BTreeMap<String, String>) -> Self {
+        Self { data, layouts, locals: Some(locals) }
+    }
+}
+
+
+impl RestRequest<'_> {
+    /// Renders template `name` through `engine` with `view.data` as
+    /// its context — merged over the explicit `PageView::with_locals`
+    /// locals when supplied (page data wins) — wrapped in
+    /// `view.layouts`, as an HTML response. Request locals are not
+    /// merged implicitly.
     ///
     /// # Errors
     ///
     /// Returns [`DomainError`] when the engine fails to render.
-    pub fn present_view_with_layouts(
+    pub fn render_page(
         &self,
         engine: &dyn orion_transport_rest::templates::TemplateEngine,
         name: &str,
-        data: &orion_codec::JsonValue,
-        layouts: &[&str],
+        view: PageView<'_>,
     ) -> Result<OperationOutput, DomainError> {
-        let merged = merge_view_data(self.ctx.locals(), data);
-        let rendered = engine.present(name, &merged, layouts).map_err(|err| {
+        let merged = match view.locals {
+            Some(locals) => merge_view_data(locals, view.data),
+            None => view.data.clone(),
+        };
+        let default_layout = self
+            .ctx
+            .extension_state::<crate::state::DispatchExtensions>()
+            .and_then(|extensions| extensions.default_layout.clone());
+        let effective_layouts: Vec<&str> = if view.layouts.is_empty() {
+            default_layout.as_deref().map_or_else(Vec::new, |one| vec![one])
+        } else {
+            view.layouts.to_vec()
+        };
+        let rendered = engine.present(name, &merged, &effective_layouts).map_err(|err| {
             DomainError::with_owned_message(orion_contracts::ErrorKind::Internal, "TEMPLATE_RENDER_FAILED", format!("template render failed: {err}"))
         })?;
         Ok(crate::respond::Reply::status(200)
@@ -479,20 +426,24 @@ impl RestRequest<'_> {
     }
 }
 
+/// Merges request locals under page data: locals enter first, then
+/// every page entry overwrites on conflict (page data wins). A
+/// non-object page value is carried under the `value` key.
 fn merge_view_data(
     locals: &std::collections::BTreeMap<String, String>,
     data: &orion_codec::JsonValue,
 ) -> orion_codec::JsonValue {
-    let mut merged: std::collections::BTreeMap<String, orion_codec::JsonValue> = locals
-        .iter()
-        .map(|(key, value)| (key.clone(), orion_codec::JsonValue::String(value.clone())))
-        .collect();
-    if let orion_codec::JsonValue::Object(entries) = data {
-        for (key, value) in entries {
-            merged.insert(key.clone(), value.clone());
+    let mut merged: std::collections::BTreeMap<String, orion_codec::JsonValue> =
+        locals.iter().map(|(key, value)| (key.clone(), orion_codec::JsonValue::String(value.clone()))).collect();
+    match data {
+        orion_codec::JsonValue::Object(entries) => {
+            for (key, value) in entries {
+                merged.insert(key.clone(), value.clone());
+            }
         }
-        return orion_codec::JsonValue::Object(merged);
+        other => {
+            merged.insert(String::from("value"), other.clone());
+        }
     }
-    merged.insert(String::from("value"), data.clone());
     orion_codec::JsonValue::Object(merged)
 }

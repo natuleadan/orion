@@ -310,10 +310,8 @@ impl App {
         if let Some(hooks) = &self.hooks {
             // Isolated teardown: a panicking or timed-out observer
             // never blocks the remaining hooks or the flush below.
-            let _report = hooks.shutdown_isolated(
-                hooks.shutdown_timeout_ms(),
-                &orion_runtime::SystemClock::new(),
-            );
+            let terminal_code = result.as_ref().err().map(orion_contracts::DomainError::code);
+            let _report = hooks.shutdown_isolated_with_error(hooks.shutdown_timeout_ms(), &orion_runtime::SystemClock::new(), terminal_code);
         }
         if let Some(access_log) = &self.access_log {
             access_log.flush_sink();

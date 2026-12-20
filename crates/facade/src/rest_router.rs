@@ -6,7 +6,6 @@ use std::sync::Arc;
 use orion_contracts::{BoxFuture, CallContext, DomainError, ErrorKind, OperationCall, OperationInvoker, OperationOutput};
 use orion_transport_rest::Router;
 use orion_transport_rest::router::RouteResolution;
-
 use crate::extractors::CallExtractor;
 
 /// Handler input carrying matched `:param` captures, query parameters, and headers.
@@ -28,6 +27,11 @@ pub struct RestRequest<'a> {
     pub route_names: std::sync::Arc<BTreeMap<String, String>>,
     /// Application state bag attached by the router, when configured.
     pub app_state: Option<std::sync::Arc<crate::state::AppState>>,
+    /// Pattern of the route that matched this request, when known.
+    pub matched_pattern: Option<String>,
+    /// Declared name of the matched route, when it was registered
+    /// with one.
+    pub matched_name: Option<String>,
     /// Named custom binders registered on the router.
     pub binders: std::sync::Arc<BTreeMap<String, crate::binder::NamedSourceFn>>,
     /// Optional validator applied to bound value maps.
@@ -127,6 +131,8 @@ type BoxRestHandler = Arc<dyn for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Resul
 pub struct RestRouterInvoker {
     router: Router<BoxRestHandler>,
     declared: Vec<(String, String)>,
+    declared_names: Vec<Option<String>>,
+    mount_prefixes: Vec<(String, String)>,
     trailing_slash_redirects: Vec<(String, String)>,
     names: Arc<BTreeMap<String, String>>,
     app_state: Option<Arc<crate::state::AppState>>,
@@ -140,6 +146,8 @@ impl Default for RestRouterInvoker {
         Self {
             router: Router::new(),
             declared: Vec::new(),
+            declared_names: Vec::new(),
+            mount_prefixes: Vec::new(),
             trailing_slash_redirects: Vec::new(),
             names: Arc::new(BTreeMap::new()),
             app_state: None,
@@ -169,14 +177,10 @@ impl RestRouterInvoker {
     /// Registers an async handler for `(method, pattern)` (e.g. `"GET"`, `"/users/:id"`).
     #[must_use]
     pub fn route<F>(mut self, method: &str, pattern: &str, handler: F) -> Self
-    where
-        F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>>
-            + Send
-            + Sync
-            + 'static,
-    {
+    where F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static {
         let upper = method.to_ascii_uppercase();
         self.declared.push((upper.clone(), String::from(pattern)));
+        self.declared_names.push(None);
         self.router.add_route(&upper, pattern, Arc::new(handler));
         self.emit_route_registered(&upper, pattern);
         self
@@ -185,21 +189,15 @@ impl RestRouterInvoker {
     /// Registers a handler with an explicit per-route [`RoutePolicy`](crate::route_policies::RoutePolicy).
     #[must_use]
     pub fn route_with_policy<F>(mut self, method: &str, pattern: &str, policy: &crate::route_policies::RoutePolicy, handler: F) -> Self
-    where
-        F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>>
-            + Send
-            + Sync
-            + 'static,
-    {
+    where F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static {
         let upper = method.to_ascii_uppercase();
         self.declared.push((upper.clone(), String::from(pattern)));
+        self.declared_names.push(None);
         if policy.trailing_slash_redirect {
             self.trailing_slash_redirects.push((upper.clone(), String::from(pattern)));
         }
         let mut transport_policy = orion_transport_rest::router::RoutePolicy::new();
-        if policy.trailing_slash_redirect {
-            transport_policy = transport_policy.with_trailing_slash_redirect();
-        }
+        if policy.trailing_slash_redirect { transport_policy = transport_policy.with_trailing_slash_redirect(); }
         self.router.add_route_with_policy(&upper, pattern, Arc::new(handler), transport_policy);
         self.emit_route_registered(&upper, pattern);
         self
@@ -208,60 +206,35 @@ impl RestRouterInvoker {
     /// Registers a `GET` handler for `pattern`.
     #[must_use]
     pub fn get<F>(self, pattern: &str, handler: F) -> Self
-    where
-        F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>>
-            + Send
-            + Sync
-            + 'static,
-    {
+    where F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static {
         self.route("GET", pattern, handler)
     }
 
     /// Registers a `POST` handler for `pattern`.
     #[must_use]
     pub fn post<F>(self, pattern: &str, handler: F) -> Self
-    where
-        F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>>
-            + Send
-            + Sync
-            + 'static,
-    {
+    where F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static {
         self.route("POST", pattern, handler)
     }
 
     /// Registers a `PUT` handler for `pattern`.
     #[must_use]
     pub fn put<F>(self, pattern: &str, handler: F) -> Self
-    where
-        F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>>
-            + Send
-            + Sync
-            + 'static,
-    {
+    where F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static {
         self.route("PUT", pattern, handler)
     }
 
     /// Registers a `PATCH` handler for `pattern`.
     #[must_use]
     pub fn patch<F>(self, pattern: &str, handler: F) -> Self
-    where
-        F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>>
-            + Send
-            + Sync
-            + 'static,
-    {
+    where F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static {
         self.route("PATCH", pattern, handler)
     }
 
     /// Registers a `DELETE` handler for `pattern`.
     #[must_use]
     pub fn delete<F>(self, pattern: &str, handler: F) -> Self
-    where
-        F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>>
-            + Send
-            + Sync
-            + 'static,
-    {
+    where F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static {
         self.route("DELETE", pattern, handler)
     }
 
@@ -282,6 +255,8 @@ impl RestRouterInvoker {
 mod ext;
 #[path = "rest_request_accessors_ext.rs"]
 mod request_ext;
+#[path = "rest_request_accessors.rs"]
+mod accessors_impl;
 pub use ext::RestGroup;
 
 fn split_operation(operation: &str) -> (&str, &str, &str) {
@@ -352,6 +327,8 @@ impl OperationInvoker for RestRouterInvoker {
                     ctx,
                     call: &call,
                     params: matched.params,
+                    matched_pattern: Some(matched.pattern.to_string()),
+                    matched_name: matched.name.map(str::to_string),
                     query,
                     headers,
                     body: &call.payload,
@@ -370,6 +347,8 @@ impl OperationInvoker for RestRouterInvoker {
                             ctx,
                             call: &call,
                             params: matched.params,
+                            matched_pattern: Some(matched.pattern.to_string()),
+                            matched_name: matched.name.map(str::to_string),
                             query,
                             headers,
                             body: &call.payload,

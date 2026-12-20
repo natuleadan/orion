@@ -1,6 +1,11 @@
 //! Validated response constructors for handlers returning
 //! [`OperationOutput`].
 
+#[path = "respond_cookie_attrs.rs"]
+mod cookie_attrs_impl;
+pub use cookie_attrs_impl::{CookieAttrs, CookieSameSite, FileDisposition, FileServeOptions};
+#[cfg(feature = "rest")]
+pub use cookie_attrs_impl::serve_file_with;
 use std::collections::BTreeMap;
 
 use orion_contracts::{DomainError, ErrorKind, OperationOutput};
@@ -229,6 +234,47 @@ impl Reply {
             self.set_ci(&name, value);
         }
         self
+    }
+
+    /// Appends one header value instead of replacing it. A
+    /// `set-cookie` value queues another cookie; any other header
+    /// joins the existing value with `, ` (the wire combination
+    /// rule for repeated headers).
+    #[must_use]
+    pub fn append_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        let name = name.into();
+        let value = value.into();
+        if name.eq_ignore_ascii_case("set-cookie") {
+            self.append_cookie(value);
+        } else {
+            match self.metadata.iter_mut().find(|(key, _)| key.eq_ignore_ascii_case(&name)) {
+                Some((_, existing)) => {
+                    existing.push_str(", ");
+                    existing.push_str(&value);
+                }
+                None => {
+                    self.metadata.insert(name, value);
+                }
+            }
+        }
+        self
+    }
+
+    /// Overrides the status after construction (chainable counterpart
+    /// of the [`Reply::status`] constructor).
+    #[must_use]
+    pub const fn with_status(mut self, status: u16) -> Self {
+        self.status = status;
+        self
+    }
+
+    /// Returns the current value of a queued header, when set.
+    #[must_use]
+    pub fn response_header(&self, name: &str) -> Option<&str> {
+        self.metadata
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
     }
 
     /// Sets the `content-type` header.
