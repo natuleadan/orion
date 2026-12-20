@@ -1,10 +1,11 @@
-//! Structural tripwire pairing facade ingress helpers with their behavioral tests.
+//! Structural check pairing facade ingress helpers with their behavioral tests.
 
 const DNS_GUARD: &str = include_str!("../../facade/src/dns_guard.rs");
 const HEADER_SANITIZE: &str = include_str!("../../facade/src/header_sanitize.rs");
 const AUTH_AUDIT: &str = include_str!("../../facade/src/auth_audit.rs");
 const WEBHOOK_INGRESS: &str = include_str!("../../facade/src/webhook_ingress.rs");
 const CLIENT: &str = include_str!("../../facade/src/client.rs");
+const CLIENT_FETCH: &str = include_str!("../../facade/src/client_fetch.rs");
 
 #[test]
 fn post_dns_guard_is_reached_from_the_outbound_client() {
@@ -14,7 +15,7 @@ fn post_dns_guard_is_reached_from_the_outbound_client() {
     // The guard is reached either through the `validate_addresses`
     // method or directly in the shared blocking fetch helper.
     assert!(
-        CLIENT.contains("self.validate_addresses(&addresses)?")
+        CLIENT_FETCH.contains("self.validate_addresses(&addresses)?")
             || CLIENT.contains("dns_guard::validate_resolved(&addresses, &policy, audit)?")
     );
     assert!(DNS_GUARD.contains("every_address_is_validated_not_only_the_first"));

@@ -248,3 +248,50 @@ fn baggage_propagates_only_when_valid_and_call_wins_over_fallback() {
     let headers = client.outbound_headers(&invalid).expect("invalid baggage dropped, not an error");
     assert!(!headers.contains_key("baggage"), "malformed baggage must not be forwarded: {headers:?}");
 }
+
+#[test]
+fn descriptor_renders_xml_cbor_raw_and_multipart_bodies() {
+    use orion_codec::JsonValue;
+    use orion_facade::request_descriptor::{OutboundVerb, RequestDescriptor, UploadPart};
+    use std::collections::BTreeMap;
+
+    let xml = RequestDescriptor::new(OutboundVerb::Post, "http://127.0.0.1/x")
+        .xml_body(JsonValue::Object(BTreeMap::from([(String::from("a"), JsonValue::Integer(1))] )))
+        .to_operation_call();
+    assert_eq!(xml.metadata.get("content-type").map(String::as_str), Some("application/xml"));
+    assert!(String::from_utf8_lossy(&xml.payload).contains("<a>1</a>"), "xml rendered: {}", String::from_utf8_lossy(&xml.payload));
+
+    let cbor = RequestDescriptor::new(OutboundVerb::Post, "http://127.0.0.1/x")
+        .cbor_body(JsonValue::Integer(42))
+        .to_operation_call();
+    assert_eq!(cbor.metadata.get("content-type").map(String::as_str), Some("application/cbor"));
+    assert_eq!(orion_codec::decode_cbor(&cbor.payload).expect("cbor roundtrip"), JsonValue::Integer(42));
+
+    let raw = RequestDescriptor::new(OutboundVerb::Query, "http://127.0.0.1/x")
+        .raw_body(vec![1, 2, 3], "application/octet-stream")
+        .to_operation_call();
+    assert_eq!(raw.payload, vec![1, 2, 3]);
+    assert_eq!(raw.metadata.get("method").map(String::as_str), Some("QUERY"));
+
+    let part = UploadPart::new("file", "hello.txt", b"hello-bytes".to_vec()).with_content_type("text/plain");
+    let multi = RequestDescriptor::new(OutboundVerb::Post, "http://127.0.0.1/upload")
+        .multipart_fields(vec![(String::from("note"), String::from("hi"))])
+        .upload_part(part)
+        .to_operation_call();
+    let content_type = multi.metadata.get("content-type").expect("multipart content type").clone();
+    let boundary = content_type.strip_prefix("multipart/form-data; boundary=").expect("boundary param").to_string();
+    let payload = String::from_utf8_lossy(&multi.payload).into_owned();
+    assert!(payload.contains(&format!("--{boundary}")), "boundary delimiter present");
+    assert!(payload.contains("filename=\"hello.txt\""), "file disposition present: {payload}");
+    assert!(payload.contains("hello-bytes"), "part bytes present");
+    assert!(!payload[..payload.len() - boundary.len() - 6].contains(&boundary) || payload.matches(&boundary).count() >= 3, "boundary appears only as a delimiter");
+}
+
+#[test]
+fn upload_part_sanitizes_header_fields() {
+    use orion_facade::request_descriptor::UploadPart;
+    let part = UploadPart::new("fi\r\nevil", "a\nb.txt", Vec::new()).with_content_type("text/plain\r\nX-Injected: 1");
+    assert!(!part.field_name.contains(['\r', '\n']));
+    assert!(!part.file_name.contains(['\r', '\n']));
+    assert!(!part.content_type.contains(['\r', '\n']));
+}

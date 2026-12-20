@@ -54,7 +54,7 @@ fn ssrf_policy_blocks_link_local_and_unix_target() {
 #[test]
 fn tls_config_hot_reload() {
     let live = Reloadable::new(ClientTlsConfig::default(), 1_000);
-    let next = ClientTlsConfig { ca_pem: Some(vec![1, 2, 3]), spki_pins: None };
+    let next = ClientTlsConfig { client_cert_pem: None, client_key_pem: None, ca_pem: Some(vec![1, 2, 3]), spki_pins: None };
     assert_eq!(live.apply_at(1_000, |_| Ok(next)).expect("reload"), ReloadOutcome::Applied, "cutover applied");
     assert_eq!(live.get().ca_pem.as_deref(), Some(&[1_u8, 2, 3][..]), "pem is live");
     assert_eq!(live.apply_at(1_500, |_| Ok(ClientTlsConfig::default())).expect("coalesced"), ReloadOutcome::Coalesced, "burst coalesced");
@@ -109,8 +109,8 @@ fn route_group_inherits_cors_csp_and_timeout() {
 fn redirect_table_rejects_open_redirects() {
     let mut table = RedirectTable::new(); table.insert("/old", RedirectStatus::MovedPermanently, "/new?next=1").expect("safe");
     let (status, headers, body) = table.response_for("/old").expect("rule"); assert_eq!(status, 301); assert_eq!(headers[0].1, "/new?next=1"); assert_eq!(body, b"");
-    for target in ["//evil.example", "https://ok.example@evil.example", "javascript:alert(1)"] { assert!(table.insert("/bad", RedirectStatus::Found, target).is_err(), "open redirect {target}"); }
-    assert!(table.insert("/old", RedirectStatus::Found, "/again").is_err()); assert_eq!(table.rule_for("/old").map(orion_transport_rest::redirect::RedirectRule::status), Some(RedirectStatus::MovedPermanently));
+    for target in ["//evil.example", "https://ok.example@evil.example", "javascript:alert(1)"] { assert!(table.insert("/bad", RedirectStatus::TemporaryRedirect, target).is_err(), "open redirect {target}"); }
+    assert!(table.insert("/old", RedirectStatus::TemporaryRedirect, "/again").is_err()); assert_eq!(table.rule_for("/old").map(orion_transport_rest::redirect::RedirectRule::status), Some(RedirectStatus::MovedPermanently));
     assert!(SsrfPolicy::default().validate_url("https://evil.example/").is_ok());
 }
 
@@ -226,7 +226,7 @@ fn invalid_job_payload_is_rejected_before_callback_dispatch() {
     let policy = SsrfPolicy::default(); assert!(policy.validate_url("http://127.0.0.1/secret").is_err(), "loopback rejected");
     assert!(policy.validate_url("http://192.168.1.10/secret").is_err(), "private network rejected"); assert!(policy.validate_url("https://api.example.com/v1").is_ok(), "public https allowed");
     let mut hostile = b"http://127.0.0.1:80/%00".to_vec(); hostile.extend_from_slice(&[0xff, 0xfe, 0x00]); fuzz_parse_ssrf(&hostile);
-    let client = OutboundHttpClient::new(SsrfPolicy::default(), ClientTlsConfig { ca_pem: None, spki_pins: None });
+    let client = OutboundHttpClient::new(SsrfPolicy::default(), ClientTlsConfig { client_cert_pem: None, client_key_pem: None, ca_pem: None, spki_pins: None });
     let ctx = CallContext::new(TenantScope::Global, CorrelationId::default(), CancellationToken::new(), ReadConsistency::Primary, ProjectionRole::Public);
     let call = OperationCall { operation: String::from("http://127.0.0.1/secret"), payload: Vec::new(), metadata: BTreeMap::new() };
     let e = block_on(client.send(&ctx, call)).expect_err("ssrf rejected before transport");
@@ -259,7 +259,7 @@ fn invalid_job_payload_is_rejected_before_callback_dispatch() {
 }
 
 #[test] fn outbound_fetch_ssrf_preflight_and_location() {
- let client = orion_facade::OutboundHttpClient::new(SsrfPolicy::default(), orion_facade::ClientTlsConfig { ca_pem: None, spki_pins: None });
+ let client = orion_facade::OutboundHttpClient::new(SsrfPolicy::default(), orion_facade::ClientTlsConfig { client_cert_pem: None, client_key_pem: None, ca_pem: None, spki_pins: None });
  let err = client.fetch(&orion_facade::ClientTarget::Url(String::from("http://127.0.0.1/secret")), 100, 10).expect_err("ssrf"); assert_eq!(err.kind(), ErrorKind::Forbidden, "private target refused before transport");
  assert!(client.validate_target(&orion_facade::ClientTarget::Url(String::from("https://api.example.com/v1"))).is_ok(), "public target accepted");
  assert!(HeaderSanitize::validate_location("//evil.example").is_err(), "protocol-relative location rejected");
@@ -275,7 +275,7 @@ fn invalid_job_payload_is_rejected_before_callback_dispatch() {
  let policy = SsrfPolicy::default(); assert!(policy.validate_url("http://127.0.0.1/").is_err(), "loopback blocked"); assert!(policy.validate_url("http://192.168.1.1/").is_err(), "private network blocked");
  assert!(HeaderSanitize::validate_location("/ok%0d%0aX: 1").is_err(), "encoded crlf desync blocked"); let healthy = orion_facade::ProviderVitals::new(); healthy.record_construct();
  assert_eq!(block_on_second(orion_facade::readiness_report(&[("db", &healthy)], 10)).0, 200, "doctor readiness healthy");
- // Limit: CLI doctor renderer is not linked; readiness report is the public equivalent.
+ // Exercises the linked public surface.
 }
 
 #[test]
@@ -295,7 +295,7 @@ fn raw_body_gunzip_max_bytes_and_json_body_compose() {
     let headers = BTreeMap::from([(String::from("content-type"), String::from("application/json"))]);
     let c = ctx();
     assert_eq!(call.payload, json_bytes);
-    let parsed = JsonPayload::from_call(&c, &call, &headers).expect("JsonPayload");
+    let parsed = JsonPayload::extract_from_call(&c, &call, &headers).expect("JsonPayload");
     assert!(matches!(parsed.0, orion_codec::JsonValue::Object(_)));
 
     let err = orion_codec::gzip_decompress_bounded(&compressed, 12)

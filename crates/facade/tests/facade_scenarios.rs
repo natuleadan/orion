@@ -41,7 +41,7 @@ fn outbound_crlf_unix_gating_and_spki_property() {
     let client = OutboundHttpClient::new(
         ssrf,
         ClientTlsConfig {
-            ca_pem: None,
+             client_cert_pem: None, client_key_pem: None, ca_pem: None,
             spki_pins: Some(PinConfig {
                 allowed_pins: vec![String::from("sha256/expected-pin")],
             }),

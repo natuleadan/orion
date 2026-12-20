@@ -173,7 +173,7 @@ fn serve_https_jwks(cert: Vec<u8>, key: Vec<u8>, body: String) -> u16 {
 fn client(ca: Option<Vec<u8>>) -> Arc<OutboundHttpClient> {
     Arc::new(OutboundHttpClient::new(
         orion_security::SsrfPolicy { allow_plain_http: true, allow_loopback: true, allow_private_ips: true },
-        ClientTlsConfig { ca_pem: ca, spki_pins: None },
+        ClientTlsConfig { client_cert_pem: None, client_key_pem: None, ca_pem: ca, spki_pins: None },
     ))
 }
 

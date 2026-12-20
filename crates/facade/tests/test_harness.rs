@@ -13,7 +13,7 @@ use orion_security::SsrfPolicy;
 #[test]
 fn outbound_client_enforces_ssrf_unix_opt_in_and_spki_pinning() {
     let tls = ClientTlsConfig {
-        ca_pem: None,
+         client_cert_pem: None, client_key_pem: None, ca_pem: None,
         spki_pins: Some(PinConfig {
             allowed_pins: vec![String::from("sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")],
         }),
@@ -182,7 +182,7 @@ fn harness_drain_reports_leaks_instead_of_hanging() {
 }
 
 #[test]
-fn test_client_dispatches_rest_wss_sse_grpc_and_rejects_after_shutdown() {
+fn test_client_dispatches_rest_wss_sse_grpc_and_rejects_shutdown_complete() {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

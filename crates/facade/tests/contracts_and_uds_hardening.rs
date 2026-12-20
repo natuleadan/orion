@@ -37,7 +37,7 @@ use orion_facade::{
 #[cfg(any(all(feature = "resilience", feature = "uds", unix), all(feature = "resilience", feature = "rest", feature = "tls")))]
 use orion_facade::ConnectionAdmission;
 #[cfg(feature = "resilience")]
-use orion_runtime::{HookRegistry, LifecycleHook};
+use orion_runtime::{HookRegistry, LifecycleEvent};
 
 #[cfg(any(
     all(feature = "resilience", feature = "uds", unix),
@@ -117,10 +117,10 @@ impl OperationInvoker for ControlledInvoker {
 fn collect_destroy_events(events: &Arc<Mutex<Vec<HookEvent>>>) -> HookRegistry {
     let mut registry = HookRegistry::new();
     for hook in [
-        LifecycleHook::ListenerReady,
-        LifecycleHook::OnRequestInit,
-        LifecycleHook::OnError,
-        LifecycleHook::OnRequestDestroy,
+        LifecycleEvent::ListenerReady,
+        LifecycleEvent::RequestOpened,
+        LifecycleEvent::RequestFaulted,
+        LifecycleEvent::RequestClosed,
     ] {
         let sink = Arc::clone(events);
         registry.subscribe_event("hardening", hook, move |ev| {
@@ -132,7 +132,7 @@ fn collect_destroy_events(events: &Arc<Mutex<Vec<HookEvent>>>) -> HookRegistry {
 
 #[cfg(feature = "resilience")]
 fn destroy_count_for(events: &[HookEvent], req_id: &str) -> usize {
-    events.iter().filter(|e| *e.hook() == LifecycleHook::OnRequestDestroy && e.request_id() == Some(req_id)).count()
+    events.iter().filter(|e| *e.hook() == LifecycleEvent::RequestClosed && e.request_id() == Some(req_id)).count()
 }
 
 #[cfg(feature = "resilience")]
@@ -322,7 +322,7 @@ fn unix_socket_fetch_carries_real_peer_credentials() {
     let ready = Arc::new(AtomicBool::new(false));
     let ready_flag = Arc::clone(&ready);
     let mut registry = HookRegistry::new();
-    registry.subscribe("uds-ready", LifecycleHook::ListenerReady, move |_| ready_flag.store(true, Ordering::SeqCst));
+    registry.subscribe("uds-ready", LifecycleEvent::ListenerReady, move |_| ready_flag.store(true, Ordering::SeqCst));
 
     let invoker = Arc::new(ControlledInvoker { response_body: b"uds-ok", ..Default::default() });
     let creds_slot = Arc::clone(&invoker.observed_creds);
@@ -431,7 +431,7 @@ fn https_outbound_client_verifies_cert_and_extracted_spki_pins() {
     let ready = Arc::new(AtomicBool::new(false));
     let ready_flag = Arc::clone(&ready);
     let mut registry = HookRegistry::new();
-    registry.subscribe("https-ready", LifecycleHook::ListenerReady, move |_| ready_flag.store(true, Ordering::SeqCst));
+    registry.subscribe("https-ready", LifecycleEvent::ListenerReady, move |_| ready_flag.store(true, Ordering::SeqCst));
 
     let invoker = Arc::new(ControlledInvoker { response_body: b"https-ok", ..Default::default() });
     let calls_slot = Arc::clone(&invoker.calls);
@@ -454,7 +454,7 @@ fn https_outbound_client_verifies_cert_and_extracted_spki_pins() {
     let ssrf = SsrfPolicy { allow_plain_http: false, allow_private_ips: true, allow_loopback: true };
     let target = ClientTarget::Url(format!("https://127.0.0.1:{}/pin-check", addr.port()));
     let wrong = OutboundHttpClient::new(ssrf, ClientTlsConfig {
-        ca_pem: Some(ca_pem.clone()),
+         client_cert_pem: None, client_key_pem: None, ca_pem: Some(ca_pem.clone()),
         spki_pins: Some(orion_facade::PinConfig { allowed_pins: vec![String::from("sha256/0000000000000000000000000000000000000000000=")] }),
     });
     let mismatch = wrong.fetch_method(&target, "GET", b"", &[], 4096, 3000).expect_err("wrong pin fails");
@@ -462,28 +462,28 @@ fn https_outbound_client_verifies_cert_and_extracted_spki_pins() {
     assert_eq!(calls_slot.load(Ordering::SeqCst), 0, "request must not reach invoker on mismatch");
 
     let cert_pinned = OutboundHttpClient::new(ssrf, ClientTlsConfig {
-        ca_pem: Some(ca_pem.clone()),
+         client_cert_pem: None, client_key_pem: None, ca_pem: Some(ca_pem.clone()),
         spki_pins: Some(orion_facade::PinConfig { allowed_pins: vec![cert_pin] }),
     });
     assert_eq!(cert_pinned.fetch_method(&target, "GET", b"", &[], 4096, 3000).expect("cert pin ok"), b"https-ok");
     assert_eq!(calls_slot.load(Ordering::SeqCst), 1);
 
     let spki_pinned = OutboundHttpClient::new(ssrf, ClientTlsConfig {
-        ca_pem: Some(ca_pem.clone()),
+         client_cert_pem: None, client_key_pem: None, ca_pem: Some(ca_pem.clone()),
         spki_pins: Some(orion_facade::PinConfig { allowed_pins: vec![spki_pin] }),
     });
     assert_eq!(spki_pinned.fetch_method(&target, "GET", b"", &[], 4096, 3000).expect("spki pin ok"), b"https-ok");
     assert_eq!(calls_slot.load(Ordering::SeqCst), 2);
 
     let b64_pinned = OutboundHttpClient::new(ssrf, ClientTlsConfig {
-        ca_pem: Some(ca_pem.clone()),
+         client_cert_pem: None, client_key_pem: None, ca_pem: Some(ca_pem.clone()),
         spki_pins: Some(orion_facade::PinConfig { allowed_pins: vec![spki_b64_pin] }),
     });
     assert_eq!(b64_pinned.fetch_method(&target, "GET", b"", &[], 4096, 3000).expect("base64 spki pin ok"), b"https-ok");
     assert_eq!(calls_slot.load(Ordering::SeqCst), 3);
 
     let empty_pins = OutboundHttpClient::new(ssrf, ClientTlsConfig {
-        ca_pem: Some(ca_pem),
+         client_cert_pem: None, client_key_pem: None, ca_pem: Some(ca_pem),
         spki_pins: Some(orion_facade::PinConfig { allowed_pins: Vec::new() }),
     });
     assert_eq!(empty_pins.fetch_method(&target, "GET", b"", &[], 4096, 3000).expect_err("empty allowlist").code(), "FACADE_SPKI_PIN_MISMATCH");

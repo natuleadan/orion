@@ -314,7 +314,7 @@ async fn registration_hooks_observe_routes_groups_and_mounts() {
     use orion_runtime::{HookEvent, HookRegistry, LifecycleHook};
     let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut registry = HookRegistry::new();
-    for hook in [LifecycleHook::RouteDeclared, LifecycleHook::GroupDeclared, LifecycleHook::MountDeclared] {
+    for hook in [LifecycleHook::RouteDeclared, LifecycleHook::RouteNamed, LifecycleHook::GroupDeclared, LifecycleHook::MountDeclared] {
         let seen = Arc::clone(&seen);
         registry.subscribe_event("collector", hook, move |event: &HookEvent| {
             let detail = event
@@ -337,6 +337,7 @@ async fn registration_hooks_observe_routes_groups_and_mounts() {
     let _ = invoker.mount("/sub", Arc::new(RestRouterInvoker::new()));
     let events = seen.lock().expect("lock").clone();
     assert!(events.iter().any(|e| e == "RouteDeclared:/things/:id"), "route event: {events:?}");
+    assert!(events.iter().any(|e| e == "RouteNamed:/things/:id"), "named route event: {events:?}");
     assert!(events.iter().any(|e| e == "GroupDeclared:/api"), "group event: {events:?}");
     assert!(events.iter().any(|e| e == "MountDeclared:/sub"), "mount event: {events:?}");
 }
@@ -372,4 +373,26 @@ async fn test_client_budget_grace_and_raw_wire() {
     let res = serverless.handle_raw_wire(wire).await.expect("raw wire parses");
     assert_eq!(res.body, b"wire", "chunked body decoded and dispatched");
     assert!(serverless.handle_raw_wire(b"garbage").await.is_err(), "malformed wire rejected");
+}
+
+#[tokio::test]
+async fn route_named_replays_when_hooks_attach_late() {
+    use orion_runtime::{HookEvent, HookRegistry, LifecycleHook};
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut registry = HookRegistry::new();
+    let seen_named = Arc::clone(&seen);
+    registry.subscribe_event("names", LifecycleHook::RouteNamed, move |event: &HookEvent| {
+        seen_named
+            .lock()
+            .expect("lock")
+            .push(format!("{}:{}", event.route_name().unwrap_or("?"), event.route_template().unwrap_or("?")));
+    });
+    // Route registered BEFORE the registry is attached: the late
+    // attach replays both the declaration and the name.
+    let invoker = RestRouterInvoker::new().route_named("GET", "late.thing", "/late/:id", |_req| {
+        Box::pin(async { Ok(orion_facade::respond::text(200, "ok")) })
+    });
+    let _invoker = invoker.with_hooks(Arc::new(registry));
+    let events = seen.lock().expect("lock").clone();
+    assert_eq!(events, vec!["late.thing:/late/:id"], "late attach replays the route name");
 }

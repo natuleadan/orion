@@ -33,7 +33,7 @@ fn outbound_http_port_rejects_unreachable_without_panic() {
             allow_loopback: true,
         },
         ClientTlsConfig {
-            ca_pem: None,
+             client_cert_pem: None, client_key_pem: None, ca_pem: None,
             spki_pins: Some(orion_facade::PinConfig {
                 allowed_pins: vec![String::from("sha256/allowed")],
             }),
