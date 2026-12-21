@@ -52,7 +52,7 @@ pub struct AppBuilder {
     #[cfg(feature = "resilience")]
     pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>, #[cfg(feature = "resilience")] pub(crate) access_log_subject_mode: crate::access_log::AccessLogSubjectMode, #[cfg(feature = "resilience")] pub(crate) access_log_format: crate::access_log::AccessLogFormat, #[cfg(feature = "resilience")] pub(crate) access_log_redirect_level: crate::access_log::RedirectLogLevel, pub(crate) access_log_extra_fields: Vec<(String, crate::access_log::AccessLogExtraFieldProvider)>, pub(crate) access_log_excluder: Option<crate::access_log::AccessLogExcluder>, pub(crate) access_log_completion_hook: Option<crate::access_log::AccessLogCompletionHook>,
     #[cfg(feature = "rest")]
-    pub(crate) not_found_handler: Option<crate::route_policies::HandlerSlot<crate::route_policies::NotFoundHandlerFn>>, #[cfg(feature = "rest")] pub(crate) redirects: Option<orion_transport_rest::redirect::RedirectTable>, #[cfg(feature = "rest")] pub(crate) rewrites: Option<orion_transport_rest::rewrite::RewriteTable>, pub(crate) security_headers: Option<orion_security::SecurityHeadersPolicy>, #[cfg(feature = "rest")] pub(crate) ip_filter: Option<crate::ip_filter::SharedIpFilterPolicy>, pub(crate) app_state: Option<Arc<crate::state::AppState>>, pub(crate) services: Vec<Arc<dyn orion_runtime::ManagedComponent>>, pub(crate) shared_state_store: Option<crate::state::NamespacedStateStore>, pub(crate) proxy_header: Option<String>, pub(crate) proxy_trust: crate::proxy_trust::ProxyTrustConfig, pub(crate) json_codec: Option<crate::state::JsonCodecHandle>, pub(crate) error_renderer: Option<crate::pipeline::ErrorRendererFn>, pub(crate) default_layout: Option<String>, pub(crate) default_max_body_bytes: Option<u64>, pub(crate) writer: crate::route_policies::WriterPolicy, pub(crate) get_only: bool, pub(crate) max_ranges: usize, pub(crate) unix_socket_mode: Option<u32>, pub(crate) bypass_unmatched_requests: crate::pipeline::BypassUnmatchedRequests,
+    pub(crate) not_found_handler: Option<crate::route_policies::HandlerSlot<crate::route_policies::NotFoundHandlerFn>>, #[cfg(feature = "rest")] pub(crate) redirects: Option<orion_transport_rest::redirect::RedirectTable>, #[cfg(feature = "rest")] pub(crate) rewrites: Option<orion_transport_rest::rewrite::RewriteTable>, pub(crate) security_headers: Option<orion_security::SecurityHeadersPolicy>, #[cfg(feature = "rest")] pub(crate) ip_filter: Option<crate::ip_filter::SharedIpFilterPolicy>, pub(crate) app_state: Option<Arc<crate::state::AppState>>, pub(crate) services: Vec<Arc<dyn orion_runtime::ManagedComponent>>, pub(crate) shared_state_store: Option<crate::state::NamespacedStateStore>, pub(crate) proxy_header: Option<String>, pub(crate) proxy_trust: crate::proxy_trust::ProxyTrustConfig, pub(crate) json_codec: Option<crate::state::JsonCodecHandle>, pub(crate) error_renderer: Option<crate::pipeline::ErrorRendererFn>, pub(crate) default_layout: Option<String>, pub(crate) default_max_body_bytes: Option<u64>, pub(crate) writer: crate::route_policies::WriterPolicy, pub(crate) response_encoders: crate::route_policies::CodingEncoders, pub(crate) get_only: bool, pub(crate) max_ranges: usize, pub(crate) unix_socket_mode: Option<u32>, pub(crate) bypass_unmatched_requests: crate::pipeline::BypassUnmatchedRequests,
     #[cfg(feature = "rest")]
     pub(crate) method_not_allowed_handler: Option<crate::route_policies::HandlerSlot<crate::route_policies::MethodNotAllowedHandlerFn>>,
     #[cfg(feature = "resilience")]
@@ -85,7 +85,7 @@ pub struct AppBuilder {
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
     pub(crate) reload: Option<crate::app_reload::ReloadConfig>,
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
-    pub(crate) live_config: Option<Arc<crate::config_reload::FlagGateGuard>>, pub(crate) kube_probes: Option<Arc<crate::probe_state::KubeProbeState>>, pub(crate) load_shedder: Option<Arc<crate::load_shedder::PressureShedderGate>>, #[cfg(all(feature = "resilience", feature = "toml-config"))] pub(crate) config_center: Option<(Arc<orion_runtime::LiveConfig<crate::config_reload::OperationalConfig>>, Arc<crate::config_reload::FlagGateGuard>)>,
+    pub(crate) live_config: Option<Arc<crate::config_reload::FlagGateGuard>>, pub(crate) kube_probes: Option<Arc<crate::probe_state::KubeProbeState>>, pub(crate) load_shedder: Option<Arc<crate::load_shedder::PressureShedderGate>>, #[cfg(all(feature = "resilience", feature = "toml-config"))] pub(crate) config_handle: Option<(Arc<orion_runtime::LiveConfig<crate::config_reload::OperationalConfig>>, Arc<crate::config_reload::FlagGateGuard>)>,
 }
 impl Default for AppBuilder {
     fn default() -> Self {
@@ -105,7 +105,7 @@ impl Default for AppBuilder {
             #[cfg(feature = "resilience")]
             access_log: None, #[cfg(feature = "resilience")] access_log_subject_mode: crate::access_log::AccessLogSubjectMode::Omit, access_log_format: crate::access_log::AccessLogFormat::KeyValue, #[cfg(feature = "resilience")] access_log_redirect_level: crate::access_log::RedirectLogLevel::Info, access_log_extra_fields: Vec::new(), access_log_excluder: None, access_log_completion_hook: None,
             #[cfg(feature = "rest")]
-            not_found_handler: None, #[cfg(feature = "rest")] redirects: None, #[cfg(feature = "rest")] rewrites: None, security_headers: None, #[cfg(feature = "rest")] ip_filter: None, app_state: None, services: Vec::new(), shared_state_store: None, json_codec: None, error_renderer: None, default_layout: None, default_max_body_bytes: None, writer: crate::route_policies::WriterPolicy::default(), get_only: false, max_ranges: 0, unix_socket_mode: None, bypass_unmatched_requests: crate::pipeline::BypassUnmatchedRequests::Off, proxy_header: None, proxy_trust: crate::proxy_trust::ProxyTrustConfig::default(),
+            not_found_handler: None, #[cfg(feature = "rest")] redirects: None, #[cfg(feature = "rest")] rewrites: None, security_headers: None, #[cfg(feature = "rest")] ip_filter: None, app_state: None, services: Vec::new(), shared_state_store: None, json_codec: None, error_renderer: None, default_layout: None, default_max_body_bytes: None, writer: crate::route_policies::WriterPolicy::default(), response_encoders: crate::route_policies::CodingEncoders::default(), get_only: false, max_ranges: 0, unix_socket_mode: None, bypass_unmatched_requests: crate::pipeline::BypassUnmatchedRequests::Off, proxy_header: None, proxy_trust: crate::proxy_trust::ProxyTrustConfig::default(),
             #[cfg(feature = "rest")]
             method_not_allowed_handler: None,
             #[cfg(feature = "resilience")]
@@ -136,12 +136,12 @@ impl Default for AppBuilder {
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             reload: None,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
-            live_config: None, kube_probes: None, load_shedder: None, #[cfg(all(feature = "resilience", feature = "toml-config"))] config_center: None,
+            live_config: None, kube_probes: None, load_shedder: None, #[cfg(all(feature = "resilience", feature = "toml-config"))] config_handle: None,
         }
     }
 }
 impl AppBuilder {
-    /// Creates an empty builder.
+    /// Starts a builder with no configured policies.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -368,7 +368,7 @@ impl AppBuilder {
             stats_reporter: self.stats_reporter.clone(), default_layout: self.default_layout.clone(), writer: self.writer.clone(), get_only: self.get_only, max_ranges: self.max_ranges, unix_socket_mode: self.unix_socket_mode,
             logger: self.logger.clone(),
             health_probes: crate::health_probes::RegisteredHealthProbes(Arc::from(self.health_probes)),
-            metrics_registry: self.metrics_registry.clone(), metrics_opt_ins: self.metrics_opt_ins, response_compression: self.response_compression, compression_level: self.compression_level, accept_control: self.accept_control, tcp_accept_options: self.tcp_accept_options, slo_window: self.slo_window,
+            metrics_registry: self.metrics_registry.clone(), metrics_opt_ins: self.metrics_opt_ins, response_compression: self.response_compression, response_encoders: self.response_encoders.clone(), compression_level: self.compression_level, accept_control: self.accept_control, tcp_accept_options: self.tcp_accept_options, slo_window: self.slo_window,
             cancellation: self.cancellation,
             shutdown_drain_ms: self.shutdown_drain_ms,
             timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,
@@ -384,7 +384,7 @@ impl AppBuilder {
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             reload: self.reload,
             trusted_proxies, proxy_header: self.proxy_header.clone(), proxy_trust: self.proxy_trust,
-            live_trusted_proxies, kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), #[cfg(feature = "rest")] redirects: self.redirects.clone().unwrap_or_default(), #[cfg(feature = "rest")] rewrites: self.rewrites.clone().unwrap_or_default(), security_headers: self.security_headers.clone(), #[cfg(feature = "rest")] ip_filter: self.ip_filter.clone(), #[cfg(feature = "rest")] not_found_handler: self.not_found_handler.clone(), state_bag: self.app_state.clone(), services: if self.services.is_empty() { None } else { Some(Arc::new(orion_runtime::ComponentEntry::from_services(std::mem::take(&mut self.services)))) }, shared_state_store: self.shared_state_store.clone(), json_codec: self.json_codec.clone(), service_lifecycle: tokio::sync::Mutex::new(()), #[cfg(feature = "rest")] method_not_allowed_handler: self.method_not_allowed_handler.clone(), #[cfg(all(feature = "resilience", feature = "toml-config"))] config_center: self.config_center.clone(),
+            live_trusted_proxies, kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), #[cfg(feature = "rest")] redirects: self.redirects.clone().unwrap_or_default(), #[cfg(feature = "rest")] rewrites: self.rewrites.clone().unwrap_or_default(), security_headers: self.security_headers.clone(), #[cfg(feature = "rest")] ip_filter: self.ip_filter.clone(), #[cfg(feature = "rest")] not_found_handler: self.not_found_handler.clone(), state_bag: self.app_state.clone(), services: if self.services.is_empty() { None } else { Some(Arc::new(orion_runtime::ComponentRegistry::from_services(std::mem::take(&mut self.services)))) }, shared_state_store: self.shared_state_store.clone(), json_codec: self.json_codec.clone(), service_lifecycle: tokio::sync::Mutex::new(()), #[cfg(feature = "rest")] method_not_allowed_handler: self.method_not_allowed_handler.clone(), #[cfg(all(feature = "resilience", feature = "toml-config"))] config_handle: self.config_handle.clone(),
         })
     }
 

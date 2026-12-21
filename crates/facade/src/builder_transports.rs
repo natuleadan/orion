@@ -25,7 +25,7 @@ impl AppBuilder {
         self
     }
 
-    /// Trusts loopback peers (`127.0.0.0/8`, `::1/128`) as proxies.
+    /// Accepts forwarded headers from loopback peers.
     #[must_use]
     pub const fn trust_loopback(mut self) -> Self {
         self.proxy_trust = self.proxy_trust.with_flag(crate::proxy_trust::ProxyTrustConfig::LOOPBACK);
@@ -39,7 +39,7 @@ impl AppBuilder {
         self
     }
 
-    /// Trusts link-local peers (`169.254.0.0/16`, `fe80::/10`) as proxies.
+    /// Accepts forwarded headers from link-local peers.
     #[must_use]
     pub const fn trust_link_local(mut self) -> Self {
         self.proxy_trust = self.proxy_trust.with_flag(crate::proxy_trust::ProxyTrustConfig::LINK_LOCAL);
@@ -51,6 +51,21 @@ impl AppBuilder {
     #[must_use]
     pub const fn trust_unix_sockets(mut self) -> Self {
         self.proxy_trust = self.proxy_trust.with_flag(crate::proxy_trust::ProxyTrustConfig::UNIX_SOCKET);
+        self
+    }
+
+    /// Sets the cumulative proxy trust scope (loopback/private/link-local ranges).
+    #[must_use]
+    pub fn with_trust_scope(mut self, scope: crate::proxy_trust::TrustScope) -> Self {
+        self.proxy_trust = self.proxy_trust.with_scope(scope);
+        self
+    }
+
+    /// Honors forwarded headers arriving over Unix sockets (peer
+    /// credentials still gate admission via the UDS peer policy).
+    #[must_use]
+    pub const fn with_unix_forwarding(mut self, forwarding: crate::proxy_trust::UnixForwarding) -> Self {
+        self.proxy_trust = self.proxy_trust.with_unix(forwarding);
         self
     }
 
@@ -117,6 +132,29 @@ impl AppBuilder {
     #[must_use]
     pub fn with_default_layout(mut self, layout: impl Into<String>) -> Self {
         self.default_layout = Some(layout.into());
+        self
+    }
+
+    /// Registers a consumer response encoder for one content
+    /// coding token (e.g. `br` from the consumer's own brotli
+    /// crate): negotiation then considers it alongside builtin
+    /// gzip. Tokens must be valid HTTP tokens and not reserved
+    /// (`gzip`, `x-gzip`, `identity`, `*`); re-registering replaces and
+    /// invalid tokens are ignored. Applies to buffered responses
+    /// (not chunked streaming); pair with `with_response_compression`.
+    #[must_use]
+    pub fn with_response_encoder(mut self, token: impl Into<String>, encoder: crate::route_policies::CodingEncoderFn) -> Self {
+        let token = token.into().to_ascii_lowercase();
+        let valid = !token.is_empty()
+            && token.len() <= 32
+            && !matches!(token.as_str(), "gzip" | "x-gzip" | "identity" | "*")
+            && token.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'));
+        if valid {
+            let mut encoders: Vec<(String, crate::route_policies::CodingEncoderFn)> = self.response_encoders.0.iter().cloned().collect();
+            encoders.retain(|(existing, _)| *existing != token);
+            encoders.push((token, encoder));
+            self.response_encoders = crate::route_policies::CodingEncoders::from_vec(encoders);
+        }
         self
     }
 
@@ -374,9 +412,9 @@ impl AppBuilder {
         self
     }
 
-    /// Installs an adaptive load-shedding gate consulted before dispatch.
+    /// Installs a pressure load-shedding gate consulted before dispatch.
     #[must_use]
-    pub fn with_adaptive_load_shedder(
+    pub fn with_pressure_shedder(
         mut self,
         gate: std::sync::Arc<crate::load_shedder::PressureShedderGate>,
     ) -> Self {
@@ -384,15 +422,15 @@ impl AppBuilder {
         self
     }
 
-    /// Feeds live operational-config updates from a reactive center into `gate`.
+    /// Feeds live operational-config updates from a reactive handle into `gate`.
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
     #[must_use]
-    pub fn with_config_center(
+    pub fn with_config_handle(
         mut self,
-        center: std::sync::Arc<orion_runtime::LiveConfig<crate::config_reload::OperationalConfig>>,
+        handle: std::sync::Arc<orion_runtime::LiveConfig<crate::config_reload::OperationalConfig>>,
         gate: std::sync::Arc<crate::config_reload::FlagGateGuard>,
     ) -> Self {
-        self.config_center = Some((center, gate));
+        self.config_handle = Some((handle, gate));
         self
     }
 

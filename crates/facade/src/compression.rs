@@ -63,12 +63,12 @@ fn item_q_milli<'a>(params: impl Iterator<Item = &'a str>) -> Option<u16> {
 
 /// Negotiates the response coding for an `Accept-Encoding` header.
 ///
-/// Evaluates `br`, `gzip`, `zstd` and `identity` by quality value with `*`
-/// as fallback; `q=0` excludes a coding even under `*`. Only `gzip` has an
-/// available encoder, so any other acceptable coding falls back to identity.
-fn negotiated_coding(header: Option<&str>) -> Option<&'static str> {
+/// Evaluates the `available` codings (consumer-registered plus builtin
+/// `gzip`) and `identity` by quality value with `*` as fallback; `q=0`
+/// excludes a coding even under `*`, and identity wins when its q is higher.
+fn negotiated_coding(header: Option<&str>, available: &[String]) -> Option<String> {
     let header = header?;
-    let mut gzip: Option<u16> = None;
+    let mut explicit: Vec<(String, u16)> = Vec::new();
     let mut star: Option<u16> = None;
     let mut identity: Option<u16> = None;
     for item in header.split(',').map(str::trim).filter(|part| !part.is_empty()) {
@@ -76,21 +76,25 @@ fn negotiated_coding(header: Option<&str>) -> Option<&'static str> {
         let coding = pieces.next().unwrap_or("").trim().to_ascii_lowercase();
         let q = item_q_milli(pieces).unwrap_or(0);
         match coding.as_str() {
-            "gzip" | "x-gzip" if gzip.is_none() => gzip = Some(q),
             "*" if star.is_none() => star = Some(q),
             "identity" if identity.is_none() => identity = Some(q),
+            "x-gzip" if available.iter().any(|token| token == "gzip") && !explicit.iter().any(|(t, _)| t == "gzip") => explicit.push((String::from("gzip"), q)),
+            _ if !coding.is_empty() && !explicit.iter().any(|(t, _)| t == &coding) => explicit.push((coding, q)),
             _ => {}
         }
     }
     let fallback = star.unwrap_or(0);
-    let gzip_q = gzip.unwrap_or(fallback);
     let identity_q = identity.unwrap_or(fallback);
-    if gzip_q == 0 || gzip_q < identity_q {
-        return None;
+    let mut best: Option<(u16, String)> = None;
+    for token in available {
+        let q = explicit.iter().find(|(t, _)| t == token).map_or(fallback, |(_, q)| *q);
+        if q > 0 && best.as_ref().is_none_or(|(best_q, _)| q > *best_q) {
+            best = Some((q, token.clone()));
+        }
     }
-    Some("gzip")
+    let (best_q, token) = best?;
+    if best_q < identity_q { None } else { Some(token) }
 }
-
 fn ensure_vary_accept_encoding(extra: &mut BTreeMap<String, String>) {
     let existing_key = extra
         .keys()
@@ -148,7 +152,7 @@ fn content_type_denied(extra: &BTreeMap<String, String>) -> bool {
         || mime == "application/x-bzip2"
 }
 
-/// Compresses `body` with gzip when enabled, negotiated (`q > 0`), and worthwhile.
+/// Compresses `body` with the negotiated coding when enabled and worthwhile.
 ///
 /// Skips `Range` requests, `no-transform` directives, already-encoded
 /// bodies, denied media types, and bodies at or below the configured
@@ -179,7 +183,7 @@ pub(crate) fn maybe_compress_response(
     let threshold = policies
         .and_then(|policies| policies.gzip_threshold_bytes)
         .unwrap_or(MIN_COMPRESS_BYTES);
-    if body.len() < threshold || negotiated_coding(accept_encoding).is_none() {
+    if body.len() < threshold {
         return body;
     }
     if extra.keys().any(|name| name.eq_ignore_ascii_case("content-encoding")) {
@@ -188,12 +192,26 @@ pub(crate) fn maybe_compress_response(
     if content_type_denied(extra) {
         return body;
     }
-    let level = policies.map_or(orion_codec::CompressionLevel::Default, |p| p.compression_level);
-    let compressed = orion_codec::gzip_compress_with_level(&body, level);
-    if compressed.len() >= body.len() {
+    let mut available: Vec<String> = policies.map_or_else(Vec::new, |p| p.response_encoders.0.iter().map(|(token, _)| token.clone()).collect());
+    available.push(String::from("gzip"));
+    let Some(coding) = negotiated_coding(accept_encoding, &available) else {
+        return body;
+    };
+    let compressed = if coding == "gzip" {
+        let level = policies.map_or(orion_codec::CompressionLevel::Default, |p| p.compression_level);
+        orion_codec::gzip_compress_with_level(&body, level)
+    } else {
+        let encoder = policies.and_then(|p| p.response_encoders.0.iter().find(|(token, _)| token == &coding).map(|(_, f)| std::sync::Arc::clone(f)));
+        let Some(encoder) = encoder else { return body };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encoder(&body))) {
+            Ok(Some(bytes)) => bytes,
+            _ => return body,
+        }
+    };
+    if compressed.is_empty() || compressed.len() >= body.len() {
         return body;
     }
-    extra.insert(String::from("content-encoding"), String::from("gzip"));
+    extra.insert(String::from("content-encoding"), coding.clone());
     // A strong validator minted for the plain body no longer
     // describes the compressed representation: replace it with a
     // weak validator derived from the compressed bytes.
@@ -204,7 +222,7 @@ pub(crate) fn maybe_compress_response(
         for byte in digest.iter().take(8) {
             let _ = core::fmt::Write::write_fmt(&mut tag, format_args!("{byte:02x}"));
         }
-        tag.push_str("-gzip\"");
+        let _ = core::fmt::Write::write_fmt(&mut tag, format_args!("-{coding}\""));
         extra.insert(key, tag);
     }
     compressed
@@ -230,22 +248,30 @@ mod tests {
 
     #[test]
     fn accept_encoding_negotiates_by_quality_and_excludes_zero() {
-        assert_eq!(negotiated_coding(Some("gzip")), Some("gzip"), "gzip");
-        let q1 = negotiated_coding(Some("br, gzip;q=0.8"));
-        assert_eq!(q1, Some("gzip"), "q1={q1:?}");
-        assert_eq!(negotiated_coding(Some("br;q=0.9, gzip;q=0.5")), Some("gzip"));
-        assert_eq!(negotiated_coding(Some("*;q=0.5")), Some("gzip"));
-        assert_eq!(negotiated_coding(Some("gzip;q=0")), None);
-        assert_eq!(negotiated_coding(Some("gzip;q=0.000")), None);
-        assert_eq!(negotiated_coding(Some("*, gzip;q=0")), None);
-        assert_eq!(negotiated_coding(Some("xgzip")), None);
-        assert_eq!(negotiated_coding(Some("identity")), None);
-        assert_eq!(negotiated_coding(Some("zstd")), None);
-        assert_eq!(negotiated_coding(Some("br")), None);
-        assert_eq!(negotiated_coding(Some("gzip;q=1.000")), Some("gzip"));
-        assert_eq!(negotiated_coding(Some("gzip;q=1.5")), None);
-        assert_eq!(negotiated_coding(Some("gzip;q=0.1234")), None);
-        assert_eq!(negotiated_coding(None), None);
+        let gzip_only = [String::from("gzip")];
+        let neg = |header: Option<&str>| negotiated_coding(header, &gzip_only).is_some_and(|s| s == "gzip");
+        assert!(neg(Some("gzip")), "gzip");
+        assert!(neg(Some("br, gzip;q=0.8")), "q1");
+        assert!(neg(Some("br;q=0.9, gzip;q=0.5")), "unavailable br ignored");
+        assert!(neg(Some("*;q=0.5")), "star fallback");
+        assert!(!neg(Some("gzip;q=0")), "zero excluded");
+        assert!(!neg(Some("gzip;q=0.000")), "zero excluded");
+        assert!(!neg(Some("*, gzip;q=0")), "explicit zero beats star");
+        assert!(!neg(Some("xgzip")), "unknown token");
+        assert!(!neg(Some("identity")), "identity only");
+        assert!(!neg(Some("zstd")), "unregistered coding");
+        assert!(!neg(Some("br")), "unregistered coding");
+        assert!(neg(Some("gzip;q=1.000")), "full quality");
+        assert!(!neg(Some("gzip;q=1.5")), "invalid quality");
+        assert!(!neg(Some("gzip;q=0.1234")), "invalid quality");
+        assert!(!neg(None), "no header");
+        // Registered codings participate by q-value, in order on ties.
+        let with_br = [String::from("br"), String::from("gzip")];
+        assert_eq!(negotiated_coding(Some("br, gzip;q=0.8"), &with_br).as_deref(), Some("br"));
+        assert_eq!(negotiated_coding(Some("br;q=0.2, gzip;q=0.9"), &with_br).as_deref(), Some("gzip"));
+        assert_eq!(negotiated_coding(Some("*;q=0.5"), &with_br).as_deref(), Some("br"), "first registered wins star tie");
+        assert_eq!(negotiated_coding(Some("br;q=0, gzip"), &with_br).as_deref(), Some("gzip"), "registered zero excluded");
+        assert_eq!(negotiated_coding(Some("identity;q=0.9, br;q=0.1"), &with_br), None, "identity wins when higher");
     }
 
     #[test]
@@ -344,6 +370,63 @@ mod tests {
         assert!(etag.starts_with("W/\""), "strong etag weakened on compression: {etag}");
         assert!(etag.ends_with("-gzip\""), "gzip suffix marks the coding: {etag}");
         assert!(!etag.contains("plain-tag"), "plain validator replaced");
+    }
+
+    #[test]
+    fn registered_consumer_encoder_negotiates_and_declines_safely() {
+        use std::sync::Arc;
+        let shrink = |body: &[u8]| -> Option<Vec<u8>> { if body.len() > 512 { Some(vec![0x62, 0x72]) } else { None } };
+        let policies = RoutePolicies {
+            response_compression: true,
+            response_encoders: crate::route_policies::CodingEncoders::from_vec(vec![(
+                String::from("br"),
+                Arc::new(shrink),
+            )]),
+            ..RoutePolicies::default()
+        };
+        let body = vec![b'a'; MIN_COMPRESS_BYTES + 64];
+        let mut headers = BTreeMap::from([(String::from("etag"), String::from("\"plain\""))]);
+        let out = maybe_compress_response(Some(&policies), 200, Some("br"), None, None, &mut headers, body.clone());
+        assert_eq!(headers.get("content-encoding").map(String::as_str), Some("br"), "registered coding applied");
+        assert_eq!(out, vec![0x62, 0x72], "consumer encoder bytes served");
+        assert!(headers.get("etag").expect("etag").ends_with("-br\""), "etag suffix follows coding");
+        // Declining encoder and panicking encoder both fall back to identity.
+        let decline = RoutePolicies {
+            response_compression: true,
+            response_encoders: crate::route_policies::CodingEncoders::from_vec(vec![(
+                String::from("br"),
+                Arc::new(|_body: &[u8]| -> Option<Vec<u8>> { None }),
+            )]),
+            ..RoutePolicies::default()
+        };
+        let mut headers = BTreeMap::new();
+        let out = maybe_compress_response(Some(&decline), 200, Some("br"), None, None, &mut headers, body.clone());
+        assert_eq!(out, body, "declined encoding stays identity");
+        assert!(!headers.contains_key("content-encoding"));
+        let empty = RoutePolicies {
+            response_compression: true,
+            response_encoders: crate::route_policies::CodingEncoders::from_vec(vec![(
+                String::from("br"),
+                Arc::new(|_body: &[u8]| -> Option<Vec<u8>> { Some(Vec::new()) }),
+            )]),
+            ..RoutePolicies::default()
+        };
+        let mut headers = BTreeMap::new();
+        let out = maybe_compress_response(Some(&empty), 200, Some("br"), None, None, &mut headers, body.clone());
+        assert_eq!(out, body, "empty encoder output degrades to identity");
+        assert!(!headers.contains_key("content-encoding"));
+        let panics = RoutePolicies {
+            response_compression: true,
+            response_encoders: crate::route_policies::CodingEncoders::from_vec(vec![(
+                String::from("br"),
+                Arc::new(|_body: &[u8]| -> Option<Vec<u8>> { panic!("consumer encoder fault") }),
+            )]),
+            ..RoutePolicies::default()
+        };
+        let mut headers = BTreeMap::new();
+        let out = maybe_compress_response(Some(&panics), 200, Some("br"), None, None, &mut headers, body);
+        assert_eq!(out.len(), MIN_COMPRESS_BYTES + 64, "panicking encoder degrades to identity");
+        assert!(!headers.contains_key("content-encoding"));
     }
 
     #[test]

@@ -103,6 +103,17 @@ pub(crate) struct WriterPolicy {
     pub(crate) no_default_content_type: bool,
 }
 
+/// Consumer response encoder: plain body to compressed bytes, or `None` to decline.
+pub type CodingEncoderFn = std::sync::Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>;
+
+/// Registered response encoders by coding token (shared, cheap clone).
+#[derive(Clone, Default)] pub(crate) struct CodingEncoders(pub std::sync::Arc<[(String, CodingEncoderFn)]>);
+impl CodingEncoders { pub(crate) fn from_vec(entries: Vec<(String, CodingEncoderFn)>) -> Self { Self(std::sync::Arc::from(entries)) } }
+
+impl core::fmt::Debug for CodingEncoders {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.debug_list().entries(self.0.iter().map(|(token, _)| token)).finish() }
+}
+
 /// Owned extra `WWW-Authenticate` parameters (see auth extras).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ChallengeExtrasOwned {
@@ -133,7 +144,7 @@ pub struct RoutePolicies {
     /// Request-id derivation mode applied at ingress (see enum).
     pub(crate) request_id_mode: RequestIdMode, pub(crate) response_time_header_mode: orion_contracts::ResponseTimeHeaderMode,
     /// Minimum response size worth gzipping (default 512 when unset).
-    pub(crate) gzip_threshold_bytes: Option<usize>, // Access-log runtime and span exporter emitted after dispatched responses.
+    pub(crate) gzip_threshold_bytes: Option<usize>, pub(crate) response_encoders: CodingEncoders, // Access-log runtime and span exporter emitted after dispatched responses.
     #[cfg(feature = "resilience")]
     pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>, #[cfg(feature = "resilience")] pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
     /// Opt-in metrics surfaces, effective RED gate, and response compression flag.

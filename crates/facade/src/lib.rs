@@ -324,7 +324,8 @@ pub use http_server::{
 pub use https_server::serve_https;
 #[cfg(feature = "resilience")]
 pub use request_hooks::{ErrorRecoveryChain, GuardOutcome, dispatch_with_hooks};
-pub use route_policies::RoutePolicies;
+pub use proxy_trust::{TrustScope, UnixForwarding};
+pub use route_policies::{CodingEncoderFn, RoutePolicies};
 #[cfg(feature = "resilience")]
 pub use route_policies::{
     AuthChallengeMode, CsrfEnforcement, RequestIdMode, RouteInventoryEntry, RoutePolicy, RouteTable,
@@ -404,7 +405,7 @@ pub use reload::{
 pub use server_config::{ConnectionLifetime, DispatchProfile, HeaderCasePolicy, HttpLimits, HttpVersionPolicy, HostSettings, ServerListener, ServerTimeouts, TlsPaths};
 pub use orion_codec::CompressionLevel;
 pub use orion_contracts::{AuthPrincipal, error_codes};
-pub use orion_runtime::{HookEvent, ManagedComponent, ComponentEntry};
+pub use orion_runtime::{HookEvent, ManagedComponent, ComponentRegistry};
 pub use deterministic::order_jobs_for_tick;
 pub mod extractors;
 pub use extractors::{
@@ -416,6 +417,8 @@ pub use extractors::{SourceExtractor, resolve_source_chain};
 pub mod rest_router;
 #[cfg(feature = "rest")]
 pub use rest_router::{RestGroup, RestRequest, RestRouterInvoker};
+#[cfg(feature = "rest")]
+pub use orion_transport_rest::router::{ConstraintPredicate, ConstraintRegistry};
 pub mod idempotency;
 pub use idempotency::{IdempotencyConfig, IdempotencyInvoker};
 #[cfg(any(feature = "resilience", feature = "rest"))]
