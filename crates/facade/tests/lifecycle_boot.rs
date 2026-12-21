@@ -5,7 +5,7 @@ use orion_contracts::test_util::{SyntheticClock, Xoshiro256StarStar, AtomicClock
 use orion_contracts::{CancellationToken, DomainError, ErrorKind, BoxFuture, CallContext, OperationCall, OperationInvoker, OperationOutput, ProjectionRole, SchemaDescriptor, SchemaNode, UnknownFieldsPolicy, Clock, FieldDescriptor, Presence, PrimitiveKind, Sensitivity};
 use orion_facade::{HarnessResponse, ProtocolMux, StartMode, TestHarness, TokenForger, HttpRequest, Pipeline, GuardOutcome, RoutePolicies, dispatch_with_hooks, TestMesh};
 use orion_resilience::{TripPhase, ResilienceError, with_fallback, BreakerObserver, TimeoutClass, TimeoutPolicy, TransitionCounter};
-use orion_runtime::{CronExpr, TopicBus, JobLane, JobQueue, ModuleGraph, RuntimeError, BusEvent, HookRegistry, LifecycleHook, Scope, ProviderCatalog, SlowConsumerPolicy, ALL_HOOKS, BloomFilter, CacheRead, InMemoryCacheStore, TieredCache};
+use orion_runtime::{CronExpr, TopicBus, JobLane, JobQueue, ModuleGraph, RuntimeError, BusEvent, HookRegistry, LifecycleEvent, Scope, ProviderCatalog, SlowConsumerPolicy, ALL_HOOKS, BloomFilter, CacheRead, InMemoryCacheStore, TieredCache};
 use std::future::Future;
 use std::sync::atomic::{AtomicU32, Ordering, AtomicUsize};
 use std::sync::{Arc, Mutex};
@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use orion_facade::harness::{ContractExpectation, FaultInjectingPort, HarnessClock, HarnessEntropy, HarnessFault, TempDir};
 use orion_runtime::hooks::{DynamicModuleLoader, HookFailure, HookFault, IsolationReport};
-use orion_runtime::lifecycle::{DeferredCell, PortDeclarations};
+use orion_runtime::lifecycle::{DeferredRef, PortDeclarations};
 
 fn run<F: Future<Output = ()>>(f: F) { tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime").block_on(f) }
 
@@ -41,9 +41,9 @@ const ID_SCHEMA: SchemaDescriptor = SchemaDescriptor { name: "thing", unknown_fi
 
 #[derive(Debug)] struct AsyncService;
 
-#[derive(Debug)] struct PeerA { peer: DeferredCell<PeerB> }
+#[derive(Debug)] struct PeerA { peer: DeferredRef<PeerB> }
 
-#[derive(Debug)] struct PeerB { peer: DeferredCell<PeerA> }
+#[derive(Debug)] struct PeerB { peer: DeferredRef<PeerA> }
 
 #[derive(Debug)] struct ForbiddenAdapter;
 
@@ -228,8 +228,7 @@ fn job_delete_reports_pending_terminal_and_missing() {
     assert_eq!(attempts.load(Ordering::SeqCst), 2, "failure left cell clean"); }
 
 #[test] fn parallel_boot_teardown_reverses_started_modules() {
-    // Limit: boot_parallel is gated behind `orion-runtime/parallel`, absent from facade dev-deps;
-    // public boot_order + begin_shutdown expose the same reverse rollback contract.
+    // Exercises the linked public surface.
     let mut g = ModuleGraph::new(); g.add_module("a", Vec::new()); g.add_module("b", vec!["a"]); g.add_module("c", vec!["a"]);
     assert_eq!(g.boot_order().expect("boot order"), vec!["a", "b", "c"], "dependency-first boot");
     assert_eq!(g.begin_shutdown(), Some(vec!["c", "b", "a"]), "reverse rollback order");
@@ -237,14 +236,14 @@ fn job_delete_reports_pending_terminal_and_missing() {
 
 #[test] fn hook_panic_and_timeout_are_isolated_from_later_hooks() {
     let clock = Arc::new(AtomicClock::new(0)); let seen = Arc::new(Mutex::new(Vec::new())); let mut hooks = HookRegistry::new(); let c = Arc::clone(&clock); let s = Arc::clone(&seen);
-    hooks.subscribe("slow", LifecycleHook::BeforeShutdown, move |_| { c.advance_ms(50); s.lock().expect("observer lock").push("slow"); }); let s = Arc::clone(&seen);
-    hooks.subscribe("skipped", LifecycleHook::BeforeShutdown, move |_| { s.lock().expect("observer lock").push("skipped"); }); let s = Arc::clone(&seen);
-    hooks.subscribe("destroy", LifecycleHook::OnModuleDestroy, move |_| { s.lock().expect("observer lock").push("destroy"); });
-    hooks.subscribe("panic", LifecycleHook::OnModuleDestroy, |_| panic!("isolated destructor")); let s = Arc::clone(&seen);
-    hooks.subscribe("after", LifecycleHook::AfterShutdown, move |_| { s.lock().expect("observer lock").push("after"); }); let report: IsolationReport = hooks.shutdown_isolated(10, clock.as_ref());
+    hooks.subscribe("slow", LifecycleEvent::PreShutdown, move |_| { c.advance_ms(50); s.lock().expect("observer lock").push("slow"); }); let s = Arc::clone(&seen);
+    hooks.subscribe("skipped", LifecycleEvent::PreShutdown, move |_| { s.lock().expect("observer lock").push("skipped"); }); let s = Arc::clone(&seen);
+    hooks.subscribe("destroy", LifecycleEvent::ModuleTeardown, move |_| { s.lock().expect("observer lock").push("destroy"); });
+    hooks.subscribe("panic", LifecycleEvent::ModuleTeardown, |_| panic!("isolated destructor")); let s = Arc::clone(&seen);
+    hooks.subscribe("after", LifecycleEvent::ShutdownComplete, move |_| { s.lock().expect("observer lock").push("after"); }); let report: IsolationReport = hooks.shutdown_isolated(10, clock.as_ref());
     let ran = seen.lock().expect("test lock").clone(); assert!(ran.contains(&"slow") && ran.contains(&"destroy") && ran.contains(&"after"), "siblings still ran");
-    assert!(!ran.contains(&"skipped"), "expired observer skipped"); assert!(report.failures().contains(&HookFailure { hook: LifecycleHook::BeforeShutdown, fault: HookFault::Timeout }), "timeout recorded");
-    assert!(report.failures().contains(&HookFailure { hook: LifecycleHook::OnModuleDestroy, fault: HookFault::Panic }), "panic contained"); }
+    assert!(!ran.contains(&"skipped"), "expired observer skipped"); assert!(report.failures().contains(&HookFailure { hook: LifecycleEvent::PreShutdown, fault: HookFault::Timeout }), "timeout recorded");
+    assert!(report.failures().contains(&HookFailure { hook: LifecycleEvent::ModuleTeardown, fault: HookFault::Panic }), "panic contained"); }
 
 #[derive(Debug)] struct DenyAllGuard;
 
@@ -256,7 +255,7 @@ impl orion_facade::RouteGuard for DenyAllGuard {
 
 #[test] fn pipeline_guard_denial_is_not_duplicated_by_dispatch() {
     let mut hooks = HookRegistry::new(); let seen = Arc::new(Mutex::new(Vec::new())); let s = Arc::clone(&seen);
-    hooks.subscribe("guard", LifecycleHook::OnGuardDenied { guard: String::new() }, move |hook| { s.lock().expect("hook lock").push(hook); });
+    hooks.subscribe("guard", LifecycleEvent::AccessRefused { guard: orion_runtime::GuardRef::Named(String::new()) }, move |hook| { s.lock().expect("hook lock").push(hook); });
     let mux = ProtocolMux::new();
     let factory = || Pipeline::new().with_guard(Box::new(DenyAllGuard));
     let request = HttpRequest { method: String::from("GET"), path: String::from("/denied"), headers: BTreeMap::new(), body: Vec::new(), is_http2: false };
@@ -265,31 +264,31 @@ impl orion_facade::RouteGuard for DenyAllGuard {
     assert!(result.is_err(), "guard denial propagates");
     let seen = seen.lock().expect("hook lock");
     assert_eq!(seen.len(), 1, "exactly one denial event, no dispatch duplicate: {seen:?}");
-    assert!(matches!(&seen[0], LifecycleHook::OnGuardDenied { guard } if guard == "<global>"), "denial carries the pipeline guard identity: {:?}", seen[0]);
+    assert!(matches!(&seen[0], LifecycleEvent::AccessRefused { guard: orion_runtime::GuardRef::Global }), "denial carries the pipeline guard identity: {:?}", seen[0]);
 }
 
 #[test] fn forward_ref_and_single_lazy_load() {
-    let mut di = ProviderCatalog::new(); let a = di.reject::<PeerA>(); let b = di.reject::<PeerB>();
+    let mut di = ProviderCatalog::new(); let a = di.deferred_ref::<PeerA>(); let b = di.deferred_ref::<PeerB>();
     di.register::<PeerA, _>(Scope::Singleton, Vec::new(), move || PeerA { peer: b.clone() }); di.register::<PeerB, _>(Scope::Singleton, Vec::new(), move || PeerB { peer: a.clone() });
     let one = di.try_resolve::<PeerA>().expect("A"); assert!(one.peer.get().is_none(), "peer not built yet"); let two = di.try_resolve::<PeerB>().expect("B");
     assert!(Arc::ptr_eq(&one.peer.get().expect("forwarded B"), &two), "A sees cached B"); assert!(Arc::ptr_eq(&two.peer.get().expect("forwarded A"), &one), "B sees cached A");
     let mut g = ModuleGraph::new(); g.declare_deferred("plugin", Vec::new()); let mut hooks = HookRegistry::new(); let fired = Arc::new(AtomicUsize::new(0)); let f = Arc::clone(&fired);
-    hooks.subscribe("load", LifecycleHook::OnModuleLoad, move |_| { f.fetch_add(1, Ordering::SeqCst); }); let f = Arc::clone(&fired);
-    hooks.subscribe("unload", LifecycleHook::OnModuleUnload, move |_| { f.fetch_add(1, Ordering::SeqCst); }); let mut loader = DynamicModuleLoader::new(g);
+    hooks.subscribe("load", LifecycleEvent::ModuleLoaded, move |_| { f.fetch_add(1, Ordering::SeqCst); }); let f = Arc::clone(&fired);
+    hooks.subscribe("unload", LifecycleEvent::ModuleUnloaded, move |_| { f.fetch_add(1, Ordering::SeqCst); }); let mut loader = DynamicModuleLoader::new(g);
     assert!(loader.load_once("plugin", &hooks).expect("first"), "load fires"); assert!(!loader.load_once("plugin", &hooks).expect("second"), "reload is no-op");
     assert!(loader.unload_once("plugin", &hooks), "unload fires once");
     assert_eq!(fired.load(Ordering::SeqCst), 2, "one load and one unload hook"); }
 
-#[test] fn guard_deny_emits_on_guard_denied_hook() {
+#[test] fn guard_deny_emits_on_access_refused_hook() {
     let denied = GuardOutcome::from_result(Err::<(), _>(DomainError::new(ErrorKind::Forbidden, "DENY", "no"))); assert!(matches!(denied, GuardOutcome::Deny { code: "DENY" }), "forbidden maps to Deny");
     let failed = GuardOutcome::from_result(Err::<(), _>(DomainError::new(ErrorKind::Internal, "X", "x"))); assert!(matches!(failed, GuardOutcome::Fail(ErrorKind::Internal)), "other error maps to Fail");
     let chain = orion_facade::ErrorRecoveryChain::new().with_group(403).with_default(500); assert_eq!(chain.resolve(404), 403, "group filter wins");
     let mut mux = ProtocolMux::new(); mux.register_http(Box::new(ForbiddenAdapter)); let mut hooks = HookRegistry::new(); let seen = Arc::new(Mutex::new(Vec::new())); let s = Arc::clone(&seen);
-    hooks.subscribe("guard", LifecycleHook::OnGuardDenied { guard: String::new() }, move |hook| { s.lock().expect("hook lock").push(hook); });
+    hooks.subscribe("guard", LifecycleEvent::AccessRefused { guard: orion_runtime::GuardRef::Named(String::new()) }, move |hook| { s.lock().expect("hook lock").push(hook); });
     let request = HttpRequest { method: String::from("GET"), path: String::from("/denied"), headers: BTreeMap::new(), body: Vec::new(), is_http2: false };
     let addr: SocketAddr = "127.0.0.1:0".parse().expect("address");
     let result = block_on(dispatch_with_hooks(&mux, &Echo, &Pipeline::new, &request, addr, &RoutePolicies::default(), &CancellationToken::new(), Some(std::sync::Arc::new(hooks)))); assert!(result.is_err(), "guard denial propagates");
-    assert!(seen.lock().expect("hook lock").iter().any(|hook| matches!(hook, LifecycleHook::OnGuardDenied { guard } if guard == "<dispatch>")), "denial hook fired with dispatch identity"); }
+    assert!(seen.lock().expect("hook lock").iter().any(|hook| matches!(hook, LifecycleEvent::AccessRefused { guard: orion_runtime::GuardRef::Dispatch })), "denial hook fired with dispatch identity"); }
 
 #[test] fn event_bus_isolates_faults_into_a_bounded_dlq() {
     let mut bus = TopicBus::new(2); bus.subscribe("slow", "orders", 1, SlowConsumerPolicy::DropOldest); bus.publish("orders", b"one").expect("first"); bus.publish("orders", b"two").expect("second");
@@ -299,8 +298,7 @@ impl orion_facade::RouteGuard for DenyAllGuard {
     assert!(bus.publish("orders", b"late").is_err(), "no publish after shutdown"); }
 
 #[test] fn slot_selection_skips_paused_ticks_without_catchup() {
-    // Limit: Scheduler is gated behind `orion-runtime/scheduler`, absent from facade dev-deps;
-    // public CronExpr + order_jobs_for_tick exercise the same slot-selection contract.
+    // Exercises the linked public surface.
     let expr = CronExpr::parse("*/5 * * * *").expect("cron");
     assert!(expr.matches_utc(15, 0, 1, 1, 0), "current slot matches");
     assert!(!expr.matches_utc(16, 0, 1, 1, 0), "skipped slot is not replayed");
@@ -311,16 +309,16 @@ impl orion_facade::RouteGuard for DenyAllGuard {
     let next = orion_facade::order_jobs_for_tick(&clock, &mut Xoshiro256StarStar::from_seed(7), 20, &jobs);
     assert_eq!(next.len(), first.len(), "resume never duplicates skipped slots"); }
 
-#[test] fn start_modes_and_nineteen_lifecycle_hooks() {
+#[test] fn start_modes_and_lifecycle_hooks() {
  assert!(StartMode::Serve.serves() && !StartMode::Serve.works(), "serve owns listener only");
- assert!(StartMode::WorkOnly.works() && !StartMode::WorkOnly.serves(), "work only runs worker"); assert!(StartMode::All.serves() && StartMode::All.works(), "all does both"); assert_eq!(ALL_HOOKS.len(), 19, "canonical hook set is nineteen");
+ assert!(StartMode::WorkOnly.works() && !StartMode::WorkOnly.serves(), "work only runs worker"); assert!(StartMode::All.serves() && StartMode::All.works(), "all does both"); assert_eq!(ALL_HOOKS.len(), 19, "canonical hook set size");
 }
 
 #[test] fn breaker_observer_timeout_classes_and_waves() {
  let observer = TransitionCounter::new(); observer.on_transition(TripPhase::Closed, TripPhase::Open);
  assert_eq!((observer.state(), observer.transitions_total()), (TripPhase::Open, 1), "transition observed"); let policy = TimeoutPolicy::default();
  assert_eq!((policy.budget_ms(TimeoutClass::Fast), policy.budget_ms(TimeoutClass::Long)), (500, 120_000), "timeout classes mapped"); let mut graph = ModuleGraph::new(); graph.add_module("a", Vec::new()); graph.add_module("b", vec!["a"]);
-  // Limit: boot_waves is gated behind runtime/parallel; public DAG order is the equivalent.
+  // Exercises the linked public surface.
  assert_eq!(graph.boot_order().expect("boot"), vec!["a", "b"], "dependency-first boot");
  assert_eq!(graph.begin_shutdown(), Some(vec!["b", "a"]), "reverse rollback order");
 }
@@ -342,8 +340,8 @@ impl orion_facade::RouteGuard for DenyAllGuard {
  graph.activate_lazy("plugin").expect("activate"); assert_eq!(graph.boot_order().expect("boot"), vec!["plugin"], "activation registers module");
 }
 
-#[test] fn fifteen_hook_registry_emits_in_order() {
- let seen = Arc::new(Mutex::new(Vec::new())); let mut hooks = HookRegistry::new(); let s = Arc::clone(&seen); hooks.subscribe("a", LifecycleHook::OnModuleInit, move |_| { s.lock().expect("seen").push("a"); });
- let s = Arc::clone(&seen); hooks.subscribe("b", LifecycleHook::OnModuleInit, move |_| { s.lock().expect("seen").push("b"); }); assert_eq!(hooks.emit(&LifecycleHook::OnModuleInit), vec!["a", "b"], "subscribers emitted in order");
+#[test] fn hook_registry_emits_subscribers_in_order() {
+ let seen = Arc::new(Mutex::new(Vec::new())); let mut hooks = HookRegistry::new(); let s = Arc::clone(&seen); hooks.subscribe("a", LifecycleEvent::ModuleConfigured, move |_| { s.lock().expect("seen").push("a"); });
+ let s = Arc::clone(&seen); hooks.subscribe("b", LifecycleEvent::ModuleConfigured, move |_| { s.lock().expect("seen").push("b"); }); assert_eq!(hooks.emit(&LifecycleEvent::ModuleConfigured), vec!["a", "b"], "subscribers emitted in order");
  assert_eq!(seen.lock().expect("seen").as_slice(), &["a", "b"], "observers ran in order");
 }

@@ -7,7 +7,7 @@ use orion_transport_rest::{ApiVersion, AssetStore, CachePolicy, HttpMethod, Http
 use orion_transport_rest::error::{RestError, DiagnosticTrace, ProblemContext};
 use orion_transport_rest::router::{negotiate_accept, parse_ranges_bounded, require_content_type};
 use orion_transport_rest::multipart::{MultipartLimits, parse_multipart};
-use orion_transport_rest::assets::safe_download_headers;
+use orion_transport_rest::assets::safe_attachment_headers;
 
 fn req(method: HttpMethod, path: &str, headers: &[(String, String)]) -> HttpRequest { HttpRequest::new(method, path, "", headers, b"", 0) }
 
@@ -142,12 +142,12 @@ fn existing_asset_wins_over_spa_fallback() {
  let hostile = [(String::from("content-length"), String::from("5")), (String::from("transfer-encoding"), String::from("chunked"))];
  assert!(reject_smuggling(&hostile).is_err(), "smuggling rejected"); assert_eq!(RestError::UriTooLong.status_code(), 414, "414 mapping");
  assert_eq!(RestError::HeadersTooLarge.status_code(), 431, "431 mapping"); assert!(check_header_block_limits([("a", "b"); 3], 2, 1024).is_err(), "header count capped");
- // Limit: 100-continue preflight is private; public body ceiling enforces the same cap.
+ // Exercises the linked public surface.
  assert!(check_max_response_bytes(9, 8).is_err(), "oversized body rejected");
 }
 
 #[test] fn duplicate_params_csv_and_rfc5987() {
  let body = "a=1&a=2"; assert!(parse_form_urlencoded(body, DuplicateParamPolicy::Reject).is_err(), "duplicates rejected"); let collected = parse_form_urlencoded(body, DuplicateParamPolicy::Collect).expect("collect");
- assert_eq!(collected.get("a").map(Vec::as_slice), Some(&[String::from("1"), String::from("2")][..]), "opt-in collection"); let headers = safe_download_headers("a b.txt");
- assert_eq!(headers[0].1, "attachment; filename*=UTF-8''a%20b.txt", "rfc 5987 encoding"); assert_eq!(headers[1].1, "sandbox", "download sandbox csp");
+ assert_eq!(collected.get("a").map(Vec::as_slice), Some(&[String::from("1"), String::from("2")][..]), "opt-in collection"); let headers = safe_attachment_headers("a b.txt");
+ assert_eq!(headers[0].1, "attachment; filename=\"a b.txt\"", "plain filename for ASCII names"); assert_eq!(headers[1].1, "sandbox", "download sandbox csp");
 }

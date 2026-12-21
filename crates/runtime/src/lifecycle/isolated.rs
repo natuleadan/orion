@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::RuntimeError;
-use crate::lifecycle::{Scope, ProviderCatalog};
+use crate::lifecycle::ProviderCatalog;
+#[cfg(test)]
+use crate::lifecycle::Scope;
 
 use super::ModuleGraph;
 
@@ -149,14 +151,9 @@ impl ProviderCatalog {
     ///
     /// Returns [`RuntimeError::SingletonCaptureTrace`] on the first capture found.
     pub fn validate_scopes_with_trace(&self) -> Result<(), RuntimeError> {
-        for (id, entry) in &self.entries {
-            if entry.scope != Scope::Singleton {
-                continue;
-            }
+        for (id, entry) in &self.singletons {
             for dep_id in &entry.deps {
-                if let Some(dep) = self.entries.get(dep_id)
-                    && dep.scope == Scope::RequestScope
-                {
+                if self.request_scoped.contains_key(dep_id) || self.async_request_scoped.contains_key(dep_id) {
                     let from = self.type_names.get(id).copied().unwrap_or("unknown");
                     let to = self.type_names.get(dep_id).copied().unwrap_or("unknown");
                     return Err(RuntimeError::SingletonCaptureTrace(format!("{from} -> {to}")));

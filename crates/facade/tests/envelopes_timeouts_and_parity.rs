@@ -57,7 +57,7 @@ struct NoopFilter {
 }
 
 impl ErrorRecoverer for NoopFilter {
-    fn filter<'a>(
+    fn try_recover<'a>(
         &'a self,
         _ctx: &'a CallContext,
         _err: &'a DomainError,
@@ -116,7 +116,7 @@ struct RecoverPreFilter {
 }
 
 impl ErrorRecoverer for RecoverPreFilter {
-    fn filter<'a>(
+    fn try_recover<'a>(
         &'a self,
         _ctx: &'a CallContext,
         err: &'a DomainError,
@@ -206,7 +206,7 @@ fn builder_runs_eager_di_and_registry_shares_durable_scopes_across_requests() {
 }
 
 #[tokio::test]
-async fn exception_filters_catch_pre_handler_auth_and_validation_errors() {
+async fn error_recoverers_catch_pre_handler_auth_and_validation_errors() {
     use orion_contracts::{
         Constraint, FieldDescriptor, Presence, PrimitiveKind, SchemaDescriptor, SchemaNode,
         Sensitivity, UnknownFieldsPolicy,
@@ -241,7 +241,7 @@ async fn exception_filters_catch_pre_handler_auth_and_validation_errors() {
     let mut pipeline = Pipeline::new()
         .with_auth(Box::new(RejectAuth))
         .with_route_table(table)
-        .with_exception_filter(Arc::new(RecoverPreFilter { seen_codes: Arc::clone(&seen) }));
+        .with_error_recoverer(Arc::new(RecoverPreFilter { seen_codes: Arc::clone(&seen) }));
 
     let ctx = CallContext::new(
         TenantScope::Global,
@@ -273,7 +273,7 @@ async fn exception_filters_catch_pre_handler_auth_and_validation_errors() {
     assert_eq!(out_body.status, 299);
     assert_eq!(seen.lock().expect("seen lock").len(), 2);
 
-    // An unrecovered post-auth pre-handler error runs exception filters at most once.
+    // An unrecovered post-auth pre-handler error runs error recoverers at most once.
     let calls = Arc::new(AtomicUsize::new(0));
     let mut noop_table_policy = RouteTable::new()
         .group("items", RoutePolicy::new().with_csrf(CsrfEnforcement::Disabled).with_body_schema(&BODY_SCHEMA))
@@ -281,7 +281,7 @@ async fn exception_filters_catch_pre_handler_auth_and_validation_errors() {
     let _ = &mut noop_table_policy;
     let mut unrecovered_pipeline = Pipeline::new()
         .with_route_table(noop_table_policy)
-        .with_exception_filter(Arc::new(NoopFilter { calls: Arc::clone(&calls) }));
+        .with_error_recoverer(Arc::new(NoopFilter { calls: Arc::clone(&calls) }));
     let req_once = PipelineRequest::new(&ctx, &bad_body_call, &SlowOrNormalInvoker, &empty_headers, "POST", "/items");
     assert!(unrecovered_pipeline.invoke(req_once).await.is_err());
     assert_eq!(calls.load(Ordering::Relaxed), 1, "post-auth pre-handler filter runs once");

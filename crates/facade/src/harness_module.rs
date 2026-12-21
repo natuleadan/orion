@@ -34,8 +34,8 @@ fn runtime_err(err: &RuntimeError) -> DomainError {
 /// Isolated module graph and DI compiler for harness tests.
 #[derive(Debug, Default)]
 pub struct HarnessModulePlan {
-    graph: ModuleGraph,
-    container: ProviderCatalog,
+    wiring: ModuleGraph,
+    catalog: ProviderCatalog,
     error: Option<DomainError>,
 }
 
@@ -49,18 +49,18 @@ impl HarnessModulePlan {
     /// Declares a module node and its module dependencies in the test graph.
     #[must_use]
     pub fn add_module(mut self, name: &'static str, deps: Vec<&'static str>) -> Self {
-        self.graph.add_module(name, deps);
+        self.wiring.add_module(name, deps);
         self
     }
 
-    /// Registers a lazy singleton provider, rejecting duplicates on [`Self::compile`].
+    /// Registers a lazy singleton provider, rejecting duplicates on [`Self::assemble`].
     #[must_use]
     pub fn register_singleton<T, F>(mut self, deps: Vec<TypeId>, factory: F) -> Self
     where
         T: Any + Send + Sync + 'static,
         F: Fn() -> T + Send + Sync + 'static,
     {
-        if let Err(err) = self.container.try_register::<T, F>(Scope::Singleton, deps, factory)
+        if let Err(err) = self.catalog.try_register::<T, F>(Scope::Singleton, deps, factory)
             && self.error.is_none()
         {
             self.error = Some(runtime_err(&err));
@@ -68,14 +68,14 @@ impl HarnessModulePlan {
         self
     }
 
-    /// Registers an eager singleton constructed and validated during [`Self::compile`].
+    /// Registers an eager singleton constructed and validated during [`Self::assemble`].
     #[must_use]
     pub fn register_eager<T, F>(mut self, deps: Vec<TypeId>, factory: F) -> Self
     where
         T: Any + Send + Sync + 'static,
         F: Fn() -> T + Send + Sync + 'static,
     {
-        if let Err(err) = self.container.register_eager::<T, F>(deps, factory)
+        if let Err(err) = self.catalog.register_eager::<T, F>(deps, factory)
             && self.error.is_none()
         {
             self.error = Some(runtime_err(&err));
@@ -90,7 +90,7 @@ impl HarnessModulePlan {
         T: Any + Send + Sync + 'static,
         F: Fn() -> T + Send + Sync + 'static,
     {
-        if let Err(err) = self.container.replace_provider::<T, F>(Scope::Singleton, deps, factory)
+        if let Err(err) = self.catalog.replace_provider::<T, F>(Scope::Singleton, deps, factory)
             && self.error.is_none()
         {
             self.error = Some(runtime_err(&err));
@@ -105,17 +105,17 @@ impl HarnessModulePlan {
     ///
     /// Returns [`DomainError`] (`TEST_MODULE_COMPILE_ERROR`) on registration,
     /// cycle or scope failure.
-    pub fn compile(mut self) -> Result<BuiltHarnessModule, DomainError> {
+    pub fn assemble(mut self) -> Result<BuiltHarnessModule, DomainError> {
         if let Some(err) = self.error {
             return Err(err);
         }
-        let boot_order = self.graph.boot_order().map_err(|e| runtime_err(&e))?;
-        let eager_built = self.container.build_eager().map_err(|e| runtime_err(&e))?;
+        let boot_order = self.wiring.boot_order().map_err(|e| runtime_err(&e))?;
+        let eager_built = self.catalog.build_eager().map_err(|e| runtime_err(&e))?;
         Ok(BuiltHarnessModule {
-            graph: self.graph,
+            wiring: self.wiring,
             boot_order,
             eager_built,
-            container: self.container,
+            catalog: self.catalog,
             harness: TestHarness::new(),
         })
     }
@@ -124,18 +124,18 @@ impl HarnessModulePlan {
 /// Compiled isolated module context with topological graph, DI container and [`TestHarness`].
 #[derive(Debug)]
 pub struct BuiltHarnessModule {
-    graph: ModuleGraph,
+    wiring: ModuleGraph,
     boot_order: Vec<&'static str>,
     eager_built: usize,
-    container: ProviderCatalog,
+    catalog: ProviderCatalog,
     harness: TestHarness,
 }
 
 impl BuiltHarnessModule {
     /// Returns the compiled module dependency graph.
     #[must_use]
-    pub const fn graph(&self) -> &ModuleGraph {
-        &self.graph
+    pub const fn wiring(&self) -> &ModuleGraph {
+        &self.wiring
     }
 
     /// Returns the validated topological boot order.
@@ -152,19 +152,19 @@ impl BuiltHarnessModule {
 
     /// Returns a shared reference to the initialized service container.
     #[must_use]
-    pub const fn container(&self) -> &ProviderCatalog {
-        &self.container
+    pub const fn catalog(&self) -> &ProviderCatalog {
+        &self.catalog
     }
 
     /// Returns a mutable reference to the initialized service container.
     #[must_use]
-    pub const fn container_mut(&mut self) -> &mut ProviderCatalog {
-        &mut self.container
+    pub const fn catalog_mut(&mut self) -> &mut ProviderCatalog {
+        &mut self.catalog
     }
 
     /// Resolves a compiled provider of type `T`.
     pub fn resolve<T: Any + Send + Sync + 'static>(&mut self) -> Option<Arc<T>> {
-        self.container.try_resolve::<T>()
+        self.catalog.try_resolve::<T>()
     }
 
     /// Returns the isolated [`TestHarness`].

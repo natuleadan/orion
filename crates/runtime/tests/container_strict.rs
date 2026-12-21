@@ -126,7 +126,7 @@ fn eager_singletons_build_in_topological_order_and_reject_cycles() {
     let lazy_counter = Arc::clone(&lazy_constructions);
 
     let mut container = ProviderCatalog::new();
-    let leaf_ref = container.reject::<LeafService>();
+    let leaf_ref = container.deferred_ref::<LeafService>();
     container
         .register_eager(vec![TypeId::of::<LeafService>()], move || {
             order_consumer.lock().expect("order lock").push("consumer");

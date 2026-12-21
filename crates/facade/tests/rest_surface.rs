@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use orion_transport_rest::redirect::RedirectStatus;
 use orion_facade::{
     AppBuilder, RestRouterInvoker, StartMode,
     respond::{CookieAttrs, FileDisposition, FileServeOptions, Reply, serve_file_with},
@@ -148,4 +149,74 @@ async fn global_error_handler_renders_handler_failures() {
     let response = serverless.handle(ServerlessRequest::new("GET", "/boom")).await;
     assert_eq!(response.status, 418, "global renderer replaces the default failure rendering");
     assert_eq!(response.body, b"BOOM");
+}
+
+#[tokio::test]
+async fn get_only_and_default_body_cap_from_builder() {
+    use orion_facade::respond;
+    let invoker = RestRouterInvoker::new().post("/submit", |_req| {
+        Box::pin(async { Ok(respond::text(200, "ok")) })
+    });
+    let app = AppBuilder::default()
+        .with_mode(StartMode::Embedded)
+        .with_invoker(Arc::new(invoker))
+        .with_get_only()
+        .with_default_max_body_bytes(4)
+        .build()
+        .expect("embedded app builds");
+    let serverless = app.to_serverless().expect("bridge converts");
+    let mut request = ServerlessRequest::new("POST", "/submit");
+    request.body = b"12345".to_vec();
+    let rejected = serverless.handle(request).await;
+    assert_eq!(rejected.status, 405, "GET-only rejects POST at dispatch: {}", String::from_utf8_lossy(&rejected.body));
+}
+
+
+#[tokio::test]
+async fn default_body_cap_rejects_oversized_payload() {
+    use orion_facade::respond;
+    let invoker = RestRouterInvoker::new().post("/submit", |_req| {
+        Box::pin(async { Ok(respond::text(200, "ok")) })
+    });
+    let app = AppBuilder::default()
+        .with_mode(StartMode::Embedded)
+        .with_invoker(Arc::new(invoker))
+        .with_default_max_body_bytes(4)
+        .build()
+        .expect("embedded app builds");
+    let serverless = app.to_serverless().expect("bridge converts");
+    let mut request = ServerlessRequest::new("POST", "/submit");
+    request.body = b"12345".to_vec();
+    let response = serverless.handle(request).await;
+    assert_eq!(response.status, 413, "global default body cap enforced by pipeline quotas: {}", String::from_utf8_lossy(&response.body));
+}
+
+#[test]
+fn standard_redirect_status_includes_found() {
+    assert_eq!(RedirectStatus::MovedPermanently.code(), 301);
+    assert_eq!(RedirectStatus::Found.code(), 302);
+    assert_eq!(RedirectStatus::SeeOther.code(), 303);
+    assert_eq!(RedirectStatus::TemporaryRedirect.code(), 307);
+    assert_eq!(RedirectStatus::PermanentRedirect.code(), 308);
+}
+
+#[test]
+fn structured_cookie_keeps_strict_default_and_supports_partitioned() {
+    let plain = CookieAttrs::default();
+    let out = Reply::status(200).cookie_with_attrs("sid", "v", &plain).build();
+    let cookie = out.metadata.get("set-cookie").expect("cookie header");
+    assert!(cookie.contains("SameSite=Strict"), "{cookie}");
+    assert!(!cookie.contains("Partitioned"), "{cookie}");
+
+    let partitioned = Reply::status(200).cookie_with_attrs("sid", "v", &plain.partitioned()).build();
+    let cookie = partitioned.metadata.get("set-cookie").expect("cookie header");
+    assert!(cookie.contains("; Secure; Partitioned"), "{cookie}");
+}
+
+#[test]
+fn reply_xml_encodes_with_xml_content_type() {
+    let value = orion_codec::parse_json(r#"{"ok":true}"#).expect("json value");
+    let out = Reply::status(200).xml(&value).expect("xml encodes").build();
+    assert_eq!(out.metadata.get("content-type").map(String::as_str), Some("application/xml; charset=utf-8"));
+    assert!(String::from_utf8_lossy(&out.payload).contains("ok"), "xml payload present");
 }

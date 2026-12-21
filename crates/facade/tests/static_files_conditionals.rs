@@ -222,11 +222,11 @@ fn ranges_are_strict_and_multipart_byteranges_are_bounded() {
         .expect("unit with OWS ignored");
     assert_eq!(spaced_unit.status, 200, "bytes with space before equals is not bytes unit");
     assert_eq!(spaced_unit.payload, b"0123456789", "full payload for malformed unit");
-    let many = (0..9).map(|idx| format!("{idx}-{idx}")).collect::<Vec<_>>().join(",");
+    let many = (0..17).map(|_idx| String::from("0-0")).collect::<Vec<_>>().join(",");
     let over = invoker
         .serve_request("GET", "/static/digits.txt", &headers(&[("range", &format!("bytes={many}"))]))
         .expect("too many ranges");
-    assert_eq!(over.status, 416, "more than eight ranges rejected");
+    assert_eq!(over.status, 416, "more than sixteen ranges rejected");
 
     let head_range = invoker
         .serve_request("HEAD", "/static/digits.txt", &headers(&[("range", "bytes=0-1")]))
@@ -394,3 +394,19 @@ fn hidden_path_policy_listings_precompressed_and_disposition() {
     assert!(disposition.contains("filename*=UTF-8''r%C3%A9sum%C3%A9.pdf"), "rfc5987 filename: {disposition}");
     assert!(disposition.starts_with("attachment; filename=\""), "ascii fallback present: {disposition}");
 }
+
+#[test]
+fn static_max_ranges_config_caps_parsed_ranges() {
+    let root = TempDirGuard::create("orion-static-ranges");
+    std::fs::write(root.path.join("digits.txt"), b"0123456789").expect("seed file");
+    let capped = StaticFilesInvoker::new(StaticFilesConfig::new(&root.path).with_url_prefix("/static").with_max_ranges(2));
+    let three = capped
+        .serve_request("GET", "/static/digits.txt", &headers(&[("range", "bytes=0-0,1-1,2-2")]))
+        .expect("three ranges over cap");
+    assert_eq!(three.status, 416, "configured cap rejects excess ranges");
+    let two = capped
+        .serve_request("GET", "/static/digits.txt", &headers(&[("range", "bytes=0-0,1-1")]))
+        .expect("two ranges at cap");
+    assert_eq!(two.status, 206, "ranges at the cap still serve");
+}
+

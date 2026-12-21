@@ -14,8 +14,8 @@ use orion_contracts::{
 };
 use orion_runtime::{
     ALL_HOOKS, CronExpr, TopicBus, HookRegistry, InMemoryCacheStore, JobLane, JobQueue,
-    LatestValueChannel, LifecycleHook, ModuleCondition, ModuleGraph, OrionPlugin, PipelineStage,
-    ExtensionFault, ExtensionDescriptor, QueuePolicy, RuntimeError, Scheduler, Scope, SecurityAuditLog,
+    LatestValueChannel, LifecycleEvent, ModuleCondition, ModuleGraph, OrionPlugin, PipelineStage,
+    ExtensionFault, ExtensionCatalog, QueuePolicy, RuntimeError, Scheduler, Scope, SecurityAuditLog,
     SeqReconciler, ProviderCatalog, SlowConsumerPolicy, TieredCache, TwoLaneQueue,
     fuzz_parse_cron,
 };
@@ -30,7 +30,7 @@ struct CounterSvc(usize);
 #[test]
 fn lifecycle_hooks_di_scopes_cycle_detection_and_reverse_teardown() {
     assert!(PipelineStage::Ingress < PipelineStage::Egress);
-    assert_ne!(LifecycleHook::OnModuleConfigure, LifecycleHook::AfterShutdown);
+    assert_ne!(LifecycleEvent::ModuleConfigured, LifecycleEvent::ShutdownComplete);
 
     let mut di = ProviderCatalog::new();
     let seq = AtomicUsize::new(0);
@@ -244,11 +244,11 @@ fn hooks_dispatch_in_canonical_sequence() {
     let mut registry = HookRegistry::new();
     let seen: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
     let subscriptions = [
-        ("configure", LifecycleHook::OnModuleConfigure),
-        ("init", LifecycleHook::OnModuleInit),
-        ("ready", LifecycleHook::ListenerReady),
-        ("destroy", LifecycleHook::OnModuleDestroy),
-        ("after", LifecycleHook::AfterShutdown),
+        ("configure", LifecycleEvent::ModuleConfigured),
+        ("init", LifecycleEvent::ModuleInitialized),
+        ("ready", LifecycleEvent::ListenerReady),
+        ("destroy", LifecycleEvent::ModuleTeardown),
+        ("after", LifecycleEvent::ShutdownComplete),
     ];
     for (id, hook) in subscriptions {
         let seen = Arc::clone(&seen);
@@ -271,31 +271,31 @@ fn hooks_dispatch_in_canonical_sequence() {
 }
 
 #[test]
-fn all_nineteen_hooks_dispatch_in_canonical_order_under_fixed_seed() {
+fn all_hooks_dispatch_in_canonical_order_under_fixed_seed() {
     const IDS: [&str; 19] = [
         "h00", "h01", "h02", "h03", "h04", "h05", "h06", "h07", "h08", "h09", "h10", "h11", "h12",
         "h13", "h14", "h15", "h16", "h17", "h18",
     ];
-    const EXPECTED_ORDER: [LifecycleHook; 19] = [
-        LifecycleHook::OnModuleConfigure,
-        LifecycleHook::AsyncModuleInit,
-        LifecycleHook::OnModuleInit,
-        LifecycleHook::OnApplicationBootstrap,
-        LifecycleHook::ListenerReady,
-        LifecycleHook::OnRequestInit,
-        LifecycleHook::OnError,
-        LifecycleHook::OnGuardDenied { guard: String::new() },
-        LifecycleHook::OnRequestDestroy,
-        LifecycleHook::BeforeShutdown,
-        LifecycleHook::OnModuleDestroy,
-        LifecycleHook::OnAppShutdown,
-        LifecycleHook::AfterShutdown,
-        LifecycleHook::OnModuleLoad,
-        LifecycleHook::OnModuleUnload,
-        LifecycleHook::RouteDeclared,
-        LifecycleHook::RouteNamed,
-        LifecycleHook::GroupDeclared,
-        LifecycleHook::MountDeclared,
+    const EXPECTED_ORDER: [LifecycleEvent; 19] = [
+        LifecycleEvent::ModuleConfigured,
+        LifecycleEvent::ModulesAsyncInitialized,
+        LifecycleEvent::ModuleInitialized,
+        LifecycleEvent::ApplicationBooted,
+        LifecycleEvent::ListenerReady,
+        LifecycleEvent::RequestOpened,
+        LifecycleEvent::RequestFaulted,
+        LifecycleEvent::AccessRefused { guard: orion_runtime::GuardRef::Named(String::new()) },
+        LifecycleEvent::RequestClosed,
+        LifecycleEvent::PreShutdown,
+        LifecycleEvent::ModuleTeardown,
+        LifecycleEvent::ApplicationStopped,
+        LifecycleEvent::ShutdownComplete,
+        LifecycleEvent::ModuleLoaded,
+        LifecycleEvent::ModuleUnloaded,
+        LifecycleEvent::RouteDeclared,
+        LifecycleEvent::RouteNamed,
+        LifecycleEvent::GroupDeclared,
+        LifecycleEvent::MountDeclared,
     ];
     assert_eq!(ALL_HOOKS, EXPECTED_ORDER);
     assert_eq!(ALL_HOOKS.len(), IDS.len());
@@ -320,7 +320,7 @@ fn all_nineteen_hooks_dispatch_in_canonical_order_under_fixed_seed() {
 #[test]
 fn plugin_boot_rolls_back_fatal_and_skips_degradable() {
     let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut registry = ExtensionDescriptor::new();
+    let mut registry = ExtensionCatalog::new();
     registry.add(Arc::new(RecordingPlugin {
         name: "core",
         configure_result: Ok(()),
@@ -359,7 +359,7 @@ fn plugin_boot_rolls_back_fatal_and_skips_degradable() {
     assert_eq!(log.lock().expect("terminal failure log").len(), 8);
 
     let degraded_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut degraded = ExtensionDescriptor::new();
+    let mut degraded = ExtensionCatalog::new();
     degraded.add(Arc::new(RecordingPlugin {
         name: "optional",
         configure_result: Err(ExtensionFault::Degradable),
@@ -440,7 +440,7 @@ fn audit_events_are_neutral_chained_and_atomically_emitted() {
     let mut bus = TopicBus::new(4);
     bus.subscribe("audit-sink", "security.audit", 8, SlowConsumerPolicy::DropOldest);
     let event = SecurityAuditEvent::new(
-        SecurityAuditKind::GuardDenied,
+        SecurityAuditKind::AccessRefused,
         Timestamp::from_unix_millis(1_700_000_000_000),
         CorrelationId::default(),
         [7_u8; 32],
@@ -455,7 +455,7 @@ fn audit_events_are_neutral_chained_and_atomically_emitted() {
     assert_eq!(emitted[0].topic, "security.audit");
     let payload = emitted[0].payload.clone();
     let line = String::from_utf8(payload.clone()).expect("utf8 audit line");
-    assert!(line.starts_with("event=guard_denied "));
+    assert!(line.starts_with("event=access_refused "));
     assert!(!line.contains("alice@example.com"));
     assert!(!line.contains("203.0.113.9"));
     assert!(line.bytes().all(|byte| byte >= 0x20 && byte != 0x7f));

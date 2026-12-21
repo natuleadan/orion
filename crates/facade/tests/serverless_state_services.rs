@@ -12,14 +12,14 @@ use orion_facade::serverless::ServerlessRequest;
 use orion_facade::{AppBuilder, RestRouterInvoker, StartMode};
 
 #[tokio::test]
-async fn named_routes_groups_mount_and_extra_verbs_dispatch() {
+async fn named_routes_groups_mount_dispatch() {
     let mut invoker = RestRouterInvoker::new()
         .route_named("GET", "user-show", "/users/:id", |req| {
             let url = req.url_for_route("user-show", &[("id", req.param("id").unwrap_or("?"))]);
             Box::pin(async move { Ok(respond::text(200, &url.unwrap_or_default())) })
         })
-        .query("/search", |_req| Box::pin(async { Ok(respond::text(200, "searched")) }))
-        .all("/any", |_req| Box::pin(async { Ok(respond::text(200, "any-method")) }));
+        .route("QUERY", "/search", |_req| Box::pin(async { Ok(respond::text(200, "searched")) }))
+        .route("DELETE", "/any", |_req| Box::pin(async { Ok(respond::text(200, "any-method")) }));
     {
         let mut api = invoker.group("/api");
         api.get("/ping", |_req| Box::pin(async { Ok(respond::text(200, "pong")) }));
@@ -46,10 +46,10 @@ async fn named_routes_groups_mount_and_extra_verbs_dispatch() {
     assert_eq!(grouped.body, b"ok", "nested group route dispatched");
 
     let queried = serverless.handle(ServerlessRequest::new("QUERY", "/search")).await;
-    assert_eq!(queried.body, b"searched", "QUERY verb registered");
+    assert_eq!(queried.body, b"searched", "QUERY route registered");
 
     let any = serverless.handle(ServerlessRequest::new("DELETE", "/any")).await;
-    assert_eq!(any.body, b"any-method", "all() covers DELETE");
+    assert_eq!(any.body, b"any-method", "DELETE route registered");
 
     let mounted = serverless.handle(ServerlessRequest::new("GET", "/sub/deep/path")).await;
     assert_eq!(mounted.status, 404, "mount delegates stripped path; inner has no such route");
@@ -158,14 +158,14 @@ async fn binder_sources_reply_builder_and_accessors() {
         .register_named_source(
             "hdr",
             std::sync::Arc::new(|req: &orion_facade::RestRequest<'_>| {
-                Ok(Map::from([(String::from("mode"), req.header_typed_or("x-mode", String::from("auto")))]))
+                Ok(Map::from([(String::from("mode"), req.header_or_default("x-mode", String::from("auto")))]))
             }),
         )
         .get("/bind", |req| {
-            let q: Result<Q, _> = req.bind().from_query();
+            let q: Result<Q, _> = req.binder().bind_from(&orion_facade::binder::BindingSource::Query);
             let body = match q {
                 Ok(_) => {
-                    let raw: Map<String, String> = req.bind().from_named("hdr").expect("custom binder");
+                    let raw: Map<String, String> = req.binder().bind_from(&orion_facade::binder::BindingSource::named("hdr")).expect("custom binder");
                     format!("query-ok:{}", raw.get("mode").map_or("?", String::as_str))
                 }
                 Err(failure) => format!("bind-failed:{}", failure.detail),
@@ -180,13 +180,12 @@ async fn binder_sources_reply_builder_and_accessors() {
         })
         .get("/info", |req| {
             let text = format!(
-                "ip={:?} host={:?} sub={:?} scheme={:?} mant={} fresh={}",
-                req.ip().map(|ip| ip.to_string()),
-                req.hostname(),
-                req.subdomains(),
-                req.scheme(),
-                req.matches_content_type(&["json"]),
-                req.is_fresh(Some("\"v1\""), None),
+                "ip={:?} host={:?} sub={:?} mant={} fresh={}",
+                req.client_address().map(|ip| ip.to_string()),
+                req.host_parts().name,
+                req.host_parts().leading_labels,
+                req.content_type_matches(&["json"]),
+                req.client_copy_is_fresh(Some("\"v1\""), None),
             );
             Box::pin(async move { Ok(respond::text(200, &text)) })
         });
@@ -271,7 +270,7 @@ async fn binary_formats_and_json_codec_hook() {
     let invoker = RestRouterInvoker::new()
         .post("/echo", |req| {
             let body = req.extract::<orion_facade::JsonPayload>().map_or(respond::JsonValue::Null, |parsed| parsed.0);
-            Box::pin(async move { req.format_response(&body) })
+            Box::pin(async move { req.negotiated_response(&body) })
         });
     let app = AppBuilder::default()
         .with_mode(StartMode::Embedded)
@@ -311,10 +310,10 @@ async fn binary_formats_and_json_codec_hook() {
 
 #[tokio::test]
 async fn registration_hooks_observe_routes_groups_and_mounts() {
-    use orion_runtime::{HookEvent, HookRegistry, LifecycleHook};
+    use orion_runtime::{HookEvent, HookRegistry, LifecycleEvent};
     let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut registry = HookRegistry::new();
-    for hook in [LifecycleHook::RouteDeclared, LifecycleHook::RouteNamed, LifecycleHook::GroupDeclared, LifecycleHook::MountDeclared] {
+    for hook in [LifecycleEvent::RouteDeclared, LifecycleEvent::RouteNamed, LifecycleEvent::GroupDeclared, LifecycleEvent::MountDeclared] {
         let seen = Arc::clone(&seen);
         registry.subscribe_event("collector", hook, move |event: &HookEvent| {
             let detail = event
@@ -377,11 +376,11 @@ async fn test_client_budget_grace_and_raw_wire() {
 
 #[tokio::test]
 async fn route_named_replays_when_hooks_attach_late() {
-    use orion_runtime::{HookEvent, HookRegistry, LifecycleHook};
+    use orion_runtime::{HookEvent, HookRegistry, LifecycleEvent};
     let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut registry = HookRegistry::new();
     let seen_named = Arc::clone(&seen);
-    registry.subscribe_event("names", LifecycleHook::RouteNamed, move |event: &HookEvent| {
+    registry.subscribe_event("names", LifecycleEvent::RouteNamed, move |event: &HookEvent| {
         seen_named
             .lock()
             .expect("lock")
@@ -395,4 +394,94 @@ async fn route_named_replays_when_hooks_attach_late() {
     let _invoker = invoker.with_hooks(Arc::new(registry));
     let events = seen.lock().expect("lock").clone();
     assert_eq!(events, vec!["late.thing:/late/:id"], "late attach replays the route name");
+}
+
+#[tokio::test]
+async fn group_chain_and_domain_routing_dispatch() {
+    let mut invoker = RestRouterInvoker::new();
+    invoker.group("/chain").get("", |_req| Box::pin(async { Ok(orion_facade::respond::text(200, "chained")) }));
+    {
+        let mut chain = invoker.group("/multi");
+        chain
+            .get("", |_req| Box::pin(async { Ok(orion_facade::respond::text(200, "read")) }))
+            .post("", |_req| Box::pin(async { Ok(orion_facade::respond::text(200, "written")) }));
+    }
+    {
+        let mut tenant = invoker.domain(":tenant.example.com");
+        tenant.get("/who", |req| {
+            let tenant = req.domain_param("tenant").unwrap_or("?").to_string();
+            Box::pin(async move { Ok(orion_facade::respond::text(200, &tenant)) })
+        });
+    }
+    let app = AppBuilder::default()
+        .with_mode(StartMode::Embedded)
+        .with_invoker(Arc::new(invoker))
+        .build()
+        .expect("embedded app builds");
+    let serverless = app.to_serverless().expect("bridge converts");
+
+    let chained = serverless.handle(ServerlessRequest::new("GET", "/chain")).await;
+    assert_eq!(chained.body, b"chained", "path-bound chain registers on its path");
+    let written = serverless.handle(ServerlessRequest::new("POST", "/multi")).await;
+    assert_eq!(written.body, b"written", "second chained verb registers too");
+
+    let mut tenant_call = ServerlessRequest::new("GET", "/who");
+    tenant_call.headers.insert(String::from("host"), String::from("acme.example.com"));
+    let tenant_output = serverless.handle(tenant_call).await;
+    assert_eq!(tenant_output.body, b"acme", "domain routing captures the tenant label");
+
+    let mut miss_req = ServerlessRequest::new("GET", "/who");
+    miss_req.headers.insert(String::from("host"), String::from("other.org"));
+    let fallthrough = serverless.handle(miss_req).await;
+    assert_eq!(fallthrough.status, 404, "non-matching host falls through to the parent router");
+
+}
+
+#[tokio::test]
+async fn domain_miss_falls_through_get_only_and_language_refusals() {
+    let mut invoker = RestRouterInvoker::new();
+    invoker.group("/chain").get("", |_req| Box::pin(async { Ok(respond::text(200, "chained")) }));
+    invoker.group("/lang").get("", |req| {
+        let picked = req.language_matches(&["en", "fr"]).unwrap_or("none").to_string();
+        Box::pin(async move { Ok(respond::text(200, &picked)) })
+    });
+    {
+        let mut tenant = invoker.domain(":tenant.example.com");
+        tenant.get("/who", |req| {
+            let tenant = req.domain_param("tenant").unwrap_or("?").to_string();
+            Box::pin(async move { Ok(respond::text(200, &tenant)) })
+        });
+    }
+    let app = AppBuilder::default()
+        .with_mode(StartMode::Embedded)
+        .with_invoker(Arc::new(invoker.clone()))
+        .build()
+        .expect("embedded app builds");
+    let serverless = app.to_serverless().expect("bridge converts");
+
+    // Host matches the tenant pattern but the path only exists on
+    // the parent router: fallthrough serves it.
+    let mut tenant_chain = ServerlessRequest::new("GET", "/chain");
+    tenant_chain.headers.insert(String::from("host"), String::from("acme.example.com"));
+    let fallen = serverless.handle(tenant_chain).await;
+    assert_eq!(fallen.body, b"chained", "domain miss falls through to parent routes");
+
+    // q=0 refusal: wildcard picks the first non-refused language.
+    let mut preferred_call = ServerlessRequest::new("GET", "/lang");
+    preferred_call.headers.insert(String::from("accept-language"), String::from("en;q=0, *"));
+    let preferred_reply = serverless.handle(preferred_call).await;
+    assert_eq!(preferred_reply.body, b"fr", "wildcard skips q=0 refused languages");
+
+    // GET-only rejects POST on the modeled (serverless) path too.
+    let readonly_app = AppBuilder::default()
+        .with_mode(StartMode::Embedded)
+        .with_invoker(Arc::new(invoker))
+        .with_get_only()
+        .build()
+        .expect("readonly app builds");
+    let readonly = readonly_app.to_serverless().expect("bridge converts");
+    let posted = readonly.handle(ServerlessRequest::new("POST", "/chain")).await;
+    assert_eq!(posted.status, 405, "serverless dispatch honors GET-only");
+    let fetched = readonly.handle(ServerlessRequest::new("GET", "/chain")).await;
+    assert_eq!(fetched.body, b"chained", "GET still served under GET-only");
 }

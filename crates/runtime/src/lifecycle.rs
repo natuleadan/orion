@@ -1,26 +1,30 @@
 //! 7 pipeline stages, 19 lifecycle hooks, DI scopes, `OrionPlugin`, and topological rollback.
 
-use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::RuntimeError;
-use orion_contracts::BoxFuture;
 
+#[path = "lifecycle/catalog.rs"]
+mod catalog;
 #[path = "lifecycle/container_ext.rs"]
 mod container_ext;
 #[path = "lifecycle/discovery.rs"]
 mod discovery;
 #[path = "lifecycle/deferred_ref.rs"]
 mod deferred_ref;
+#[path = "lifecycle/guard_ref.rs"]
+mod guard_ref;
 #[path = "lifecycle/isolated.rs"]
 mod isolated;
 #[cfg(feature = "parallel")]
 #[path = "lifecycle/parallel_boot.rs"]
 mod parallel_boot;
 
-pub use forward::DeferredCell;
+pub use catalog::{MAX_REQUEST_CACHE, ProviderCatalog, RequestId};
+pub(crate) use catalog::{ProviderBuild, ProviderRecord};
+pub use deferred_ref::{DeferredRef, DeferredRefState, DeferredWait};
+pub use guard_ref::GuardRef;
 pub use isolated::PortDeclarations;
 
 /// Canonical 7-stage request processing pipeline.
@@ -43,52 +47,61 @@ pub enum PipelineStage {
     Egress = 7,
 }
 
-/// Complete set of lifecycle hooks across startup, request, shutdown, and dynamic modules.
+/// Moments an announcer can report while an application is wired, served,
+/// and torn down.
+///
+/// Variants are grouped by announcer (wiring, startup, request handling,
+/// teardown, live module changes); when several moments must fire in a
+/// fixed sequence, that sequence is spelled out in the hook arrays of
+/// `crate::hooks`, not inferred from declaration order here.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[expect(clippy::exhaustive_enums, reason = "fixed lifecycle hook set")]
-pub enum LifecycleHook {
- /// Startup 1: module configuration.
-    OnModuleConfigure,
- /// Startup 2: async module initialization.
-    AsyncModuleInit,
- /// Startup 3: eager module initialization.
-    OnModuleInit,
- /// Startup 4: application bootstrap.
-    OnApplicationBootstrap,
- /// Startup 5: server bound and ready.
-    ListenerReady,
- /// Request 1: request scope created.
-    OnRequestInit,
- /// Request 2: centralized error observation.
-    OnError,
- /// Request 3: guard denied access, carrying the denying guard's name.
-    OnGuardDenied {
-        /// Name of the guard that denied (`<global>`/`<dispatch>` for
-        /// the pipeline-global guard and non-guard dispatch denials).
-        guard: String,
-    },
- /// Request 4: request scope dropped.
-    OnRequestDestroy,
- /// Shutdown 1: idempotent pre-shutdown (`/_ready` -> 503).
-    BeforeShutdown,
- /// Shutdown 2: reverse-order module teardown.
-    OnModuleDestroy,
- /// Shutdown 3: application shutdown hook.
-    OnAppShutdown,
- /// Shutdown 4: final cleanup hook.
-    AfterShutdown,
- /// Dynamic 1: module dynamically loaded.
-    OnModuleLoad,
- /// Dynamic 2: module dynamically unloaded.
-    OnModuleUnload,
- /// Registration: a route was registered, carrying its pattern.
+pub enum LifecycleEvent {
+    /// A route entered the router; the event carries its pattern template.
     RouteDeclared,
- /// Registration: a named route was registered, carrying its name.
+    /// A named route entered the router; the event carries its registered name.
     RouteNamed,
- /// Registration: a route group was opened, carrying its prefix.
+    /// A route group was opened under a prefix shared by its members.
     GroupDeclared,
- /// Registration: an invoker was mounted under a prefix.
+    /// An invoker was mounted so its routes answer below a prefix.
     MountDeclared,
+
+    /// Wiring finished: every module reported itself configured.
+    ModuleConfigured,
+    /// Asynchronous module initialization completed.
+    ModulesAsyncInitialized,
+    /// Eager module initialization completed.
+    ModuleInitialized,
+    /// The composition root completed bootstrap and is about to serve.
+    ApplicationBooted,
+    /// The listener is bound; traffic may now be accepted.
+    ListenerReady,
+
+    /// A request entered handling and its per-request scope exists.
+    RequestOpened,
+    /// A guard stopped the request before handling.
+    AccessRefused {
+        /// Which guard (or guard-less origin) denied access.
+        guard: GuardRef,
+    },
+    /// Handling raised a fault at the pipeline boundary.
+    RequestFaulted,
+    /// The per-request scope was released, whatever the outcome was.
+    RequestClosed,
+
+    /// Shutdown was signalled; readiness flips before draining begins.
+    PreShutdown,
+    /// Modules release what startup acquired, newest first.
+    ModuleTeardown,
+    /// The teardown sequence ran to completion.
+    ApplicationStopped,
+    /// Nothing remains registered; the runtime is fully stopped.
+    ShutdownComplete,
+
+    /// A module finished loading at runtime, after initial wiring.
+    ModuleLoaded,
+    /// A module unloaded at runtime and its registrations are gone.
+    ModuleUnloaded,
 }
 
 /// Dependency injection lifetime scope.
@@ -131,7 +144,7 @@ impl std::error::Error for ExtensionFault {}
 pub trait OrionPlugin: Send + Sync {
  /// Plugin identifier.
     fn name(&self) -> &'static str;
- /// Plugin version for diagnostics and compatibility checks.
+ /// Plugin version reported alongside diagnostics.
     fn version(&self) -> &'static str {
         "0.0.0"
     }
@@ -149,220 +162,6 @@ pub trait OrionPlugin: Send + Sync {
     fn register(&self) -> Result<(), ExtensionFault>;
  /// Releases plugin resources during shutdown.
     fn shutdown(&self);
-}
-
-type Factory = Box<dyn Fn() -> Arc<dyn Any + Send + Sync> + Send + Sync>;
-
-pub(crate) type ForwardSlot = Arc<std::sync::RwLock<Option<Arc<dyn Any + Send + Sync>>>>;
-
-/// Cached per-request provider cap (anti-OOM).
-pub const MAX_REQUEST_CACHE: usize = 64;
-
-/// Opaque request identity used for per-request provider caching.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RequestId(u64);
-
-impl From<u64> for RequestId {
-    fn from(value: u64) -> Self {
-        Self(value)
-    }
-}
-
-impl RequestId {
-    /// Returns the raw request identifier.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-struct ProviderEntry {
-    scope: Scope,
-    deps: Vec<TypeId>,
-    factory: Factory,
-    cached: Option<Arc<dyn Any + Send + Sync>>,
-    eager: bool,
-}
-
-type AsyncFactory =
-    Arc<dyn Fn() -> BoxFuture<'static, Result<Arc<dyn Any + Send + Sync>, RuntimeError>> + Send + Sync>;
-
-struct AsyncProviderEntry {
-    scope: Scope,
-    deps: Vec<TypeId>,
-    factory: AsyncFactory,
-    cached: Option<Arc<dyn Any + Send + Sync>>,
-}
-
-/// Lightweight DI container enforcing scope safety (`Singleton !-> RequestScope`) and `Transient`.
-#[derive(Default)]
-pub struct ProviderCatalog {
-    entries: BTreeMap<TypeId, ProviderEntry>,
-    async_entries: BTreeMap<TypeId, AsyncProviderEntry>,
-    request_cache: BTreeMap<(TypeId, u64), (u64, Arc<dyn Any + Send + Sync>)>,
-    forward_slots: BTreeMap<TypeId, ForwardSlot>,
-    type_names: BTreeMap<TypeId, &'static str>,
-    tick: u64,
-}
-
-impl core::fmt::Debug for ProviderCatalog {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ProviderCatalog")
-            .field("providers", &self.entries.len())
-            .field("request_cache", &self.request_cache.len())
-            .finish_non_exhaustive()
-    }
-}
-
-impl ProviderCatalog {
- /// Creates an empty [`ProviderCatalog`].
-    pub fn new() -> Self {
-        Self::default()
-    }
-
- /// Registers a provider with its [`Scope`] and declared dependency [`TypeId`]s.
-    pub fn register<T, F>(&mut self, scope: Scope, deps: Vec<TypeId>, factory: F)
-    where
-        T: Any + Send + Sync + 'static,
-        F: Fn() -> T + Send + Sync + 'static,
-    {
-        self.type_names.insert(TypeId::of::<T>(), core::any::type_name::<T>());
-        self.entries.insert(
-            TypeId::of::<T>(),
-            ProviderEntry {
-                scope,
-                deps,
-                factory: Box::new(move || Arc::new(factory())),
-                cached: None,
-                eager: false,
-            },
-        );
-    }
-
-    /// Registers an async provider without changing the synchronous [`Self::register`] API.
-    pub fn register_async<T, F>(&mut self, scope: Scope, factory: F)
-    where
-        T: Any + Send + Sync + 'static,
-        F: Fn() -> BoxFuture<'static, Result<T, RuntimeError>> + Send + Sync + 'static,
-    {
-        self.type_names.insert(TypeId::of::<T>(), core::any::type_name::<T>());
-        let erased: AsyncFactory = Arc::new(move || {
-            let future = factory();
-            Box::pin(async move {
-                future.await.map(|value| {
-                    let erased: Arc<dyn Any + Send + Sync> = Arc::new(value);
-                    erased
-                })
-            })
-        });
-        self.async_entries.insert(
-            TypeId::of::<T>(),
-            AsyncProviderEntry {
-                scope,
-                deps: Vec::new(),
-                factory: erased,
-                cached: None,
-            },
-        );
-    }
-
-    /// Resolves an async provider, caching only successful singletons (clean retry on error).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RuntimeError`] when the provider factory fails.
-    pub async fn try_resolve_async<T: Any + Send + Sync + 'static>(
-        &mut self,
-    ) -> Result<Option<Arc<T>>, RuntimeError> {
-        let id = TypeId::of::<T>();
-        let (factory, scope) = {
-            let entry = self
-                .async_entries
-                .get(&id)
-                .ok_or(RuntimeError::ProviderNotFound)?;
-            if let Some(cached) = &entry.cached {
-                return Ok(Arc::downcast::<T>(Arc::clone(cached)).ok());
-            }
-            (Arc::clone(&entry.factory), entry.scope)
-        };
-        let built = factory().await?;
-        if scope == Scope::Singleton {
-            self.publish_forward(id, &built);
-            if let Some(entry) = self.async_entries.get_mut(&id) {
-                entry.cached = Some(Arc::clone(&built));
-            }
-        }
-        Ok(Arc::downcast::<T>(built).ok())
-    }
-
- /// Resolves a `RequestScope` provider, caching one instance per [`RequestId`]
- /// while the entry remains cached; after [`Self::release_request`] or
- /// eviction at `MAX_REQUEST_CACHE` (oldest-insertion eviction — hits do
- /// not refresh an entry's position) the provider is rebuilt on next use.
- /// Returns `None` when the provider is absent or has another scope.
-    pub fn resolve_scoped<T: Any + Send + Sync + 'static>(
-        &mut self,
-        request: &RequestId,
-    ) -> Option<Arc<T>> {
-        let id = TypeId::of::<T>();
-        let entry = self.entries.get(&id)?;
-        if entry.scope != Scope::RequestScope {
-            return None;
-        }
-        let key = (id, request.get());
-        if let Some((_, cached)) = self.request_cache.get_mut(&key) {
-            return Arc::downcast::<T>(Arc::clone(cached)).ok();
-        }
-        let built = (entry.factory)();
-        self.tick = self.tick.saturating_add(1);
-        if self.request_cache.len() >= MAX_REQUEST_CACHE
-            && let Some(evict) = self
-                .request_cache
-                .iter()
-                .min_by_key(|(_, (tick, _))| *tick)
-                .map(|(key, _)| *key)
-        {
-            self.request_cache.remove(&evict);
-        }
-        self.request_cache.insert(key, (self.tick, Arc::clone(&built)));
-        Arc::downcast::<T>(built).ok()
-    }
-
- /// Releases every cached instance associated with `request`.
-    pub fn release_request(&mut self, request: &RequestId) {
-        let id = request.get();
-        self.request_cache.retain(|(_, request_id), _| *request_id != id);
-    }
-
- /// Returns the number of cached per-request instances.
-    #[must_use]
-    pub fn request_cache_len(&self) -> usize {
-        self.request_cache.len()
-    }
-
- /// Optionally resolves a non-request-scoped provider (`None` if absent or request-scoped).
-    pub fn try_resolve<T: Any + Send + Sync + 'static>(&mut self) -> Option<Arc<T>> {
-        let id = TypeId::of::<T>();
-        let entry = self.entries.get_mut(&id)?;
-        let scope = entry.scope;
-        let raw = match scope {
-            Scope::Singleton => {
-                if let Some(ref c) = entry.cached {
-                    Arc::clone(c)
-                } else {
-                    let built = (entry.factory)();
-                    entry.cached = Some(Arc::clone(&built));
-                    built
-                }
-            }
-            Scope::Transient => (entry.factory)(),
-            Scope::RequestScope => return None,
-        };
-        if scope == Scope::Singleton {
-            self.publish_forward(id, &raw);
-        }
-        Arc::downcast::<T>(raw).ok()
-    }
 }
 
 /// Condition controlling dynamic module registration via [`ModuleGraph::declare_conditional`].
@@ -483,56 +282,3 @@ impl ModuleGraph {
         Ok(())
     }
 }
-
-#[path = "lifecycle/guard_ref.rs"]
-mod guard_ref;
-pub use guard_ref::GuardRef;
-
-pub enum LifecycleEvent {
-    /// A route entered the router; the event carries its pattern template.
-    RouteDeclared,
-    /// A named route entered the router; the event carries its registered name.
-    RouteNamed,
-    /// A route group was opened under a prefix shared by its members.
-    GroupDeclared,
-    /// An invoker was mounted so its routes answer below a prefix.
-    MountDeclared,
-
-    /// Wiring finished: every module reported itself configured.
-    ModuleConfigured,
-    /// Asynchronous module initialization completed.
-    ModulesAsyncInitialized,
-    /// Eager module initialization completed.
-    ModuleInitialized,
-    /// The composition root completed bootstrap and is about to serve.
-    ApplicationBooted,
-    /// The listener is bound; traffic may now be accepted.
-    ListenerReady,
-
-    /// A request entered handling and its per-request scope exists.
-    RequestOpened,
-    /// A guard stopped the request before handling.
-    AccessRefused {
-        /// Which guard (or guard-less origin) denied access.
-        guard: guard_ref::GuardRef,
-    },
-    /// Handling raised a fault at the pipeline boundary.
-    RequestFaulted,
-    /// The per-request scope was released, whatever the outcome was.
-    RequestClosed,
-
-    /// Shutdown was signalled; readiness flips before draining begins.
-    PreShutdown,
-    /// Modules release what startup acquired, newest first.
-    ModuleTeardown,
-    /// The teardown sequence ran to completion.
-    ApplicationStopped,
-    /// Nothing remains registered; the runtime is fully stopped.
-    ShutdownComplete,
-
-    /// A module finished loading at runtime, after initial wiring.
-    ModuleLoaded,
-    /// A module unloaded at runtime and its registrations are gone.
-    ModuleUnloaded,
-}
-

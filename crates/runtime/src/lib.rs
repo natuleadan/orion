@@ -46,7 +46,7 @@ pub mod typed_bus;
 pub mod typed_kv;
 pub mod lifecycle;
 pub mod services;
-pub use services::{ManagedComponent, ComponentEntry};
+pub use services::{ManagedComponent, ComponentRegistry};
 pub mod pipeline_chain;
 #[cfg(feature = "parallel")]
 pub mod parallel;
@@ -87,7 +87,7 @@ pub use orion_contracts::{
 pub use events::{BusEvent, TopicBus, SlowConsumerPolicy, SubscriptionId};
 pub use hooks::{
     ALL_HOOKS, DynamicModuleLoader, HookEvent, HookFailure, HookFault, HookRegistry,
-    IsolationReport, PRE_READY_STARTUP_HOOKS, ExtensionDescriptor, STARTUP_HOOKS,
+    IsolationReport, PRE_READY_STARTUP_HOOKS, ExtensionCatalog, STARTUP_HOOKS,
     SHUTDOWN_HOOKS, SystemClock,
 };
 #[cfg(feature = "work")]
@@ -110,7 +110,7 @@ pub use kv::KvCacheAdapter;
 pub use stores::{InMemoryIdempotencyStore, InMemoryRateLimitStore, SingleNodeLock};
 pub use startup_metrics::{StartupCostReport, measure_startup_costs};
 pub use lifecycle::{
-    LifecycleHook, ModuleCondition, ModuleGraph, OrionPlugin, PipelineStage, ExtensionFault,
+    GuardRef, LifecycleEvent, ModuleCondition, ModuleGraph, OrionPlugin, PipelineStage, ExtensionFault,
     RequestId, ProviderCatalog, MAX_REQUEST_CACHE, Scope,
 };
 pub use pipeline_chain::{
@@ -121,10 +121,10 @@ pub use parallel::{MapReduceOutcome, ParallelExecutor};
 #[cfg(feature = "scheduler")]
 pub use scheduler::{OverlapPolicy, Scheduler, StdThreadTimer, cron_matches_utc};
 pub use cqrs::{Command, CommandBus, CommandHandler, Query, QueryBus, QueryHandler};
-pub use config_center::{LiveConfig, ConfigListener, ConfigSourcePort};
+pub use live_config::{ConfigListener, ConfigSourcePort, LiveConfig};
 pub use watch_port::{
     InMemoryWatchSource, WatchEvent, WatchReceiver, WatchSourcePort, drain_watch,
-    pump_watch_to_config_center,
+    pump_watch_to_live_config,
 };
 pub use log_rotate::RotatingFileLogSink;
 pub use multi_log_sink::MultiLogSink;

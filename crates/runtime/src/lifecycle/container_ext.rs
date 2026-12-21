@@ -8,7 +8,7 @@ use orion_contracts::BoxFuture;
 
 use crate::error::RuntimeError;
 
-use super::{AsyncProviderEntry, ProviderEntry, Scope, ProviderCatalog};
+use super::{ProviderBuild, ProviderRecord, Scope, ProviderCatalog};
 
 impl ProviderCatalog {
     /// Registers a provider rejecting duplicate registrations with [`RuntimeError::ProviderAlreadyRegistered`].
@@ -27,7 +27,7 @@ impl ProviderCatalog {
         F: Fn() -> T + Send + Sync + 'static,
     {
         let id = TypeId::of::<T>();
-        if self.entries.contains_key(&id) || self.async_entries.contains_key(&id) {
+        if self.contains_provider(&id) {
             return Err(RuntimeError::ProviderAlreadyRegistered);
         }
         self.register::<T, F>(scope, deps, factory);
@@ -45,16 +45,16 @@ impl ProviderCatalog {
         F: Fn() -> T + Send + Sync + 'static,
     {
         let id = TypeId::of::<T>();
-        if self.entries.contains_key(&id) || self.async_entries.contains_key(&id) {
+        if self.contains_provider(&id) {
             return Err(RuntimeError::ProviderAlreadyRegistered);
         }
         self.type_names.insert(id, core::any::type_name::<T>());
-        self.entries.insert(
+        self.insert_provider(
+            Scope::Singleton,
             id,
-            ProviderEntry {
-                scope: Scope::Singleton,
+            ProviderRecord {
                 deps,
-                factory: Box::new(move || Arc::new(factory())),
+                build: ProviderBuild::Sync(Box::new(move || Arc::new(factory()))),
                 cached: None,
                 eager: true,
             },
@@ -78,13 +78,19 @@ impl ProviderCatalog {
         F: Fn() -> T + Send + Sync + 'static,
     {
         let id = TypeId::of::<T>();
-        let Some(existing) = self.entries.get_mut(&id) else {
+        if !self.contains_provider(&id) && !self.contains_async_provider(&id) {
             return Err(RuntimeError::ProviderNotFound);
-        };
-        existing.scope = scope;
-        existing.deps = deps;
-        existing.factory = Box::new(move || Arc::new(factory()));
-        existing.cached = None;
+        }
+        self.insert_provider(
+            scope,
+            id,
+            ProviderRecord {
+                deps,
+                build: ProviderBuild::Sync(Box::new(move || Arc::new(factory()))),
+                cached: None,
+                eager: false,
+            },
+        );
         Ok(())
     }
 
@@ -104,28 +110,10 @@ impl ProviderCatalog {
         F: Fn() -> BoxFuture<'static, Result<T, RuntimeError>> + Send + Sync + 'static,
     {
         let id = TypeId::of::<T>();
-        if self.entries.contains_key(&id) || self.async_entries.contains_key(&id) {
+        if self.contains_async_provider(&id) {
             return Err(RuntimeError::ProviderAlreadyRegistered);
         }
-        self.type_names.insert(id, core::any::type_name::<T>());
-        let erased: super::AsyncFactory = Arc::new(move || {
-            let future = factory();
-            Box::pin(async move {
-                future.await.map(|value| {
-                    let erased: Arc<dyn Any + Send + Sync> = Arc::new(value);
-                    erased
-                })
-            })
-        });
-        self.async_entries.insert(
-            id,
-            AsyncProviderEntry {
-                scope,
-                deps,
-                factory: erased,
-                cached: None,
-            },
-        );
+        self.register_async_in(scope, deps, factory);
         Ok(())
     }
 
@@ -137,24 +125,26 @@ impl ProviderCatalog {
     /// [`RuntimeError::SingletonRequestCapture`] if registered as [`Scope::RequestScope`].
     pub fn resolve_strict<T: Any + Send + Sync + 'static>(&mut self) -> Result<Arc<T>, RuntimeError> {
         let id = TypeId::of::<T>();
-        let Some(entry) = self.entries.get_mut(&id) else {
-            return Err(RuntimeError::ProviderNotFound);
-        };
-        if entry.scope == Scope::RequestScope {
+        if self.request_scoped.contains_key(&id) {
             return Err(RuntimeError::SingletonRequestCapture);
         }
-        let scope = entry.scope;
+        let (scope, entry) = self.lookup_provider_mut(&id).ok_or(RuntimeError::ProviderNotFound)?;
         let raw = match scope {
             Scope::Singleton => {
                 if let Some(ref cached) = entry.cached {
                     Arc::clone(cached)
-                } else {
-                    let built = (entry.factory)();
+                } else if let ProviderBuild::Sync(factory) = &entry.build {
+                    let built = factory();
                     entry.cached = Some(Arc::clone(&built));
                     built
+                } else {
+                    return Err(RuntimeError::ProviderNotFound);
                 }
             }
-            Scope::Transient => (entry.factory)(),
+            Scope::Transient => match &entry.build {
+                ProviderBuild::Sync(factory) => factory(),
+                ProviderBuild::Async(_) => return Err(RuntimeError::ProviderNotFound),
+            },
             Scope::RequestScope => return Err(RuntimeError::SingletonRequestCapture),
         };
         if scope == Scope::Singleton {
@@ -169,22 +159,11 @@ impl ProviderCatalog {
     ///
     /// Returns [`RuntimeError::SingletonRequestCapture`] on invalid scope capture.
     pub fn validate_scopes(&self) -> Result<(), RuntimeError> {
-        let is_request_scoped = |dep_id: &TypeId| {
-            self.entries
-                .get(dep_id)
-                .is_some_and(|dep| dep.scope == Scope::RequestScope)
-                || self
-                    .async_entries
-                    .get(dep_id)
-                    .is_some_and(|dep| dep.scope == Scope::RequestScope)
+        let captures_request = |entry: &ProviderRecord| {
+            entry.deps.iter().any(|dep_id| self.request_scoped.contains_key(dep_id) || self.async_request_scoped.contains_key(dep_id))
         };
-        for entry in self.entries.values() {
-            if entry.scope == Scope::Singleton && entry.deps.iter().any(is_request_scoped) {
-                return Err(RuntimeError::SingletonRequestCapture);
-            }
-        }
-        for entry in self.async_entries.values() {
-            if entry.scope == Scope::Singleton && entry.deps.iter().any(is_request_scoped) {
+        for entry in self.singletons.values().chain(self.async_singletons.values()) {
+            if captures_request(entry) {
                 return Err(RuntimeError::SingletonRequestCapture);
             }
         }
@@ -201,7 +180,7 @@ impl ProviderCatalog {
     /// [`RuntimeError::DiCycleDetected`] on dependency cycles.
     pub fn build_eager(&mut self) -> Result<usize, RuntimeError> {
         self.validate_scopes()?;
-        let ids: Vec<TypeId> = self.entries.keys().copied().collect();
+        let ids: Vec<TypeId> = self.provider_ids();
         let mut temp = BTreeSet::new();
         let mut perm = BTreeSet::new();
         let mut order = Vec::new();
@@ -210,9 +189,10 @@ impl ProviderCatalog {
         }
         let mut constructed = 0_usize;
         for id in order {
-            let built_opt = match self.entries.get_mut(&id) {
-                Some(entry) if entry.eager && entry.scope == Scope::Singleton && entry.cached.is_none() => {
-                    let built = (entry.factory)();
+            let built_opt = match self.singletons.get_mut(&id) {
+                Some(entry) if entry.eager && entry.cached.is_none() => {
+                    let ProviderBuild::Sync(factory) = &entry.build else { return Err(RuntimeError::ProviderNotFound) };
+                    let built = factory();
                     entry.cached = Some(Arc::clone(&built));
                     Some(built)
                 }
@@ -239,7 +219,7 @@ impl ProviderCatalog {
         if !temp.insert(id) {
             return Err(RuntimeError::DiCycleDetected);
         }
-        if let Some(entry) = self.entries.get(&id) {
+        if let Some((_, entry)) = self.lookup_provider(&id) {
             for &dep in &entry.deps {
                 self.visit_provider(dep, temp, perm, order)?;
             }
