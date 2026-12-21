@@ -244,3 +244,27 @@ async fn config_endpoint_renders_effective_fields_only_when_installed() {
         render_admin_response(&request("GET"), &bare, &orion_contracts::CancellationToken::new()).await;
     assert_eq!(status, 404, "no installed config means no /_config surface");
 }
+
+#[tokio::test]
+    async fn metrics_body_includes_sampled_process_stats_when_reporter_attached() {
+        use std::collections::BTreeMap;
+
+        use super::render::render_admin_response;
+        use crate::http_server::{AdminRuntimeConfig, HttpRequest};
+        let reporter = std::sync::Arc::new(crate::stats_reporter::StatsReporter::new(std::sync::Arc::new(|| 250)));
+        let runtime = AdminRuntimeConfig {
+            stats_reporter: Some(reporter),
+            ..AdminRuntimeConfig::default()
+        };
+        let request = HttpRequest {
+            method: String::from("GET"),
+            path: String::from("/metrics"),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            is_http2: false,
+        };
+        let (status, _headers, body) = render_admin_response(&request, &runtime, &orion_contracts::CancellationToken::new()).await;
+        assert_eq!(status, 200);
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("orion_process_cpu_milli 250"), "sampled process stats appended: {text}");
+    }

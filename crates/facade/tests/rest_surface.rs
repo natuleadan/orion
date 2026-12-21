@@ -128,3 +128,24 @@ fn cookie_attrs_sanitize_injected_attributes() {
     assert!(cookies.contains("Path=/ok_evil"), "path sanitized: {cookies}");
     let _map: BTreeMap<String, String> = BTreeMap::new();
 }
+
+#[tokio::test]
+async fn global_error_handler_renders_handler_failures() {
+    use orion_contracts::{DomainError, ErrorKind};
+    use orion_facade::respond;
+    let invoker = RestRouterInvoker::new().get("/boom", |_req| {
+        Box::pin(async { Err(DomainError::new(ErrorKind::Internal, "BOOM", "kaboom")) })
+    });
+    let app = AppBuilder::default()
+        .with_mode(StartMode::Embedded)
+        .with_invoker(Arc::new(invoker))
+        .with_error_handler(Arc::new(|_ctx, error| {
+            Some(respond::text(418, error.code()))
+        }))
+        .build()
+        .expect("embedded app builds");
+    let serverless = app.to_serverless().expect("bridge converts");
+    let response = serverless.handle(ServerlessRequest::new("GET", "/boom")).await;
+    assert_eq!(response.status, 418, "global renderer replaces the default failure rendering");
+    assert_eq!(response.body, b"BOOM");
+}

@@ -155,3 +155,26 @@ fn nested_groups_register_under_accumulated_prefixes() {
     let params = std::collections::BTreeMap::from([(String::from("id"), String::from("9"))]);
     assert_eq!(router.url_for("user", &params).as_deref(), Some("/api/v1/users/9"));
 }
+
+#[test]
+fn exact_literal_matches_percent_decoded_segment() {
+    let mut router = Router::new();
+    router.add_route("GET", "/caf\u{e9}", "menu");
+    assert!(router.match_route("GET", "/caf%C3%A9").is_some(), "encoded exact literal matches decoded");
+    assert!(router.match_route("GET", "/other").is_none(), "different literal still misses");
+}
+
+#[test]
+fn case_insensitive_index_keeps_exact_bucket() {
+    let mut relaxed = Router::new().with_case_insensitive();
+    relaxed.add_route("GET", "/Health/Status", "h");
+    assert!(relaxed.match_route("GET", "/HEALTH/status").is_some(), "folded index still finds the route");
+    assert!(relaxed.match_route("GET", "/nope/status").is_none(), "other first segments miss");
+}
+
+#[test]
+fn encoded_ascii_first_segment_reaches_exact_bucket() {
+    let mut router = Router::new();
+    router.add_route("GET", "/api/ping", "pong");
+    assert!(router.match_route("GET", "/%61pi/ping").is_some(), "percent-encoded first segment finds the exact bucket");
+}
