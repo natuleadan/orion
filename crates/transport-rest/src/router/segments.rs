@@ -6,7 +6,7 @@ use orion_contracts::{Constraint, DecodedStr, MaxBytes, Uuid};
 
 use crate::error::RestError;
 
-use super::pattern::{BuiltinSpec, MatchOptions, MixedCaptures, Segment, SegmentPart, constraint_allows, eval_builtin, is_wildcard, match_mixed};
+use super::pattern::{BuiltinSpec, MatchOptions, MixedCaptures, Segment, SegmentPart, constraint_allows, eval_builtin, is_wildcard, match_mixed, split_constraint_args};
 
 pub(super) fn segments_conflict(
     existing: &[Segment],
@@ -131,7 +131,7 @@ pub(super) fn probe_segments(
         pending.iter().all(|entry| match entry {
             PendingCapture::Whole { idx, constraint: Some(name), spec } => {
                 let decoded = decode_path_component(req[*idx]).unwrap_or_default();
-                if constraints.contains_key(name.as_str()) {
+                if constraints.contains_key(split_constraint_args(name).0) {
                     constraint_allows(constraints, name, &decoded)
                 } else {
                     spec.map_or_else(|| constraint_allows(constraints, name, &decoded), |parsed| eval_builtin(parsed, &decoded))
@@ -139,7 +139,7 @@ pub(super) fn probe_segments(
             }
             PendingCapture::Whole { constraint: None, .. } => true,
             PendingCapture::Mixed(captures) => captures.iter().all(|(_, value, constraint, spec)| {
-                if constraint.as_ref().is_some_and(|name| constraints.contains_key(name.as_str())) {
+                if constraint.as_ref().is_some_and(|name| constraints.contains_key(split_constraint_args(name).0)) {
                     constraint.as_ref().is_none_or(|name| constraint_allows(constraints, name, value))
                 } else {
                     spec.map_or_else(

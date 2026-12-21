@@ -166,11 +166,11 @@ fn download_headers_are_emitted_for_the_named_asset() {
         &request(&[]),
         "report.csv",
         &store,
-        &AssetDelivery::new().as_download(),
+        &AssetDelivery::new().as_attachment(),
     );
     assert!(response
         .header("content-disposition")
-        .is_some_and(|value| value.starts_with("attachment; filename*=UTF-8''")));
+        .is_some_and(|value| value.starts_with("attachment; filename=\"report.csv\"")));
     assert_eq!(response.header("content-security-policy"), Some("sandbox"));
 }
 

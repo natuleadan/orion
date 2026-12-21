@@ -13,10 +13,11 @@ mod group;
 mod index;
 mod url_build;
 mod pattern;
+pub use pattern::{ConstraintPredicate, ConstraintRegistry, SimpleConstraintFn, WithArgsConstraintFn};
 mod scan;
 mod segments;
 use index::RouteIndex;
-use pattern::{ConstraintRegistry, MatchOptions, Segment, parse_pattern_expansions, split_path};
+use pattern::{MatchOptions, Segment, parse_pattern_expansions, split_path};
 
 pub use group::GroupRegistrar;
 pub use url_build::build_route_url;
@@ -180,17 +181,31 @@ impl<H> Router<H> {
         }
     }
 
+    /// Creates an empty [`Router`] carrying a fixed constraint table.
+    /// Registered predicates win over built-ins; the table is fixed at
+    /// construction (there is no runtime registration).
+    pub fn with_constraints(constraints: ConstraintRegistry) -> Self {
+        Self {
+            routes: Vec::new(),
+            index: RouteIndex::default(),
+            trailing_optins: Vec::new(),
+            constraints: Arc::new(constraints),
+            case_insensitive: false,
+        }
+    }
+
 }
 
 impl<H: Clone> Router<H> {
  /// Registers a route for `method` and `pattern` (e.g. `"/users/:id"` or `"/files/*rest"`).
     ///
     /// Pattern syntax: `:name` captures one segment, `*name` captures the
-    /// remaining tail (possibly empty), `*name+` requires at least one tail
-    /// segment, `:name?` makes a whole segment optional, mixed segments may
-    /// embed captures (`"file-:name.:ext"`), and `:name<constraint>` applies
-    /// a named predicate (built-ins: `int`, `uint`, `bool`, `uuid`, `float`,
-    /// `alpha`, `alnum`, `hex`; custom ones via [`Self::register_constraint`]).
+    /// remaining tail (possibly empty), `**name` requires at least one tail
+    /// segment, `:name~` makes a whole segment optional, mixed segments may
+    /// embed captures (`"file-:name.:ext"`), and `:name{constraint}` applies
+    /// a named predicate (built-ins: `integer`, `unsigned`, `boolean`, `uuid`,
+    /// `decimal`, `letters`, `alphanumeric`, `hexadecimal`; custom ones via
+    /// [`Self::with_constraints`]). Combined specs join with `&`.
     /// A failed constraint makes the route not match.
     ///
     /// # Panics
@@ -370,6 +385,14 @@ impl<H> Router<H> {
             };
         }
         RouteResolution::NotFound
+    }
+
+    /// Returns whether resolution finds any route (matched, HEAD
+    /// fallback, method mismatch, trailing-slash redirect, or
+    /// malformed match) for `(method, path)`.
+    #[must_use]
+    pub fn route_matches(&self, method: &str, path: &str) -> bool {
+        self.resolve(method, path) != RouteResolution::NotFound
     }
 
     /// Returns the sorted `Allow` value for `path`, deriving `HEAD` from `GET`.

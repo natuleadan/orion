@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::Router;
 use super::index::RouteIndex;
-use super::pattern::{self, Segment};
+use super::pattern::{self, ConstraintPredicate, Segment};
 use super::RoutePolicy;
 
 /// Always-concatenating join for registrars (unlike the historical
@@ -68,22 +68,49 @@ impl<H> core::fmt::Debug for GroupRegistrar<'_, H> {
 }
 
 impl<H> super::Router<H> {
+    /// Returns whether ASCII case-insensitive matching is enabled.
+    #[must_use]
+    pub const fn case_insensitive(&self) -> bool {
+        self.case_insensitive
+    }
+
+
+    /// Inherits the constraint table and case-insensitivity
+    /// from `other` (snapshot at call time; later registrations
+    /// on `other` do not propagate).
+    pub fn inherit_configuration_from(&mut self, other: &Self) {
+        self.constraints = std::sync::Arc::clone(&other.constraints);
+        if other.case_insensitive {
+            self.enable_case_insensitive();
+        }
+    }
+
+    /// Returns whether the named constraint is known to this router.
+    #[must_use]
+    pub fn has_constraint(&self, name: &str) -> bool {
+        pattern::constraint_known(name, &self.constraints)
+    }
+
     /// Registers (or replaces) a named constraint predicate usable as
-    /// `:param<name>` in patterns. Registered predicates win over built-ins.
-    /// Register before routes that reference the name; predicates are
-    /// looked up at match time, so replacing one affects routes already
-    /// registered with that name.
+    /// `:param{name}` in patterns. Registered predicates win over
+    /// built-ins. Register before routes that reference the name;
+    /// predicates are looked up at match time, so replacing one
+    /// affects routes already registered with that name.
     pub fn register_constraint<F>(&mut self, name: &str, predicate: F)
     where
         F: Fn(&str) -> bool + Send + Sync + 'static,
     {
-        Arc::make_mut(&mut self.constraints).insert(String::from(name), Arc::new(predicate));
+        Arc::make_mut(&mut self.constraints).insert(String::from(name), pattern::ConstraintPredicate::simple(predicate));
     }
 
-    /// Returns `true` when `name` is a built-in or registered constraint.
-    #[must_use]
-    pub fn has_constraint(&self, name: &str) -> bool {
-        pattern::constraint_known(name, &self.constraints)
+    /// Registers (or replaces) an argument-aware constraint usable
+    /// as `:param<name(arg1,arg2)>`; arguments are pre-split at
+    /// match time into trimmed, optionally quoted strings.
+    pub fn register_constraint_with_args<F>(&mut self, name: &str, predicate: F)
+    where
+        F: Fn(&str, &[String]) -> bool + Send + Sync + 'static,
+    {
+        Arc::make_mut(&mut self.constraints).insert(String::from(name), pattern::ConstraintPredicate::with_args(predicate));
     }
 
     fn rebuild_index(&mut self) {
@@ -130,4 +157,22 @@ impl<H> super::Router<H> {
         super::url_build::build_route_url(&entry.pattern, params)
     }
 
+}
+
+impl ConstraintPredicate {
+    /// Value-only predicate from `predicate`.
+    pub fn simple<F>(predicate: F) -> Self
+    where
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
+        Self::Simple(Arc::new(predicate))
+    }
+
+    /// Argument-aware predicate from `predicate`.
+    pub fn with_args<F>(predicate: F) -> Self
+    where
+        F: Fn(&str, &[String]) -> bool + Send + Sync + 'static,
+    {
+        Self::WithArgs(Arc::new(predicate))
+    }
 }

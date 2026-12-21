@@ -1,6 +1,7 @@
 //! Router registration and precedence tests.
 
 use super::Router;
+use std::collections::BTreeMap;
 
 #[test]
 #[should_panic(expected = "duplicate route")]
@@ -90,13 +91,13 @@ fn wildcard_captures_are_percent_decoded_strictly() {
 #[test]
 fn optional_and_required_wildcard_and_mixed_segments_match() {
     let mut router = Router::new();
-    router.add_route("GET", "/users/:id?", "maybe-user");
+    router.add_route("GET", "/users/:id~", "maybe-user");
     assert!(router.match_route("GET", "/users").is_some(), "optional segment absent matches");
     let one = router.match_route("GET", "/users/42").expect("optional present");
     assert_eq!(one.params.get("id").map(String::as_str), Some("42"));
 
     let mut files = Router::new();
-    files.add_route("GET", "/files/*rest+", "files");
+    files.add_route("GET", "/files/**rest", "files");
     assert!(files.match_route("GET", "/files").is_none(), "required wildcard needs a segment");
     let some = files.match_route("GET", "/files/a/b").expect("tail present");
     assert_eq!(some.params.get("rest").map(String::as_str), Some("a/b"));
@@ -112,10 +113,12 @@ fn optional_and_required_wildcard_and_mixed_segments_match() {
 #[test]
 fn inline_constraints_gate_matching_and_named_routes_build_urls() {
     use std::collections::BTreeMap;
-    let mut router = Router::new();
-    router.register_constraint("even", |value| value.parse::<i64>().is_ok_and(|n| n % 2 == 0));
-    router.add_route_named("GET", "/n/:n<int>", "num", "int-route");
-    router.add_route_named("GET", "/e/:n<even>", "even-route", "even-handler");
+    let mut router = Router::with_constraints(BTreeMap::from([(
+        String::from("even"),
+        super::ConstraintPredicate::Simple(std::sync::Arc::new(|value: &str| value.parse::<i64>().is_ok_and(|n| n % 2 == 0))),
+    )]));
+    router.add_route_named("GET", "/n/:n{integer}", "num", "int-route");
+    router.add_route_named("GET", "/e/:n{even}", "even-route", "even-handler");
     assert!(router.match_route("GET", "/n/42").is_some());
     assert!(router.match_route("GET", "/n/xy").is_none(), "failed builtin constraint does not match");
     assert!(router.match_route("GET", "/e/4").is_some(), "custom constraint passes");
@@ -124,6 +127,47 @@ fn inline_constraints_gate_matching_and_named_routes_build_urls() {
     assert_eq!(router.url_for("num", &params).as_deref(), Some("/n/7"));
     assert_eq!(router.url_for("missing", &params), None);
     assert_eq!(router.url_for("num", &BTreeMap::new()), None, "required param missing");
+}
+
+#[test]
+fn argument_aware_custom_constraints_receive_pattern_args() {
+    let mut router = Router::with_constraints(BTreeMap::from([(
+        String::from("within"),
+        super::ConstraintPredicate::WithArgs(std::sync::Arc::new(|value: &str, args: &[String]| {
+        let (Ok(parsed), Some(lo), Some(hi)) = (
+            value.parse::<i64>(),
+            args.first().and_then(|a| a.parse::<i64>().ok()),
+            args.get(1).and_then(|a| a.parse::<i64>().ok()),
+        ) else {
+            return false;
+        };
+        (lo..=hi).contains(&parsed)
+        }))),
+    ]));
+    router.add_route("GET", "/r/:n{within(10,20)}", "r");
+    assert!(router.match_route("GET", "/r/15").is_some(), "inside the argument range");
+    assert!(router.match_route("GET", "/r/25").is_none(), "outside the argument range");
+    assert!(router.match_route("GET", "/r/abc").is_none(), "non-numeric gated");
+    assert!(router.has_constraint("within"), "base name known regardless of args");
+}
+
+#[test]
+fn quoted_constraint_args_keep_embedded_commas() {
+    let mut router = Router::with_constraints(BTreeMap::from([
+        (
+            String::from("joined"),
+            super::ConstraintPredicate::WithArgs(std::sync::Arc::new(|value: &str, args: &[String]| value == "x" && args == ["a,b", "c"])),
+        ),
+        (
+            String::from("noop"),
+            super::ConstraintPredicate::WithArgs(std::sync::Arc::new(|_value: &str, args: &[String]| args.is_empty())),
+        ),
+    ]));
+    router.add_route("GET", "/q/:v{joined(\"a,b\",c)}", "q");
+    router.add_route("GET", "/n/:v{noop()}", "n");
+    assert!(router.match_route("GET", "/q/x").is_some(), "quoted comma stays one argument");
+    assert!(router.match_route("GET", "/q/y").is_none(), "value still gated");
+    assert!(router.match_route("GET", "/n/anything").is_some(), "empty parens yield zero arguments");
 }
 
 #[test]

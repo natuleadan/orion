@@ -377,7 +377,7 @@ impl AssetStore for InMemoryAssetStore {
 }
 
 /// Formats RFC 5987 `Content-Disposition` and `Content-Security-Policy: sandbox` headers.
-pub fn safe_download_headers(filename: &str) -> [(&'static str, String); 2] {
+pub fn safe_attachment_headers(filename: &str) -> [(&'static str, String); 2] {
     let mut encoded = String::with_capacity(filename.len());
     for byte in filename.as_bytes() {
         let ok = byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'-' | b'_');
@@ -387,10 +387,27 @@ pub fn safe_download_headers(filename: &str) -> [(&'static str, String); 2] {
             let _ = core::fmt::Write::write_fmt(&mut encoded, format_args!("%{byte:02X}"));
         }
     }
+    let plain: String = filename
+        .chars()
+        .map(|ch| match ch {
+            '"' => String::from("\\\""),
+            '\\' => String::from("\\\\"),
+            ch if ch.is_ascii() => ch.to_string(),
+            _ => String::from("_"),
+        })
+        .collect();
+    let needs_encoded_only = filename.bytes().any(|b| matches!(b, b'/' | b'\\' | b'"') || b < 0x20 || b == 0x7f);
+    let disposition = if needs_encoded_only {
+        format!("attachment; filename*=UTF-8''{encoded}")
+    } else if filename.is_ascii() {
+        format!("attachment; filename=\"{plain}\"")
+    } else {
+        format!("attachment; filename=\"{plain}\"; filename*=UTF-8''{encoded}")
+    };
     [
         (
             "content-disposition",
-            format!("attachment; filename*=UTF-8''{encoded}"),
+            disposition,
         ),
         ("content-security-policy", String::from("sandbox")),
     ]

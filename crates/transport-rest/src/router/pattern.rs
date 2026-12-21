@@ -25,8 +25,27 @@ impl core::fmt::Debug for MatchOptions<'_> {
     }
 }
 
+/// Value-only constraint predicate.
+pub type SimpleConstraintFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// Argument-aware constraint predicate.
+pub type WithArgsConstraintFn = Arc<dyn Fn(&str, &[String]) -> bool + Send + Sync>;
+
+/// Named capture predicate: plain value check or argument-aware /// check receiving the pattern-supplied arguments.
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum ConstraintPredicate {
+    /// Value-only predicate.
+    Simple(SimpleConstraintFn),
+    /// Predicate receiving `(value, args)` from `name(a,b)` patterns.
+    WithArgs(WithArgsConstraintFn),
+}
+
 /// Named capture predicates for inline pattern constraints.
-pub(super) type ConstraintRegistry = BTreeMap<String, Arc<dyn Fn(&str) -> bool + Send + Sync>>;
+pub type ConstraintRegistry = BTreeMap<String, ConstraintPredicate>;
+
+impl core::fmt::Debug for ConstraintPredicate {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(match self { Self::Simple(_) => "Simple(..)", Self::WithArgs(_) => "WithArgs(..)" }) }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SegmentPart {
@@ -76,37 +95,35 @@ pub(super) enum BuiltinSpec {
 
 fn parse_builtin_args(rest: &str) -> Vec<i64> {
     let body = rest.trim_start_matches('(').trim_end_matches(')');
-    if body.is_empty() {
-        return Vec::new();
-    }
+    if body.is_empty() { return Vec::new(); }
     let mut parts: Vec<&str> = body.split(',').collect();
-    if parts.len() == 1 && body.contains('-') {
-        parts = body.split('-').collect();
-    }
+    if parts.len() == 1 && body.contains('-') { parts = body.split('-').collect(); }
     parts.iter().filter_map(|part| part.trim().parse::<i64>().ok()).collect()
 }
 
 fn parse_builtin_spec(name: &str) -> Option<BuiltinSpec> {
-    let alpha_end = name.find(|c: char| c.is_ascii_digit() || c == '(').unwrap_or(name.len());
-    let (base, rest) = name.split_at(alpha_end);
-    let args = parse_builtin_args(rest);
+    let (base, args) = match name.split_once('(') {
+        Some((base, _rest)) if name.ends_with(')') => (base, parse_builtin_args(&name[base.len()..])),
+        Some(_) => return None,
+        None => (name, Vec::new()),
+    };
     let spec = match base {
-        "int" if rest.is_empty() => BuiltinSpec::Int,
-        "uint" if rest.is_empty() => BuiltinSpec::Uint,
-        "bool" if rest.is_empty() => BuiltinSpec::Bool,
-        "uuid" | "guid" if rest.is_empty() => BuiltinSpec::Uuid,
-        "float" if rest.is_empty() => BuiltinSpec::Float,
-        "alpha" if rest.is_empty() => BuiltinSpec::Alpha,
-        "alnum" if rest.is_empty() => BuiltinSpec::Alnum,
-        "hex" if rest.is_empty() => BuiltinSpec::Hex,
-        "datetime" if rest.is_empty() => BuiltinSpec::Datetime,
-        "len" if args.len() == 1 => BuiltinSpec::Len(args[0]),
-        "minlen" if args.len() == 1 => BuiltinSpec::MinLen(args[0]),
-        "maxlen" if args.len() == 1 => BuiltinSpec::MaxLen(args[0]),
-        "betweenlen" if args.len() == 2 => BuiltinSpec::BetweenLen(args[0], args[1]),
-        "min" if args.len() == 1 => BuiltinSpec::MinValue(args[0]),
-        "max" if args.len() == 1 => BuiltinSpec::MaxValue(args[0]),
-        "range" if args.len() == 2 => BuiltinSpec::RangeValue(args[0], args[1]),
+        "integer" if args.is_empty() => BuiltinSpec::Int,
+        "unsigned" if args.is_empty() => BuiltinSpec::Uint,
+        "boolean" if args.is_empty() => BuiltinSpec::Bool,
+        "uuid" | "guid" if args.is_empty() => BuiltinSpec::Uuid,
+        "decimal" if args.is_empty() => BuiltinSpec::Float,
+        "letters" if args.is_empty() => BuiltinSpec::Alpha,
+        "alphanumeric" if args.is_empty() => BuiltinSpec::Alnum,
+        "hexadecimal" if args.is_empty() => BuiltinSpec::Hex,
+        "datetime" if args.is_empty() => BuiltinSpec::Datetime,
+        "length" if args.len() == 1 => BuiltinSpec::Len(args[0]),
+        "min_length" if args.len() == 1 => BuiltinSpec::MinLen(args[0]),
+        "max_length" if args.len() == 1 => BuiltinSpec::MaxLen(args[0]),
+        "between_length" if args.len() == 2 => BuiltinSpec::BetweenLen(args[0], args[1]),
+        "minimum" if args.len() == 1 => BuiltinSpec::MinValue(args[0]),
+        "maximum" if args.len() == 1 => BuiltinSpec::MaxValue(args[0]),
+        "within" if args.len() == 2 => BuiltinSpec::RangeValue(args[0], args[1]),
         _ => return None,
     };
     Some(spec)
@@ -115,43 +132,20 @@ fn parse_builtin_spec(name: &str) -> Option<BuiltinSpec> {
 fn is_rfc3339_like(value: &str) -> bool {
     let bytes = value.as_bytes();
     let digit = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_digit);
-    let num2 = |i: usize| -> Option<i64> {
-        let text = value.get(i..i + 2)?;
-        text.parse::<i64>().ok()
-    };
-    if bytes.len() < 10 || !digit(0) || !digit(1) || !digit(2) || !digit(3) || bytes[4] != b'-' || bytes[7] != b'-' {
-        return false;
-    }
+    let num2 = |i: usize| -> Option<i64> { value.get(i..i + 2)?.parse::<i64>().ok() };
+    if bytes.len() < 10 || !digit(0) || !digit(1) || !digit(2) || !digit(3) || bytes[4] != b'-' || bytes[7] != b'-' { return false; }
     let Some(month) = num2(5) else { return false };
     let Some(day) = num2(8) else { return false };
-    if !(1..=12).contains(&month) {
-        return false;
-    }
-    let year: i64 = match value.get(0..4).and_then(|text| text.parse().ok()) {
-        Some(year) => year,
-        None => return false,
-    };
+    if !(1..=12).contains(&month) { return false; }
+    let year: i64 = match value.get(0..4).and_then(|text| text.parse().ok()) { Some(year) => year, None => return false };
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        _ if leap => 29,
-        _ => 28,
-    };
-    if day < 1 || day > max_day {
-        return false;
-    }
-    if bytes.len() == 10 {
-        return true;
-    }
-    if !(matches!(bytes[10], b'T' | b't' | b' ') && digit(11) && digit(13) && bytes.get(14) == Some(&b':')) {
-        return false;
-    }
+    let max_day = match month { 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, 4 | 6 | 9 | 11 => 30, _ if leap => 29, _ => 28 };
+    if day < 1 || day > max_day { return false; }
+    if bytes.len() == 10 { return true; }
+    if !(matches!(bytes[10], b'T' | b't' | b' ') && digit(11) && digit(13) && bytes.get(14) == Some(&b':')) { return false; }
     let Some(hour) = num2(11) else { return false };
     let Some(minute) = num2(14) else { return false };
-    if hour > 23 || minute > 59 {
-        return false;
-    }
+    if hour > 23 || minute > 59 { return false; }
     let mut idx = 17;
     if bytes.get(idx) == Some(&b':') {
         if !(digit(18) && digit(19)) {
@@ -175,6 +169,7 @@ fn is_rfc3339_like(value: &str) -> bool {
         _ => false,
     }
 }
+
 
 pub(super) fn eval_builtin(spec: BuiltinSpec, value: &str) -> bool {
     match spec {
@@ -200,37 +195,58 @@ pub(super) fn eval_builtin(spec: BuiltinSpec, value: &str) -> bool {
     }
 }
 
-/// Whether `name` names a built-in or registered constraint. Combined
-/// specs (`"int;min0"`) require every part to be known.
-/// Pre-parses a single built-in constraint into its spec at
-/// registration time; registered predicates and combined specs
-/// keep the string form (`None`).
+/// Whether `name` names a built-in or registered constraint (combined specs joined by `&` require every part).
+/// Splits a constraint term into base name and pattern arguments.
+pub(super) fn split_constraint_args(part: &str) -> (&str, Vec<String>) {
+    let Some(open) = part.find('(') else { return (part, Vec::new()) };
+    if !part.ends_with(')') || open == 0 { return (part, Vec::new()); }
+    let inner = &part[open + 1..part.len() - 1];
+    if inner.trim().is_empty() { return (&part[..open], Vec::new()); }
+    let mut raw_args: Vec<String> = Vec::new(); let mut current = String::new(); let mut quote: Option<char> = None;
+    for ch in inner.chars() {
+        match quote {
+            Some(active) if ch == active => { quote = None; current.push(ch); }
+            None if ch == '"' || ch == '\'' => { quote = Some(ch); current.push(ch); }
+            None if ch == ',' => raw_args.push(std::mem::take(&mut current)),
+            _ => current.push(ch),
+        }
+    } raw_args.push(current);
+    let args = raw_args.iter().map(|arg| {
+        let trimmed = arg.trim();
+        let unquoted = trimmed.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(trimmed);
+        let unquoted = unquoted.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')).unwrap_or(unquoted); String::from(unquoted)
+    }).collect(); (&part[..open], args)
+}
+
 pub(super) fn preparse_spec(constraint: &str, registry: &ConstraintRegistry) -> Option<BuiltinSpec> {
-    if registry.contains_key(constraint) || constraint.contains(';') {
-        return None;
-    }
+    let (base, _args) = split_constraint_args(constraint);
+    if registry.contains_key(base) || constraint.contains('&') { return None; }
     parse_builtin_spec(constraint)
 }
 
 pub(super) fn constraint_known(name: &str, registry: &ConstraintRegistry) -> bool {
-    name.split(';').all(|part| registry.contains_key(part) || parse_builtin_spec(part).is_some())
+    name.split('&').all(|part| {
+        let (base, _args) = split_constraint_args(part.trim()); registry.contains_key(base) || parse_builtin_spec(part.trim()).is_some()
+    })
 }
 
-/// Evaluates a named constraint; registered predicates win over built-ins.
-/// Combined specs (`"int;min0"`) require every part to pass.
+/// Evaluates a named constraint; registered win over built-ins (combined `&` specs require every part).
 pub(super) fn constraint_allows(registry: &ConstraintRegistry, name: &str, value: &str) -> bool {
-    name.split(';').all(|part| match registry.get(part) {
-        Some(f) => f(value),
-        None => parse_builtin_spec(part).is_some_and(|spec| eval_builtin(spec, value)),
+    name.split('&').all(|part| {
+        let part = part.trim();
+        let (base, args) = split_constraint_args(part);
+        match registry.get(base) {
+            Some(ConstraintPredicate::Simple(f)) => args.is_empty() && f(value), Some(ConstraintPredicate::WithArgs(f)) => f(value, &args),
+            None => parse_builtin_spec(part).is_some_and(|spec| eval_builtin(spec, value)),
+        }
     })
 }
 
 /// Parses one raw pattern segment into a [`Segment`].
 pub(super) fn parse_segment(seg: &str) -> Segment {
-    if let Some(rest) = seg.strip_prefix('*').or_else(|| seg.strip_prefix('+')) {
-        let required = seg.starts_with('+') || rest.ends_with('+');
-        let name = rest.strip_suffix('+').unwrap_or(rest);
-        assert!(!name.contains('<'), "constraints are not supported on wildcard segments: {seg}");
+    if let Some(rest) = seg.strip_prefix("**").map(|rest| (rest, true)).or_else(|| seg.strip_prefix('*').map(|rest| (rest, false))) {
+        let (name, required) = rest;
+        assert!(!name.contains('{'), "constraints are not supported on wildcard segments: {seg}");
         return if required {
             Segment::WildcardRequired(String::from(name))
         } else {
@@ -255,8 +271,8 @@ pub(super) fn parse_segment(seg: &str) -> Segment {
                     }
                     let mut constraint = None;
                     let mut next = end;
-                    if bytes.get(end) == Some(&b'<') {
-                        match seg[end + 1..].find('>') {
+                    if bytes.get(end) == Some(&b'{') {
+                        match seg[end + 1..].find('}') {
                             Some(close) => {
                                 constraint = Some(String::from(&seg[end + 1..end + 1 + close]));
                                 next = end + 2 + close;
@@ -299,14 +315,14 @@ pub(super) fn parse_segment(seg: &str) -> Segment {
 }
 
 /// Parses a full pattern into concrete segment lists, expanding optional
-/// whole-segment params (`:name?`) and wildcards (`*name?`) by presence.
+/// whole-segment params (`:name~`) and wildcards (`*name~`) by presence.
 /// At most six optional segments are accepted per pattern.
 pub(super) fn parse_pattern_expansions(pattern: &str, registry: &ConstraintRegistry) -> Vec<Vec<Segment>> {
     let raws = split_path(pattern);
     let mut optionals = 0_usize;
     let mut parsed: Vec<(Segment, bool)> = Vec::with_capacity(raws.len());
     for raw in &raws {
-        let (base, optional) = match raw.strip_suffix('?') {
+        let (base, optional) = match raw.strip_suffix('~') {
             Some(stripped) if (stripped.starts_with(':') || stripped.starts_with('*')) && stripped.len() > 1 => {
                 optionals += 1;
                 (stripped, true)
