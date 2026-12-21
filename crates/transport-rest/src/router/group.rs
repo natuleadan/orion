@@ -90,13 +90,11 @@ impl<H> super::Router<H> {
         self.index = RouteIndex::default();
         for idx in 0..self.routes.len() {
             let method = self.routes[idx].method.clone();
-            let first_exact = if self.case_insensitive {
-                None
-            } else {
-                match self.routes[idx].segments.first() {
-                    Some(Segment::Exact(lit)) => Some(lit.clone()),
-                    _ => None,
+            let first_exact = match self.routes[idx].segments.first() {
+                Some(Segment::Exact(lit)) if lit.is_ascii() && !lit.contains('%') => {
+                    Some(if self.case_insensitive { lit.to_ascii_lowercase() } else { lit.clone() })
                 }
+                _ => None,
             };
             self.index.insert(idx, &method, first_exact.as_deref());
         }

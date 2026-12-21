@@ -31,18 +31,22 @@ pub(super) type ConstraintRegistry = BTreeMap<String, Arc<dyn Fn(&str) -> bool +
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SegmentPart {
     Literal(String),
-    Capture { name: String, constraint: Option<String> },
+    Capture { name: String, constraint: Option<String>, spec: Option<BuiltinSpec> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Segment {
     Exact(String),
     Param(String),
-    Constrained { name: String, constraint: String },
+    Constrained { name: String, constraint: String, spec: Option<BuiltinSpec> },
     Mixed(Vec<SegmentPart>),
     Wildcard(String),
     WildcardRequired(String),
 }
+
+/// Captures produced by one mixed segment: name, value,
+/// constraint source text, and its pre-parsed built-in spec.
+pub(super) type MixedCaptures = Vec<(String, String, Option<String>, Option<BuiltinSpec>)>;
 
 pub(super) fn is_wildcard(seg: &Segment) -> bool {
     matches!(seg, Segment::Wildcard(_) | Segment::WildcardRequired(_))
@@ -51,7 +55,7 @@ pub(super) fn is_wildcard(seg: &Segment) -> bool {
 
 /// Parsed form of a built-in constraint specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BuiltinSpec {
+pub(super) enum BuiltinSpec {
     Int,
     Uint,
     Bool,
@@ -172,7 +176,7 @@ fn is_rfc3339_like(value: &str) -> bool {
     }
 }
 
-fn eval_builtin(spec: BuiltinSpec, value: &str) -> bool {
+pub(super) fn eval_builtin(spec: BuiltinSpec, value: &str) -> bool {
     match spec {
         BuiltinSpec::Int => value.parse::<i64>().is_ok(),
         BuiltinSpec::Uint => value.parse::<u64>().is_ok(),
@@ -198,6 +202,16 @@ fn eval_builtin(spec: BuiltinSpec, value: &str) -> bool {
 
 /// Whether `name` names a built-in or registered constraint. Combined
 /// specs (`"int;min0"`) require every part to be known.
+/// Pre-parses a single built-in constraint into its spec at
+/// registration time; registered predicates and combined specs
+/// keep the string form (`None`).
+pub(super) fn preparse_spec(constraint: &str, registry: &ConstraintRegistry) -> Option<BuiltinSpec> {
+    if registry.contains_key(constraint) || constraint.contains(';') {
+        return None;
+    }
+    parse_builtin_spec(constraint)
+}
+
 pub(super) fn constraint_known(name: &str, registry: &ConstraintRegistry) -> bool {
     name.split(';').all(|part| registry.contains_key(part) || parse_builtin_spec(part).is_some())
 }
@@ -253,6 +267,7 @@ pub(super) fn parse_segment(seg: &str) -> Segment {
                     parts.push(SegmentPart::Capture {
                         name: String::from(&seg[start..end]),
                         constraint,
+                        spec: None,
                     });
                     i = next;
                     literal_start = next;
@@ -271,10 +286,10 @@ pub(super) fn parse_segment(seg: &str) -> Segment {
             );
         }
         if parts.len() == 1
-            && let SegmentPart::Capture { name, constraint } = &parts[0]
+            && let SegmentPart::Capture { name, constraint, spec } = &parts[0]
         {
             return match constraint {
-                Some(c) => Segment::Constrained { name: name.clone(), constraint: c.clone() },
+                Some(c) => Segment::Constrained { name: name.clone(), constraint: c.clone(), spec: *spec },
                 None => Segment::Param(name.clone()),
             };
         }
@@ -298,7 +313,20 @@ pub(super) fn parse_pattern_expansions(pattern: &str, registry: &ConstraintRegis
             }
             _ => (*raw, false),
         };
-        let segment = parse_segment(base);
+        let mut segment = parse_segment(base);
+        match &mut segment {
+            Segment::Constrained { constraint, spec, .. } => {
+                *spec = preparse_spec(constraint, registry);
+            }
+            Segment::Mixed(parts) => {
+                for part in parts.iter_mut() {
+                    if let SegmentPart::Capture { constraint: Some(c), spec, .. } = part {
+                        *spec = preparse_spec(c, registry);
+                    }
+                }
+            }
+            _ => {}
+        }
         for part_seg in [&segment] {
             match part_seg {
                 Segment::Constrained { constraint, .. } => {
@@ -366,7 +394,7 @@ pub(super) fn match_mixed(
     parts: &[SegmentPart],
     text: &str,
     options: &MatchOptions<'_>,
-) -> Option<Vec<(String, String, Option<String>)>> {
+) -> Option<MixedCaptures> {
     fn slice_starts_with(haystack: &str, needle: &str, options: &MatchOptions<'_>) -> bool {
         if options.insensitive {
             haystack
@@ -399,7 +427,7 @@ pub(super) fn match_mixed(
         text: &str,
         pos: usize,
         options: &MatchOptions<'_>,
-        out: &mut Vec<(String, String, Option<String>)>,
+        out: &mut MixedCaptures,
     ) -> bool {
         let Some((part, rest)) = parts.split_first() else {
             return pos == text.len();
@@ -408,7 +436,7 @@ pub(super) fn match_mixed(
             SegmentPart::Literal(lit) => {
                 slice_starts_with(&text[pos..], lit, options) && go(rest, text, pos + lit.len(), options, out)
             }
-            SegmentPart::Capture { name, constraint } => {
+            SegmentPart::Capture { name, constraint, spec } => {
                 let mut search_from = pos;
                 loop {
                     let end = match rest.first() {
@@ -421,7 +449,7 @@ pub(super) fn match_mixed(
                         _ => text.len(),
                     };
                     if end > pos {
-                        out.push((name.clone(), String::from(&text[pos..end]), constraint.clone()));
+                        out.push((name.clone(), String::from(&text[pos..end]), constraint.clone(), *spec));
                         if go(rest, text, end, options, out) {
                             return true;
                         }

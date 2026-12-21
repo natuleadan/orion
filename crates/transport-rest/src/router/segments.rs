@@ -6,7 +6,7 @@ use orion_contracts::{Constraint, DecodedStr, MaxBytes, Uuid};
 
 use crate::error::RestError;
 
-use super::pattern::{MatchOptions, Segment, SegmentPart, constraint_allows, is_wildcard, match_mixed};
+use super::pattern::{BuiltinSpec, MatchOptions, MixedCaptures, Segment, SegmentPart, constraint_allows, eval_builtin, is_wildcard, match_mixed};
 
 pub(super) fn segments_conflict(
     existing: &[Segment],
@@ -53,8 +53,8 @@ pub(super) fn segments_conflict(
 /// invalid capture. Validation runs only after complete structural success:
 /// a length or literal mismatch is `None`, never an error.
 enum PendingCapture {
-    Whole { idx: usize, constraint: Option<String> },
-    Mixed(Vec<(String, String, Option<String>)>),
+    Whole { idx: usize, constraint: Option<String>, spec: Option<BuiltinSpec> },
+    Mixed(MixedCaptures),
 }
 
 fn match_one(
@@ -66,21 +66,26 @@ fn match_one(
 ) -> Result<bool, RestError> {
     match seg {
         Segment::Exact(lit) => Ok(match raw {
-            Some(raw) => raw == lit.as_str() || (options.insensitive && raw.eq_ignore_ascii_case(lit)),
+            Some(raw) => {
+                raw == lit.as_str()
+                    || (options.insensitive && raw.eq_ignore_ascii_case(lit))
+                    || (raw.contains('%')
+                        && decode_path_component(raw).is_ok_and(|decoded| decoded == *lit || (options.insensitive && decoded.eq_ignore_ascii_case(lit))))
+            }
             None => false,
         }),
         Segment::Param(_) => {
             if raw.is_none() {
                 return Ok(false);
             }
-            pending.push(PendingCapture::Whole { idx: req_idx, constraint: None });
+            pending.push(PendingCapture::Whole { idx: req_idx, constraint: None, spec: None });
             Ok(true)
         }
-        Segment::Constrained { constraint, .. } => {
+        Segment::Constrained { constraint, spec, .. } => {
             if raw.is_none() {
                 return Ok(false);
             }
-            pending.push(PendingCapture::Whole { idx: req_idx, constraint: Some(constraint.clone()) });
+            pending.push(PendingCapture::Whole { idx: req_idx, constraint: Some(constraint.clone()), spec: *spec });
             Ok(true)
         }
         Segment::Mixed(parts) => {
@@ -124,13 +129,24 @@ pub(super) fn probe_segments(
     let mut pending: Vec<PendingCapture> = Vec::new();
     let constraints_ok = |pending: &[PendingCapture]| -> bool {
         pending.iter().all(|entry| match entry {
-            PendingCapture::Whole { idx, constraint: Some(name) } => {
+            PendingCapture::Whole { idx, constraint: Some(name), spec } => {
                 let decoded = decode_path_component(req[*idx]).unwrap_or_default();
-                constraint_allows(constraints, name, &decoded)
+                if constraints.contains_key(name.as_str()) {
+                    constraint_allows(constraints, name, &decoded)
+                } else {
+                    spec.map_or_else(|| constraint_allows(constraints, name, &decoded), |parsed| eval_builtin(parsed, &decoded))
+                }
             }
             PendingCapture::Whole { constraint: None, .. } => true,
-            PendingCapture::Mixed(captures) => captures.iter().all(|(_, value, constraint)| {
-                constraint.as_ref().is_none_or(|name| constraint_allows(constraints, name, value))
+            PendingCapture::Mixed(captures) => captures.iter().all(|(_, value, constraint, spec)| {
+                if constraint.as_ref().is_some_and(|name| constraints.contains_key(name.as_str())) {
+                    constraint.as_ref().is_none_or(|name| constraint_allows(constraints, name, value))
+                } else {
+                    spec.map_or_else(
+                        || constraint.as_ref().is_none_or(|name| constraint_allows(constraints, name, value)),
+                        |parsed| eval_builtin(parsed, value),
+                    )
+                }
             }),
         })
     };
@@ -291,7 +307,7 @@ pub(super) fn materialize_params(
             Segment::Mixed(parts) => {
                 let decoded = decode_path_component(req[ridx])?;
                 if let Some(captures) = match_mixed(parts, &decoded, options) {
-                    for (cap_name, value, _constraint) in captures {
+                    for (cap_name, value, _constraint, _spec) in captures {
                         params.insert(cap_name, value);
                     }
                 }

@@ -246,13 +246,11 @@ impl<H: Clone> Router<H> {
                 !self.routes.iter().any(|entry| entry.method == upper && segments_conflict(&entry.segments, &segments, &options)),
                 "duplicate route: {upper} {pattern}"
             );
-            let first_exact = if self.case_insensitive {
-                None
-            } else {
-                match segments.first() {
-                    Some(Segment::Exact(lit)) => Some(lit.clone()),
-                    _ => None,
+            let first_exact = match segments.first() {
+                Some(Segment::Exact(lit)) if lit.is_ascii() && !lit.contains('%') => {
+                    Some(if self.case_insensitive { lit.to_ascii_lowercase() } else { lit.clone() })
                 }
+                _ => None,
             };
             prepared.push((
                 self.routes.len() + prepared.len(),

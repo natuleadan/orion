@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use super::RouteEntry;
 use super::index::RouteIndex;
 use super::pattern::MatchOptions;
-use super::segments::{probe_segments, score_cmp};
+use super::segments::{decode_path_component, probe_segments, score_cmp};
 
 /// Ascending merge of two ascending index lists (bucket + global), lazily.
 struct Merged<'a> {
@@ -60,9 +60,7 @@ pub(super) fn scan_method<H>(
     req: &[&str],
     options: &MatchOptions<'_>,
 ) -> Result<Option<usize>, crate::error::RestError> {
-    let exact: &[usize] = req
-        .first()
-        .map_or(&[], |first| index.exact_for(method, first));
+    let exact: &[usize] = req.first().map_or(&[], |first| index.exact_for(method, &lookup_key(first, options)));
     let global = index.global_for(method);
     let mut scratch: Vec<u8> = Vec::new();
     let mut best: Option<(usize, usize)> = None;
@@ -107,7 +105,7 @@ pub(super) fn scan_resolve<H>(
 ) -> ResolveScan {
     let mut candidates: Vec<usize> = Vec::new();
     if let Some(first) = req.first() {
-        for bucket in index.segment_methods(first) {
+        for bucket in index.segment_methods(&lookup_key(first, options)) {
             candidates.extend(bucket.iter().copied());
         }
     }
@@ -148,4 +146,21 @@ pub(super) fn format_allow(methods: &BTreeSet<String>) -> String {
         methods.insert(String::from("HEAD"));
     }
     methods.into_iter().collect::<Vec<_>>().join(", ")
+}
+
+/// Bucket lookup key for a request first segment: percent-decodes
+/// when encoded and ASCII-folds when insensitive, borrowing the
+/// original segment whenever neither transformation applies.
+fn lookup_key<'a>(first: &'a str, options: &MatchOptions<'_>) -> std::borrow::Cow<'a, str> {
+    let insensitive = options.insensitive;
+    let decoded: std::borrow::Cow<'_, str> = if first.contains('%') {
+        std::borrow::Cow::Owned(decode_path_component(first).unwrap_or_else(|_e| String::from(first)))
+    } else {
+        std::borrow::Cow::Borrowed(first)
+    };
+    if insensitive && decoded.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(decoded.to_ascii_lowercase())
+    } else {
+        decoded
+    }
 }
