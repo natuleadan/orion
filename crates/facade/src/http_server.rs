@@ -19,7 +19,7 @@ use crate::pipeline::Pipeline;
 use crate::server_config::ServerTimeouts;
 #[path = "admin_server.rs"]
 mod admin_server;
-pub use admin_server::{serve_admin, serve_admin_with_config};
+pub use admin_server::{serve_admin, serve_admin_with_config, serve_admin_with_stats_reporter};
 pub(crate) use admin_server::{
     AdminRuntimeConfig, evaluate_registered_probe, serve_admin_runtime,
 };
@@ -165,7 +165,7 @@ pub async fn serve_http_with_drain_ms(
         .await
         .map_err(|_err| internal("bind failed"))?;
     if let Some(hooks) = &hooks {
-        let _ready_emitted = hooks.emit_server_ready_once_with_addr(&addr.to_string());
+        let _ready_emitted = hooks.emit_listener_ready_once_with_addr(&addr.to_string());
     }
     loop {
         tokio::select! {
@@ -204,7 +204,7 @@ pub async fn serve_http_with_drain_ms(
             }
             () = wait_cancelled(&cancellation) => {
                 if let Some(hooks) = &hooks {
-                    let _before_emitted = hooks.emit_before_shutdown_once_with_signal("cancellation");
+                    let _before_emitted = hooks.emit_pre_shutdown_once_with_signal("cancellation");
                 }
                 http_drain::drain(
                     &mux,

@@ -66,6 +66,15 @@ impl AppBuilder {
         self
     }
 
+    /// Installs the global error renderer consulted as the final
+    /// net for handler failures on every pipeline this builder
+    /// creates (returning `None` keeps the default rendering).
+    #[must_use]
+    pub fn with_error_handler(mut self, renderer: crate::pipeline::ErrorRendererFn) -> Self {
+        self.error_renderer = Some(renderer);
+        self
+    }
+
     /// Registers a managed background service started at boot and
     /// terminated at shutdown, in registration order.
     #[must_use]

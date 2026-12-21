@@ -58,6 +58,7 @@ pub(crate) struct AdminRuntimeConfig {
     pub(crate) registry: Option<Arc<orion_contracts::metrics_registry::InstrumentCatalog>>,
     pub(crate) slo: Option<crate::http_metrics::SloWindow>,
     pub(crate) span_runtime: Option<crate::server_span::SpanRuntime>,
+    pub(crate) stats_reporter: Option<Arc<crate::stats_reporter::StatsReporter>>,
     pub(crate) health_probes: RegisteredHealthProbes,
     pub(crate) admission: Option<ConnectionAdmission>,
     pub(crate) access_log: Option<AccessLogRuntime>,
@@ -148,6 +149,25 @@ pub(crate) async fn serve_admin_with_registry(
             span_runtime,
             ..AdminRuntimeConfig::default()
         },
+    )
+    .await
+}
+
+/// Serves the admin listener with a process stats reporter sampled
+/// into `/metrics`, without probe/registry configuration.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] on bind or listener setup failure.
+pub async fn serve_admin_with_stats_reporter(
+    addr: SocketAddr,
+    cancellation: CancellationToken,
+    reporter: Arc<crate::stats_reporter::StatsReporter>,
+) -> Result<(), DomainError> {
+    serve_admin_runtime(
+        addr,
+        cancellation,
+        AdminRuntimeConfig { stats_reporter: Some(reporter), ..AdminRuntimeConfig::default() },
     )
     .await
 }

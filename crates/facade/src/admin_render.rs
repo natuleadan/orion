@@ -32,6 +32,9 @@ pub(super) async fn render_admin_response(
                 .as_bytes(),
             );
         }
+        if let Some(reporter) = runtime.stats_reporter.as_ref() {
+            body.extend_from_slice(reporter.render().as_bytes());
+        }
         return (status, Vec::new(), body);
     }
     if request.path == "/metrics" {

@@ -52,14 +52,14 @@ pub struct AppBuilder {
     #[cfg(feature = "resilience")]
     pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>, #[cfg(feature = "resilience")] pub(crate) access_log_subject_mode: crate::access_log::AccessLogSubjectMode, #[cfg(feature = "resilience")] pub(crate) access_log_format: crate::access_log::AccessLogFormat, #[cfg(feature = "resilience")] pub(crate) access_log_redirect_level: crate::access_log::RedirectLogLevel, pub(crate) access_log_extra_fields: Vec<(String, crate::access_log::AccessLogExtraFieldProvider)>, pub(crate) access_log_excluder: Option<crate::access_log::AccessLogExcluder>, pub(crate) access_log_completion_hook: Option<crate::access_log::AccessLogCompletionHook>,
     #[cfg(feature = "rest")]
-    pub(crate) not_found_handler: Option<crate::route_policies::HandlerSlot<crate::route_policies::NotFoundHandlerFn>>, #[cfg(feature = "rest")] pub(crate) redirects: Option<orion_transport_rest::redirect::RedirectTable>, #[cfg(feature = "rest")] pub(crate) rewrites: Option<orion_transport_rest::rewrite::RewriteTable>, pub(crate) security_headers: Option<orion_security::SecurityHeadersPolicy>, #[cfg(feature = "rest")] pub(crate) ip_filter: Option<crate::ip_filter::SharedIpFilterPolicy>, pub(crate) app_state: Option<Arc<crate::state::AppState>>, pub(crate) services: Vec<Arc<dyn orion_runtime::ManagedComponent>>, pub(crate) shared_state_store: Option<crate::state::NamespacedStateStore>, pub(crate) proxy_header: Option<String>, pub(crate) proxy_trust: crate::proxy_trust::ProxyTrustConfig, pub(crate) json_codec: Option<crate::state::JsonCodecHandle>,
+    pub(crate) not_found_handler: Option<crate::route_policies::HandlerSlot<crate::route_policies::NotFoundHandlerFn>>, #[cfg(feature = "rest")] pub(crate) redirects: Option<orion_transport_rest::redirect::RedirectTable>, #[cfg(feature = "rest")] pub(crate) rewrites: Option<orion_transport_rest::rewrite::RewriteTable>, pub(crate) security_headers: Option<orion_security::SecurityHeadersPolicy>, #[cfg(feature = "rest")] pub(crate) ip_filter: Option<crate::ip_filter::SharedIpFilterPolicy>, pub(crate) app_state: Option<Arc<crate::state::AppState>>, pub(crate) services: Vec<Arc<dyn orion_runtime::ManagedComponent>>, pub(crate) shared_state_store: Option<crate::state::NamespacedStateStore>, pub(crate) proxy_header: Option<String>, pub(crate) proxy_trust: crate::proxy_trust::ProxyTrustConfig, pub(crate) json_codec: Option<crate::state::JsonCodecHandle>, pub(crate) error_renderer: Option<crate::pipeline::ErrorRendererFn>,
     #[cfg(feature = "rest")]
     pub(crate) method_not_allowed_handler: Option<crate::route_policies::HandlerSlot<crate::route_policies::MethodNotAllowedHandlerFn>>,
     #[cfg(feature = "resilience")]
     pub(crate) access_log_slow_threshold_ms: Option<u64>,
     #[cfg(feature = "resilience")]
     pub(crate) access_log_sse_slow_threshold_ms: Option<u64>,
-    #[cfg(feature = "rest-formats")] pub(crate) formats_policy: crate::formats_policy::FormatsPolicy, #[cfg(feature = "resilience")] pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
+    #[cfg(feature = "rest-formats")] pub(crate) formats_policy: crate::formats_policy::FormatsPolicy, #[cfg(feature = "resilience")] pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>, pub(crate) stats_reporter: Option<Arc<crate::stats_reporter::StatsReporter>>,
     #[cfg(feature = "resilience")]
     pub(crate) logger: Option<crate::app_logger::AppLogger>,
     #[cfg(feature = "resilience")]
@@ -106,14 +106,14 @@ impl Default for AppBuilder {
             #[cfg(feature = "resilience")]
             access_log: None, #[cfg(feature = "resilience")] access_log_subject_mode: crate::access_log::AccessLogSubjectMode::Omit, access_log_format: crate::access_log::AccessLogFormat::KeyValue, #[cfg(feature = "resilience")] access_log_redirect_level: crate::access_log::RedirectLogLevel::Info, access_log_extra_fields: Vec::new(), access_log_excluder: None, access_log_completion_hook: None,
             #[cfg(feature = "rest")]
-            not_found_handler: None, #[cfg(feature = "rest")] redirects: None, #[cfg(feature = "rest")] rewrites: None, security_headers: None, #[cfg(feature = "rest")] ip_filter: None, app_state: None, services: Vec::new(), shared_state_store: None, json_codec: None, proxy_header: None, proxy_trust: crate::proxy_trust::ProxyTrustConfig::default(),
+            not_found_handler: None, #[cfg(feature = "rest")] redirects: None, #[cfg(feature = "rest")] rewrites: None, security_headers: None, #[cfg(feature = "rest")] ip_filter: None, app_state: None, services: Vec::new(), shared_state_store: None, json_codec: None, error_renderer: None, proxy_header: None, proxy_trust: crate::proxy_trust::ProxyTrustConfig::default(),
             #[cfg(feature = "rest")]
             method_not_allowed_handler: None,
             #[cfg(feature = "resilience")]
             access_log_slow_threshold_ms: None,
             #[cfg(feature = "resilience")]
             access_log_sse_slow_threshold_ms: None,
-            #[cfg(feature = "rest-formats")] formats_policy: crate::formats_policy::FormatsPolicy::default(), #[cfg(feature = "resilience")] span_exporter: None,
+            #[cfg(feature = "rest-formats")] formats_policy: crate::formats_policy::FormatsPolicy::default(), #[cfg(feature = "resilience")] span_exporter: None, stats_reporter: None,
             #[cfg(feature = "resilience")]
             logger: None,
             #[cfg(feature = "resilience")]
@@ -201,12 +201,13 @@ impl AppBuilder {
         self
     }
 
+    /// Attaches a process stats reporter sampled into the admin `/metrics` body on every scrape.
+    #[must_use]
+    pub fn with_stats_reporter(mut self, reporter: Arc<crate::stats_reporter::StatsReporter>) -> Self { self.stats_reporter = Some(reporter); self }
+
     /// Registers a provider health source exposed as `/_metrics`.
     #[must_use]
-    pub fn with_metrics(mut self, metrics: Arc<crate::admission::ProviderVitals>) -> Self {
-        self.metrics = Some(metrics);
-        self
-    }
+    pub fn with_metrics(mut self, metrics: Arc<crate::admission::ProviderVitals>) -> Self { self.metrics = Some(metrics); self }
 
     /// Registers a protocol adapter on the mux.
     #[must_use]
@@ -329,7 +330,7 @@ impl AppBuilder {
         let outcome_metrics = self.metrics_opt_ins.red || self.metrics_opt_ins.status || self.metrics_opt_ins.duration || self.metrics_registry.is_some();
         let family_factory = crate::transport_quotas::apply_family(unshared_factory, self.transport_family);
         let request_scope = self.request_scope.clone();
-        let csrf_signing_key = self.csrf_signing_key; let auth_challenge_mode = self.auth_challenge_mode; let factory_app_state = self.app_state.clone(); let factory_json_codec = self.json_codec.clone();
+        let csrf_signing_key = self.csrf_signing_key; let auth_challenge_mode = self.auth_challenge_mode; let factory_app_state = self.app_state.clone(); let factory_json_codec = self.json_codec.clone(); let factory_error_renderer = self.error_renderer.clone();
         let panic_sink = match self.panic_reporting_mode { crate::pipeline::PanicReportingMode::LogToSink => self.logger.as_ref().map(crate::app_logger::AppLogger::sink), crate::pipeline::PanicReportingMode::Silent => None };
         let factory: Arc<dyn Fn() -> Pipeline + Send + Sync> = Arc::new(move || {
             let pipeline = family_factory().with_shared_bundle(&shared).with_request_scope_opt(request_scope.clone());
@@ -337,6 +338,7 @@ impl AppBuilder {
             let pipeline = pipeline.with_auth_challenge_mode(auth_challenge_mode);
             let pipeline = match &factory_app_state { Some(state) => pipeline.with_app_state(Arc::clone(state)), None => pipeline };
             let pipeline = match &factory_json_codec { Some(codec) => pipeline.with_json_codec(Arc::clone(&codec.0)), None => pipeline };
+            let pipeline = match &factory_error_renderer { Some(renderer) => pipeline.with_error_renderer(Arc::clone(renderer)), None => pipeline };
             let pipeline = match &panic_sink { Some(sink) => pipeline.with_panic_reporting(crate::pipeline::PanicReporting::LogToSink(Arc::clone(sink))), None => pipeline };
             if outcome_metrics { pipeline.with_outcome_metrics() } else { pipeline }
         });
@@ -361,6 +363,7 @@ impl AppBuilder {
             https_policy: self.https_policy,
             access_log: self.access_log.clone(),
             span_exporter: self.span_exporter.clone(),
+            stats_reporter: self.stats_reporter.clone(),
             logger: self.logger.clone(),
             health_probes: crate::health_probes::RegisteredHealthProbes(Arc::from(self.health_probes)),
             metrics_registry: self.metrics_registry.clone(), metrics_opt_ins: self.metrics_opt_ins, response_compression: self.response_compression, compression_level: self.compression_level, accept_control: self.accept_control, tcp_accept_options: self.tcp_accept_options, slo_window: self.slo_window,
