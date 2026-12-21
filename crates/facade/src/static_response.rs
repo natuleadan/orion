@@ -9,7 +9,7 @@ use orion_transport_rest::{etag_matches, if_match_precondition};
 use crate::http_date::{format_http_date, parse_http_date};
 
 
-use super::range_impl::{RangeSelection, build_multipart_body, multipart_boundary, parse_range};
+use super::range_impl::{RangeSelection, build_multipart_body, multipart_boundary, parse_range_capped};
 use super::{RequestMode, header_value};
 
 /// Borrowed representation served by one successful static-file resolution.
@@ -21,6 +21,7 @@ pub(super) struct FileRepresentation<'a> {
     pub(super) cache_control: &'a str,
     pub(super) content_encoding: Option<&'a str>,
     pub(super) content_disposition: Option<&'a str>,
+    pub(super) max_ranges: usize,
 }
 
 /// Builds the `200`/`206`/`304`/`412`/`416` response for a static representation.
@@ -58,7 +59,7 @@ pub(super) fn build_file_response(
     if range_allowed
         && let Some(range_header) = header_value(headers, "range")
     {
-        match parse_range(range_header, total) {
+        match parse_range_capped(range_header, total, rep.max_ranges) {
             RangeSelection::Full => {}
             RangeSelection::Unsatisfiable => {
                 let mut out = empty_response(416);

@@ -48,7 +48,7 @@ impl Pipeline {
         };
             orion_codec::validate::validate_json(&json, schema)?;
         }
-        if let Some(validator) = &self.body_validator {
+        if let Some(validator) = self.participant_body_checker() {
             let body = &req.call().payload;
             let header_skip = req.headers().iter().any(|(name, value)| name.eq_ignore_ascii_case("x-skip-body-validation") && value.trim() == "1");
             if matches!(req.method(), "POST" | "PUT" | "PATCH" | "DELETE" | "QUERY") && !body.is_empty() && !header_skip && req.ctx().local("skip_body_validation") != Some("1") {
@@ -251,21 +251,22 @@ impl Pipeline {
         }
     }
 
-    /// Offers an error outcome to the registered exception filters;
-    /// the first recovery wins and replaces the outcome.
-    pub(super) async fn apply_exception_filters(
+    /// Offers an error outcome to the registered error recoverers in
+    /// reverse registration order; the first consulted recoverer
+    /// returning output replaces the outcome.
+    pub(super) async fn apply_error_recoverers(
         &self,
         req: &PipelineRequest<'_>,
         outcome: &mut Result<OperationOutput, DomainError>,
     ) {
         if let Err(error) = outcome {
             let mut recovered = None;
-            for filter in &self.exception_filters {
+            for recoverer in self.participant_error_recoverers().iter().rev() {
                 if req.ctx().cancellation().is_cancelled() {
                     break;
                 }
-                match super::panic_guard::catch_future_labeled("exception-filter", self.panic_sink(), || {
-                    filter.filter_with_headers(req.ctx(), req.headers(), error)
+                match super::panic_guard::catch_future_labeled("error-recoverer", self.panic_sink(), || {
+                    recoverer.try_recover_with_headers(req.ctx(), req.headers(), error)
                 })
                 .await
                 {
@@ -309,24 +310,17 @@ impl Pipeline {
             }
             None => req.ctx(),
         };
-        let has_route_match = self.route_interceptors.iter().any(|(prefix, _)| req.path().starts_with(prefix.as_str()));
-        let active_interceptors: Vec<Arc<dyn crate::interceptor::InvocationInterceptor>> =
-            if has_route_match {
-                let mut combined = self.interceptors.clone();
-                for (prefix, interceptor) in &self.route_interceptors {
-                    if req.path().starts_with(prefix.as_str()) {
-                        combined.push(Arc::clone(interceptor));
-                    }
-                }
-                combined
-            } else {
-                Vec::new()
-            };
+        let (has_route_match, active_interceptors) = self.active_route_interceptors(req);
+        let plain_interceptors = self.participant_interceptors();
+        let bypass_unmatched = self.unmatched_skip(req);
+        let empty_interceptors: Vec<Arc<dyn crate::interceptor::InvocationInterceptor>> = Vec::new();
         let before = crate::interceptor::run_before_chain(
-            if has_route_match {
+            if bypass_unmatched {
+                &empty_interceptors
+            } else if has_route_match {
                 &active_interceptors
             } else {
-                &self.interceptors
+                &plain_interceptors
             },
             effective_ctx,
             req.call(),
@@ -379,10 +373,12 @@ impl Pipeline {
             self.release_uniform_ingress(call_payload_len);
         }
         crate::interceptor::run_after_chain(
-            if has_route_match {
+            if bypass_unmatched {
+                &empty_interceptors
+            } else if has_route_match {
                 &active_interceptors
             } else {
-                &self.interceptors
+                &plain_interceptors
             },
             before.entered,
             effective_ctx,
@@ -415,8 +411,7 @@ impl Pipeline {
         // may retain or mutate its copy), and interceptors read it in their
         // after-chain. Every other path clones exactly like before.
         let can_take_owned = self.retry.is_none()
-            && self.interceptors.is_empty()
-            && self.route_interceptors.is_empty()
+            && !self.has_interceptor_participants()
             && req.has_owned_call();
         let mut first_call = if can_take_owned {
             OperationCall { operation: String::new(), payload: Vec::new(), metadata: BTreeMap::new() }

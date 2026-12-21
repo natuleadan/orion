@@ -20,7 +20,7 @@ use crate::http_dispatch::{
 };
 use crate::http_io::{
     ConnectionDisposition, ResponseBodyMode, ResponseVersion, WRITE_CHUNK_SIZE,
-    format_response_head_styled,
+    format_response_head_styled_omitting,
 };
 use crate::http_metrics::{InFlightGuard, record_slow_drain_close, record_route_status};
 use crate::http_server::HttpRequest;
@@ -73,6 +73,7 @@ struct ChunkedSocketSink<'a, S> {
     started: std::time::Instant,
     response_time_mode: orion_contracts::ResponseTimeHeaderMode,
     security_headers: std::sync::Arc<[(String, String)]>,
+    writer: crate::route_policies::WriterPolicy,
 }
 
 impl<'a, S: AsyncWrite + Unpin + Send> ChunkedSocketSink<'a, S> {
@@ -91,6 +92,7 @@ impl<'a, S: AsyncWrite + Unpin + Send> ChunkedSocketSink<'a, S> {
         started: std::time::Instant,
         response_time_mode: orion_contracts::ResponseTimeHeaderMode,
         security_headers: std::sync::Arc<[(String, String)]>,
+        writer: crate::route_policies::WriterPolicy,
     ) -> Self {
         Self {
             stream,
@@ -108,6 +110,7 @@ impl<'a, S: AsyncWrite + Unpin + Send> ChunkedSocketSink<'a, S> {
             started,
             response_time_mode,
             security_headers,
+            writer,
         }
     }
 
@@ -125,16 +128,12 @@ impl<'a, S: AsyncWrite + Unpin + Send> ChunkedSocketSink<'a, S> {
         for (name, value) in self.security_headers.iter() {
             head.metadata.entry(name.clone()).or_insert_with(|| value.clone());
         }
-        let raw = format_response_head_styled(
-            head.status,
-            content_len,
-            &head.metadata,
-            self.security,
-            self.disposition,
-            self.version,
-            self.header_case,
-            self.body_mode,
-        );
+        if let Some(server) = &self.writer.server_header {
+            head.metadata.entry(String::from("server")).or_insert_with(|| server.clone());
+        }
+        let mut raw = String::new();
+        let omit_mask = u8::from(self.writer.no_default_date) | (u8::from(self.writer.no_default_content_type) << 1);
+        format_response_head_styled_omitting(&mut raw, head.status, content_len, &head.metadata, self.security, self.disposition, self.version, self.header_case, self.body_mode, omit_mask);
         let budget = Duration::from_millis(self.timeouts.write_chunk_ms.max(1));
         tokio::time::timeout(budget, self.stream.write_all(raw.as_bytes()))
             .await
@@ -357,7 +356,7 @@ where
     if let Some(creds) = &targets.peer_credentials {
         ctx = ctx.with_peer_credentials(*creds);
     }
-    ctx = crate::state::attach_dispatch_extensions(ctx, crate::state::DispatchExtensions { app_state: targets.policies.app_state.clone(), namespaced_state: targets.policies.namespaced_state.clone(), json_codec: targets.policies.json_codec.clone() }, targets.policies.timeouts.request_ms);
+    ctx = crate::state::attach_dispatch_extensions(ctx, crate::state::DispatchExtensions { app_state: targets.policies.app_state.clone(), namespaced_state: targets.policies.namespaced_state.clone(), json_codec: targets.policies.json_codec.clone(), max_ranges: targets.policies.max_ranges, default_layout: targets.policies.default_layout.clone() }, targets.policies.timeouts.request_ms);
     let call = OperationCall {
         operation: format!("{} {}", request.method, request.path),
         payload: request.body.clone(),
@@ -380,6 +379,7 @@ where
         started,
         targets.policies.response_time_header_mode,
         if matches!(targets.transport_security, TransportSecurity::Tls) { std::sync::Arc::clone(&targets.policies.security_headers_tls) } else { std::sync::Arc::clone(&targets.policies.security_headers_plain) },
+        targets.policies.writer.clone(),
     );
     let mut bounded = BoundedChunkSink::new(&mut socket_sink, max_bytes);
     let req_budget = Duration::from_millis(targets.policies.timeouts.request_ms.max(1));

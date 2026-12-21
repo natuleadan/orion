@@ -103,6 +103,9 @@ where
     let challenge_mode = targets.policies.auth_challenge_mode;
     let response_time_mode = targets.policies.response_time_header_mode; let sec_headers = if matches!(transport_security, crate::http_version::TransportSecurity::Tls) { std::sync::Arc::clone(&targets.policies.security_headers_tls) } else { std::sync::Arc::clone(&targets.policies.security_headers_plain) };
     let challenge_realm = targets.policies.basic_realm.clone();
+    let challenge_extras = targets.policies.auth_challenge_extras.clone();
+    let early_hints: Vec<String> = targets.policies.early_hints.clone();
+    let server_header = targets.policies.writer.server_header.clone();
     let presented_authorization = request.headers.get("authorization").cloned(); let presented_api_key = request.headers.get("x-api-key").cloned();
     let path_has_template = route_template.is_some() || targets.mux.has_route_template(&request.method, &request.path);
     let request_method = crate::server_span::static_method(&request.method);
@@ -116,7 +119,18 @@ where
         version: response_version,
         header_case: targets.policies.header_case,
         body_mode,
+        omit_date: targets.policies.writer.no_default_date,
+        omit_default_content_type: targets.policies.writer.no_default_content_type,
     };
+    if response_version == ResponseVersion::Http11 {
+        let hints: Vec<&str> = early_hints.iter().map(String::as_str).filter(|v| !v.is_empty() && !v.bytes().any(|b| b < 0x20 || b == 0x7f)).collect();
+        if !hints.is_empty() {
+            let mut head = String::from("HTTP/1.1 103 Early Hints\r\nLink: ");
+            head.push_str(&hints.join(", "));
+            head.push_str("\r\n\r\n");
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(timeouts.write_chunk_ms.max(1)), stream.write_all(head.as_bytes())).await;
+        }
+    }
     let response = dispatch_isolated(targets, request, peer, &request_id, subject_slot.clone()).await;
     if let (Some(captured), Some(slot)) = (&mut log_capture, &subject_slot) && let Ok(mut guard) = slot.lock() {
         captured.subject = guard.take();
@@ -136,6 +150,15 @@ where
     let mut outcome_error_code: Option<String> = None;
     let outcome_response_bytes: u64 = match response {
         Ok((status, body, mut extra)) => {
+            if extra.keys().any(|k| k.eq_ignore_ascii_case(crate::respond::SILENT_CLOSE_KEY)) {
+                logging.record(499, started, 0, None);
+                record_route_outcome(metrics, status, 499, started);
+                return ConnectionDisposition::Close;
+            }
+            if extra.keys().any(|k| k.eq_ignore_ascii_case(crate::respond::SEND_AND_CLOSE_KEY)) {
+                extra.retain(|k, _v| !k.eq_ignore_ascii_case(crate::respond::SEND_AND_CLOSE_KEY));
+                actual = ConnectionDisposition::Close;
+            }
             if extra.contains_key("upgrade") && body.starts_with(b"HTTP/1.1 ") {
                 let write_outcome = match stream.write_all(&body).await {
                     Ok(()) => WriteOutcome::Completed,
@@ -161,6 +184,9 @@ where
             for (name, value) in sec_headers.iter() {
                 extra.entry(name.clone()).or_insert_with(|| value.clone());
             }
+            if let Some(server) = &server_header {
+                extra.entry(String::from("server")).or_insert_with(|| server.clone());
+            }
             let body = crate::http_server::maybe_compress_response(compression_policies.as_ref(), status, accept_encoding.as_deref(), request_cache_control.as_deref(), request_range.as_deref(), &mut extra, body);
             let options = ResponseWriteOptions { disposition: actual, ..write_options };
             if crate::http_io::write_response_with_version_scratch(stream, status, &body, &extra, options, head_scratch).await.is_err() {
@@ -172,18 +198,22 @@ where
         Err(err) => {
             outcome_error_code = Some(err.code().to_owned());
             let body = error_body_correlated(&err, &request_id, ts_ms);
-            let headers = crate::http_dispatch::error_finish_headers(
+            let mut headers = crate::http_dispatch::error_finish_headers(
                 &request_id,
                 ts_ms,
                 err.kind().http_status(),
                 challenge_mode,
                 challenge_realm.as_deref(),
+                &challenge_extras,
                 presented_authorization.as_deref(),
                 presented_api_key.as_deref(),
                 response_time_mode,
                 started,
                 &sec_headers,
             );
+            if let Some(server) = &server_header {
+                headers.entry(String::from("server")).or_insert_with(|| server.clone());
+            }
             if err.kind().http_status() >= 500 {
                 actual = ConnectionDisposition::Close;
             }

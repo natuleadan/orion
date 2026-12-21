@@ -8,6 +8,7 @@ pub(super) struct HeadFields<'a> {
     pub(super) explicit_len: Option<usize>,
     pub(super) len304: Option<&'a str>,
     pub(super) date_present: bool,
+    pub(super) omit_mask: u8,
     pub(super) defaults_mask: u64,
     pub(super) defaults_overflow: bool,
 }
@@ -23,6 +24,7 @@ pub(super) fn sweep_extra<'a>(extra: &'a BTreeMap<String, String>, defaults: &[(
         explicit_len: None,
         len304: None,
         date_present: false,
+        omit_mask: 0,
         defaults_mask: 0,
         defaults_overflow: defaults.len() > 64,
     };

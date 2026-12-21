@@ -68,6 +68,10 @@ pub(crate) struct ResponseWriteOptions {
     pub(crate) header_case: HeaderCasePolicy,
     /// Body write mode (`HEAD` suppresses body bytes while keeping headers).
     pub(crate) body_mode: ResponseBodyMode,
+    /// Suppress the default `Date` header.
+    pub(crate) omit_date: bool,
+    /// Suppress the default `Content-Type` for responses without one.
+    pub(crate) omit_default_content_type: bool,
 }
 
 impl ResponseWriteOptions {
@@ -84,6 +88,8 @@ impl ResponseWriteOptions {
             version: ResponseVersion::Http11,
             header_case: HeaderCasePolicy::Lowercase,
             body_mode: ResponseBodyMode::Normal,
+            omit_date: false,
+            omit_default_content_type: false,
         }
     }
 
@@ -130,11 +136,7 @@ fn default_security_headers(security: TransportSecurity) -> &'static [(&'static 
 /// Formats an HTTP/1.1 response head (`Some(len)` -> `content-length`, `None` -> `transfer-encoding: chunked`).
 #[cfg(test)]
 pub(crate) fn format_response_head(
-    status: u16,
-    content_len: Option<usize>,
-    extra: &BTreeMap<String, String>,
-    security: TransportSecurity,
-    disposition: ConnectionDisposition,
+    status: u16, content_len: Option<usize>, extra: &BTreeMap<String, String>, security: TransportSecurity, disposition: ConnectionDisposition,
 ) -> String {
     format_response_head_styled(
         status,
@@ -185,6 +187,18 @@ pub(crate) fn format_response_head_styled_into(
     format_response_head_styled_with_fields(out, status, content_len, extra, &fields, security, disposition, version, header_case, body_mode);
 }
 
+/// Formats a styled head honoring an omit mask (bit0 `Date`, bit1 default `Content-Type`).
+#[expect(clippy::too_many_arguments, reason = "head writer mirrors framing, casing, body mode and omit mask")]
+pub(crate) fn format_response_head_styled_omitting(
+    out: &mut String, status: u16, content_len: Option<usize>, extra: &BTreeMap<String, String>, security: TransportSecurity, disposition: ConnectionDisposition, version: ResponseVersion, header_case: HeaderCasePolicy, body_mode: ResponseBodyMode, omit_mask: u8,
+) {
+    out.clear();
+    let defaults = default_security_headers(security);
+    let mut fields = sweep_extra(extra, defaults);
+    fields.omit_mask = omit_mask;
+    format_response_head_styled_with_fields(out, status, content_len, extra, &fields, security, disposition, version, header_case, body_mode);
+}
+
 /// Formats a styled head from pre-swept `extra` fields into `out`.
 #[expect(clippy::too_many_arguments, reason = "head writer mirrors framing, casing and body mode")]
 fn format_response_head_styled_with_fields(
@@ -230,33 +244,14 @@ fn format_response_head_styled_with_fields(
 /// Formats a response head with the requested version; `HTTP/1.0` forces `connection: close`.
 #[cfg(test)]
 pub(crate) fn format_response_head_for(
-    status: u16,
-    content_len: Option<usize>,
-    extra: &BTreeMap<String, String>,
-    security: TransportSecurity,
-    disposition: ConnectionDisposition,
-    version: ResponseVersion,
+    status: u16, content_len: Option<usize>, extra: &BTreeMap<String, String>, security: TransportSecurity, disposition: ConnectionDisposition, version: ResponseVersion,
 ) -> String {
-    format_response_head_for_mode(
-        status,
-        content_len,
-        extra,
-        security,
-        disposition,
-        version,
-        ResponseBodyMode::Normal,
-    )
+    format_response_head_for_mode(status, content_len, extra, security, disposition, version, ResponseBodyMode::Normal)
 }
 
 #[cfg(test)]
 fn format_response_head_for_mode(
-    status: u16,
-    content_len: Option<usize>,
-    extra: &BTreeMap<String, String>,
-    security: TransportSecurity,
-    disposition: ConnectionDisposition,
-    version: ResponseVersion,
-    body_mode: ResponseBodyMode,
+    status: u16, content_len: Option<usize>, extra: &BTreeMap<String, String>, security: TransportSecurity, disposition: ConnectionDisposition, version: ResponseVersion, body_mode: ResponseBodyMode,
 ) -> String {
     let defaults = default_security_headers(security);
     let fields = sweep_extra(extra, defaults);
@@ -290,16 +285,23 @@ fn format_response_head_into(
     let head_only = matches!(body_mode, ResponseBodyMode::HeadOnly);
     let _ = write!(out, "{version} {status} {reason}\r\n");
     if !status_forbids_body(status) {
-        let content_type = match fields.content_type {
-            Some(value) => HeaderSanitize::sanitize_component_cow(value),
-            None => std::borrow::Cow::Borrowed("application/json"),
+        let content_type: Option<std::borrow::Cow<'_, str>> = match fields.content_type {
+            Some(value) => {
+                let sanitized = HeaderSanitize::sanitize_component_cow(value);
+                if sanitized.is_empty() && fields.omit_mask & 2 != 0 {
+                    None
+                } else if sanitized.is_empty() {
+                    Some(std::borrow::Cow::Borrowed("application/json"))
+                } else {
+                    Some(sanitized)
+                }
+            }
+            None if fields.omit_mask & 2 != 0 => None,
+            None => Some(std::borrow::Cow::Borrowed("application/json")),
         };
-        let content_type = if content_type.is_empty() {
-            std::borrow::Cow::Borrowed("application/json")
-        } else {
-            content_type
-        };
-        let _ = write!(out, "content-type: {content_type}\r\n");
+        if let Some(content_type) = content_type {
+            let _ = write!(out, "content-type: {content_type}\r\n");
+        }
         match content_len {
             Some(len) => {
                 let _ = write!(out, "content-length: {len}\r\n");
@@ -353,7 +355,7 @@ fn format_response_head_into(
         let safe_value = HeaderSanitize::sanitize_component_cow(value);
         let _ = write!(out, "{safe_name}: {safe_value}\r\n");
     }
-    if !fields.date_present {
+    if !fields.date_present && fields.omit_mask & 1 == 0 {
         out.push_str("date: ");
         with_cached_http_date(|date| out.push_str(date));
         out.push_str("\r\n");
@@ -407,7 +409,7 @@ pub(crate) async fn write_response_with_version_scratch<S: tokio::io::AsyncWrite
     options: ResponseWriteOptions,
     scratch: &mut String,
 ) -> Result<(), DomainError> {
-    let ResponseWriteOptions { security, timeouts, disposition, version, header_case, body_mode } = options;
+    let ResponseWriteOptions { security, timeouts, disposition, version, header_case, body_mode, omit_date, omit_default_content_type } = options;
     let disposition = match version {
         ResponseVersion::Http11 => disposition,
         ResponseVersion::Http10 => ConnectionDisposition::Close,
@@ -416,7 +418,8 @@ pub(crate) async fn write_response_with_version_scratch<S: tokio::io::AsyncWrite
     let head_only = matches!(body_mode, ResponseBodyMode::HeadOnly);
     let effective_body = if forbidden || head_only { &[][..] } else { body };
     let defaults = default_security_headers(security);
-    let fields = sweep_extra(extra, defaults);
+    let mut fields = sweep_extra(extra, defaults);
+    fields.omit_mask = u8::from(omit_date) | (u8::from(omit_default_content_type) << 1);
     let explicit_len = fields.explicit_len;
     let content_len = if forbidden {
         explicit_len.unwrap_or(0)

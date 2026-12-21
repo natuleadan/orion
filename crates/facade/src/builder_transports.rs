@@ -28,21 +28,29 @@ impl AppBuilder {
     /// Trusts loopback peers (`127.0.0.0/8`, `::1/128`) as proxies.
     #[must_use]
     pub const fn trust_loopback(mut self) -> Self {
-        self.proxy_trust.include_loopback_ranges = true;
+        self.proxy_trust = self.proxy_trust.with_flag(crate::proxy_trust::ProxyTrustConfig::LOOPBACK);
         self
     }
 
     /// Trusts RFC 1918 / unique-local peers as proxies.
     #[must_use]
     pub const fn trust_private_networks(mut self) -> Self {
-        self.proxy_trust.include_private_ranges = true;
+        self.proxy_trust = self.proxy_trust.with_flag(crate::proxy_trust::ProxyTrustConfig::PRIVATE);
         self
     }
 
     /// Trusts link-local peers (`169.254.0.0/16`, `fe80::/10`) as proxies.
     #[must_use]
     pub const fn trust_link_local(mut self) -> Self {
-        self.proxy_trust.include_link_local_ranges = true;
+        self.proxy_trust = self.proxy_trust.with_flag(crate::proxy_trust::ProxyTrustConfig::LINK_LOCAL);
+        self
+    }
+
+    /// Trusts forwarded headers arriving over Unix sockets (peer
+    /// credentials still gate admission via the UDS peer policy).
+    #[must_use]
+    pub const fn trust_unix_sockets(mut self) -> Self {
+        self.proxy_trust = self.proxy_trust.with_flag(crate::proxy_trust::ProxyTrustConfig::UNIX_SOCKET);
         self
     }
 
@@ -72,6 +80,96 @@ impl AppBuilder {
     #[must_use]
     pub fn with_error_handler(mut self, renderer: crate::pipeline::ErrorRendererFn) -> Self {
         self.error_renderer = Some(renderer);
+        self
+    }
+
+    /// Sets extra `WWW-Authenticate` parameters emitted on 401
+    /// responses (`error_description`, `error_uri`, `scope`);
+    /// values containing quotes or controls are dropped whole.
+    #[must_use]
+    pub fn with_auth_challenge_extras(mut self, error_description: Option<&str>, error_uri: Option<&str>, scope: Option<&str>) -> Self {
+        self.auth_challenge_extras = crate::route_policies::ChallengeExtrasOwned {
+            error_description: error_description.map(String::from),
+            error_uri: error_uri.map(String::from),
+            scope: scope.map(String::from),
+        };
+        self
+    }
+
+    /// Queues one `Link` value toward the socket-level
+    /// `103 Early Hints` informational response (HTTP/1.1 only).
+    #[must_use]
+    pub fn with_early_hint(mut self, link_value: impl Into<String>) -> Self {
+        self.early_hints.push(link_value.into());
+        self
+    }
+
+    /// Skips interceptor chains for requests matching no route
+    /// (CORS preflight exempt); unmatched handlers still answer.
+    #[must_use]
+    pub const fn with_bypass_unmatched_requests(mut self) -> Self {
+        self.bypass_unmatched_requests = crate::pipeline::BypassUnmatchedRequests::On;
+        self
+    }
+
+    /// Sets the default template layout applied by view rendering
+    /// when a call passes no layouts.
+    #[must_use]
+    pub fn with_default_layout(mut self, layout: impl Into<String>) -> Self {
+        self.default_layout = Some(layout.into());
+        self
+    }
+
+    /// Sets the default maximum inbound body size (bytes) applied
+    /// when a route declares no tighter cap. Zero resets to the
+    /// built-in default.
+    #[must_use]
+    pub fn with_default_max_body_bytes(mut self, max_bytes: u64) -> Self {
+        self.default_max_body_bytes = (max_bytes != 0).then_some(max_bytes);
+        self
+    }
+
+    /// Emits a `Server` header on dispatched, streaming and correlated-error
+    /// responses (pre-dispatch rejections and the admin listener keep defaults).
+    #[must_use]
+    pub fn with_server_header(mut self, value: Option<String>) -> Self {
+        self.writer.server_header = value;
+        self
+    }
+
+    /// Suppresses the default `Date` header on the same paths as [`Self::with_server_header`].
+    #[must_use]
+    pub const fn with_no_default_date(mut self) -> Self {
+        self.writer.no_default_date = true;
+        self
+    }
+
+    /// Suppresses the default `Content-Type` (responses without one) on the same paths.
+    #[must_use]
+    pub const fn with_no_default_content_type(mut self) -> Self {
+        self.writer.no_default_content_type = true;
+        self
+    }
+
+    /// Rejects every non-GET/HEAD method at dispatch before routing.
+    #[must_use]
+    pub const fn with_get_only(mut self) -> Self {
+        self.get_only = true;
+        self
+    }
+
+    /// Sets the maximum number of parsed `Range` elements exposed to
+    /// handlers (`0` resets to the shared default).
+    #[must_use]
+    pub const fn with_max_ranges(mut self, max_ranges: usize) -> Self {
+        self.max_ranges = max_ranges;
+        self
+    }
+
+    /// Sets the Unix socket file mode applied at bind (`None` keeps `0o600`).
+    #[must_use]
+    pub const fn with_unix_socket_mode(mut self, mode: u32) -> Self {
+        self.unix_socket_mode = Some(mode);
         self
     }
 

@@ -18,6 +18,7 @@ pub(crate) fn auth_challenge_headers(
     realm: Option<&str>,
     headers: &BTreeMap<String, String>,
     status: u16,
+    extras: &crate::route_policies::ChallengeExtrasOwned,
 ) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     if status != 401 {
@@ -39,7 +40,7 @@ pub(crate) fn auth_challenge_headers(
         crate::route_policies::AuthChallengeMode::BearerRealm => "Bearer",
         crate::route_policies::AuthChallengeMode::ApiKeyRealm => "ApiKey",
     };
-    let Some(challenge) = format_auth_challenge(scheme, realm, headers) else {
+    let Some(challenge) = format_auth_challenge(scheme, realm, headers, extras) else {
         return out;
     };
     out.insert(String::from("www-authenticate"), challenge);
@@ -105,9 +106,10 @@ pub(crate) fn inject_server_real_ip(
     request: &mut crate::http_server::HttpRequest,
     peer: std::net::SocketAddr,
     policies: &crate::route_policies::RoutePolicies,
+    trusted_uds: TrustedUds,
 ) {
     let cidrs = crate::proxy_trust::trusted_cidrs(policies);
-    let effective_ip = super::effective_client_ip(peer, request, &cidrs, crate::proxy_trust::proxy_header_name(policies));
+    let effective_ip = effective_client_ip_trusted(peer, request, &cidrs, crate::proxy_trust::proxy_header_name(policies), trusted_uds);
     request
         .headers
         .insert(String::from("x-real-ip"), effective_ip);
@@ -153,6 +155,7 @@ fn format_auth_challenge(
     scheme: &str,
     realm: &str,
     headers: &BTreeMap<String, String>,
+    extras: &crate::route_policies::ChallengeExtrasOwned,
 ) -> Option<String> {
     let presented_invalid = !scheme.eq_ignore_ascii_case("basic") && presented_wellformed(headers);
     if realm.is_empty() || realm.bytes().any(|b| b == b'"' || b < 0x20 || b == 0x7f) {
@@ -163,13 +166,26 @@ fn format_auth_challenge(
     {
         return None;
     }
-    if scheme.eq_ignore_ascii_case("basic") {
-        Some(format!("{scheme} realm=\"{realm}\", charset=\"UTF-8\""))
+    let mut out = if scheme.eq_ignore_ascii_case("basic") {
+        format!("{scheme} realm=\"{realm}\", charset=\"UTF-8\"")
     } else if presented_invalid {
-        Some(format!("{scheme} realm=\"{realm}\", error=\"invalid_token\""))
+        format!("{scheme} realm=\"{realm}\", error=\"invalid_token\"")
     } else {
-        Some(format!("{scheme} realm=\"{realm}\""))
+        format!("{scheme} realm=\"{realm}\"")
+    };
+    for (name, value) in [
+        ("error_description", &extras.error_description),
+        ("error_uri", &extras.error_uri),
+        ("scope", &extras.scope),
+    ] {
+        if let Some(value) = value {
+            if value.is_empty() || value.bytes().any(|b| b == b'"' || b < 0x20 || b == 0x7f) {
+                return None;
+            }
+            let _ = core::fmt::Write::write_fmt(&mut out, format_args!(", {name}=\"{value}\""));
+        }
     }
+    Some(out)
 }
 
 /// Builds the header map for a problem-details error finish: correlation
@@ -182,6 +198,7 @@ pub(crate) fn error_finish_headers(
     status: u16,
     challenge_mode: crate::route_policies::AuthChallengeMode,
     challenge_realm: Option<&str>,
+    extras: &crate::route_policies::ChallengeExtrasOwned,
     presented_authorization: Option<&str>,
     presented_api_key: Option<&str>,
     response_time_mode: orion_contracts::ResponseTimeHeaderMode,
@@ -203,8 +220,69 @@ pub(crate) fn error_finish_headers(
     if let Some(api_key) = presented_api_key {
         probe_headers.insert(String::from("x-api-key"), api_key.to_owned());
     }
-    for (name, value) in auth_challenge_headers(challenge_mode, challenge_realm, &probe_headers, status) {
+    for (name, value) in auth_challenge_headers(challenge_mode, challenge_realm, &probe_headers, status, extras) {
         headers.insert(name, value);
     }
     headers
+}
+
+/// Whether a credentialed Unix-socket peer's forwarded headers
+/// are trusted for client-IP resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrustedUds {
+    /// Standard peer trust rules apply.
+    Standard,
+    /// The peer arrived over a trusted Unix socket.
+    Trusted,
+}
+
+/// Walks the forwarded chain from the nearest hop outward, stopping at the
+/// first untrusted address; a trusted Unix-socket peer skips the CIDR gate.
+pub(crate) fn effective_client_ip_trusted(
+    peer: std::net::SocketAddr,
+    request: &crate::http_server::HttpRequest,
+    cidrs: &orion_security::TrustedCidrs,
+    header_name: &str,
+    trusted_uds: TrustedUds,
+) -> String {
+    if trusted_uds == TrustedUds::Standard && (peer.port() == 0 || !crate::proxy_trust::is_trusted_proxy(peer.ip(), cidrs)) { return peer.ip().to_string(); }
+    if let Some(forwarded) = request.headers.get(header_name) {
+        for hop in forwarded.rsplit(',').map(str::trim).filter(|h| !h.is_empty()) {
+            let Ok(ip) = hop.parse::<std::net::IpAddr>() else { return peer.ip().to_string() };
+            if !crate::proxy_trust::is_trusted_proxy(ip, cidrs) { return ip.to_string(); }
+        }
+    }
+    peer.ip().to_string()
+}
+
+/// Promotes `X-Forwarded-Host` into the `Host` header for trusted
+/// peers (first value only, authority-validated).
+pub(crate) fn promote_forwarded_host(request: &mut crate::http_server::HttpRequest, trusted: TrustedUds) {
+    if trusted == TrustedUds::Standard {
+        return;
+    }
+    if let Some(forwarded_host) = request.headers.get("x-forwarded-host").cloned() {
+        let first = forwarded_host.split(',').next().unwrap_or("").trim();
+        if orion_security::parse_host_authority(first).is_ok() {
+            request.headers.insert(String::from("host"), String::from(first));
+        }
+    }
+}
+
+/// Returns the immediate 405 response when GET-only mode rejects
+/// the request method.
+pub(crate) fn get_only_rejection(
+    request: &crate::http_server::HttpRequest,
+    policies: &crate::route_policies::RoutePolicies,
+) -> Option<(u16, Vec<u8>, BTreeMap<String, String>)> {
+    let is_preflight = request.method.eq_ignore_ascii_case("OPTIONS")
+        && request.headers.keys().any(|name| name.eq_ignore_ascii_case("origin"))
+        && request.headers.keys().any(|name| name.eq_ignore_ascii_case("access-control-request-method"));
+    if policies.get_only && !is_preflight && !request.method.eq_ignore_ascii_case("GET") && !request.method.eq_ignore_ascii_case("HEAD") {
+        let mut headers = BTreeMap::new();
+        headers.insert(String::from("allow"), String::from("GET, HEAD"));
+        headers.insert(String::from("content-type"), String::from("application/json"));
+        return Some((405, br#"{"error":"method not allowed"}"#.to_vec(), headers));
+    }
+    None
 }

@@ -7,7 +7,7 @@ use orion_contracts::{CallContext, DomainError, ErrorKind};
 use crate::route_policies::RoutePolicy;
 
 use super::Pipeline;
-use orion_runtime::{HookRegistry, LifecycleHook};
+use orion_runtime::{GuardRef, HookRegistry, LifecycleEvent};
 
 struct ClosureGuard<F>
 where
@@ -47,7 +47,7 @@ impl Pipeline {
             return Ok(());
         };
         for name in policy.guards {
-            let Some(guard) = self.named_guards.get(*name) else {
+            let Some(guard) = self.participant_named_guard(name) else {
                 return Err(DomainError::with_owned_message(
                     ErrorKind::Internal,
                     "GUARD_NOT_REGISTERED",
@@ -62,9 +62,9 @@ impl Pipeline {
             };
             if let Err(error) = guard_outcome {
                 if error.kind() == ErrorKind::Forbidden {
-                    self.emit_guard_denied(name);
+                    self.emit_access_refused(name);
                 }
-                let message = format!("{name}: route guard denied access");
+                let message = format!("guard {name} refused this route");
                 return Err(DomainError::with_owned_message(
                     error.kind(),
                     error.code(),
@@ -113,7 +113,7 @@ impl Pipeline {
     /// Sets the authorization hook for stage 4.
     #[must_use]
     pub fn with_guard(mut self, guard: Box<dyn RouteGuard>) -> Self {
-        self.guard = Some(guard);
+        self.register_participant(super::Participant::Guard(guard));
         self
     }
     /// Registers a named guard resolvable from route guard lists.
@@ -129,7 +129,7 @@ impl Pipeline {
         name: impl Into<String>,
         guard: Arc<dyn RouteGuard>,
     ) -> Self {
-        self.named_guards.insert(name.into(), guard);
+        self.register_participant(super::Participant::NamedGuard { name: name.into(), guard });
         self
     }
     /// Registers a named guard from a closure (the `guard_fn` sugar).
@@ -141,12 +141,12 @@ impl Pipeline {
     where
         F: Fn(Option<&str>, &str) -> Result<(), DomainError> + Send + Sync + 'static,
     {
-        self.named_guards.insert(name.into(), Arc::new(ClosureGuard { guard }));
+        self.register_participant(super::Participant::NamedGuard { name: name.into(), guard: Arc::new(ClosureGuard { guard }) });
         self
     }
 
     /// Installs the lifecycle hook registry receiving typed
-    /// `OnGuardDenied { guard }` emissions from guard denials.
+    /// `AccessRefused { guard }` emissions from guard denials.
     #[must_use]
     pub fn with_lifecycle_hooks(
         mut self,
@@ -166,20 +166,25 @@ impl Pipeline {
         self
     }
 
-    pub(crate) fn with_guard_denied_flag(
+    pub(crate) fn with_access_refused_flag(
         mut self,
         flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
-        self.guard_denied_flag = Some(flag);
+        self.access_refused_flag = Some(flag);
         self
     }
 
-    pub(crate) fn emit_guard_denied(&self, guard: &str) {
-        if let Some(flag) = &self.guard_denied_flag {
+    pub(crate) fn emit_access_refused(&self, guard: &str) {
+        if let Some(flag) = &self.access_refused_flag {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(hooks) = &self.lifecycle_hooks {
-            hooks.emit(&LifecycleHook::OnGuardDenied { guard: guard.to_owned() });
+            let reference = match guard {
+                "<global>" => GuardRef::Global,
+                "<dispatch>" => GuardRef::Dispatch,
+                name => GuardRef::Named(name.to_owned()),
+            };
+            hooks.emit(&LifecycleEvent::AccessRefused { guard: reference });
         }
     }
 

@@ -394,3 +394,36 @@ fn progressive_header_read_extends_on_progress_but_keeps_the_total_cap() {
         drip.abort();
     });
 }
+
+#[tokio::test]
+async fn writer_omits_default_date_and_content_type_when_configured() {
+    use crate::http_io::{ConnectionDisposition, ResponseVersion, ResponseWriteOptions, write_response_with_version_scratch};
+    use crate::http_version::TransportSecurity;
+    use crate::server_config::ServerTimeouts;
+    use std::collections::BTreeMap;
+    use tokio::io::AsyncReadExt as _;
+
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    let options = ResponseWriteOptions {
+        security: TransportSecurity::Plain,
+        timeouts: ServerTimeouts::default(),
+        disposition: ConnectionDisposition::Close,
+        version: ResponseVersion::Http11,
+        header_case: crate::server_config::HeaderCasePolicy::Lowercase,
+        body_mode: crate::http_io::ResponseBodyMode::Normal,
+        omit_date: true,
+        omit_default_content_type: true,
+    };
+    let extra: BTreeMap<String, String> = BTreeMap::new();
+    let mut scratch = String::new();
+    let writer = tokio::spawn(async move {
+        write_response_with_version_scratch(&mut server, 200, b"x", &extra, options, &mut scratch).await
+    });
+    let mut received = Vec::new();
+    let _ = client.read_to_end(&mut received).await;
+    writer.await.expect("writer task").expect("write ok");
+    let head = String::from_utf8_lossy(&received).into_owned();
+    assert!(!head.to_ascii_lowercase().contains("\r\ndate:"), "date omitted: {head}");
+    assert!(!head.to_ascii_lowercase().contains("content-type:"), "default content-type omitted: {head}");
+    assert!(head.contains("content-length: 1"), "framing kept: {head}");
+}

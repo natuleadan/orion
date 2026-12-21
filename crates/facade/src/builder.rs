@@ -40,7 +40,7 @@ pub struct AppBuilder {
     #[cfg(feature = "auth")]
     auth: Option<Arc<orion_auth::AuthRouter>>,
     #[cfg(feature = "auth")]
-    basic_realm: Option<String>,
+    basic_realm: Option<String>, pub(crate) auth_challenge_extras: crate::route_policies::ChallengeExtrasOwned, pub(crate) early_hints: Vec<String>,
     csrf_signing_key: Option<[u8; 32]>, pub(crate) panic_reporting_mode: crate::pipeline::PanicReportingMode, auth_challenge_mode: crate::route_policies::AuthChallengeMode, request_id_mode: crate::route_policies::RequestIdMode, #[cfg(feature = "openapi")] pub(crate) openapi_derived: Option<crate::openapi_adapter::OpenApiDerivedConfig>, pub(crate) response_time_header_mode: orion_contracts::ResponseTimeHeaderMode,
     gzip_threshold_bytes: Option<usize>,
     #[cfg(feature = "wss")]
@@ -52,7 +52,7 @@ pub struct AppBuilder {
     #[cfg(feature = "resilience")]
     pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>, #[cfg(feature = "resilience")] pub(crate) access_log_subject_mode: crate::access_log::AccessLogSubjectMode, #[cfg(feature = "resilience")] pub(crate) access_log_format: crate::access_log::AccessLogFormat, #[cfg(feature = "resilience")] pub(crate) access_log_redirect_level: crate::access_log::RedirectLogLevel, pub(crate) access_log_extra_fields: Vec<(String, crate::access_log::AccessLogExtraFieldProvider)>, pub(crate) access_log_excluder: Option<crate::access_log::AccessLogExcluder>, pub(crate) access_log_completion_hook: Option<crate::access_log::AccessLogCompletionHook>,
     #[cfg(feature = "rest")]
-    pub(crate) not_found_handler: Option<crate::route_policies::HandlerSlot<crate::route_policies::NotFoundHandlerFn>>, #[cfg(feature = "rest")] pub(crate) redirects: Option<orion_transport_rest::redirect::RedirectTable>, #[cfg(feature = "rest")] pub(crate) rewrites: Option<orion_transport_rest::rewrite::RewriteTable>, pub(crate) security_headers: Option<orion_security::SecurityHeadersPolicy>, #[cfg(feature = "rest")] pub(crate) ip_filter: Option<crate::ip_filter::SharedIpFilterPolicy>, pub(crate) app_state: Option<Arc<crate::state::AppState>>, pub(crate) services: Vec<Arc<dyn orion_runtime::ManagedComponent>>, pub(crate) shared_state_store: Option<crate::state::NamespacedStateStore>, pub(crate) proxy_header: Option<String>, pub(crate) proxy_trust: crate::proxy_trust::ProxyTrustConfig, pub(crate) json_codec: Option<crate::state::JsonCodecHandle>, pub(crate) error_renderer: Option<crate::pipeline::ErrorRendererFn>,
+    pub(crate) not_found_handler: Option<crate::route_policies::HandlerSlot<crate::route_policies::NotFoundHandlerFn>>, #[cfg(feature = "rest")] pub(crate) redirects: Option<orion_transport_rest::redirect::RedirectTable>, #[cfg(feature = "rest")] pub(crate) rewrites: Option<orion_transport_rest::rewrite::RewriteTable>, pub(crate) security_headers: Option<orion_security::SecurityHeadersPolicy>, #[cfg(feature = "rest")] pub(crate) ip_filter: Option<crate::ip_filter::SharedIpFilterPolicy>, pub(crate) app_state: Option<Arc<crate::state::AppState>>, pub(crate) services: Vec<Arc<dyn orion_runtime::ManagedComponent>>, pub(crate) shared_state_store: Option<crate::state::NamespacedStateStore>, pub(crate) proxy_header: Option<String>, pub(crate) proxy_trust: crate::proxy_trust::ProxyTrustConfig, pub(crate) json_codec: Option<crate::state::JsonCodecHandle>, pub(crate) error_renderer: Option<crate::pipeline::ErrorRendererFn>, pub(crate) default_layout: Option<String>, pub(crate) default_max_body_bytes: Option<u64>, pub(crate) writer: crate::route_policies::WriterPolicy, pub(crate) get_only: bool, pub(crate) max_ranges: usize, pub(crate) unix_socket_mode: Option<u32>, pub(crate) bypass_unmatched_requests: crate::pipeline::BypassUnmatchedRequests,
     #[cfg(feature = "rest")]
     pub(crate) method_not_allowed_handler: Option<crate::route_policies::HandlerSlot<crate::route_policies::MethodNotAllowedHandlerFn>>,
     #[cfg(feature = "resilience")]
@@ -95,8 +95,7 @@ impl Default for AppBuilder {
             #[cfg(feature = "auth")]
             auth: None,
             #[cfg(feature = "auth")]
-            basic_realm: None,
-            csrf_signing_key: None, panic_reporting_mode: crate::pipeline::PanicReportingMode::Silent, auth_challenge_mode: crate::route_policies::AuthChallengeMode::LegacyBasicOnly, request_id_mode: crate::route_policies::RequestIdMode::HonorClient, #[cfg(feature = "openapi")] openapi_derived: None, response_time_header_mode: orion_contracts::ResponseTimeHeaderMode::Off,
+            basic_realm: None, auth_challenge_extras: crate::route_policies::ChallengeExtrasOwned::default(), early_hints: Vec::new(), csrf_signing_key: None, panic_reporting_mode: crate::pipeline::PanicReportingMode::Silent, auth_challenge_mode: crate::route_policies::AuthChallengeMode::LegacyBasicOnly, request_id_mode: crate::route_policies::RequestIdMode::HonorClient, #[cfg(feature = "openapi")] openapi_derived: None, response_time_header_mode: orion_contracts::ResponseTimeHeaderMode::Off,
             gzip_threshold_bytes: None,
             #[cfg(feature = "wss")]
             wss: None,
@@ -106,7 +105,7 @@ impl Default for AppBuilder {
             #[cfg(feature = "resilience")]
             access_log: None, #[cfg(feature = "resilience")] access_log_subject_mode: crate::access_log::AccessLogSubjectMode::Omit, access_log_format: crate::access_log::AccessLogFormat::KeyValue, #[cfg(feature = "resilience")] access_log_redirect_level: crate::access_log::RedirectLogLevel::Info, access_log_extra_fields: Vec::new(), access_log_excluder: None, access_log_completion_hook: None,
             #[cfg(feature = "rest")]
-            not_found_handler: None, #[cfg(feature = "rest")] redirects: None, #[cfg(feature = "rest")] rewrites: None, security_headers: None, #[cfg(feature = "rest")] ip_filter: None, app_state: None, services: Vec::new(), shared_state_store: None, json_codec: None, error_renderer: None, proxy_header: None, proxy_trust: crate::proxy_trust::ProxyTrustConfig::default(),
+            not_found_handler: None, #[cfg(feature = "rest")] redirects: None, #[cfg(feature = "rest")] rewrites: None, security_headers: None, #[cfg(feature = "rest")] ip_filter: None, app_state: None, services: Vec::new(), shared_state_store: None, json_codec: None, error_renderer: None, default_layout: None, default_max_body_bytes: None, writer: crate::route_policies::WriterPolicy::default(), get_only: false, max_ranges: 0, unix_socket_mode: None, bypass_unmatched_requests: crate::pipeline::BypassUnmatchedRequests::Off, proxy_header: None, proxy_trust: crate::proxy_trust::ProxyTrustConfig::default(),
             #[cfg(feature = "rest")]
             method_not_allowed_handler: None,
             #[cfg(feature = "resilience")]
@@ -330,15 +329,18 @@ impl AppBuilder {
         let outcome_metrics = self.metrics_opt_ins.red || self.metrics_opt_ins.status || self.metrics_opt_ins.duration || self.metrics_registry.is_some();
         let family_factory = crate::transport_quotas::apply_family(unshared_factory, self.transport_family);
         let request_scope = self.request_scope.clone();
-        let csrf_signing_key = self.csrf_signing_key; let auth_challenge_mode = self.auth_challenge_mode; let factory_app_state = self.app_state.clone(); let factory_json_codec = self.json_codec.clone(); let factory_error_renderer = self.error_renderer.clone();
+        let bypass_unmatched_requests = self.bypass_unmatched_requests; let csrf_signing_key = self.csrf_signing_key; let auth_challenge_mode = self.auth_challenge_mode; let factory_app_state = self.app_state.clone(); let factory_json_codec = self.json_codec.clone(); let factory_error_renderer = self.error_renderer.clone(); let factory_max_body = self.default_max_body_bytes; let factory_default_layout = self.default_layout.clone();
         let panic_sink = match self.panic_reporting_mode { crate::pipeline::PanicReportingMode::LogToSink => self.logger.as_ref().map(crate::app_logger::AppLogger::sink), crate::pipeline::PanicReportingMode::Silent => None };
         let factory: Arc<dyn Fn() -> Pipeline + Send + Sync> = Arc::new(move || {
             let pipeline = family_factory().with_shared_bundle(&shared).with_request_scope_opt(request_scope.clone());
             let pipeline = match csrf_signing_key { Some(key) => pipeline.with_csrf_signing_key(key), None => pipeline };
             let pipeline = pipeline.with_auth_challenge_mode(auth_challenge_mode);
+            let pipeline = if bypass_unmatched_requests == crate::pipeline::BypassUnmatchedRequests::On { pipeline.with_bypass_unmatched_requests() } else { pipeline };
             let pipeline = match &factory_app_state { Some(state) => pipeline.with_app_state(Arc::clone(state)), None => pipeline };
             let pipeline = match &factory_json_codec { Some(codec) => pipeline.with_json_codec(Arc::clone(&codec.0)), None => pipeline };
             let pipeline = match &factory_error_renderer { Some(renderer) => pipeline.with_error_renderer(Arc::clone(renderer)), None => pipeline };
+            let pipeline = match factory_max_body { Some(cap) => pipeline.with_max_body_bytes(cap), None => pipeline };
+            let pipeline = match &factory_default_layout { Some(layout) => pipeline.with_default_layout(layout.clone()), None => pipeline };
             let pipeline = match &panic_sink { Some(sink) => pipeline.with_panic_reporting(crate::pipeline::PanicReporting::LogToSink(Arc::clone(sink))), None => pipeline };
             if outcome_metrics { pipeline.with_outcome_metrics() } else { pipeline }
         });
@@ -354,7 +356,7 @@ impl AppBuilder {
             #[cfg(feature = "auth")]
             auth: self.auth,
             #[cfg(feature = "auth")]
-            basic_realm: self.basic_realm, auth_challenge_mode: self.auth_challenge_mode, request_id_mode: self.request_id_mode, response_time_header_mode: self.response_time_header_mode,
+            basic_realm: self.basic_realm.clone(), auth_challenge_extras: self.auth_challenge_extras.clone(), early_hints: self.early_hints.clone(), auth_challenge_mode: self.auth_challenge_mode, request_id_mode: self.request_id_mode, response_time_header_mode: self.response_time_header_mode,
             gzip_threshold_bytes: self.gzip_threshold_bytes,
             #[cfg(feature = "wss")]
             wss: self.wss,
@@ -363,7 +365,7 @@ impl AppBuilder {
             https_policy: self.https_policy,
             access_log: self.access_log.clone(),
             span_exporter: self.span_exporter.clone(),
-            stats_reporter: self.stats_reporter.clone(),
+            stats_reporter: self.stats_reporter.clone(), default_layout: self.default_layout.clone(), writer: self.writer.clone(), get_only: self.get_only, max_ranges: self.max_ranges, unix_socket_mode: self.unix_socket_mode,
             logger: self.logger.clone(),
             health_probes: crate::health_probes::RegisteredHealthProbes(Arc::from(self.health_probes)),
             metrics_registry: self.metrics_registry.clone(), metrics_opt_ins: self.metrics_opt_ins, response_compression: self.response_compression, compression_level: self.compression_level, accept_control: self.accept_control, tcp_accept_options: self.tcp_accept_options, slo_window: self.slo_window,

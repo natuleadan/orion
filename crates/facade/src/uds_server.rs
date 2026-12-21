@@ -39,6 +39,7 @@ pub async fn serve_http_unix_with_drain_ms(
     peer_policy: Option<UdsPeerPolicy>,
     hooks: Option<Arc<HookRegistry>>,
     shutdown_drain_ms: u64,
+    socket_mode: Option<u32>,
 ) -> Result<(), DomainError> {
     #[cfg(feature = "wss")]
     if let Some(gateway) = policies.wss.clone() {
@@ -46,7 +47,7 @@ pub async fn serve_http_unix_with_drain_ms(
     }
     let listener = tokio::net::UnixListener::bind(&path)
         .map_err(|_err| internal("unix bind failed"))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(socket_mode.unwrap_or(0o600)))
         .map_err(|_err| internal("unix socket permissions failed"))?;
     let policy = if let Some(policy) = peer_policy {
         policy
@@ -57,7 +58,7 @@ pub async fn serve_http_unix_with_drain_ms(
     };
     let peer: SocketAddr = "127.0.0.1:0".parse().expect("synthetic peer");
     if let Some(hooks) = &hooks {
-        let _ready_emitted = hooks.emit_server_ready_once_with_addr(&path.display().to_string());
+        let _ready_emitted = hooks.emit_listener_ready_once_with_addr(&path.display().to_string());
     }
     loop {
         tokio::select! {
@@ -103,7 +104,7 @@ pub async fn serve_http_unix_with_drain_ms(
             }
             () = wait_cancelled(&cancellation) => {
                 if let Some(hooks) = &hooks {
-                    let _before_emitted = hooks.emit_before_shutdown_once_with_signal("cancellation");
+                    let _before_emitted = hooks.emit_pre_shutdown_once_with_signal("cancellation");
                 }
                 http_drain::drain(&mux,
                     #[cfg(feature = "wss")]
@@ -134,6 +135,6 @@ pub async fn serve_http_unix(
     peer_policy: Option<UdsPeerPolicy>,
     hooks: Option<Arc<HookRegistry>>,
 ) -> Result<(), DomainError> {
-    serve_http_unix_with_drain_ms(path, mux, invoker, factory, admission, policies, cancellation, peer_policy, hooks, crate::server_config::ServerTimeouts::default().shutdown_drain_ms).await
+    serve_http_unix_with_drain_ms(path, mux, invoker, factory, admission, policies, cancellation, peer_policy, hooks, crate::server_config::ServerTimeouts::default().shutdown_drain_ms, None).await
 }
 

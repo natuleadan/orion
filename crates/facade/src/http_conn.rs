@@ -59,15 +59,20 @@ async fn write_correlated_error<S: tokio::io::AsyncWrite + Unpin>(
     let body = error_body_correlated(error, req_id, ts_ms);
     let mut headers = correlation_headers(req_id, ts_ms);
     headers.insert(String::from("content-type"), String::from("application/problem+json"));
-    for (name, value) in crate::http_dispatch::auth_challenge_headers(targets.policies.auth_challenge_mode, targets.policies.basic_realm.as_deref(), request_headers, status) {
+    for (name, value) in crate::http_dispatch::auth_challenge_headers(targets.policies.auth_challenge_mode, targets.policies.basic_realm.as_deref(), request_headers, status, &targets.policies.auth_challenge_extras) {
         headers.insert(name, value);
     }
-    let options = crate::http_io::ResponseWriteOptions::http11(
+    if let Some(server) = &targets.policies.writer.server_header {
+        headers.entry(String::from("server")).or_insert_with(|| server.clone());
+    }
+    let mut options = crate::http_io::ResponseWriteOptions::http11(
         targets.transport_security,
         targets.policies.timeouts,
         ConnectionDisposition::Close,
     )
     .with_body_mode(body_mode);
+    options.omit_date = targets.policies.writer.no_default_date;
+    options.omit_default_content_type = targets.policies.writer.no_default_content_type;
     let _ = crate::http_io::write_response_with_version(stream, status, &body, &headers, options).await;
     if let Some(runtime) = &targets.policies.access_log {
         runtime.emit_captured(

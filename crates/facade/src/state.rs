@@ -238,6 +238,78 @@ impl NamespacedStateStore {
             DomainError::with_owned_message(ErrorKind::InvalidInput, "STATE_JSON_INVALID", format!("stored bytes are not valid JSON: {e}"))
         })
     }
+
+    /// Stores `value` MessagePack-encoded under `key` for `ttl_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when serialization or the backing store fails.
+    pub async fn put_msgpack(&self, key: &str, value: &JsonValue, ttl_ms: u64) -> Result<(), DomainError> {
+        let bytes = orion_codec::encode_msgpack(value).map_err(|e| {
+            DomainError::with_owned_message(ErrorKind::Internal, "STATE_MSGPACK_ENCODE", format!("value is not MessagePack-encodable: {e}"))
+        })?;
+        self.set_bytes(key, &bytes, ttl_ms).await
+    }
+
+    /// Fetches and MessagePack-decodes the value stored under `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when the backing store fails or the stored bytes are not valid `MessagePack`.
+    pub async fn fetch_msgpack(&self, key: &str) -> Result<Option<JsonValue>, DomainError> {
+        let Some(bytes) = self.get_bytes(key).await? else { return Ok(None) };
+        orion_codec::decode_msgpack(&bytes).map(Some).map_err(|e| {
+            DomainError::with_owned_message(ErrorKind::InvalidInput, "STATE_MSGPACK_INVALID", format!("stored bytes are not valid `MessagePack`: {e}"))
+        })
+    }
+
+    /// Stores `value` CBOR-encoded under `key` for `ttl_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when serialization or the backing store fails.
+    pub async fn put_cbor(&self, key: &str, value: &JsonValue, ttl_ms: u64) -> Result<(), DomainError> {
+        let bytes = orion_codec::encode_cbor(value).map_err(|e| {
+            DomainError::with_owned_message(ErrorKind::Internal, "STATE_CBOR_ENCODE", format!("value is not CBOR-encodable: {e}"))
+        })?;
+        self.set_bytes(key, &bytes, ttl_ms).await
+    }
+
+    /// Fetches and CBOR-decodes the value stored under `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when the backing store fails or the stored bytes are not valid `CBOR`.
+    pub async fn fetch_cbor(&self, key: &str) -> Result<Option<JsonValue>, DomainError> {
+        let Some(bytes) = self.get_bytes(key).await? else { return Ok(None) };
+        orion_codec::decode_cbor(&bytes).map(Some).map_err(|e| {
+            DomainError::with_owned_message(ErrorKind::InvalidInput, "STATE_CBOR_INVALID", format!("stored bytes are not valid `CBOR`: {e}"))
+        })
+    }
+
+    /// Stores `value` XML-encoded under `key` for `ttl_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when serialization or the backing store fails.
+    pub async fn put_xml(&self, key: &str, value: &JsonValue, ttl_ms: u64) -> Result<(), DomainError> {
+        let text = orion_codec::encode_xml(value).map_err(|e| {
+            DomainError::with_owned_message(ErrorKind::Internal, "STATE_XML_ENCODE", format!("value is not XML-encodable: {e}"))
+        })?;
+        self.set_bytes(key, text.as_bytes(), ttl_ms).await
+    }
+
+    /// Fetches and XML-decodes the value stored under `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when the backing store fails or the stored bytes are not valid `XML`.
+    pub async fn fetch_xml(&self, key: &str) -> Result<Option<JsonValue>, DomainError> {
+        let Some(bytes) = self.get_bytes(key).await? else { return Ok(None) };
+        orion_codec::decode_xml(&bytes).map(Some).map_err(|e| {
+            DomainError::with_owned_message(ErrorKind::InvalidInput, "STATE_XML_INVALID", format!("stored bytes are not valid `XML`: {e}"))
+        })
+    }
 }
 
 /// Debug-friendly handle for a pluggable JSON codec.
@@ -270,6 +342,10 @@ pub struct DispatchExtensions {
     pub namespaced_state: Option<NamespacedStateStore>,
     /// Pluggable JSON codec for inbound parsing, when configured.
     pub json_codec: Option<JsonCodecHandle>,
+    /// Maximum parsed `Range` elements for handler range access (`0` = default).
+    pub max_ranges: usize,
+    /// Default template layout applied when a view call passes none.
+    pub default_layout: Option<String>,
 }
 
 impl core::fmt::Debug for DispatchExtensions {
@@ -279,6 +355,8 @@ impl core::fmt::Debug for DispatchExtensions {
             .field("app_state", &self.app_state.is_some())
             .field("namespaced_state", &self.namespaced_state.is_some())
             .field("json_codec", &self.json_codec.as_ref().map(|codec| codec.name()))
+            .field("max_ranges", &self.max_ranges)
+            .field("default_layout", &self.default_layout.is_some())
             .finish_non_exhaustive()
     }
 }

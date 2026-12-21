@@ -1,7 +1,6 @@
 //! Code-first REST router implementing [`OperationInvoker`] over [`orion_transport_rest::Router`].
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::BTreeMap; use std::sync::Arc;
 
 use orion_contracts::{BoxFuture, CallContext, DomainError, ErrorKind, OperationCall, OperationInvoker, OperationOutput};
 use orion_transport_rest::Router;
@@ -36,6 +35,8 @@ pub struct RestRequest<'a> {
     pub binders: std::sync::Arc<BTreeMap<String, crate::binder::NamedSourceFn>>,
     /// Optional validator applied to bound value maps.
     pub bind_validator: Option<crate::binder::ValueMapValidatorFn>,
+    /// Parameters captured by a domain host pattern, when matched.
+    pub host_route_params: BTreeMap<String, String>,
 }
 
 impl RestRequest<'_> {
@@ -86,7 +87,7 @@ impl RestRequest<'_> {
         orion_transport_rest::extract::cookie_pair_value(self.header("cookie")?, name)
     }
 
-    /// Returns the media type of the `Content-Type` header, without parameters.
+    /// Strips `Content-Type` parameters, returning the bare media type.
     ///
     /// A present-but-empty value yields `Some("")`.
     #[must_use]
@@ -117,9 +118,9 @@ impl RestRequest<'_> {
     ///
     /// # Errors
     ///
-    /// Propagates any [`DomainError`] returned by `T::from_call`.
+    /// Propagates any [`DomainError`] returned by `T::extract_from_call`.
     pub fn extract<T: CallExtractor>(&self) -> Result<T, DomainError> {
-        T::from_call(self.ctx, self.call, &self.headers)
+        T::extract_from_call(self.ctx, self.call, &self.headers)
     }
 }
 
@@ -130,30 +131,26 @@ type BoxRestHandler = Arc<dyn for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Resul
 #[derive(Clone)]
 pub struct RestRouterInvoker {
     router: Router<BoxRestHandler>,
-    declared: Vec<(String, String)>,
-    declared_names: Vec<Option<String>>,
-    mount_prefixes: Vec<(String, String)>,
-    trailing_slash_redirects: Vec<(String, String)>,
+    declared: Vec<(String, String)>, declared_names: Vec<Option<String>>, mount_prefixes: Vec<(String, String)>, trailing_slash_redirects: Vec<(String, String)>,
     names: Arc<BTreeMap<String, String>>,
     app_state: Option<Arc<crate::state::AppState>>,
     binders: Arc<BTreeMap<String, crate::binder::NamedSourceFn>>,
     bind_validator: Option<crate::binder::ValueMapValidatorFn>,
     hooks: Option<Arc<orion_runtime::HookRegistry>>,
+    domain_routes: Vec<(String, RestRouterInvoker)>,
 }
 
 impl Default for RestRouterInvoker {
     fn default() -> Self {
         Self {
             router: Router::new(),
-            declared: Vec::new(),
-            declared_names: Vec::new(),
-            mount_prefixes: Vec::new(),
-            trailing_slash_redirects: Vec::new(),
+            declared: Vec::new(), declared_names: Vec::new(), mount_prefixes: Vec::new(), trailing_slash_redirects: Vec::new(),
             names: Arc::new(BTreeMap::new()),
             app_state: None,
             binders: Arc::new(BTreeMap::new()),
             bind_validator: None,
             hooks: None,
+            domain_routes: Vec::new(),
         }
     }
 }
@@ -173,6 +170,7 @@ impl RestRouterInvoker {
     pub fn new() -> Self {
         Self::default()
     }
+
 
     /// Registers an async handler for `(method, pattern)` (e.g. `"GET"`, `"/users/:id"`).
     #[must_use]
@@ -205,41 +203,6 @@ impl RestRouterInvoker {
 
     /// Registers a `GET` handler for `pattern`.
     #[must_use]
-    pub fn get<F>(self, pattern: &str, handler: F) -> Self
-    where F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static {
-        self.route("GET", pattern, handler)
-    }
-
-    /// Registers a `POST` handler for `pattern`.
-    #[must_use]
-    pub fn post<F>(self, pattern: &str, handler: F) -> Self
-    where F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static {
-        self.route("POST", pattern, handler)
-    }
-
-    /// Registers a `PUT` handler for `pattern`.
-    #[must_use]
-    pub fn put<F>(self, pattern: &str, handler: F) -> Self
-    where F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static {
-        self.route("PUT", pattern, handler)
-    }
-
-    /// Registers a `PATCH` handler for `pattern`.
-    #[must_use]
-    pub fn patch<F>(self, pattern: &str, handler: F) -> Self
-    where F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static {
-        self.route("PATCH", pattern, handler)
-    }
-
-    /// Registers a `DELETE` handler for `pattern`.
-    #[must_use]
-    pub fn delete<F>(self, pattern: &str, handler: F) -> Self
-    where F: for<'r> Fn(RestRequest<'r>) -> BoxFuture<'r, Result<OperationOutput, DomainError>> + Send + Sync + 'static {
-        self.route("DELETE", pattern, handler)
-    }
-
-    /// Returns declared `(method, pattern)` pairs in registration order.
-    #[must_use]
     pub fn routes(&self) -> &[(String, String)] {
         &self.declared
     }
@@ -251,13 +214,19 @@ impl RestRouterInvoker {
     }
 }
 
+#[path = "rest_router/verbs.rs"]
+mod verbs;
 #[path = "rest_router_registration.rs"]
 mod ext;
+#[path = "rest_router_chain.rs"]
+mod chain_impl;
+pub use chain_impl::PathRegistrar;
+
 #[path = "rest_request_accessors_ext.rs"]
 mod request_ext;
 #[path = "rest_request_accessors.rs"]
 mod accessors_impl;
-pub use ext::RestGroup;
+pub use ext::RestGroup; pub use request_ext::HostParts;
 
 fn split_operation(operation: &str) -> (&str, &str, &str) {
     let (method, target) = operation
@@ -296,12 +265,39 @@ impl OperationInvoker for RestRouterInvoker {
         self.router.trailing_slash_target(method, target)
     }
 
+    fn route_matches(&self, method: &str, target: &str) -> bool {
+        let path = target.split('?').next().unwrap_or(target);
+        self.router.route_matches(method, path)
+            || self.domain_routes.iter().any(|(_pattern, sub)| sub.router.route_matches(method, path))
+    }
+
     fn invoke<'a>(
         &'a self,
         ctx: &'a CallContext,
         call: OperationCall,
     ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
         Box::pin(async move {
+            if !self.domain_routes.is_empty() {
+                let host = call.metadata.iter().find(|(name, _)| name.eq_ignore_ascii_case("host") || name.strip_prefix("http.header.").is_some_and(|h| h.eq_ignore_ascii_case("host"))).map(|(_n, v)| v.clone()).unwrap_or_default(); let (method, path, _query) = split_operation(&call.operation);
+                for (pattern, sub) in &self.domain_routes {
+                    if let Some(params) = chain_impl::match_host_pattern(pattern, &host) && sub.router.route_matches(method, path) {
+                        return sub.invoke_dispatch(ctx, call, params).await;
+                    }
+                }
+            }
+            self.invoke_dispatch(ctx, call, BTreeMap::new()).await
+        })
+    }
+}
+
+impl RestRouterInvoker {
+    #[expect(clippy::too_many_lines, reason = "dispatch mirrors the previous invoke body with domain params threaded")]
+    pub(super) async fn invoke_dispatch(
+        &self,
+        ctx: &CallContext,
+        call: OperationCall,
+        host_route_params: BTreeMap<String, String>,
+    ) -> Result<OperationOutput, DomainError> {
             let (method, path, raw_query) = split_operation(&call.operation);
             let target = if raw_query.is_empty() { String::from(path) } else { format!("{path}?{raw_query}") };
             if let RouteResolution::TrailingSlashRedirect { location } = self.router.resolve(method, &target) {
@@ -336,6 +332,7 @@ impl OperationInvoker for RestRouterInvoker {
                     app_state: self.app_state.clone(),
                     binders: Arc::clone(&self.binders),
                     bind_validator: self.bind_validator.clone(),
+                    host_route_params: host_route_params.clone(),
                 };
                 return (matched.handler)(req).await;
             }
@@ -356,6 +353,7 @@ impl OperationInvoker for RestRouterInvoker {
                         app_state: self.app_state.clone(),
                         binders: Arc::clone(&self.binders),
                         bind_validator: self.bind_validator.clone(),
+                        host_route_params: host_route_params.clone(),
                         };
                         let mut out = (matched.handler)(req).await?;
                         let len = out.payload.len().to_string();
@@ -399,7 +397,6 @@ impl OperationInvoker for RestRouterInvoker {
                     "no route matched the requested path",
                 )),
             }
-        })
     }
 }
 

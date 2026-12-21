@@ -67,7 +67,7 @@ pub struct ServerlessApp {
     policies: RoutePolicies,
     hooks: Option<Arc<orion_runtime::HookRegistry>>,
     admission: Option<ConnectionAdmission>,
-    services: Option<Arc<orion_runtime::ComponentEntry>>, services_boot: tokio::sync::Mutex<Option<Result<(), String>>>,
+    services: Option<Arc<orion_runtime::ComponentRegistry>>, services_boot: tokio::sync::Mutex<Option<Result<(), String>>>,
 }
 
 #[path = "serverless_boot.rs"]
@@ -101,7 +101,7 @@ impl ServerlessApp {
     pub(crate) fn from_parts(
         mux: Arc<ProtocolMux>, invoker: Arc<dyn OperationInvoker>, factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
         policies: RoutePolicies, hooks: Option<Arc<orion_runtime::HookRegistry>>, admission: Option<ConnectionAdmission>,
-        services: Option<Arc<orion_runtime::ComponentEntry>>,
+        services: Option<Arc<orion_runtime::ComponentRegistry>>,
     ) -> Self {
         Self {
             mux,
@@ -117,7 +117,7 @@ impl ServerlessApp {
 
     /// Installs managed services booted lazily on the first modelled request.
     #[must_use]
-    pub fn with_services(mut self, services: Arc<orion_runtime::ComponentEntry>) -> Self { self.services = Some(services); self }
+    pub fn with_services(mut self, services: Arc<orion_runtime::ComponentRegistry>) -> Self { self.services = Some(services); self }
 
     /// Installs the application state bag published to handlers and
     /// managed-service entries.
@@ -195,24 +195,18 @@ impl ServerlessApp {
         self
     }
 
-    /// Trusts loopback peers as proxies.
+    /// Sets the cumulative proxy trust scope (loopback/private/link-local ranges).
     #[must_use]
-    pub const fn trust_loopback(mut self) -> Self {
-        self.policies.proxy_trust.include_loopback_ranges = true;
+    pub fn with_trust_scope(mut self, scope: crate::proxy_trust::TrustScope) -> Self {
+        self.policies.proxy_trust = self.policies.proxy_trust.with_scope(scope);
         self
     }
 
-    /// Trusts RFC 1918 / unique-local peers as proxies.
+    /// Honors forwarded headers arriving over Unix sockets (peer
+    /// credentials still gate admission via the UDS peer policy).
     #[must_use]
-    pub const fn trust_private_networks(mut self) -> Self {
-        self.policies.proxy_trust.include_private_ranges = true;
-        self
-    }
-
-    /// Trusts link-local peers as proxies.
-    #[must_use]
-    pub const fn trust_link_local(mut self) -> Self {
-        self.policies.proxy_trust.include_link_local_ranges = true;
+    pub const fn with_unix_forwarding(mut self, forwarding: crate::proxy_trust::UnixForwarding) -> Self {
+        self.policies.proxy_trust = self.policies.proxy_trust.with_unix(forwarding);
         self
     }
 
@@ -302,13 +296,12 @@ impl ServerlessApp {
                 span_capture.as_ref(),
             );
         }
+        if let Some((status, body, headers)) = crate::http_dispatch::get_only_rejection(&http_request, policies) { return ServerlessResponse { status, headers, body }; }
         let outcome = crate::request_hooks::dispatch_with_hooks_tracked(
             &self.mux, self.invoker.as_ref(), self.factory.as_ref(), &mut http_request, peer, policies, &cancellation,
             self.hooks.clone(), None, self.hooks.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false))), None, &request_id,
         ).await;
-        // Mirror the socket path's route-status recording (templates
-        // when opted in, unmatched samples otherwise) so configured
-        // policies take effect without a listener.
+        // Mirror socket route-status recording so configured policies take effect without a listener.
         let status = match &outcome {
             Ok((status, _, _)) => *status,
             Err(error) => error.kind().http_status(),
@@ -378,6 +371,7 @@ impl ServerlessApp {
                     self.policies.basic_realm.as_deref(),
                     request_headers,
                     error.kind().http_status(),
+                    &self.policies.auth_challenge_extras,
                 ) {
                     headers.insert(name, value);
                 }

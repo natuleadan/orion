@@ -124,9 +124,9 @@ fn typed_harness_json_and_deferred_request_validation_behave_without_serde() {
             }
         })
         .expect("valid request dispatches");
-    let decoded: BTreeMap<String, String> = reply.json().expect("typed decode");
+    let decoded: BTreeMap<String, String> = reply.body_as_json().expect("typed decode");
     assert_eq!(decoded, req_payload, "typed roundtrip matches");
-    reply.assert_json_typed_eq(&req_payload).expect("typed equality");
+    reply.json_body_typed_matches(&req_payload).expect("typed equality");
 
     let empty_err = HarnessRequest::new(&harness, "GET", "/orders")
         .query_pairs(&[("", "v")])
@@ -189,11 +189,11 @@ async fn isolated_module_compiler_builds_eager_and_harness_drop_aborts_leaked_ta
             eager_ref.fetch_add(1, Ordering::SeqCst);
             String::from("ready-config")
         })
-        .compile()
+        .assemble()
         .expect("module compiles cleanly");
 
     assert_eq!(compiled.boot_order(), &["core", "orders"], "topological boot order exposed");
-    assert_eq!(compiled.graph().begin_shutdown(), Some(vec!["orders", "core"]), "graph accessible");
+    assert_eq!(compiled.wiring().begin_shutdown(), Some(vec!["orders", "core"]), "graph accessible");
     assert_eq!(compiled.eager_built(), 1, "eager singleton initialized on compile");
     assert_eq!(eager_built.load(Ordering::SeqCst), 1, "eager factory ran");
     assert_eq!(compiled.resolve::<String>().expect("resolved").as_str(), "ready-config");
@@ -338,4 +338,137 @@ async fn response_cache_hits_skip_redundant_writes_and_evicts_cancelled_leaders(
         started.elapsed()
     );
     assert_eq!(hang_invoker.calls.load(Ordering::SeqCst), 2, "second caller executed after eviction");
+
 }
+
+#[derive(Debug)]
+struct CountingInvoker {
+    calls: AtomicUsize,
+}
+
+impl OperationInvoker for CountingInvoker {
+    fn invoke<'a>(&'a self, _ctx: &'a CallContext, call: OperationCall) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(OperationOutput {
+                status: 200,
+                payload: call.payload,
+                metadata: BTreeMap::from([
+                    (String::from("content-type"), String::from("application/json")),
+                    (String::from("cache-control"), String::from("max-age=60")),
+                ]),
+            })
+        })
+    }
+
+    fn route_matches(&self, _method: &str, target: &str) -> bool {
+        target.starts_with("/orders")
+    }
+}
+
+#[derive(Debug)]
+struct CountingInterceptor {
+    befores: Arc<AtomicUsize>,
+}
+
+impl InvocationInterceptor for CountingInterceptor {
+    fn before<'a>(&'a self, _ctx: &'a CallContext, _call: &'a OperationCall, _headers: &'a BTreeMap<String, String>) -> BoxFuture<'a, Result<orion_facade::InterceptDecision, DomainError>> {
+        Box::pin(async move {
+            self.befores.fetch_add(1, Ordering::SeqCst);
+            Ok(orion_facade::InterceptDecision::Continue)
+        })
+    }
+}
+
+fn pipeline_ctx() -> CallContext {
+    CallContext::new(TenantScope::Global, CorrelationId::new(Uuid::from_bytes([7; 16])), CancellationToken::new(), ReadConsistency::Primary, ProjectionRole::Public)
+}
+
+fn pipeline_call(operation: &str) -> OperationCall {
+    OperationCall { operation: String::from(operation), payload: b"{}".to_vec(), metadata: BTreeMap::new() }
+}
+
+#[tokio::test]
+async fn cache_age_max_bytes_and_conditional_invalidation_behave() {
+    let store: Arc<dyn CacheStore> = Arc::new(InMemoryCacheStore::new());
+    let cache = ResponseCache::new(Arc::clone(&store), 60_000, String::from("orders:list"));
+    let invoker = Arc::new(CountingInvoker { calls: AtomicUsize::new(0) });
+    let cache_arc: Arc<dyn InvocationInterceptor> = Arc::new(cache);
+    let ctx = pipeline_ctx();
+
+    let mut first_pipe = Pipeline::new().with_interceptor(Arc::clone(&cache_arc));
+    let _ = first_pipe.invoke(PipelineRequest::new(&ctx, &pipeline_call("orders.list"), invoker.as_ref(), &BTreeMap::new(), "GET", "/orders")).await.expect("first");
+    let mut second_pipe = Pipeline::new().with_interceptor(Arc::clone(&cache_arc));
+    let hit = second_pipe.invoke(PipelineRequest::new(&ctx, &pipeline_call("orders.list"), invoker.as_ref(), &BTreeMap::new(), "GET", "/orders")).await.expect("hit");
+    assert_eq!(invoker.calls.load(Ordering::SeqCst), 1, "second call served from cache");
+    assert!(hit.metadata.contains_key("age"), "Age emitted on hit: {:?}", hit.metadata);
+
+    // MaxBytes: an undersized cap never stores.
+    let tiny = ResponseCache::new(Arc::clone(&store), 60_000, String::from("tiny:list")).with_max_bytes(8);
+    let tiny_arc: Arc<dyn InvocationInterceptor> = Arc::new(tiny);
+    for _ in 0..2 {
+        let mut pipe = Pipeline::new().with_interceptor(Arc::clone(&tiny_arc));
+        let _ = pipe.invoke(PipelineRequest::new(&ctx, &pipeline_call("tiny.list"), invoker.as_ref(), &BTreeMap::new(), "GET", "/tiny")).await.expect("tiny serve");
+    }
+    assert_eq!(invoker.calls.load(Ordering::SeqCst), 3, "oversized entries are never stored");
+
+    // Conditional invalidator: predicate true drops the prefix.
+    let guarded = ResponseCache::new(Arc::clone(&store), 60_000, String::from("guarded:list"))
+        .with_invalidation_predicate(|output| output.payload == b"{}");
+    let guarded_arc: Arc<dyn InvocationInterceptor> = Arc::new(guarded);
+    for _ in 0..2 {
+        let mut pipe = Pipeline::new().with_interceptor(Arc::clone(&guarded_arc));
+        let _ = pipe.invoke(PipelineRequest::new(&ctx, &pipeline_call("guarded.list"), invoker.as_ref(), &BTreeMap::new(), "GET", "/guarded")).await.expect("guarded serve");
+    }
+    assert_eq!(invoker.calls.load(Ordering::SeqCst), 5, "invalidated outputs are never stored");
+}
+
+#[tokio::test]
+async fn bypass_unmatched_requests_skips_interceptors_except_preflight() {
+    let befores = Arc::new(AtomicUsize::new(0));
+    let interceptor: Arc<dyn InvocationInterceptor> = Arc::new(CountingInterceptor { befores: Arc::clone(&befores) });
+    let invoker = Arc::new(CountingInvoker { calls: AtomicUsize::new(0) });
+    let ctx = pipeline_ctx();
+
+    let mut skipped = Pipeline::new().with_interceptor(Arc::clone(&interceptor)).with_bypass_unmatched_requests();
+    let _ = skipped.invoke(PipelineRequest::new(&ctx, &pipeline_call("missing"), invoker.as_ref(), &BTreeMap::new(), "GET", "/nope")).await.expect("unmatched served");
+    assert_eq!(befores.load(Ordering::SeqCst), 0, "interceptors bypassed for unmatched routes");
+
+    let preflight_headers = BTreeMap::from([
+        (String::from("origin"), String::from("https://example.invalid")),
+        (String::from("access-control-request-method"), String::from("GET")),
+    ]);
+    let mut preflight_pipe = Pipeline::new().with_interceptor(Arc::clone(&interceptor)).with_bypass_unmatched_requests();
+    let _ = preflight_pipe.invoke(PipelineRequest::new(&ctx, &pipeline_call("missing"), invoker.as_ref(), &preflight_headers, "OPTIONS", "/nope")).await.expect("preflight served");
+    assert_eq!(befores.load(Ordering::SeqCst), 1, "CORS preflight exempt from skipping");
+}
+
+#[tokio::test]
+async fn conditional_invalidation_fires_for_credentialed_mutations() {
+    let store: Arc<dyn CacheStore> = Arc::new(InMemoryCacheStore::new());
+    let cache = ResponseCache::new(Arc::clone(&store), 60_000, String::from("cred:list"))
+        .with_invalidation_predicate(|output| output.payload == b"mutate");
+    let cache_arc: Arc<dyn InvocationInterceptor> = Arc::new(cache);
+    let invoker = Arc::new(CountingInvoker { calls: AtomicUsize::new(0) });
+    let ctx = pipeline_ctx();
+
+    let mut first = Pipeline::new().with_interceptor(Arc::clone(&cache_arc));
+    let _ = first.invoke(PipelineRequest::new(&ctx, &pipeline_call("cred.list"), invoker.as_ref(), &BTreeMap::new(), "GET", "/cred")).await.expect("store");
+    let mut cached = Pipeline::new().with_interceptor(Arc::clone(&cache_arc));
+    let _ = cached.invoke(PipelineRequest::new(&ctx, &pipeline_call("cred.list"), invoker.as_ref(), &BTreeMap::new(), "GET", "/cred")).await.expect("hit");
+    assert_eq!(invoker.calls.load(Ordering::SeqCst), 1, "entry cached before mutation");
+
+    // Authenticated mutation echoes the trigger payload; its
+    // predicate must drop the prefix despite credentials.
+    let mut mutate_call = pipeline_call("cred.list");
+    mutate_call.payload = b"mutate".to_vec();
+    let auth_headers = BTreeMap::from([(String::from("authorization"), String::from("Bearer token"))]);
+    let mut mutation = Pipeline::new().with_interceptor(Arc::clone(&cache_arc));
+    let _ = mutation.invoke(PipelineRequest::new(&ctx, &mutate_call, invoker.as_ref(), &auth_headers, "POST", "/cred")).await.expect("mutation");
+    assert_eq!(invoker.calls.load(Ordering::SeqCst), 2, "credentialed mutation reached handler");
+
+    let mut after = Pipeline::new().with_interceptor(Arc::clone(&cache_arc));
+    let _ = after.invoke(PipelineRequest::new(&ctx, &pipeline_call("cred.list"), invoker.as_ref(), &BTreeMap::new(), "GET", "/cred")).await.expect("refill");
+    assert_eq!(invoker.calls.load(Ordering::SeqCst), 3, "credentialed invalidation dropped the cached entry");
+}
+

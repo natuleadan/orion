@@ -288,7 +288,7 @@ pub use client::extract_unix_peer_credentials;
 pub use outbound::SseClient;
 pub use client::{ClientTarget, ClientTlsConfig, OutboundDefaults, OutboundHttpClient, OutboundResponse, RedirectPolicy};
 pub use client_interceptors::{OutboundRequestDraft, OutboundRequestMutator, OutboundResponseDraft, OutboundResponseMutator};
-pub use outbound_cookies::OutboundCookieStore;
+pub use outbound_cookies::{CookieSetOptions, OutboundCookieStore};
 pub use request_descriptor::{OutboundVerb, RequestDescriptor};
 pub use outbound::PinConfig;
 #[cfg(feature = "rest-formats")]

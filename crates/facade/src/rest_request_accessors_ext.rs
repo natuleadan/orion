@@ -12,116 +12,41 @@ use orion_codec::JsonValue;
 
 use super::{RestRequest, split_operation};
 
+#[path = "rest_request_accessors_ext/url_scheme.rs"]
+mod url_scheme;
+
+/// Host-derived request facts resolved in one pass.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct HostParts {
+    /// Full `Host` header value, when present.
+    pub header: Option<String>,
+    /// Hostname part (port and brackets stripped), when parseable.
+    pub name: Option<String>,
+    /// Authority or trusted forwarded port, when known.
+    pub port: Option<u16>,
+    /// Labels before the final two hostname labels (empty for IPs and short names).
+    pub leading_labels: Vec<String>,
+}
+
 impl RestRequest<'_> {
-    /// Returns the trusted client IP (server-injected `x-real-ip`), when present.
-    #[must_use]
-    pub fn ip(&self) -> Option<IpAddr> {
-        self.header("x-real-ip").and_then(|value| value.trim().parse::<IpAddr>().ok())
-    }
-
-    /// Returns the forwarded client chain when a trusted proxy saw the
-    /// request (`x-real-ip` plus a parseable `x-forwarded-for` list),
-    /// otherwise just the trusted client IP, when any.
-    #[must_use]
-    pub fn ips(&self) -> Vec<IpAddr> {
-        if self.header("x-real-ip").is_none() {
-            return self.ip().into_iter().collect();
-        }
-        match self.header("x-forwarded-for") {
-            Some(chain) => {
-                let parsed: Vec<IpAddr> = chain.split(',').filter_map(|part| part.trim().parse::<IpAddr>().ok()).collect();
-                if parsed.is_empty() {
-                    self.ip().into_iter().collect()
-                } else {
-                    parsed
-                }
-            }
-            None => self.ip().into_iter().collect(),
-        }
-    }
-
-    /// Returns `true` when the server-injected `x-real-ip` header holds a
-    /// parseable client address. On framework dispatch paths that header is
-    /// overwritten during sanitization, so its presence means the peer was
-    /// identified by the server itself; direct invoker use must sanitize
-    /// inbound headers first for this to hold.
-    #[must_use]
-    pub fn is_proxy_trusted(&self) -> bool {
-        self.ip().is_some()
-    }
-
-    /// Returns the request `Host` header value, when present.
-    #[must_use]
-    pub fn host(&self) -> Option<&str> {
-        self.header("host")
-    }
-
-    /// Returns the hostname part of `Host` (port and brackets stripped).
-    #[must_use]
-    pub fn hostname(&self) -> Option<String> {
-        let host = self.host()?;
-        match orion_security::parse_host_authority(host) {
-            Ok((hostname, _port)) => Some(hostname),
-            Err(_err) => None,
-        }
-    }
-
-    /// Returns the request port: explicit authority port, else the trusted
-    /// forwarded port, when known.
-    #[must_use]
-    pub fn port(&self) -> Option<u16> {
-        if let Some(host) = self.host()
-            && let Ok((_hostname, Some(port))) = orion_security::parse_host_authority(host)
-        {
-            return Some(port);
-        }
-        if self.is_proxy_trusted() {
-            return self.header("x-forwarded-port").and_then(|value| value.trim().parse::<u16>().ok());
-        }
-        None
-    }
-
-    /// Returns the request scheme from a trusted `x-forwarded-proto`.
-    #[must_use]
-    pub fn scheme(&self) -> Option<String> {
-        if !self.is_proxy_trusted() {
-            return None;
-        }
-        self.header("x-forwarded-proto")
-            .map(|value| value.split(',').next().unwrap_or("").trim().to_ascii_lowercase())
-            .filter(|value| value == "http" || value == "https")
-    }
-
-    /// Returns the sub-domain labels of the hostname (all labels before the
-    /// final two), e.g. `["api", "v1"]` for `api.v1.example.com`.
-    #[must_use]
-    pub fn subdomains(&self) -> Vec<String> {
-        match self.hostname() {
-            Some(hostname) if hostname.parse::<IpAddr>().is_err() => {
-                let labels: Vec<&str> = hostname.split('.').filter(|label| !label.is_empty()).collect();
-                if labels.len() <= 2 {
-                    Vec::new()
-                } else {
-                    labels[..labels.len() - 2].iter().map(ToString::to_string).collect()
-                }
-            }
-            _ => Vec::new(),
-        }
-    }
-
     /// Returns the parsed `Range` header against the body length, when present and valid.
     #[must_use]
-    pub fn range(&self) -> Option<Vec<(u64, u64)>> {
+    pub fn requested_byte_ranges(&self) -> Option<Vec<(u64, u64)>> {
         let header = self.header("range")?;
         let total = u64::try_from(self.body.len()).unwrap_or(u64::MAX);
-        orion_transport_rest::router::parse_ranges_bounded(header, 16, total).ok()
+        let cap = self
+            .ctx
+            .extension_state::<crate::state::DispatchExtensions>()
+            .map_or(16, |extensions| if extensions.max_ranges == 0 { 16 } else { extensions.max_ranges });
+        orion_transport_rest::router::parse_ranges_bounded(header, cap, total).ok()
     }
 
     /// Returns `true` when the request content type matches any pattern
     /// (`"application/json"`, `"application/*"`, `"*/json"`, or the
     /// shorthands `json`, `html`, `xml`, `form`, `text`).
     #[must_use]
-    pub fn matches_content_type(&self, patterns: &[&str]) -> bool {
+    pub fn content_type_matches(&self, patterns: &[&str]) -> bool {
         let Some(actual) = self.content_type() else {
             return false;
         };
@@ -131,7 +56,7 @@ impl RestRequest<'_> {
     /// Negotiates `Accept` against `offered` media ranges, returning the
     /// chosen offered value when acceptable.
     #[must_use]
-    pub fn accepts(&self, offered: &[&str]) -> Option<String> {
+    pub fn negotiated_offering(&self, offered: &[&str]) -> Option<String> {
         let expanded: Vec<&str> = offered
             .iter()
             .map(|value| match value.to_ascii_lowercase().as_str() {
@@ -148,12 +73,12 @@ impl RestRequest<'_> {
         offered.get(position).map(|original| String::from(*original))
     }
 
-    /// Returns `true` when the conditional headers prove the client's copy
-    /// is fresh for `etag` / `last_modified_unix_ms`. Only `GET`/`HEAD`
-    /// requests can be fresh; an `If-None-Match` header decides alone when
-    /// present (no `If-Modified-Since` fallthrough).
+    /// Decides freshness from conditional headers and validators.
+    /// Restricted to `GET`/`HEAD`; an `If-None-Match` value, when
+    /// supplied, is decisive on its own (the modified-since date is
+    /// not consulted).
     #[must_use]
-    pub fn is_fresh(&self, etag: Option<&str>, last_modified_unix_ms: Option<u64>) -> bool {
+    pub fn client_copy_is_fresh(&self, etag: Option<&str>, last_modified_unix_ms: Option<u64>) -> bool {
         let (method, _, _) = split_operation(&self.call.operation);
         if !(method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")) {
             return false;
@@ -184,39 +109,29 @@ impl RestRequest<'_> {
 
     /// Returns the `User-Agent` header, when present.
     #[must_use]
-    pub fn user_agent(&self) -> Option<&str> {
+    pub fn user_agent_header(&self) -> Option<&str> {
         self.header("user-agent")
     }
 
     /// Returns the `Referer` header, when present.
     #[must_use]
-    pub fn referer(&self) -> Option<&str> {
+    pub fn referer_header(&self) -> Option<&str> {
         self.header("referer")
     }
 
-    /// Returns the full request URL (`scheme://host/path?query`), when a
-    /// host is known; scheme defaults to `http` without trusted forwarding.
-    #[must_use]
-    pub fn full_url(&self) -> Option<String> {
-        let host = self.host()?;
-        let (_method, _path, _query) = split_operation(&self.call.operation);
-        let target = self.call.operation.split_once(' ').map_or(self.call.operation.as_str(), |(_, rest)| rest);
-        let scheme = self.scheme().unwrap_or_else(|| String::from("http"));
-        Some(format!("{scheme}://{host}{target}"))
-    }
 
     /// Returns the first value of URL-encoded form field `name`, when the
     /// body parses as form data.
     #[must_use]
-    pub fn form_value(&self, name: &str) -> Option<String> {
-        self.form_fields().get(name).cloned()
+    pub fn form_field(&self, name: &str) -> Option<String> {
+        self.form_field_map().get(name).cloned()
     }
 
     /// Returns URL-encoded form fields (first value per key); an
     /// unparseable body yields an empty map.
     #[must_use]
-    pub fn form_fields(&self) -> BTreeMap<String, String> {
-        if self.matches_content_type(&["multipart/form-data"]) {
+    pub fn form_field_map(&self) -> BTreeMap<String, String> {
+        if self.content_type_matches(&["multipart/form-data"]) {
             return match self.parsed_multipart() {
                 Ok(form) => form
                     .fields()
@@ -226,7 +141,7 @@ impl RestRequest<'_> {
                 Err(_err) => BTreeMap::new(),
             };
         }
-        if !self.matches_content_type(&["application/x-www-form-urlencoded"]) && self.content_type().is_some_and(|ct| !ct.is_empty()) {
+        if !self.content_type_matches(&["application/x-www-form-urlencoded"]) && self.content_type().is_some_and(|ct| !ct.is_empty()) {
             return BTreeMap::new();
         }
         let text = String::from_utf8_lossy(self.body);
@@ -238,6 +153,81 @@ impl RestRequest<'_> {
             Err(_err) => BTreeMap::new(),
         }
     }
+
+    /// Returns the trusted client IP (server-injected `x-real-ip`), when present.
+    #[must_use]
+    pub fn client_address(&self) -> Option<IpAddr> {
+        self.header("x-real-ip").and_then(|value| value.trim().parse::<IpAddr>().ok())
+    }
+
+    /// Returns the forwarded client chain when a trusted proxy saw the
+    /// request (`x-real-ip` plus a parseable `x-forwarded-for` list),
+    /// otherwise just the trusted client IP, when any.
+    #[must_use]
+    pub fn client_address_chain(&self) -> Vec<IpAddr> {
+        if self.header("x-real-ip").is_none() {
+            return self.client_address().into_iter().collect();
+        }
+        match self.header("x-forwarded-for") {
+            Some(chain) => {
+                let parsed: Vec<IpAddr> = chain.split(',').filter_map(|part| part.trim().parse::<IpAddr>().ok()).collect();
+                if parsed.is_empty() {
+                    self.client_address().into_iter().collect()
+                } else {
+                    parsed
+                }
+            }
+            None => self.client_address().into_iter().collect(),
+        }
+    }
+
+    /// Returns `true` when the server-injected `x-real-ip` header holds a
+    /// parseable client address. On framework dispatch paths that header is
+    /// overwritten during sanitization, so its presence means the peer was
+    /// identified by the server itself; direct invoker use must sanitize
+    /// inbound headers first for this to hold.
+    #[must_use]
+    pub fn peer_was_identified(&self) -> bool {
+        self.client_address().is_some()
+    }
+
+    /// Returns the request `Host` header value, when present.
+    #[must_use]
+    pub fn host_header(&self) -> Option<&str> {
+        self.header("host")
+    }
+
+    /// Resolves host facts in one pass: header, name, port, and the
+    /// labels before the final two hostname labels.
+    #[must_use]
+    pub fn host_parts(&self) -> super::HostParts {
+        let header = self.host_header().map(String::from);
+        let name = header.as_deref().and_then(|host| orion_security::parse_host_authority(host).ok()).map(|(name, _port)| name);
+        let port = header
+            .as_deref()
+            .and_then(|host| orion_security::parse_host_authority(host).ok())
+            .and_then(|(_name, port)| port)
+            .or_else(|| {
+                if self.peer_was_identified() {
+                    self.header("x-forwarded-port").and_then(|value| value.trim().parse::<u16>().ok())
+                } else {
+                    None
+                }
+            });
+        let leading_labels = match &name {
+            Some(hostname) if hostname.parse::<IpAddr>().is_err() => {
+                let labels: Vec<&str> = hostname.split('.').filter(|label| !label.is_empty()).collect();
+                if labels.len() <= 2 {
+                    Vec::new()
+                } else {
+                    labels[..labels.len() - 2].iter().map(ToString::to_string).collect()
+                }
+            }
+            _ => Vec::new(),
+        };
+        super::HostParts { header, name, port, leading_labels }
+    }
+
 
     /// Parses the multipart form body.
     ///
@@ -274,7 +264,7 @@ impl RestRequest<'_> {
     ///
     /// Returns [`DomainError`] when no such file part exists, the file name
     /// is unusable, or writing fails.
-    pub fn save_form_file(&self, field_name: &str, dir: &Path) -> Result<PathBuf, DomainError> {
+    pub fn store_uploaded_part(&self, field_name: &str, dir: &Path) -> Result<PathBuf, DomainError> {
         let form = self.parsed_multipart()?;
         let part = form
             .files()
@@ -315,7 +305,7 @@ impl RestRequest<'_> {
     /// Returns path parameter `name` parsed as `T`, or `default` when
     /// absent or unparseable.
     #[must_use]
-    pub fn param_typed_or<T>(&self, name: &str, default: T) -> T
+    pub fn param_or_default<T>(&self, name: &str, default: T) -> T
     where
         T: core::str::FromStr,
     {
@@ -325,7 +315,7 @@ impl RestRequest<'_> {
     /// Returns query parameter `name` parsed as `T`, or `default` when
     /// absent or unparseable.
     #[must_use]
-    pub fn query_typed_or<T>(&self, name: &str, default: T) -> T
+    pub fn query_or_default<T>(&self, name: &str, default: T) -> T
     where
         T: core::str::FromStr,
     {
@@ -335,7 +325,7 @@ impl RestRequest<'_> {
     /// Returns header `name` parsed as `T`, or `default` when absent or
     /// unparseable.
     #[must_use]
-    pub fn header_typed_or<T>(&self, name: &str, default: T) -> T
+    pub fn header_or_default<T>(&self, name: &str, default: T) -> T
     where
         T: core::str::FromStr,
     {
@@ -344,7 +334,7 @@ impl RestRequest<'_> {
 
     /// Creates a binder over this request.
     #[must_use]
-    pub fn bind(&self) -> crate::binder::CallBinder<'_> {
+    pub fn binder(&self) -> crate::binder::CallBinder<'_> {
         crate::binder::CallBinder::new(self)
     }
 
@@ -354,7 +344,7 @@ impl RestRequest<'_> {
     ///
     /// Returns [`DomainError`] when the name is unknown, a required value
     /// is missing, or the built target is unsafe.
-    pub fn redirect_route(&self, name: &str, params: &[(&str, &str)]) -> Result<OperationOutput, DomainError> {
+    pub fn redirect_to_named_route(&self, name: &str, params: &[(&str, &str)]) -> Result<OperationOutput, DomainError> {
         let url = self
             .url_for_route(name, params)
             .ok_or_else(|| DomainError::new(ErrorKind::InvalidInput, "ROUTE_NAME_UNKNOWN", "no such named route or missing parameter"))?;
@@ -367,8 +357,8 @@ impl RestRequest<'_> {
     /// # Errors
     ///
     /// Returns [`DomainError`] when the chosen target is unsafe.
-    pub fn redirect_back(&self, fallback: &str) -> Result<OperationOutput, DomainError> {
-        let target = orion_transport_rest::redirect::back_target_from_referer(self.header("referer"), self.host().unwrap_or(""))
+    pub fn redirect_to_referrer(&self, fallback: &str) -> Result<OperationOutput, DomainError> {
+        let target = orion_transport_rest::redirect::referer_return_target(self.header("referer"), self.host_header().unwrap_or(""))
             .unwrap_or_else(|| String::from(fallback));
         crate::respond::redirect(orion_transport_rest::redirect::RedirectStatus::SeeOther, &target)
     }
@@ -382,13 +372,16 @@ impl RestRequest<'_> {
     /// Returns [`ErrorKind::NotAcceptable`] when an `Accept` header matches
     /// none of the offered representations, and [`ErrorKind::Internal`]
     /// when the value cannot be encoded.
-    pub fn format_response(&self, value: &JsonValue) -> Result<OperationOutput, DomainError> {
+    pub fn negotiated_response(&self, value: &JsonValue) -> Result<OperationOutput, DomainError> {
         let offered = ["application/json", "application/cbor", "application/msgpack", "application/vnd.msgpack", "application/xml", "text/xml", "text/plain"];
         let accept = self.header("accept").filter(|value| !value.trim().is_empty());
         let mut out = match orion_transport_rest::negotiate_accept(accept, &offered) {
-            Ok("application/cbor") => crate::respond::Reply::status(200).cbor(value)?.build(),
-            Ok("application/msgpack" | "application/vnd.msgpack") => crate::respond::Reply::status(200).msgpack(value)?.build(),
-            Ok("application/xml" | "text/xml") => crate::respond::Reply::status(200).xml(value)?.build(),
+            Ok("application/cbor") => crate::respond::Reply::status(200).encoded(crate::respond::ReplyFormat::Cbor, value)?.build(),
+            Ok("application/msgpack" | "application/vnd.msgpack") => crate::respond::Reply::status(200).encoded(crate::respond::ReplyFormat::MsgPack, value)?.build(),
+            Ok("application/xml" | "text/xml") => {
+                let payload = orion_codec::encode_xml(value).map_err(|e| DomainError::with_owned_message(ErrorKind::Internal, "RESPONSE_XML_ENCODE", format!("value is not xml-encodable: {e}")))?;
+                crate::respond::Reply::status(200).content_type("application/xml; charset=utf-8").bytes(payload.into_bytes()).build()
+            }
             Ok("text/plain") => {
                 let codec = self.ctx.extension_state::<crate::state::DispatchExtensions>().and_then(|ext| ext.json_codec.clone());
                 let text = match codec {

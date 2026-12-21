@@ -5,7 +5,7 @@
 //! sanitization, isolated dispatch and response error bodies.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,24 +24,18 @@ use crate::http_util::fnv_digest;
 use crate::mux::{DetectedProtocol, ProtocolMux, sniff_preface};
 use crate::pipeline::{Pipeline, PipelineRequest};
 use crate::request_hooks::dispatch_with_hooks_tracked;
-use crate::proxy_trust::{is_trusted_proxy, trusted_cidrs};
+use crate::proxy_trust::trusted_cidrs;
 use crate::route_policies::RoutePolicies;
 
-/// Resolves the client IP right-to-left, skipping only trusted proxies.
+/// Walks the forwarded chain from the nearest hop outward, stopping at the first address that is not a trusted proxy.
+#[cfg(test)]
 pub(crate) fn effective_client_ip(
     peer: SocketAddr,
     request: &HttpRequest,
     cidrs: &orion_security::TrustedCidrs,
     header_name: &str,
 ) -> String {
-    if peer.port() == 0 || !is_trusted_proxy(peer.ip(), cidrs) { return peer.ip().to_string(); }
-    if let Some(forwarded) = request.headers.get(header_name) {
-        for hop in forwarded.rsplit(',').map(str::trim).filter(|h| !h.is_empty()) {
-            let Ok(ip) = hop.parse::<IpAddr>() else { return peer.ip().to_string(); };
-            if !is_trusted_proxy(ip, cidrs) { return ip.to_string(); }
-        }
-    }
-    peer.ip().to_string()
+    effective_client_ip_trusted(peer, request, cidrs, header_name, TrustedUds::Standard)
 }
 
 /// Parses a W3C `traceparent` header into a trace ID, if valid.
@@ -260,14 +254,12 @@ async fn dispatch_inner(
     peer_credentials: Option<PeerCredentials>,
 ) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
     let started = std::time::Instant::now();
-    inject_server_real_ip(request, peer, policies);
-    if crate::proxy_trust::peer_is_trusted(peer, policies)
-        && let Some(forwarded_host) = request.headers.get("x-forwarded-host").cloned()
-    {
-        let first = forwarded_host.split(',').next().unwrap_or("").trim();
-        if orion_security::parse_host_authority(first).is_ok() {
-            request.headers.insert(String::from("host"), String::from(first));
-        }
+    let uds_trusted = peer_credentials.is_some() && policies.proxy_trust.include_unix_socket();
+    let trusted_uds = if uds_trusted { TrustedUds::Trusted } else { TrustedUds::Standard };
+    inject_server_real_ip(request, peer, policies, trusted_uds);
+    promote_forwarded_host(request, if uds_trusted || crate::proxy_trust::peer_is_trusted(peer, policies) { TrustedUds::Trusted } else { TrustedUds::Standard });
+    if let Some(rejection) = get_only_rejection(request, policies) {
+        return Ok(rejection);
     }
     if let Some(early) = dispatch_early(mux, invoker, request, policies, cancellation, peer, peer_credentials.as_ref()).await {
         let status = match &early {
@@ -291,10 +283,10 @@ async fn dispatch_inner(
     };
     let mut ctx = CallContext::new(TenantScope::Global, correlation, cancellation.child(), ReadConsistency::Primary, ProjectionRole::Public);
     if let Some(creds) = peer_credentials { ctx = ctx.with_peer_credentials(creds); }
-    ctx = crate::state::attach_dispatch_extensions(ctx, crate::state::DispatchExtensions { app_state: policies.app_state.clone(), namespaced_state: policies.namespaced_state.clone(), json_codec: policies.json_codec.clone() }, policies.timeouts.request_ms);
+    ctx = crate::state::attach_dispatch_extensions(ctx, crate::state::DispatchExtensions { app_state: policies.app_state.clone(), namespaced_state: policies.namespaced_state.clone(), json_codec: policies.json_codec.clone(), max_ranges: policies.max_ranges, default_layout: policies.default_layout.clone() }, policies.timeouts.request_ms);
     let cidrs = trusted_cidrs(policies);
     let call = OperationCall { operation: format!("{} {}", request.method, request.path), payload: std::mem::take(&mut request.body), metadata: crate::extractors::populate_call_metadata(&request.path, &request.headers) };
-    let ip = effective_client_ip(peer, request, &cidrs, crate::proxy_trust::proxy_header_name(policies));
+    let ip = effective_client_ip_trusted(peer, request, &cidrs, crate::proxy_trust::proxy_header_name(policies), trusted_uds);
     let view = pipeline_view(&ctx, call, invoker, request, &ip, policies.app_state.as_ref());
     let mut pipeline = factory();
     let max_resp = pipeline.effective_max_response_bytes();
@@ -491,8 +483,9 @@ pub(crate) type DispatchResult = Result<(u16, Vec<u8>, BTreeMap<String, String>)
 #[path = "http_dispatch_errors.rs"]
 mod errors_impl;
 pub(crate) use errors_impl::{
-    auth_challenge_headers, correlation_headers, error_body, error_body_correlated, internal,
-    error_finish_headers, inject_server_real_ip, response_time_header, strict_correlation_id,
+    TrustedUds, auth_challenge_headers, correlation_headers, effective_client_ip_trusted, error_body,
+    error_body_correlated, error_finish_headers, get_only_rejection, inject_server_real_ip,
+    internal, promote_forwarded_host, response_time_header, strict_correlation_id,
 };
 
 #[cfg(test)] #[path = "http_dispatch_tests.rs"] mod tests;

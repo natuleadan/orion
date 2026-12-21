@@ -29,6 +29,7 @@
                     std::time::Instant::now(),
                     crate::observability::ResponseTimeHeaderMode::Off,
                     std::sync::Arc::from(Vec::<(String, String)>::new()),
+                    crate::route_policies::WriterPolicy::default(),
                 );
                 sink.begin(StreamedOperationHead {
                     status: 200,
@@ -79,6 +80,7 @@
                     std::time::Instant::now(),
                     crate::observability::ResponseTimeHeaderMode::Off,
                     std::sync::Arc::from(Vec::<(String, String)>::new()),
+                    crate::route_policies::WriterPolicy::default(),
                 );
                 sink.begin(StreamedOperationHead {
                     status: 200,

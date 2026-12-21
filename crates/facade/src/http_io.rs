@@ -21,7 +21,7 @@ pub(crate) use crate::http_date::with_cached_http_date;
 pub(crate) use crate::http_date::format_http_date;
 pub(crate) use write::{
     ResponseBodyMode, ResponseVersion, ResponseWriteOptions, WRITE_CHUNK_SIZE,
-    format_response_head_styled,
+    format_response_head_styled, format_response_head_styled_omitting,
     write_response_with_timeouts,
     write_response_with_version, write_response_with_version_scratch,
 };

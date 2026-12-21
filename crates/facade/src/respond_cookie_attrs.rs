@@ -4,10 +4,11 @@
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CookieSameSite {
-    /// `SameSite=Lax` (the `Reply` default, matching flash cookies).
-    #[default]
+    /// `SameSite=Lax`.
     Lax,
-    /// `SameSite=Strict`.
+    /// `SameSite=Strict` (the structured-cookie default; flash cookies
+    /// keep their own lax rendering).
+    #[default]
     Strict,
     /// `SameSite=None` (requires `Secure` in browsers).
     NoneValue,
@@ -17,7 +18,7 @@ pub enum CookieSameSite {
 
 /// Attributes for structured cookies queued through
 /// [`crate::respond::Reply::cookie_with_attrs`]. Defaults: `Path=/`,
-/// `SameSite=Lax`, `HttpOnly` on, `Secure` off, no domain, no
+/// `SameSite=Strict`, `HttpOnly` on, `Secure` off, no domain, no
 /// max-age. `Secure` defaults off because `Reply` is
 /// transport-agnostic; enable it when the response is delivered
 /// over TLS.
@@ -37,6 +38,8 @@ pub struct CookieAttrs {
     /// Render the `HttpOnly` attribute (enabled by default; see
     /// [`Self::without_http_only`]).
     http_only: bool,
+    /// Render the `Partitioned` attribute (also forces `Secure`).
+    partitioned: bool,
 }
 
 impl Default for CookieAttrs {
@@ -45,9 +48,10 @@ impl Default for CookieAttrs {
             path: String::from("/"),
             domain: None,
             max_age_secs: None,
-            same_site: CookieSameSite::Lax,
+            same_site: CookieSameSite::Strict,
             secure: false,
             http_only: true,
+            partitioned: false,
         }
     }
 }
@@ -95,6 +99,14 @@ impl CookieAttrs {
         self
     }
 
+    /// Renders the `Partitioned` attribute and forces `Secure`.
+    #[must_use]
+    pub const fn partitioned(mut self) -> Self {
+        self.partitioned = true;
+        self.secure = true;
+        self
+    }
+
     /// Removes the `HttpOnly` attribute.
     #[must_use]
     pub const fn without_http_only(mut self) -> Self {
@@ -118,8 +130,11 @@ impl CookieAttrs {
             CookieSameSite::NoneValue => out.push_str("; SameSite=None"),
             CookieSameSite::Omitted => {}
         }
-        if self.secure {
+        if self.secure || self.partitioned || self.same_site == CookieSameSite::NoneValue {
             out.push_str("; Secure");
+        }
+        if self.partitioned {
+            out.push_str("; Partitioned");
         }
         if self.http_only {
             out.push_str("; HttpOnly");
@@ -177,7 +192,7 @@ pub struct FileServeOptions {
 }
 
 /// Reads a file confined under `root` (same confinement as
-/// [`super::send_file_in`]) into a response honoring `options`:
+/// [`super::file_response_in`]) into a response honoring `options`:
 /// the download name is rendered through the download-header
 /// sanitizer and the disposition becomes `attachment` or `inline`.
 ///
@@ -191,21 +206,14 @@ pub fn serve_file_with(
     relative: &std::path::Path,
     options: &FileServeOptions,
 ) -> Result<orion_contracts::OperationOutput, orion_contracts::DomainError> {
-    let mut out = super::send_file_in(root, relative)?;
+    let mut response = super::FileResponse::confined(root.to_path_buf(), relative.to_path_buf());
     if let Some(name) = &options.download_name {
-        let headers = orion_transport_rest::assets::safe_download_headers(name);
-        let mut disposition = headers[0].1.clone();
-        if options.disposition == FileDisposition::Inline {
-            disposition = disposition.replacen("attachment;", "inline;", 1);
-        }
-        out.metadata.insert(String::from(headers[0].0), disposition);
-        out.metadata.insert(String::from(headers[1].0), headers[1].1.clone());
-    } else if options.disposition == FileDisposition::Inline
-        && let Some((_, value)) = out.metadata.iter_mut().find(|(key, _)| key.eq_ignore_ascii_case("content-disposition"))
-    {
-        *value = value.replacen("attachment;", "inline;", 1);
+        response = response.download_name(name.clone());
     }
-    Ok(out)
+    if options.disposition == FileDisposition::Inline {
+        response = response.inline();
+    }
+    response.build()
 }
 
 fn sanitize_cookie_token(value: &str) -> String {

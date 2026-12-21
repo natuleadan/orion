@@ -42,7 +42,7 @@ pub struct App {
     #[cfg(feature = "auth")]
     pub(crate) auth: Option<Arc<orion_auth::AuthRouter>>,
     #[cfg(feature = "auth")]
-    pub(crate) basic_realm: Option<String>, pub(crate) auth_challenge_mode: crate::route_policies::AuthChallengeMode, pub(crate) request_id_mode: crate::route_policies::RequestIdMode, pub(crate) response_time_header_mode: orion_contracts::ResponseTimeHeaderMode,
+    pub(crate) basic_realm: Option<String>, pub(crate) auth_challenge_extras: crate::route_policies::ChallengeExtrasOwned, pub(crate) early_hints: Vec<String>, pub(crate) auth_challenge_mode: crate::route_policies::AuthChallengeMode, pub(crate) request_id_mode: crate::route_policies::RequestIdMode, pub(crate) response_time_header_mode: orion_contracts::ResponseTimeHeaderMode,
     pub(crate) gzip_threshold_bytes: Option<usize>,
     #[cfg(feature = "wss")]
     pub(crate) wss: Option<Arc<crate::wss_gateway::WssGateway>>,
@@ -50,7 +50,7 @@ pub struct App {
     pub(crate) metrics: Option<Arc<crate::admission::ProviderVitals>>,
     #[cfg(feature = "rest-formats")] pub(crate) formats_policy: crate::formats_policy::FormatsPolicy, #[cfg(feature = "rest")] pub(crate) redirects: orion_transport_rest::redirect::RedirectTable, #[cfg(feature = "rest")] pub(crate) rewrites: orion_transport_rest::rewrite::RewriteTable, pub(crate) security_headers: Option<orion_security::SecurityHeadersPolicy>, #[cfg(feature = "rest")] pub(crate) ip_filter: Option<crate::ip_filter::SharedIpFilterPolicy>, pub(crate) state_bag: Option<Arc<crate::state::AppState>>, pub(crate) services: Option<Arc<orion_runtime::ComponentEntry>>, pub(crate) shared_state_store: Option<crate::state::NamespacedStateStore>, pub(crate) proxy_header: Option<String>, pub(crate) proxy_trust: crate::proxy_trust::ProxyTrustConfig, pub(crate) json_codec: Option<crate::state::JsonCodecHandle>, pub(crate) service_lifecycle: tokio::sync::Mutex<()>,
     pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>,
-    pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>, pub(crate) stats_reporter: Option<std::sync::Arc<crate::stats_reporter::StatsReporter>>,
+    pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>, pub(crate) stats_reporter: Option<std::sync::Arc<crate::stats_reporter::StatsReporter>>, pub(crate) writer: crate::route_policies::WriterPolicy, pub(crate) get_only: bool, pub(crate) max_ranges: usize, pub(crate) unix_socket_mode: Option<u32>, pub(crate) default_layout: Option<String>,
     pub(crate) logger: Option<crate::app_logger::AppLogger>,
     pub(crate) health_probes: crate::health_probes::RegisteredHealthProbes,
     pub(crate) metrics_registry: Option<Arc<orion_contracts::metrics_registry::InstrumentCatalog>>,
@@ -132,7 +132,7 @@ impl App {
             #[cfg(feature = "auth")]
             auth: self.auth.clone(),
             #[cfg(feature = "auth")]
-            basic_realm: self.basic_realm.clone(), auth_challenge_mode: self.auth_challenge_mode, request_id_mode: self.request_id_mode, response_time_header_mode: self.response_time_header_mode, security_headers: self.security_headers.clone(), security_headers_plain: sec_plain, security_headers_tls: sec_tls, #[cfg(feature = "rest")] ip_filter: self.ip_filter.clone(), app_state: self.state_bag.clone(), namespaced_state: self.shared_state_store.clone(), json_codec: self.json_codec.clone(),
+            basic_realm: self.basic_realm.clone(), auth_challenge_extras: self.auth_challenge_extras.clone(), early_hints: self.early_hints.clone(), auth_challenge_mode: self.auth_challenge_mode, request_id_mode: self.request_id_mode, response_time_header_mode: self.response_time_header_mode, security_headers: self.security_headers.clone(), security_headers_plain: sec_plain, security_headers_tls: sec_tls, #[cfg(feature = "rest")] ip_filter: self.ip_filter.clone(), app_state: self.state_bag.clone(), namespaced_state: self.shared_state_store.clone(), json_codec: self.json_codec.clone(),
             #[cfg(not(feature = "auth"))]
             basic_realm: None,
             gzip_threshold_bytes: self.gzip_threshold_bytes,
@@ -152,27 +152,27 @@ impl App {
             #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
             trusted_cidrs: orion_security::TrustedCidrs::default(),
             live_trusted_proxies: self.live_trusted_proxies.clone(), proxy_header: self.proxy_header.clone(), proxy_trust: self.proxy_trust,
-            timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,
-            timeout_exempt_paths: self.timeout_exempt_paths.clone(),
-            h2_settings: self.h2_settings,
-            #[cfg(feature = "rest-formats")]
-            formats_policy: self.formats_policy.clone(),
-            #[cfg(feature = "rest-formats")]
-            sse_hub: self.sse_hub.clone(),
+            timeouts: self.timeouts, http_limits: self.http_limits, writer: self.writer.clone(), get_only: self.get_only, max_ranges: self.max_ranges, default_layout: self.default_layout.clone(), dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,
+            timeout_exempt_paths: self.timeout_exempt_paths.clone(), h2_settings: self.h2_settings,
+            #[cfg(feature = "rest-formats")] formats_policy: self.formats_policy.clone(), #[cfg(feature = "rest-formats")] sse_hub: self.sse_hub.clone(),
             kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), streaming_invoker: self.streaming_invoker.clone(), #[cfg(feature = "rest")] redirects: self.redirects.clone(), #[cfg(feature = "rest")] rewrites: self.rewrites.clone(), #[cfg(feature = "rest")] not_found_handler: self.not_found_handler.clone(), #[cfg(feature = "rest")] method_not_allowed_handler: self.method_not_allowed_handler.clone(),
             ..crate::route_policies::RoutePolicies::default()
         }
     }
 
-    /// Socket-serve policies with proxy trust cleared: UDS peers
-    /// authenticate by credentials, so `X-Forwarded-For` is never trusted.
+    /// Socket-serve policies: proxy trust cleared unless Unix-socket trust was opted in.
     pub(crate) fn route_policies_unix(&self) -> crate::route_policies::RoutePolicies {
         let mut policies = self.route_policies();
+        let keep_unix_trust = policies.proxy_trust.include_unix_socket();
         policies.trusted_proxies = Vec::new();
         policies.trusted_cidrs = orion_security::TrustedCidrs::default();
         policies.live_trusted_proxies = None;
-        policies.proxy_header = None;
-        policies.proxy_trust = crate::proxy_trust::ProxyTrustConfig::default();
+        if keep_unix_trust {
+            policies.proxy_trust = crate::proxy_trust::ProxyTrustConfig::from_flags(crate::proxy_trust::ProxyTrustConfig::UNIX_SOCKET);
+        } else {
+            policies.proxy_header = None;
+            policies.proxy_trust = crate::proxy_trust::ProxyTrustConfig::default();
+        }
         policies
     }
 
@@ -350,6 +350,7 @@ impl App {
                     self.uds_peer_policy.clone(),
                     self.hooks.clone(),
                     self.shutdown_drain_ms,
+                    self.unix_socket_mode,
                 )
                 .await
             }
@@ -476,7 +477,7 @@ impl App {
             );
             let ctx = crate::state::attach_dispatch_extensions(
                 ctx,
-                crate::state::DispatchExtensions { app_state: self.state_bag.clone(), namespaced_state: self.shared_state_store.clone(), json_codec: self.json_codec.clone() },
+                crate::state::DispatchExtensions { app_state: self.state_bag.clone(), namespaced_state: self.shared_state_store.clone(), json_codec: self.json_codec.clone(), max_ranges: self.route_policies().max_ranges, default_layout: self.route_policies().default_layout },
                 0,
             );
             let call = OperationCall {

@@ -36,7 +36,7 @@ pub struct StaticFilesConfig {
     index_names: Vec<String>,
     browse: bool,
     download_attachment: bool,
-    hidden_path_policy: HiddenPathPolicy, fallback: StaticFallbackPolicy,
+    hidden_path_policy: HiddenPathPolicy, fallback: StaticFallbackPolicy, max_ranges: usize,
 }
 
 impl StaticFilesConfig {
@@ -51,7 +51,7 @@ impl StaticFilesConfig {
             index_names: vec![String::from("index.html")],
             browse: false,
             download_attachment: false,
-            hidden_path_policy: HiddenPathPolicy::WellKnownOnly, fallback: StaticFallbackPolicy::None,
+            hidden_path_policy: HiddenPathPolicy::WellKnownOnly, fallback: StaticFallbackPolicy::None, max_ranges: 0,
         }
     }
 
@@ -69,14 +69,14 @@ impl StaticFilesConfig {
         self
     }
 
+    /// Sets the maximum parsed `Range` elements (`0` = default 16).
+    #[must_use]
+    pub const fn with_max_ranges(mut self, max_ranges: usize) -> Self { self.max_ranges = max_ranges; self }
+
     /// Sets the maximum file size served in bytes (default `8 MiB`).
     #[must_use]
     pub const fn with_max_file_bytes(mut self, max_file_bytes: usize) -> Self {
-        self.max_file_bytes = if max_file_bytes == 0 {
-            1
-        } else {
-            max_file_bytes
-        };
+        self.max_file_bytes = if max_file_bytes == 0 { 1 } else { max_file_bytes };
         self
     }
 
@@ -249,6 +249,7 @@ impl StaticFilesInvoker {
             cache_control: &self.config.cache_control,
             content_encoding,
             content_disposition: content_disposition.as_deref(),
+            max_ranges: self.config.max_ranges,
         };
         Ok(response::build_file_response(&representation, mode, headers))
     }

@@ -94,18 +94,28 @@ pub enum RequestIdMode {
     Strict,
 }
 
-/// Auth and WebSocket upgrade policies applied before ordinary dispatch.
+/// Response-writer defaults: optional `Server` header value and
+/// suppression of the writer's default `Date`/`Content-Type`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct WriterPolicy {
+    pub(crate) server_header: Option<String>,
+    pub(crate) no_default_date: bool,
+    pub(crate) no_default_content_type: bool,
+}
+
+/// Owned extra `WWW-Authenticate` parameters (see auth extras).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ChallengeExtrasOwned {
+    pub(crate) error_description: Option<String>, pub(crate) error_uri: Option<String>, pub(crate) scope: Option<String>,
+}
+
+/// Per-request dispatch policies assembled from builder configuration.
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
 pub struct RoutePolicies {
-    /// Authenticated router enforced before format dispatch.
+    /// Auth router, WebSocket gateway, and HTTPS enforcement before dispatch.
     #[cfg(feature = "auth")]
-    pub(crate) auth: Option<std::sync::Arc<orion_auth::AuthRouter>>,
-    /// WebSocket upgrade gateway enforced before format dispatch.
-    #[cfg(feature = "wss")]
-    pub(crate) wss: Option<std::sync::Arc<crate::wss_gateway::WssGateway>>,
-    /// HTTPS enforcement for the public listener.
-    pub(crate) https_policy: HttpsPolicy,
+    pub(crate) auth: Option<std::sync::Arc<orion_auth::AuthRouter>>, #[cfg(feature = "wss")] pub(crate) wss: Option<std::sync::Arc<crate::wss_gateway::WssGateway>>, pub(crate) https_policy: HttpsPolicy,
     /// Trusted proxy CIDRs allowed to set `X-Forwarded-For` (empty = none trusted).
     pub(crate) trusted_proxies: Vec<String>,
     /// Pre-parsed form of `trusted_proxies` (empty when parsing failed or unset).
@@ -117,46 +127,29 @@ pub struct RoutePolicies {
     /// the trusted proxy set.
     pub(crate) proxy_trust: crate::proxy_trust::ProxyTrustConfig,
     /// Realm for `WWW-Authenticate` challenges on 401 responses.
-    pub(crate) basic_realm: Option<String>,
+    pub(crate) basic_realm: Option<String>, pub(crate) auth_challenge_extras: ChallengeExtrasOwned, pub(crate) early_hints: Vec<String>,
     /// Scheme selection for 401 challenges at finish sites (see enum).
     pub(crate) auth_challenge_mode: AuthChallengeMode,
     /// Request-id derivation mode applied at ingress (see enum).
     pub(crate) request_id_mode: RequestIdMode, pub(crate) response_time_header_mode: orion_contracts::ResponseTimeHeaderMode,
     /// Minimum response size worth gzipping (default 512 when unset).
-    pub(crate) gzip_threshold_bytes: Option<usize>,
-    /// Access-log runtime emitted after dispatched responses.
+    pub(crate) gzip_threshold_bytes: Option<usize>, // Access-log runtime and span exporter emitted after dispatched responses.
     #[cfg(feature = "resilience")]
-    pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>,
-    /// Span exporter receiving one automatic server span per dispatched request.
-    #[cfg(feature = "resilience")]
-    pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
-    /// Opt-in metrics surfaces recorded at dispatch (status/duration/RED).
-    pub(crate) metrics_opt_ins: MetricsOptIns,
-    /// Effective RED gate for dispatch sites: any metrics surface configured.
-    pub(crate) red_metrics: bool,
-    /// Whether gzip response compression is negotiated (opt-in).
-    pub(crate) response_compression: bool,
+    pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>, #[cfg(feature = "resilience")] pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
+    /// Opt-in metrics surfaces, effective RED gate, and response compression flag.
+    pub(crate) metrics_opt_ins: MetricsOptIns, pub(crate) red_metrics: bool, pub(crate) response_compression: bool,
     /// Optional runtime switch pausing TCP acceptance across clones.
     pub(crate) accept_control: Option<std::sync::Arc<crate::tcp_accept::AcceptControl>>,
     /// Per-socket options applied to every accepted TCP connection (opt-in).
     pub(crate) tcp_accept_options: crate::tcp_accept::TcpAcceptOptions,
-    /// Compression effort level used when response compression is active.
-    pub(crate) compression_level: orion_codec::CompressionLevel,
-    /// Registered health indicators evaluated on public probe endpoints when non-empty.
-    #[cfg(feature = "resilience")]
-    pub(crate) health_probes: RegisteredHealthProbes,
-    /// Optional live-reloaded trusted proxy CIDR override shared with `FlagGateGuard`.
-    pub(crate) live_trusted_proxies: Option<crate::proxy_trust::LiveTrustedProxies>,
-    /// Configured phase timeouts enforced by socket read/write and request execution.
-    pub(crate) timeouts: crate::server_config::ServerTimeouts,
-    /// Wire read limits for the HTTP/1 head (opt-in; defaults match current bounds).
-    pub(crate) http_limits: crate::server_config::HttpLimits,
-    /// Per-request isolation profile (default `Isolated`).
-    pub(crate) dispatch_profile: crate::server_config::DispatchProfile,
-    /// Response header name casing policy.
-    pub(crate) header_case: crate::server_config::HeaderCasePolicy,
-    /// Opt-in persistent HTTP/1.x connection lifetime cap.
-    pub(crate) connection_lifetime: crate::server_config::ConnectionLifetime,
+    /// Compression effort, health indicators, live proxy override, timeouts and wire limits.
+    pub(crate) compression_level: orion_codec::CompressionLevel, #[cfg(feature = "resilience")] pub(crate) health_probes: RegisteredHealthProbes, pub(crate) live_trusted_proxies: Option<crate::proxy_trust::LiveTrustedProxies>, pub(crate) timeouts: crate::server_config::ServerTimeouts, pub(crate) http_limits: crate::server_config::HttpLimits,
+    /// Writer defaults (`Server` header, suppressed defaults).
+    pub(crate) writer: WriterPolicy,
+    /// Reject every non-GET/HEAD method at dispatch (opt-in anti-DoS); max parsed `Range` elements (`0` = default); Unix socket file mode (`None` keeps `0o600`).
+    pub(crate) get_only: bool, pub(crate) max_ranges: usize, pub(crate) default_layout: Option<String>,
+    /// Per-request isolation profile, header casing policy, and connection lifetime cap.
+    pub(crate) dispatch_profile: crate::server_config::DispatchProfile, pub(crate) header_case: crate::server_config::HeaderCasePolicy, pub(crate) connection_lifetime: crate::server_config::ConnectionLifetime,
     /// Explicit HTTP/2 frame, flow-control and keep-alive settings (`h2c` and TLS `h2`).
     pub(crate) h2_settings: crate::h2_settings::H2Settings,
     /// Shared live Server-Sent Events hub (`GET` streaming + replay + channel caps).
@@ -168,12 +161,8 @@ pub struct RoutePolicies {
     /// Declarative redirects applied before REST dispatch.
     #[cfg(feature = "rest")]
     pub(crate) redirects: RedirectTable, #[cfg(feature = "rest")] pub(crate) rewrites: orion_transport_rest::rewrite::RewriteTable, pub(crate) security_headers: Option<orion_security::SecurityHeadersPolicy>, #[cfg(feature = "rest")] pub(crate) ip_filter: Option<crate::ip_filter::SharedIpFilterPolicy>, pub(crate) app_state: Option<std::sync::Arc<crate::state::AppState>>, pub(crate) namespaced_state: Option<crate::state::NamespacedStateStore>, pub(crate) json_codec: Option<crate::state::JsonCodecHandle>, pub(crate) security_headers_plain: std::sync::Arc<[(String, String)]>, pub(crate) security_headers_tls: std::sync::Arc<[(String, String)]>,
-    /// Optional additive streaming operation invoker (`O(1)` chunked HTTP/1.1 egress).
-    pub(crate) streaming_invoker: Option<StreamingInvokerSlot>,
-    /// Cloud-native probe state served on `/startupz`, `/livez`, `/readyz` when set.
-    pub(crate) kube_probes: Option<std::sync::Arc<crate::probe_state::KubeProbeState>>,
-    /// Adaptive load-shedding gate consulted before dispatch when set.
-    pub(crate) load_shedder: Option<std::sync::Arc<crate::load_shedder::PressureShedderGate>>,
+    /// Optional streaming invoker, probe state, and load-shedding gate.
+    pub(crate) streaming_invoker: Option<StreamingInvokerSlot>, pub(crate) kube_probes: Option<std::sync::Arc<crate::probe_state::KubeProbeState>>, pub(crate) load_shedder: Option<std::sync::Arc<crate::load_shedder::PressureShedderGate>>,
     /// Path prefixes exempt from the transport request timeout (long-lived
     /// streaming or upgrade routes declared by the consumer).
     pub(crate) timeout_exempt_paths: Vec<String>,

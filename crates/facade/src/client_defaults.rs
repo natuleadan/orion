@@ -29,9 +29,9 @@ impl OutboundHttpClient {
         max_response_bytes: u64,
         timeout_ms: u64,
     ) -> Result<crate::client::OutboundResponse, DomainError> {
-        let verb = crate::request_descriptor::OutboundVerb::parse(verb)?;
+        let verb = crate::request_descriptor::OutboundVerb::parse_flexible(verb)?;
         let url = Self::url_target(target)?;
-        let exchange = self.pinned_exchange(&url, verb.as_str(), body, headers, max_response_bytes, timeout_ms, super::MutatorPolicy::Apply)?;
+        let exchange = self.pinned_exchange(&url, &verb, body, headers, max_response_bytes, timeout_ms, super::MutatorPolicy::Apply)?;
         let decoded = Self::decode_body(&exchange.headers, &exchange.body, exchange.body_cap, super::decode_impl::HtmlPolicy::Allow)?;
         let mut draft = OutboundResponseDraft { status: exchange.status, headers: exchange.headers, body: decoded };
         self.apply_response_mutators(&mut draft)?;

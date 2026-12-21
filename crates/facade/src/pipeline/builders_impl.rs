@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::Pipeline;
+use super::{Pipeline, PipelineRequest};
 
 impl Pipeline {
     /// Enables opt-in CSRF double-submit cookie issuance on safe requests and rotation on mutations.
@@ -40,7 +40,13 @@ impl Pipeline {
     pub fn with_rate_key_path_resolver(mut self, resolver: impl Fn(&orion_contracts::CallContext, &std::collections::BTreeMap<String, String>, &str) -> Option<String> + Send + Sync + 'static) -> Self { self.rate_key_path_resolver = Some(Arc::new(resolver)); self }
     /// Registers an interceptor scoped to request paths matching `prefix`.
     #[must_use]
-    pub fn with_route_interceptor(mut self, prefix: impl Into<String>, interceptor: Arc<dyn crate::interceptor::InvocationInterceptor>) -> Self { self.route_interceptors.push((prefix.into(), interceptor)); self }
+    pub fn with_route_interceptor(mut self, prefix: impl Into<String>, interceptor: Arc<dyn crate::interceptor::InvocationInterceptor>) -> Self { self.register_participant(super::Participant::RouteInterceptor { prefix: prefix.into(), interceptor }); self }
+
+    /// Skips interceptor chains for requests matching no route
+    /// (CORS preflight exempt); the handler still produces the
+    /// unmatched response. Default off.
+    #[must_use]
+    pub const fn with_bypass_unmatched_requests(mut self) -> Self { self.bypass_unmatched_requests = super::BypassUnmatchedRequests::On; self }
     pub(crate) fn with_subject_slot(mut self, slot: Option<Arc<std::sync::Mutex<Option<String>>>>) -> Self { self.subject_slot = slot; self }
 }
 
@@ -82,3 +88,56 @@ impl Pipeline {
         self
     }
 }
+
+/// Whether an interceptor prefix applies to `path`: each prefix
+/// piece must equal the piece at the same position, treating
+/// `:param` pieces as wildcards for one piece. `/api` therefore
+/// does not match `/apiv1`.
+pub(super) fn route_prefix_matches(prefix: &str, path: &str) -> bool {
+    let prefix_segments: Vec<&str> = prefix.trim_matches('/').split('/').filter(|seg| !seg.is_empty()).collect();
+    let path_segments: Vec<&str> = path.trim_matches('/').split('/').filter(|seg| !seg.is_empty()).collect();
+    prefix_segments.len() <= path_segments.len()
+        && prefix_segments
+            .iter()
+            .zip(path_segments.iter())
+            .all(|(want, got)| want.starts_with(':') || want == got)
+}
+
+/// Whether the request is a CORS preflight (`OPTIONS` with `Origin`
+/// and `Access-Control-Request-Method`); preflight stays exempt
+/// from unmatched-route interceptor skipping.
+impl Pipeline {
+    /// Whether interceptor chains are skipped for this request:
+    /// opt-in on, not CORS preflight, and no route matches.
+    /// Returns `(has_route_match, combined)` where `combined`
+    /// merges global interceptors with route-prefix matches.
+    pub(super) fn active_route_interceptors(&self, req: &PipelineRequest<'_>) -> (bool, Vec<Arc<dyn crate::interceptor::InvocationInterceptor>>) {
+        let route_interceptors = self.participant_route_interceptors();
+        let has_route_match = route_interceptors.iter().any(|(prefix, _)| super::builders_impl::route_prefix_matches(prefix, req.path()));
+        let combined = if has_route_match {
+            let mut merged = self.participant_interceptors();
+            for (prefix, interceptor) in &route_interceptors {
+                if super::builders_impl::route_prefix_matches(prefix, req.path()) {
+                    merged.push(Arc::clone(interceptor));
+                }
+            }
+            merged
+        } else {
+            Vec::new()
+        };
+        (has_route_match, combined)
+    }
+
+    pub(super) fn unmatched_skip(&self, req: &PipelineRequest<'_>) -> bool {
+        self.bypass_unmatched_requests == super::BypassUnmatchedRequests::On
+            && !is_cors_preflight(req.method(), req.headers())
+            && !req.invoker().route_matches(req.method(), req.path())
+    }
+}
+
+fn is_cors_preflight(method: &str, headers: &std::collections::BTreeMap<String, String>) -> bool {
+    method.eq_ignore_ascii_case("OPTIONS")
+        && headers.keys().any(|name| name.eq_ignore_ascii_case("origin"))
+        && headers.keys().any(|name| name.eq_ignore_ascii_case("access-control-request-method"))
+}
+

@@ -3,6 +3,10 @@
 
 #[path = "respond_cookie_attrs.rs"]
 mod cookie_attrs_impl;
+#[path = "respond/file_response.rs"]
+mod file_response_impl;
+#[cfg(feature = "rest")]
+pub use file_response_impl::{FileResponse, file_response, send_file, send_file_in};
 pub use cookie_attrs_impl::{CookieAttrs, CookieSameSite, FileDisposition, FileServeOptions};
 #[cfg(feature = "rest")]
 pub use cookie_attrs_impl::serve_file_with;
@@ -14,17 +18,11 @@ use orion_contracts::{DomainError, ErrorKind, OperationOutput};
 pub use orion_codec::JsonValue;
 
 fn output(status: u16, payload: Vec<u8>, metadata: BTreeMap<String, String>) -> OperationOutput {
-    OperationOutput {
-        status,
-        payload,
-        metadata,
-    }
+    OperationOutput { status, payload, metadata }
 }
 
 fn content_type_only(value: &str) -> BTreeMap<String, String> {
-    let mut metadata = BTreeMap::new();
-    metadata.insert(String::from("content-type"), String::from(value));
-    metadata
+    let mut metadata = BTreeMap::new(); metadata.insert(String::from("content-type"), String::from(value)); metadata
 }
 
 /// Builds a JSON response with `content-type: application/json`.
@@ -57,11 +55,7 @@ pub fn json(status: u16, value: &JsonValue) -> Result<OperationOutput, DomainErr
 /// assert_eq!(out.payload, b"ok");
 /// ```
 pub fn text(status: u16, value: &str) -> OperationOutput {
-    output(
-        status,
-        value.as_bytes().to_vec(),
-        content_type_only("text/plain; charset=utf-8"),
-    )
+    output(status, value.as_bytes().to_vec(), content_type_only("text/plain; charset=utf-8"))
 }
 
 /// Builds a response with an empty payload and no `content-type`.
@@ -76,6 +70,24 @@ pub fn empty(status: u16) -> OperationOutput {
     output(status, Vec::new(), BTreeMap::new())
 }
 
+/// Internal metadata keys marking socket-level connection actions consumed by the HTTP finish path.
+pub(crate) const SILENT_CLOSE_KEY: &str = "x-orion-silent-close";
+/// See [`SILENT_CLOSE_KEY`].
+pub(crate) const SEND_AND_CLOSE_KEY: &str = "x-orion-send-and-close";
+
+/// Builds an output asking the socket path to terminate the connection without sending any response.
+#[must_use]
+pub fn silent_close() -> OperationOutput {
+    output(499, Vec::new(), BTreeMap::from([(String::from(SILENT_CLOSE_KEY), String::from("1"))]))
+}
+
+/// Marks `output` so the socket path sends it, then closes the connection regardless of keep-alive.
+#[must_use]
+pub fn send_and_close(mut output_value: OperationOutput) -> OperationOutput {
+    output_value.metadata.insert(String::from(SEND_AND_CLOSE_KEY), String::from("1"));
+    output_value
+}
+
 /// Builds a redirect response after validating the target with the same
 /// rules the declarative redirect table enforces.
 ///
@@ -88,9 +100,9 @@ pub fn empty(status: u16) -> OperationOutput {
 ///
 /// ```
 /// use orion_transport_rest::redirect::RedirectStatus;
-/// let out = orion_facade::respond::redirect(RedirectStatus::Found, "/next")
+/// let out = orion_facade::respond::redirect(RedirectStatus::TemporaryRedirect, "/next")
 ///     .expect("local target is safe");
-/// assert_eq!(out.status, 302);
+/// assert_eq!(out.status, 307);
 /// ```
 #[cfg(feature = "rest")]
 pub fn redirect(
@@ -104,9 +116,7 @@ pub fn redirect(
         };
         DomainError::new(ErrorKind::InvalidInput, "INVALID_REDIRECT_TARGET", message)
     })?;
-    let mut metadata = BTreeMap::new();
-    metadata.insert(String::from("location"), String::from(target));
-    metadata.insert(String::from("cache-control"), String::from("no-store"));
+    let mut metadata = BTreeMap::new(); metadata.insert(String::from("location"), String::from(target)); metadata.insert(String::from("cache-control"), String::from("no-store"));
     Ok(output(status.code(), Vec::new(), metadata))
 }
 
@@ -116,20 +126,15 @@ pub fn redirect(
 /// # Examples
 ///
 /// ```
-/// let out = orion_facade::respond::download("report.txt", b"%PDF-1.7 demo".to_vec());
+/// let out = orion_facade::respond::attachment_response("report.txt", b"%PDF-1.7 demo".to_vec());
 /// assert_eq!(out.status, 200);
 /// ```
 #[cfg(feature = "rest")]
-pub fn download(filename: &str, bytes: Vec<u8>) -> OperationOutput {
-    let mut metadata = BTreeMap::new();
-    metadata.insert(
-        String::from("content-type"),
-        String::from(orion_transport_rest::multipart::detect_mime_from_bytes(&bytes)),
-    );
-    for (name, value) in orion_transport_rest::assets::safe_download_headers(filename) {
-        metadata.insert(String::from(name), value);
-    }
-    output(200, bytes, metadata)
+pub fn attachment_response(filename: &str, bytes: Vec<u8>) -> OperationOutput {
+    FileResponse::bytes(bytes)
+        .download_name(filename)
+        .build()
+        .unwrap_or_else(|_error| output(500, Vec::new(), BTreeMap::new()))
 }
 
 /// Percent-encodes one cookie value component (unreserved bytes pass through).
@@ -176,6 +181,20 @@ pub(crate) fn decode_cookie_component(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Wire format a [`Reply`] encodes a JSON value into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReplyFormat {
+    /// JSON with `application/json`.
+    Json,
+    /// CBOR with `application/cbor`.
+    Cbor,
+    /// `MessagePack` with `application/msgpack`.
+    MsgPack,
+    /// XML with `application/xml; charset=utf-8`.
+    Xml,
+}
+
 /// Chainable response builder carrying status, headers, and payload.
 ///
 /// Starts at `200` and no payload; each setter returns the builder for
@@ -196,13 +215,15 @@ pub struct Reply {
     status: u16,
     metadata: BTreeMap<String, String>,
     payload: Vec<u8>,
+    queued_flash_items: Vec<(String, String)>,
+    form_input: Option<BTreeMap<String, String>>,
 }
 
 impl Reply {
     /// Starts an empty reply with the given status.
     #[must_use]
     pub const fn status(status: u16) -> Self {
-        Self { status, metadata: BTreeMap::new(), payload: Vec::new() }
+        Self { status, metadata: BTreeMap::new(), payload: Vec::new(), queued_flash_items: Vec::new(), form_input: None }
     }
 
     fn set_ci(&mut self, name: &str, value: String) {
@@ -299,18 +320,50 @@ impl Reply {
         self
     }
 
-    /// Serializes `value` as JSON and sets the JSON content type.
+    /// Serializes `value` in the given wire `kind` and sets its content type.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::Internal`] when the value cannot be serialized.
-    pub fn json(mut self, value: &JsonValue) -> Result<Self, DomainError> {
-        let encoded = orion_codec::to_json_string(value).map_err(|_e| {
-            DomainError::new(ErrorKind::Internal, "RESPONSE_JSON_ENCODE", "value is not JSON-serializable")
-        })?;
-        self.payload = encoded.into_bytes();
-        self.set_ci("content-type", String::from("application/json"));
+    /// Returns [`ErrorKind::Internal`] when the value cannot be encoded.
+    pub fn encoded(mut self, kind: ReplyFormat, value: &JsonValue) -> Result<Self, DomainError> {
+        let (payload, content_type) = match kind {
+            ReplyFormat::Json => (
+                orion_codec::to_json_string(value)
+                    .map_err(|_e| DomainError::new(ErrorKind::Internal, "RESPONSE_JSON_ENCODE", "value is not JSON-serializable"))?
+                    .into_bytes(),
+                "application/json",
+            ),
+            ReplyFormat::Cbor => (
+                orion_codec::encode_cbor(value).map_err(|e| {
+                    DomainError::with_owned_message(ErrorKind::Internal, "RESPONSE_CBOR_ENCODE", format!("value is not cbor-encodable: {e}"))
+                })?,
+                "application/cbor",
+            ),
+            ReplyFormat::MsgPack => (
+                orion_codec::encode_msgpack(value).map_err(|e| {
+                    DomainError::with_owned_message(ErrorKind::Internal, "RESPONSE_MSGPACK_ENCODE", format!("value is not msgpack-encodable: {e}"))
+                })?,
+                "application/msgpack",
+            ),
+            ReplyFormat::Xml => (
+                orion_codec::encode_xml(value).map_err(|e| {
+                    DomainError::with_owned_message(ErrorKind::Internal, "RESPONSE_XML_ENCODE", format!("value is not xml-encodable: {e}"))
+                })?.into_bytes(),
+                "application/xml; charset=utf-8",
+            ),
+        };
+        self.payload = payload;
+        self.set_ci("content-type", String::from(content_type));
         Ok(self)
+    }
+
+    /// Serializes `value` as XML and sets the XML content type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Internal`] when the value cannot be encoded.
+    pub fn xml(self, value: &JsonValue) -> Result<Self, DomainError> {
+        self.encoded(ReplyFormat::Xml, value)
     }
 
     /// Sets a plain-text payload.
@@ -340,39 +393,40 @@ impl Reply {
         self
     }
 
-    /// Queues a one-shot flash cookie read back via `RestRequest::flash_value`.
+    /// Queues a one-shot flash message read back via `RestRequest::flash_value`;
+    /// the cookie is written when the reply is built.
     #[must_use]
     pub fn flash(mut self, key: &str, value: &str) -> Self {
-        let safe_key = sanitize_flash_key(key);
-        self.append_cookie(format!(
-            "flash_{safe_key}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=300",
-            encode_cookie_component(value)
-        ));
+        self.queued_flash_items.push((sanitize_flash_key(key), String::from(value)));
         self
     }
 
     /// Queues the given form input as an `old_input` cookie readable via
-    /// `RestRequest::old_input`.
+    /// `RestRequest::previous_input`.
     #[must_use]
     pub fn with_input(mut self, input: &BTreeMap<String, String>) -> Self {
-        // Keep the cookie within conservative browser limits: stop adding
-        // pairs once the encoded payload would exceed ~3 KiB.
-        let mut encoded = String::new();
-        for (k, v) in input {
-            let pair = format!("{}={}", encode_cookie_component(k), encode_cookie_component(v));
-            if encoded.len() + 1 + pair.len() > 3072 {
-                break;
-            }
-            if !encoded.is_empty() {
-                encoded.push('&');
-            }
-            encoded.push_str(&pair);
-        }
-        if encoded.is_empty() {
-            return self;
-        }
-        self.append_cookie(format!("old_input={encoded}; Path=/; HttpOnly; SameSite=Lax; Max-Age=300"));
+        self.form_input.get_or_insert_with(BTreeMap::new).extend(input.iter().map(|(key, value)| (key.clone(), value.clone())));
         self
+    }
+
+    /// Flushes queued flash messages and form input as cookies.
+    fn flush_flash_bag(&mut self) {
+        for (key, value) in std::mem::take(&mut self.queued_flash_items) {
+            self.append_cookie(format!("flash_{key}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=300", encode_cookie_component(&value)));
+        }
+        if let Some(input) = self.form_input.take() {
+            // Stop adding pairs once the encoded payload exceeds a few KiB.
+            let mut encoded = String::new();
+            for (k, v) in &input {
+                let pair = format!("{}={}", encode_cookie_component(k), encode_cookie_component(v));
+                if encoded.len() + 1 + pair.len() > 3072 {
+                    break;
+                }
+                if !encoded.is_empty() { encoded.push('&'); }
+                encoded.push_str(&pair);
+            }
+            if !encoded.is_empty() { self.append_cookie(format!("old_input={encoded}; Path=/; HttpOnly; SameSite=Lax; Max-Age=300")); }
+        }
     }
 
     /// Converts this builder into a redirect to `target`. The status
@@ -399,72 +453,12 @@ impl Reply {
 
     /// Freezes the builder into an [`OperationOutput`].
     #[must_use]
-    pub fn build(self) -> OperationOutput {
+    pub fn build(mut self) -> OperationOutput {
+        self.flush_flash_bag();
         output(if self.status == 0 { 200 } else { self.status }, self.payload, self.metadata)
     }
 }
 
-/// Reads a regular file into an attachment response (status `200`).
-/// The caller is responsible for confining `path` (see [`send_file_in`]
-/// for a root-confined variant); the file is read fully into memory.
-///
-/// # Errors
-///
-/// Returns [`ErrorKind::Internal`] when the file cannot be read.
-#[cfg(feature = "rest")]
-pub fn send_file(path: &std::path::Path) -> Result<OperationOutput, DomainError> {
-    let bytes = std::fs::read(path).map_err(|_e| {
-        DomainError::with_owned_message(ErrorKind::Internal, "SEND_FILE_READ", format!("cannot read file: {}", path.display()))
-    })?;
-    let filename = path
-        .file_name()
-        .map_or_else(|| String::from("download"), |name| name.to_string_lossy().into_owned());
-    Ok(download(&filename, bytes))
-}
-
-impl Reply {
-    /// Serializes `value` as CBOR and sets the CBOR content type.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::Internal`] when the value cannot be encoded.
-    pub fn cbor(mut self, value: &JsonValue) -> Result<Self, DomainError> {
-        self.payload = orion_codec::encode_cbor(value).map_err(|e| {
-            DomainError::with_owned_message(ErrorKind::Internal, "RESPONSE_CBOR_ENCODE", format!("value is not cbor-encodable: {e}"))
-        })?;
-        self.set_ci("content-type", String::from("application/cbor"));
-        Ok(self)
-    }
-
-    /// Serializes `value` as `MessagePack` and sets its content type.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::Internal`] when the value cannot be encoded.
-    pub fn msgpack(mut self, value: &JsonValue) -> Result<Self, DomainError> {
-        self.payload = orion_codec::encode_msgpack(value).map_err(|e| {
-            DomainError::with_owned_message(ErrorKind::Internal, "RESPONSE_MSGPACK_ENCODE", format!("value is not msgpack-encodable: {e}"))
-        })?;
-        self.set_ci("content-type", String::from("application/msgpack"));
-        Ok(self)
-    }
-
-    /// Serializes `value` as XML and sets the XML content type.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ErrorKind::Internal`] when the value cannot be encoded.
-    pub fn xml(mut self, value: &JsonValue) -> Result<Self, DomainError> {
-        let text = orion_codec::encode_xml(value).map_err(|e| {
-            DomainError::with_owned_message(ErrorKind::Internal, "RESPONSE_XML_ENCODE", format!("value is not xml-encodable: {e}"))
-        })?;
-        self.payload = text.into_bytes();
-        self.set_ci("content-type", String::from("application/xml; charset=utf-8"));
-        Ok(self)
-    }
-}
-
-/// Sanitizes a flash cookie key to `[A-Za-z0-9_-]` (shared with readers).
 pub(crate) fn sanitize_flash_key(key: &str) -> String {
     let safe: String = key.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).collect();
     if safe.is_empty() {
@@ -482,16 +476,7 @@ pub(crate) fn sanitize_flash_key(key: &str) -> String {
 /// Returns [`ErrorKind::Internal`] when the confined path cannot be read
 /// and [`ErrorKind::InvalidInput`] when it escapes `root`.
 #[cfg(feature = "rest")]
-pub fn send_file_in(root: &std::path::Path, relative: &std::path::Path) -> Result<OperationOutput, DomainError> {
-    let root_canon = root.canonicalize().map_err(|e| {
-        DomainError::with_owned_message(ErrorKind::Internal, "SEND_FILE_READ", format!("cannot canonicalize root: {e}"))
-    })?;
-    let joined = root_canon.join(relative);
-    let canon = joined.canonicalize().map_err(|_e| {
-        DomainError::with_owned_message(ErrorKind::Internal, "SEND_FILE_READ", format!("cannot read file: {}", joined.display()))
-    })?;
-    if !canon.starts_with(&root_canon) {
-        return Err(DomainError::new(ErrorKind::InvalidInput, "SEND_FILE_ESCAPE", "file path escapes the configured root"));
-    }
-    send_file(&canon)
+pub fn file_response_in(root: &std::path::Path, relative: &std::path::Path) -> Result<OperationOutput, DomainError> {
+    FileResponse::confined(root.to_path_buf(), relative.to_path_buf()).build()
 }
+

@@ -6,8 +6,7 @@
 //! carries the full URL (query appended, percent-encoded), the
 //! payload carries the JSON or form body bytes, and metadata carries
 //! the verb (`method`), the declared headers, and the content type.
-//! Undeclared verbs cannot be sent: [`OutboundVerb::parse`] rejects
-//! anything outside the enum.
+//! Descriptors stay closed over the enum; fetch paths accept validated custom tokens via [`OutboundVerb::parse_flexible`].
 
 #[path = "request_descriptor_multipart.rs"]
 mod multipart_impl;
@@ -58,8 +57,7 @@ impl OutboundVerb {
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::InvalidInput`] for any token outside the
-    /// declared verb set.
+    /// Returns [`ErrorKind::InvalidInput`] for any token outside the declared verb set.
     pub fn parse(value: &str) -> Result<Self, DomainError> {
         const UNKNOWN: DomainError =
             DomainError::new(ErrorKind::InvalidInput, "FACADE_UNKNOWN_METHOD", "undeclared outbound verb");
@@ -83,17 +81,30 @@ impl OutboundVerb {
             Err(UNKNOWN)
         }
     }
+
+    /// Resolves a fetch-path verb token: canonical for declared verbs, else any RFC 9110 token uppercased (mutating downstream).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] for empty tokens, tokens
+    /// over 32 bytes, or tokens containing non-token characters.
+    pub fn parse_flexible(value: &str) -> Result<String, DomainError> {
+        if let Ok(verb) = Self::parse(value) {
+            return Ok(String::from(verb.as_str()));
+        }
+        let valid = !value.is_empty() && value.len() <= 32 && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'));
+        if valid {
+            Ok(value.to_ascii_uppercase())
+        } else {
+            Err(DomainError::new(ErrorKind::InvalidInput, "FACADE_UNKNOWN_METHOD", "undeclared outbound verb"))
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 enum DescriptorBody {
-    None,
-    Json(String),
-    Form(Vec<(String, String)>),
-    Xml(orion_codec::JsonValue),
-    Cbor(orion_codec::JsonValue),
-    Raw { content_type: String, bytes: Vec<u8> },
-    Multipart { fields: Vec<(String, String)>, files: Vec<UploadPart> },
+    None, Json(String), Form(Vec<(String, String)>), Xml(orion_codec::JsonValue), Cbor(orion_codec::JsonValue),
+    Raw { content_type: String, bytes: Vec<u8> }, Multipart { fields: Vec<(String, String)>, files: Vec<UploadPart> },
 }
 
 /// One file part of a multipart outbound body. Header-bound fields
@@ -480,5 +491,9 @@ mod tests {
         let err = OutboundVerb::parse("FETCH").expect_err("undeclared verb");
         assert_eq!(err.code(), "FACADE_UNKNOWN_METHOD");
         assert!(OutboundVerb::parse("").is_err(), "empty verb rejected");
+        assert_eq!(OutboundVerb::parse_flexible("purge").expect("custom verb"), "PURGE", "custom tokens uppercased");
+        assert_eq!(OutboundVerb::parse_flexible("post").expect("known verb"), "POST", "known verb canonical");
+        assert!(OutboundVerb::parse_flexible("bad verb").is_err(), "space rejected");
+        assert!(OutboundVerb::parse_flexible("").is_err(), "empty rejected");
     }
 }

@@ -194,6 +194,19 @@ pub(crate) fn maybe_compress_response(
         return body;
     }
     extra.insert(String::from("content-encoding"), String::from("gzip"));
+    // A strong validator minted for the plain body no longer
+    // describes the compressed representation: replace it with a
+    // weak validator derived from the compressed bytes.
+    if let Some((key, _old)) = extra.iter().find(|(name, _)| name.eq_ignore_ascii_case("etag")).map(|(k, v)| (k.clone(), v.clone())) {
+        let digest = orion_crypto::sha256(&compressed);
+        let mut tag = String::with_capacity(20);
+        tag.push_str("W/\"");
+        for byte in digest.iter().take(8) {
+            let _ = core::fmt::Write::write_fmt(&mut tag, format_args!("{byte:02x}"));
+        }
+        tag.push_str("-gzip\"");
+        extra.insert(key, tag);
+    }
     compressed
 }
 
@@ -319,6 +332,18 @@ mod tests {
         let out = maybe_compress_response(Some(&policies), 200, Some("gzip"), None, None, &mut headers, noise.clone());
         assert_eq!(out, noise, "ratio guard serves identity when gzip would grow the body");
         assert!(!headers.contains_key("content-encoding"), "no encoding header on identity");
+    }
+
+    #[test]
+    fn compression_replaces_strong_etag_with_weak_gzip_tag() {
+        let policies = RoutePolicies { response_compression: true, ..RoutePolicies::default() };
+        let body = vec![b'a'; MIN_COMPRESS_BYTES + 64];
+        let mut headers = BTreeMap::from([(String::from("etag"), String::from("\"plain-tag\""))]);
+        let _out = maybe_compress_response(Some(&policies), 200, Some("gzip"), None, None, &mut headers, body);
+        let etag = headers.get("etag").expect("etag kept");
+        assert!(etag.starts_with("W/\""), "strong etag weakened on compression: {etag}");
+        assert!(etag.ends_with("-gzip\""), "gzip suffix marks the coding: {etag}");
+        assert!(!etag.contains("plain-tag"), "plain validator replaced");
     }
 
     #[test]

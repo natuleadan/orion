@@ -248,3 +248,56 @@ mod tests {
         );
     }
 }
+
+/// Options for programmatic cookie storage via [`OutboundCookieStore::set`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CookieSetOptions {
+    /// Explicit cookie domain (must be the host or a parent suffix of it).
+    pub domain: Option<String>,
+    /// Cookie path (defaults to the request directory).
+    pub path: Option<String>,
+    /// Only send over HTTPS.
+    pub secure: bool,
+    /// Lifetime in seconds (`None` = session cookie).
+    pub max_age_secs: Option<u64>,
+}
+
+impl OutboundCookieStore {
+    /// Stores a cookie programmatically, applying the same domain
+    /// rules as received `Set-Cookie` values. Returns `false` when
+    /// the domain is not the host or a parent suffix of it.
+    pub fn set(&self, host: &str, request_path: &str, name: &str, value: &str, options: &CookieSetOptions, now_ms: u64) -> bool {
+        if name.is_empty()
+            || name.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'(' | b')' | b'<' | b'>' | b'@' | b',' | b';' | b':' | b'\\' | b'"' | b'/' | b'[' | b']' | b'?' | b'=' | b'{' | b'}'))
+            || value.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';')
+        {
+            return false;
+        }
+        let host = host.to_ascii_lowercase();
+        let (domain, host_only) = match &options.domain {
+            Some(candidate) => {
+                let candidate = candidate.trim_start_matches('.').to_ascii_lowercase();
+                if !domain_acceptable(&candidate) || !(candidate == host || host.ends_with(&format!(".{candidate}"))) {
+                    return false;
+                }
+                (candidate, false)
+            }
+            None => (host, true),
+        };
+        let path = options.path.clone().filter(|path| path.starts_with('/')).unwrap_or_else(|| default_path(request_path));
+        let expires_at_ms = options.max_age_secs.map(|secs| now_ms.saturating_add(secs.saturating_mul(1_000)));
+        let Ok(mut records) = self.records.lock() else { return false };
+        records.retain(|record| record.name != name || record.domain != domain || record.path != path);
+        records.push(CookieRecord {
+            name: String::from(name),
+            value: String::from(value),
+            domain,
+            host_only,
+            path,
+            secure: options.secure,
+            expires_at_ms,
+        });
+        evict(&mut records);
+        true
+    }
+}

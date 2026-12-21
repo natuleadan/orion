@@ -21,10 +21,17 @@ pub(super) enum RangeSelection {
 }
 
 /// Maximum number of ranges served in one multipart response.
-pub(super) const MAX_RANGES: usize = 8;
+/// Shared handler/static range cap default (builder can raise the handler side).
+pub(super) const MAX_RANGES: usize = 16;
 
 /// Parses a `Range` header; unknown units return [`RangeSelection::Full`].
+#[cfg(test)]
 pub(super) fn parse_range(header: &str, total: usize) -> RangeSelection {
+    parse_range_capped(header, total, MAX_RANGES)
+}
+
+/// Parses ranges with an explicit cap (`0` selects [`MAX_RANGES`]).
+pub(super) fn parse_range_capped(header: &str, total: usize, cap: usize) -> RangeSelection {
     if total == 0 {
         return RangeSelection::Full;
     }
@@ -80,7 +87,8 @@ pub(super) fn parse_range(header: &str, total: usize) -> RangeSelection {
     if ranges.is_empty() {
         return RangeSelection::Unsatisfiable;
     }
-    if ranges.len() > MAX_RANGES {
+    let effective_cap = if cap == 0 { MAX_RANGES } else { cap };
+    if ranges.len() > effective_cap {
         return RangeSelection::Unsatisfiable;
     }
     RangeSelection::Ranges(ranges)
@@ -156,7 +164,9 @@ mod tests {
         for bad in ["bytes=+1-2", "bytes=0 -1", "bytes=abc", "bytes=5-2", "bytes=20-30", "bytes=-0", "bytes="] {
             assert_eq!(parse_range(bad, 10), RangeSelection::Unsatisfiable, "rejected range {bad}");
         }
-        let many = format!("bytes={}", (0..9).map(|idx| format!("{idx}-{idx}")).collect::<Vec<_>>().join(","));
-        assert_eq!(parse_range(&many, 100), RangeSelection::Unsatisfiable, "more than eight ranges rejected");
+        let nine = format!("bytes={}", (0..9).map(|idx| format!("{idx}-{idx}")).collect::<Vec<_>>().join(","));
+        assert!(matches!(parse_range(&nine, 100), RangeSelection::Ranges(_)), "nine ranges within the unified default cap");
+        let many = format!("bytes={}", (0..17).map(|idx| format!("{idx}-{idx}")).collect::<Vec<_>>().join(","));
+        assert_eq!(parse_range(&many, 100), RangeSelection::Unsatisfiable, "more than sixteen ranges rejected");
     }
 }

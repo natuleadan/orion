@@ -68,8 +68,8 @@ impl OutboundHttpClient {
         timeout_ms: u64,
         mutator_policy: MutatorPolicy,
     ) -> Result<Vec<u8>, DomainError> {
-        let verb = crate::request_descriptor::OutboundVerb::parse(verb)?;
-        self.request_pinned_policy(target, verb.as_str(), body, headers, max_response_bytes, timeout_ms, mutator_policy)
+        let verb = crate::request_descriptor::OutboundVerb::parse_flexible(verb)?;
+        self.request_pinned_policy(target, &verb, body, headers, max_response_bytes, timeout_ms, mutator_policy)
     }
 
     /// Performs a bounded HTTP request over a local Unix domain socket when
@@ -94,7 +94,7 @@ impl OutboundHttpClient {
     ) -> Result<Vec<u8>, DomainError> {
         let target = ClientTarget::Unix(socket_path.to_path_buf());
         self.validate_target(&target)?;
-        let verb = crate::request_descriptor::OutboundVerb::parse(verb)?;
+        let verb = crate::request_descriptor::OutboundVerb::parse_flexible(verb)?;
         if !request_path.starts_with('/')
             || request_path
                 .bytes()
@@ -106,13 +106,13 @@ impl OutboundHttpClient {
                 "unix request path must be ASCII starting with '/' without controls or fragments",
             ));
         }
-        let wire = Self::build_wire_request(verb.as_str(), "localhost", request_path, body, headers)?;
+        let wire = Self::build_wire_request(&verb, "localhost", request_path, body, headers)?;
         let max_header_bytes: usize = 16_384;
         let body_cap = usize::try_from(max_response_bytes).unwrap_or(usize::MAX);
         let total_cap = max_header_bytes.saturating_add(body_cap);
         let timeout = Duration::from_millis(timeout_ms);
         let received = crate::client_fetch_io::unix_roundtrip(socket_path, &wire, timeout, total_cap)?;
-        Self::finalize_response(&received, verb.as_str(), max_header_bytes, body_cap)
+        Self::finalize_response(&received, &verb, max_header_bytes, body_cap)
     }
 
     fn build_wire_request(
