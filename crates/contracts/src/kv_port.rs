@@ -114,3 +114,57 @@ pub trait KvConnectionPort: Send + Sync {
     }
 }
 
+/// Unified byte key/value store port: the single storage surface
+/// cache, rate-limit, session-adjacent, and consumer compositions
+/// can all sit on. Unlike [`crate::ports::CacheStore`], a `ttl_ms` of zero means
+/// "no expiry" (the `KvConnectionPort` convention); compositions
+/// namespace keys by purpose because one namespace is shared.
+///
+/// # Panics
+///
+/// Implementations must not panic; callers on request paths do not
+/// isolate store panics.
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub trait ByteKvStore: Send + Sync {
+    /// Fetches `key`, honouring its TTL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when the store fails.
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, DomainError>>;
+
+    /// Stores `value` under `key`; `ttl_ms == 0` persists without expiry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when the store fails.
+    fn set<'a>(&'a self, key: &'a str, value: &'a [u8], ttl_ms: u64) -> BoxFuture<'a, Result<(), DomainError>>;
+
+    /// Deletes `key`, returning whether an entry was removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when the store fails.
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<bool, DomainError>>;
+
+    /// Deletes every key matching `prefix`, returning the count removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when the store fails.
+    fn delete_by_prefix<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<usize, DomainError>>;
+
+    /// Deletes all entries. The default delegates to
+    /// [`Self::delete_by_prefix`] with an empty prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when the store fails.
+    fn clear(&self) -> BoxFuture<'_, Result<(), DomainError>> {
+        Box::pin(async move {
+            self.delete_by_prefix("").await?;
+            Ok(())
+        })
+    }
+}
+

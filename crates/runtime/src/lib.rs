@@ -64,7 +64,7 @@ pub mod scheduler_interval;
 pub use cache_cluster::ClusterCacheStore;
 #[cfg(feature = "cache")]
 pub use cache::{
-    BloomFilter, CacheControlDirectives, CacheRead, HttpCacheKey, HttpCacheMetadata,
+    BloomFilter, ByteKvCacheStore, CacheControlDirectives, CacheRead, HttpCacheKey, HttpCacheMetadata, InMemoryByteKvStore,
     InMemoryCacheStore, TieredCache, apply_ttl_jitter, cache_read_bypassed,
     effective_cache_ttl_ms, is_cacheable_status, is_http_response_cacheable, parse_cache_control,
     vary_blocks_storage,

@@ -60,11 +60,18 @@ pub trait Backoff: Send + Sync {
                 if token.is_cancelled() {
                     return true;
                 }
-                let waker = core::task::Waker::noop();
-                let mut context = core::task::Context::from_waker(waker);
-                match fut.as_mut().poll(&mut context) {
-                    core::task::Poll::Ready(()) => return token.is_cancelled(),
-                    core::task::Poll::Pending => std::thread::sleep(std::time::Duration::from_millis(10)),
+                let ready = {
+                    let waker = core::task::Waker::noop();
+                    let mut context = core::task::Context::from_waker(waker);
+                    matches!(fut.as_mut().poll(&mut context), core::task::Poll::Ready(()))
+                };
+                if ready {
+                    return token.is_cancelled();
+                }
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
             }
         })

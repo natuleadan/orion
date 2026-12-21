@@ -346,3 +346,7 @@ pub fn is_http_response_cacheable(meta: HttpCacheMetadata<'_>) -> bool {
 mod tiered_impl;
 
 pub use tiered_impl::{CacheRead, CacheSource, TieredCache, apply_ttl_jitter};
+
+#[path = "cache_byte_kv.rs"]
+mod byte_kv_impl;
+pub use byte_kv_impl::{ByteKvCacheStore, InMemoryByteKvStore};

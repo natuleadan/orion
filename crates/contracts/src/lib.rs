@@ -37,7 +37,7 @@ pub use pubsub::BusMessage;
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub mod kv_port;
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-pub use kv_port::KvConnectionPort;
+pub use kv_port::{ByteKvStore, KvConnectionPort};
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub use pubsub::PubSubPort;
 pub mod protocol;
