@@ -53,29 +53,31 @@ pub(super) fn render_multipart(fields: &[(String, String)], files: &[UploadPart]
         attempt += 1;
     }
     if boundary.is_empty() {
-        // Exhaustion fallback: content-hash candidates, each one
-        // verified against every field and part before use.
-        let digest = orion_crypto::sha256(&seed.to_le_bytes());
-        let base = format!("orion{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]);
-        let mut suffix = 0_u32;
-        loop {
-            let candidate = if suffix == 0 { base.clone() } else { format!("{base}x{suffix}") };
+        // Hash fallback: fixed-length (21-char) candidates derived
+        // per attempt, so the RFC 2046 70-character boundary limit
+        // always holds. Bounded at 1000 verified attempts; the
+        // final candidate is returned even if it collides, which
+        // requires a body embedding every derived candidate.
+        let collision_with = |candidate: &str| -> bool {
             let needle = candidate.as_bytes();
-            let collision = fields.iter().any(|(name, value)| contains(name.as_bytes(), needle) || contains(value.as_bytes(), needle))
+            fields.iter().any(|(name, value)| contains(name.as_bytes(), needle) || contains(value.as_bytes(), needle))
                 || files.iter().any(|part| {
                     contains(part.field_name.as_bytes(), needle)
                         || contains(part.file_name.as_bytes(), needle)
                         || contains(part.content_type.as_bytes(), needle)
                         || contains(&part.bytes, needle)
-                });
-            if !collision {
+                })
+        };
+        let mut attempt: u64 = 0;
+        loop {
+            let material = seed ^ attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let digest = orion_crypto::sha256(&material.to_le_bytes());
+            let candidate = format!("orion{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]);
+            if !collision_with(&candidate) || attempt >= 999 {
                 boundary = candidate;
                 break;
             }
-            suffix += 1;
-            // Unbounded by design: suffix digits grow the candidate
-            // without limit, so it eventually exceeds any finite
-            // body and cannot collide.
+            attempt += 1;
         }
     }
     let mut out: Vec<u8> = Vec::new();
