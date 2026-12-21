@@ -189,6 +189,53 @@ pub fn auth_challenge(scheme: &str, realm: &str) -> Option<String> {
 }
 
 
+/// Optional extra parameters appended to a `WWW-Authenticate`
+/// challenge (RFC 6750 `error_description`/`error_uri`/`scope`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChallengeExtras {
+    /// Human-readable `error_description` value.
+    pub error_description: Option<String>,
+    /// Documentation `error_uri` value.
+    pub error_uri: Option<String>,
+    /// Space-separated `scope` value.
+    pub scope: Option<String>,
+}
+
+/// Builds a challenge like [`auth_challenge`] plus any present
+/// extras, in `error_description`, `error_uri`, `scope` order.
+///
+/// Returns `None` when the base challenge or any present extra
+/// cannot be emitted safely (quote or control characters).
+///
+/// # Examples
+///
+/// ```
+/// use orion_auth::{ChallengeExtras, auth_challenge_with_extras};
+///
+/// let extras = ChallengeExtras { scope: Some(String::from("read")), ..ChallengeExtras::default() };
+/// assert_eq!(
+///     auth_challenge_with_extras("Bearer", "api", &extras).as_deref(),
+///     Some("Bearer realm=\"api\", scope=\"read\"")
+/// );
+/// ```
+#[must_use]
+pub fn auth_challenge_with_extras(scheme: &str, realm: &str, extras: &ChallengeExtras) -> Option<String> {
+    let mut out = auth_challenge(scheme, realm)?;
+    for (name, value) in [
+        ("error_description", &extras.error_description),
+        ("error_uri", &extras.error_uri),
+        ("scope", &extras.scope),
+    ] {
+        if let Some(value) = value {
+            if value.is_empty() || value.bytes().any(|b| b == b'"' || b < 0x20 || b == 0x7f) {
+                return None;
+            }
+            let _ = core::fmt::Write::write_fmt(&mut out, format_args!(", {name}=\"{value}\""));
+        }
+    }
+    Some(out)
+}
+
 impl crate::router::AuthRouter {
     /// Registers Basic credentials; only password digests are retained.
     ///
@@ -286,6 +333,21 @@ mod tests {
 
         let right = verify_basic_digest_with("right", Some(&stored), sha256);
         assert!(right);
+    }
+
+    #[test]
+    fn extended_challenge_appends_safe_extras_and_rejects_unsafe() {
+        let extras = crate::basic::ChallengeExtras {
+            error_description: Some(alloc::string::String::from("expired token")),
+            error_uri: Some(alloc::string::String::from("https://example.invalid/errors")),
+            scope: Some(alloc::string::String::from("read write")),
+        };
+        let rendered = crate::basic::auth_challenge_with_extras("Bearer", "api", &extras).expect("safe extras render");
+        assert!(rendered.contains("error_description=\"expired token\""), "description emitted: {rendered}");
+        assert!(rendered.contains("error_uri=\"https://example.invalid/errors\""), "uri emitted");
+        assert!(rendered.contains("scope=\"read write\""), "scope emitted");
+        let hostile = crate::basic::ChallengeExtras { error_uri: Some(alloc::string::String::from("bad\"uri")), ..Default::default() };
+        assert_eq!(crate::basic::auth_challenge_with_extras("Bearer", "api", &hostile), None, "quote-bearing extra rejected whole");
     }
 
     #[test]
