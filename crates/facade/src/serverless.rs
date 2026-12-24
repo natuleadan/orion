@@ -297,10 +297,7 @@ impl ServerlessApp {
             );
         }
         if let Some((status, body, headers)) = crate::http_dispatch::get_only_rejection(&http_request, policies) { return ServerlessResponse { status, headers, body }; }
-        #[cfg(feature = "auth")]
-        let query_credential_slot = policies.auth.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)));
-        #[cfg(not(feature = "auth"))]
-        let query_credential_slot: Option<Arc<std::sync::atomic::AtomicBool>> = None;
+        let query_credential_slot: Option<Arc<std::sync::atomic::AtomicBool>> = Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let outcome = crate::request_hooks::dispatch_with_hooks_tracked(
             &self.mux, self.invoker.as_ref(), self.factory.as_ref(), &mut http_request, peer, policies, &cancellation,
             self.hooks.clone(), None, self.hooks.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false))), None, query_credential_slot.clone(), &request_id,

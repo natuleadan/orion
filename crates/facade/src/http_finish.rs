@@ -110,12 +110,7 @@ where
     let path_has_template = route_template.is_some() || targets.mux.has_route_template(&request.method, &request.path);
     let request_method = crate::server_span::static_method(&request.method);
     let subject_slot = access_log.as_ref().is_some_and(crate::access_log::AccessLogRuntime::includes_subject).then(|| Arc::new(std::sync::Mutex::new(None)));
-    let query_credential_slot: Option<Arc<std::sync::atomic::AtomicBool>> = {
-        #[cfg(feature = "auth")]
-        { targets.policies.auth.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false))) }
-        #[cfg(not(feature = "auth"))]
-        { None }
-    };
+    let query_credential_slot: Option<Arc<std::sync::atomic::AtomicBool>> = Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let graceful = targets.cancellation.clone();
     let body_mode = ResponseBodyMode::for_method(&request.method);
     let write_options = ResponseWriteOptions {

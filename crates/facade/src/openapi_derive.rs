@@ -163,6 +163,9 @@ pub fn derive_openapi_document_filtered(
                     "bearer" => Some(SecurityScheme::Bearer),
                     "api_key" => Some(SecurityScheme::ApiKey),
                     "mtls" | "mutual_tls" => Some(SecurityScheme::MutualTls),
+                    // Derived tags carry no endpoints; documents needing real
+                    // flows construct SecurityScheme::OAuth2 explicitly.
+                    "oauth2" => Some(SecurityScheme::OAuth2(orion_codec::OAuth2Flows { authorization_url: "", token_url: "", scopes: &[] })),
                     _ => None,
                 };
                 if let Some(scheme) = scheme && !schemes.contains(&scheme) {

@@ -204,12 +204,13 @@ pub(crate) fn render_route_duration() -> String {
         return String::new();
     }
     let mut out = String::from(
-        "# HELP orion_http_route_duration_ms Observed HTTP request duration in milliseconds by route template and method.\n# TYPE orion_http_route_duration_ms histogram\n",
+        "# HELP orion_http_route_duration_ms Observed HTTP request duration in milliseconds by route template and method.\n# TYPE orion_http_route_duration_ms histogram\n# TYPE orion_http_route_duration_ms_summary summary\n",
     );
     for ((method, template), summary) in summaries.iter() {
         let escaped = template.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
         let labels = format!("route=\"{escaped}\",method=\"{method}\"");
         out.push_str(&summary.render_prometheus("orion_http_route_duration_ms", &labels));
+        out.push_str(&summary.render_prometheus_quantiles("orion_http_route_duration_ms_summary", &labels));
     }
     out
 }

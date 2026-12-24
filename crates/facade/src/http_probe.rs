@@ -260,6 +260,16 @@ mod tests {
     }
 
     #[test]
+    fn build_info_sets_version_metadata() {
+        static INFO: orion_contracts::BuildInfo = orion_contracts::build_info!();
+        let config = crate::mux::ProbeConfig::new().with_build_info(&INFO);
+        assert_eq!(config.version_metadata(), Some(INFO.version));
+        assert_eq!(config.build_info(), Some(&INFO));
+        let json = config.build_info_json().expect("json rendered");
+        assert!(json.contains("\"version\""), "{json}");
+    }
+
+    #[test]
     fn invalid_hosts_are_rejected() {
         assert!(host_is_valid("api.example.test:8443"));
         assert!(!host_is_valid(""));

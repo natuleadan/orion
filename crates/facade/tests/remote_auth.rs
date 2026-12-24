@@ -324,8 +324,7 @@ fn oauth2_authorization_code_pkce_loopback_roundtrip() {
     };
 
     fn sha256_b64url(verifier: &str) -> String {
-        let digest = orion_crypto::sha256(verifier.as_bytes());
-        orion_auth::b64url_encode(&digest)
+        orion_auth::pkce_s256_challenge(verifier)
     }
 
     let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";

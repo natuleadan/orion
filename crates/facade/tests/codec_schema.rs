@@ -275,3 +275,27 @@ fn openapi_merges_methods_and_pipeline_emits_deprecation() {
  assert!(orion_transport_rest::parse_uuid::<&str>().parse("not-a-uuid").is_err(), "uuid strict"); assert_eq!(orion_transport_rest::with_default::<&str>(7).parse("").expect("default"), 7, "default applied");
  assert_eq!(orion_codec::openapi::project_param_kind(orion_contracts::ParamKind::ParseInt), "integer", "openapi projects param kind");
 }
+
+#[test]
+fn oauth2_security_scheme_renders_authorization_code_flow() {
+    let mut doc = orion_codec::OpenApiDocument::new("Orion", "0.2.0");
+    doc.add_operation(
+        "/oauth/items",
+        "GET",
+        orion_codec::OperationSpec {
+            summary: String::from("OAuth items"),
+            status_codes: vec![200],
+            security: vec![orion_codec::SecurityScheme::OAuth2(orion_codec::OAuth2Flows {
+                authorization_url: "https://auth.example.test/authorize",
+                token_url: "https://auth.example.test/token",
+                scopes: &[("read", "Read access")],
+            })],
+            cache_control: None,
+            ..Default::default()
+        },
+    );
+    let rendered = doc.to_json().expect("document renders");
+    assert!(rendered.contains("\"oauth2\""), "{rendered}");
+    assert!(rendered.contains("authorizationCode"), "{rendered}");
+    assert!(rendered.contains("https://auth.example.test/token"), "{rendered}");
+}

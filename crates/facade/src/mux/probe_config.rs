@@ -39,6 +39,7 @@ pub struct ProbeConfig {
     profile: Option<String>,
     version: Option<&'static str>,
     version_json: Option<&'static str>,
+    build_info: Option<&'static orion_contracts::BuildInfo>,
 }
 
 impl Default for ProbeConfig {
@@ -53,6 +54,7 @@ impl Default for ProbeConfig {
             profile: Some("/_profile".to_owned()),
             version: None,
             version_json: None,
+            build_info: None,
         }
     }
 }
@@ -120,6 +122,27 @@ impl ProbeConfig {
     pub const fn with_version_json(mut self, json: &'static str) -> Self {
         self.version_json = Some(json);
         self
+    }
+
+    /// Injects compile-time build metadata served at `/_version`
+    /// through its version field, and kept for [`Self::build_info_json`].
+    #[must_use]
+    pub const fn with_build_info(mut self, info: &'static orion_contracts::BuildInfo) -> Self {
+        self.build_info = Some(info);
+        self.version = Some(info.version);
+        self
+    }
+
+    /// Returns the injected build metadata, when configured.
+    #[must_use]
+    pub const fn build_info(&self) -> Option<&'static orion_contracts::BuildInfo> {
+        self.build_info
+    }
+
+    /// Renders the injected build metadata as a JSON document.
+    #[must_use]
+    pub fn build_info_json(&self) -> Option<String> {
+        self.build_info.map(orion_contracts::BuildInfo::to_json)
     }
 
     /// Returns the injected version metadata, when configured.
