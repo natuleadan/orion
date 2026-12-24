@@ -145,7 +145,7 @@ impl HookRegistry {
         self.emit_event(&HookEvent::new(hook.clone()))
     }
 
-    /// Emits a structured [`HookEvent`] to legacy and event observers in registration order.
+    /// Emits a structured [`HookEvent`] to event observers in registration order.
     pub fn emit_event(&self, event: &HookEvent) -> Vec<&'static str> {
         let hook = event.hook();
         self.emissions.fetch_add(1, core::sync::atomic::Ordering::Relaxed);

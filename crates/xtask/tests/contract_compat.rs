@@ -66,7 +66,7 @@ fn define_dto_forwards_alias_and_default_to_the_descriptor() {
         "FieldDescriptor must keep its typed default slot"
     );
     assert!(
-        SCHEMA.contains("Some(\"legacy_count\")"),
+        SCHEMA.contains("Some(\"v1_count\")"),
         "observable doc test must assert the alias"
     );
     assert!(
@@ -83,7 +83,7 @@ fn define_dto_forwards_alias_and_default_to_the_descriptor() {
 fn v1_to_v2_gate_resolves_alias_and_default_deterministically() {
     let v1 = [
         SourceField {
-            name: "legacy_count",
+            name: "v1_count",
             alias: Some("count"),
             default_value: None,
         },

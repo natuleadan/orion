@@ -3,7 +3,7 @@
 //!
 //! A signed token binds its own expiry: `hex(nonce16 ‖ exp_be64 ‖ mac16)`
 //! where `mac = HMAC-SHA256(secret, CONTEXT ‖ nonce ‖ exp)[..16]`. Without
-//! a configured secret the verifier falls back to the historical
+//! a configured secret the verifier falls back to the unsigned
 //! length-plus-constant-time double-submit check in [`super::policies::CsrfGuard`].
 
 use alloc::format;
@@ -355,7 +355,7 @@ pub(crate) fn check_origin_layer(ctx: &CsrfContext<'_>) -> Result<(), SecurityEr
 }
 
 /// Verifies the token layer: signed when a key is configured (constant-time
-/// MAC plus expiry, after cookie/header equality), legacy double-submit
+/// MAC plus expiry, after cookie/header equality), unsigned double-submit
 /// otherwise. Callers gate this behind the guard's requires-check.
 pub(crate) fn check_token_layer(ctx: &CsrfContext<'_>) -> Result<(), SecurityError> {
     match ctx.signing_key {

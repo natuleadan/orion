@@ -13,7 +13,7 @@ define_dto! {
             presence: Presence::Required,
             sensitivity: Sensitivity::Normal,
             constraints: &[],
-            alias: "legacy_count",
+            alias: "v1_count",
             default_value: "0",
         },
     }
@@ -22,6 +22,6 @@ define_dto! {
 #[test]
 fn macro_forwards_alias_and_default_to_the_descriptor() {
     let fields = CountDto::schema().fields;
-    assert_eq!(fields[0].alias, Some("legacy_count"), "v1 alias preserved");
+    assert_eq!(fields[0].alias, Some("v1_count"), "v1 alias preserved");
     assert_eq!(fields[0].default_value, Some("0"), "v1 default preserved");
 }

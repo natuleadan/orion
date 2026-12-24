@@ -244,7 +244,7 @@ impl StageChain {
     }
 
     /// Reports whether `path` falls under a configured bypass prefix
-    /// (segment-boundary match, legacy full-bypass semantics).
+    /// (segment-boundary match, untyped full-bypass semantics).
     pub fn should_skip(&self, path: &str) -> bool {
         self.skip_paths
             .iter()
@@ -267,8 +267,8 @@ impl StageChain {
         &self.skip_rules
     }
 
-    /// Union of stages bypassed for `path` by typed rules and by legacy
-    /// [`StageChain::with_skip_paths`] prefixes (legacy = every stage).
+    /// Union of stages bypassed for `path` by typed rules and by untyped
+    /// [`StageChain::with_skip_paths`] prefixes (untyped = every stage).
     #[must_use]
     pub fn skip_stages_for(&self, path: &str) -> Vec<SkipStage> {
         let mut stages: Vec<SkipStage> = Vec::new();

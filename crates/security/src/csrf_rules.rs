@@ -58,7 +58,7 @@ impl<'a> CsrfRoute<'a> {
 /// Safe methods and header-token transports need no double-submit. For
 /// cookie-transported mutations the ambient origin signals are checked
 /// first (see `csrf_signing`), then the token itself: signed with expiry
-/// when the context carries a signing key, legacy double-submit
+/// when the context carries a signing key, unsigned double-submit
 /// otherwise. There is no path-pattern self-exemption; per-route opt-out
 /// is the caller's `CsrfEnforcement::Disabled` equivalent, applied by
 /// the caller before invoking this function.

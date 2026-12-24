@@ -39,8 +39,8 @@ impl InMemoryRateLimitStore {
     }
 
     /// Caps distinct tracked keys, evicting the oldest-inserted
-    /// window when the cap is exceeded (`0` remains unbounded for
-    /// explicitly opted-in legacy behavior; prefer a positive cap).
+    /// window when the cap is exceeded (`0` leaves the store
+    /// unbounded; prefer a positive cap).
     #[must_use]
     pub fn with_max_entries(mut self, max_entries: usize) -> Self {
         self.max_entries = max_entries;

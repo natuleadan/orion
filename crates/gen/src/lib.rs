@@ -188,24 +188,10 @@ pub enum ScaffoldKind {
 
 impl ScaffoldKind {
     /// Parses a CLI kind name (`handler`, `service`, `access-guard`, ...)
-    /// by scanning the catalog table ([`TEMPLATE_SPECS`]), accepting the
-    /// legacy alias names (`controller`, `guard`, `filter`, `pipe`,
-    /// `middleware`, `provider`, `decorator`) for compatibility.
+    /// by scanning the catalog table ([`TEMPLATE_SPECS`]).
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        if let Some(spec) = TEMPLATE_SPECS.iter().find(|spec| spec.cli_name == value) {
-            return Some(spec.kind);
-        }
-        Some(match value {
-            "controller" => Self::Handler,
-            "guard" => Self::AccessGuard,
-            "filter" => Self::ErrorRecovery,
-            "pipe" => Self::ValueTransform,
-            "middleware" => Self::Interceptor,
-            "provider" => Self::ServiceProvider,
-            "decorator" => Self::ParamAttribute,
-            _ => return None,
-        })
+        TEMPLATE_SPECS.iter().find(|spec| spec.cli_name == value).map(|spec| spec.kind)
     }
 
     /// Returns the generated file name for this kind, from the catalog table.

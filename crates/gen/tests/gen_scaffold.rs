@@ -67,6 +67,8 @@ fn artifacts_render_one_file_per_kind_and_reject_bad_names() {
     ), "invalid artifact names are rejected");
     assert_eq!(ScaffoldKind::parse("access-guard"), Some(ScaffoldKind::AccessGuard));
     assert_eq!(ScaffoldKind::parse("bogus"), None);
+    assert_eq!(ScaffoldKind::parse("controller"), None, "non-catalog alias names are not accepted");
+    assert_eq!(ScaffoldKind::parse("middleware"), None);
 
     let out = temp_dir("artifact");
     let written = generate_artifact_to_dir(ScaffoldKind::ValueTransform, "trimmed", &out).expect("artifact writes");

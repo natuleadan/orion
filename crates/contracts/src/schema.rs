@@ -110,7 +110,7 @@ pub enum SchemaNode {
 pub struct FieldDescriptor {
  /// Canonical wire/field name.
     pub name: &'static str,
- /// Optional legacy alias (e.g. `v1` -> `v2`).
+ /// Optional previous-version alias (e.g. `v1` -> `v2`).
     pub alias: Option<&'static str>,
  /// Field schema node.
     pub schema: &'static SchemaNode,
@@ -190,12 +190,12 @@ pub trait DescribeSchema {
 ///             presence: Presence::Required,
 ///             sensitivity: Sensitivity::Normal,
 ///             constraints: &[],
-///             alias: "legacy_count",
+///             alias: "v1_count",
 ///             default_value: "0",
 ///         },
 ///     }
 /// }
-/// assert_eq!(CountDto::schema().fields[0].alias, Some("legacy_count"));
+/// assert_eq!(CountDto::schema().fields[0].alias, Some("v1_count"));
 /// assert_eq!(CountDto::schema().fields[0].default_value, Some("0"));
 /// ```
 #[macro_export]

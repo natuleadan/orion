@@ -9,7 +9,7 @@
 //! never crosses the boundary, regardless of the descriptor's
 //! unknown-fields decode policy. Schema/value shape mismatches degrade
 //! to an empty container of the same kind instead of passing through.
-//! Field keys match by canonical name first, then declared legacy
+//! Field keys match by canonical name first, then declared previous-version
 //! alias; the producer's key is preserved in the output. Enum values
 //! are single-entry objects (`{"Variant": payload}`); string unit
 //! forms pass through. Map keys pass through unchanged, so maps must
