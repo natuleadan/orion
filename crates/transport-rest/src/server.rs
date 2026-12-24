@@ -353,14 +353,14 @@ pub fn build_tls_acceptor(cfg: &ServerTlsConfig) -> Result<tokio_rustls::TlsAcce
     let key = PrivateKeyDer::from_pem_slice(&cfg.private_key_pem)
         .map_err(|_e| RestError::TlsConfigError)?;
 
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     let wants_verifier = match cfg.min_tls_version {
-        TlsMinVersion::Tls12 => rustls::ServerConfig::builder(),
-        TlsMinVersion::Tls13 => {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            rustls::ServerConfig::builder_with_provider(provider)
-                .with_protocol_versions(tls_protocol_versions(TlsMinVersion::Tls13))
-                .map_err(|_e| RestError::TlsConfigError)?
-        }
+        TlsMinVersion::Tls12 => rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(tls_protocol_versions(TlsMinVersion::Tls12))
+            .map_err(|_err| RestError::TlsConfigError)?,
+        TlsMinVersion::Tls13 => rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(tls_protocol_versions(TlsMinVersion::Tls13))
+            .map_err(|_err| RestError::TlsConfigError)?,
     };
     let mut server_cfg = if let Some(ref ca_pem) = cfg.client_ca_pem {
         let mut roots = rustls::RootCertStore::empty();
@@ -387,6 +387,12 @@ pub fn build_tls_acceptor(cfg: &ServerTlsConfig) -> Result<tokio_rustls::TlsAcce
     server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg)))
 }
+
+#[cfg(feature = "tls")]
+#[path = "server_pkcs12.rs"]
+pub mod pkcs12_source;
+#[cfg(feature = "tls")]
+pub use pkcs12_source::server_tls_config_from_pkcs12;
 
 /// Maps a sovereign minimum to rustls protocol versions.
 #[cfg(feature = "tls")]

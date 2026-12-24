@@ -48,16 +48,19 @@ impl core::fmt::Debug for ConstraintPredicate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ParsedCustom { pub(super) base: String, pub(super) args: Arc<[String]> }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SegmentPart {
     Literal(String),
-    Capture { name: String, constraint: Option<String>, spec: Option<BuiltinSpec> },
+    Capture { name: String, constraint: Option<String>, spec: Option<BuiltinSpec>, custom: Option<ParsedCustom> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Segment {
     Exact(String),
     Param(String),
-    Constrained { name: String, constraint: String, spec: Option<BuiltinSpec> },
+    Constrained { name: String, constraint: String, spec: Option<BuiltinSpec>, custom: Option<ParsedCustom> },
     Mixed(Vec<SegmentPart>),
     Wildcard(String),
     WildcardRequired(String),
@@ -65,12 +68,11 @@ pub(super) enum Segment {
 
 /// Captures produced by one mixed segment: name, value,
 /// constraint source text, and its pre-parsed built-in spec.
-pub(super) type MixedCaptures = Vec<(String, String, Option<String>, Option<BuiltinSpec>)>;
+pub(super) type MixedCaptures = Vec<(String, String, Option<String>, Option<BuiltinSpec>, Option<ParsedCustom>)>;
 
 pub(super) fn is_wildcard(seg: &Segment) -> bool {
     matches!(seg, Segment::Wildcard(_) | Segment::WildcardRequired(_))
 }
-
 
 /// Parsed form of a built-in constraint specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,6 +226,12 @@ pub(super) fn preparse_spec(constraint: &str, registry: &ConstraintRegistry) -> 
     parse_builtin_spec(constraint)
 }
 
+pub(super) fn preparse_custom(constraint: &str, registry: &ConstraintRegistry) -> Option<ParsedCustom> {
+    if constraint.contains('&') { return None; }
+    let (base, args) = split_constraint_args(constraint);
+    registry.contains_key(base).then(|| ParsedCustom { base: String::from(base), args: args.into() })
+}
+
 pub(super) fn constraint_known(name: &str, registry: &ConstraintRegistry) -> bool {
     name.split('&').all(|part| {
         let (base, _args) = split_constraint_args(part.trim()); registry.contains_key(base) || parse_builtin_spec(part.trim()).is_some()
@@ -284,6 +292,7 @@ pub(super) fn parse_segment(seg: &str) -> Segment {
                         name: String::from(&seg[start..end]),
                         constraint,
                         spec: None,
+                        custom: None,
                     });
                     i = next;
                     literal_start = next;
@@ -302,10 +311,10 @@ pub(super) fn parse_segment(seg: &str) -> Segment {
             );
         }
         if parts.len() == 1
-            && let SegmentPart::Capture { name, constraint, spec } = &parts[0]
+            && let SegmentPart::Capture { name, constraint, spec, custom } = &parts[0]
         {
             return match constraint {
-                Some(c) => Segment::Constrained { name: name.clone(), constraint: c.clone(), spec: *spec },
+                Some(c) => Segment::Constrained { name: name.clone(), constraint: c.clone(), spec: *spec, custom: custom.clone() },
                 None => Segment::Param(name.clone()),
             };
         }
@@ -331,13 +340,15 @@ pub(super) fn parse_pattern_expansions(pattern: &str, registry: &ConstraintRegis
         };
         let mut segment = parse_segment(base);
         match &mut segment {
-            Segment::Constrained { constraint, spec, .. } => {
+            Segment::Constrained { constraint, spec, custom, .. } => {
                 *spec = preparse_spec(constraint, registry);
+                *custom = preparse_custom(constraint, registry);
             }
             Segment::Mixed(parts) => {
                 for part in parts.iter_mut() {
-                    if let SegmentPart::Capture { constraint: Some(c), spec, .. } = part {
+                    if let SegmentPart::Capture { constraint: Some(c), spec, custom, .. } = part {
                         *spec = preparse_spec(c, registry);
+                        *custom = preparse_custom(c, registry);
                     }
                 }
             }
@@ -372,18 +383,8 @@ pub(super) fn parse_pattern_expansions(pattern: &str, registry: &ConstraintRegis
         }
         match segment {
             Segment::Param(name) | Segment::Constrained { name, .. } => { note_name!(name) }
-            Segment::Wildcard(name) | Segment::WildcardRequired(name) => {
-                if !name.is_empty() {
-                    note_name!(name);
-                }
-            }
-            Segment::Mixed(parts) => {
-                for part in parts {
-                    if let SegmentPart::Capture { name, .. } = part {
-                        note_name!(name);
-                    }
-                }
-            }
+            Segment::Wildcard(name) | Segment::WildcardRequired(name) => { if !name.is_empty() { note_name!(name); } }
+            Segment::Mixed(parts) => for part in parts { if let SegmentPart::Capture { name, .. } = part { note_name!(name); } }
             Segment::Exact(_) => {}
         }
     }
@@ -452,7 +453,7 @@ pub(super) fn match_mixed(
             SegmentPart::Literal(lit) => {
                 slice_starts_with(&text[pos..], lit, options) && go(rest, text, pos + lit.len(), options, out)
             }
-            SegmentPart::Capture { name, constraint, spec } => {
+            SegmentPart::Capture { name, constraint, spec, custom } => {
                 let mut search_from = pos;
                 loop {
                     let end = match rest.first() {
@@ -465,7 +466,7 @@ pub(super) fn match_mixed(
                         _ => text.len(),
                     };
                     if end > pos {
-                        out.push((name.clone(), String::from(&text[pos..end]), constraint.clone(), *spec));
+                        out.push((name.clone(), String::from(&text[pos..end]), constraint.clone(), *spec, custom.clone()));
                         if go(rest, text, end, options, out) {
                             return true;
                         }

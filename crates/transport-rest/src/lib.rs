@@ -26,6 +26,7 @@ pub mod body_signature;
 pub mod ceiling;
 pub mod extract;
 pub mod request_extractor;
+pub mod validated_body;
 pub mod params;
 pub mod method;
 pub mod pipeline;
@@ -65,6 +66,7 @@ pub use request_extractor::{
     RequestExtractor, PaginationQuery, TransformedQueryParam, RequiredCookie, SchemaValidatedBody,
     run_extractor,
 };
+pub use validated_body::{Validate, ValidatedBody};
 #[cfg(feature = "crypto")]
 pub use request_extractor::EncryptedBody;
 #[cfg(feature = "assets")]
@@ -114,7 +116,7 @@ pub use versioning::{
 };
 pub use versioning_strategy::VersionStrategy;
 #[cfg(feature = "tls")]
-pub use server::build_tls_acceptor;
+pub use server::{build_tls_acceptor, server_tls_config_from_pkcs12};
 #[cfg(feature = "tls")]
 pub use tls_client::{
     JwsAsymmetricAlg, JwsSignatureError, https_exchange_blocking, https_exchange_blocking_with_client_cert, https_exchange_blocking_with_client_cert_and_peer_check, https_exchange_blocking_with_peer_check,

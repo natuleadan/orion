@@ -106,6 +106,7 @@ fn whitelist_dependencies_and_anti_olla_rest_profile() {
         "h3",
         "h3-quinn",
         "socket2",
+        "p12",
     ];
     let crates_dir = workspace_root().join("crates");
     let mut manifest_paths: Vec<PathBuf> = Vec::new();

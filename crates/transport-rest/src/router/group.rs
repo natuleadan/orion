@@ -104,8 +104,8 @@ impl<H> super::Router<H> {
     }
 
     /// Registers (or replaces) an argument-aware constraint usable
-    /// as `:param<name(arg1,arg2)>`; arguments are pre-split at
-    /// match time into trimmed, optionally quoted strings.
+    /// as `:param<name(arg1,arg2)>`; arguments are parsed when a
+    /// route using the constraint is registered.
     pub fn register_constraint_with_args<F>(&mut self, name: &str, predicate: F)
     where
         F: Fn(&str, &[String]) -> bool + Send + Sync + 'static,
