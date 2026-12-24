@@ -10,6 +10,7 @@ use crate::json::{JsonValue, to_json_string};
 use crate::openapi_params::{
     OperationParameter, RequestBodySpec, register_nested_schemas, render_responses,
 };
+pub use crate::openapi_params::OAuth2Flows;
 pub use crate::openapi_params::ResponseSpec;
 pub use crate::openapi_params::project_param_kind;
 use orion_contracts::{
@@ -25,6 +26,8 @@ pub enum SecurityScheme {
     Bearer,
     /// Key credential presented through a named header.
     ApiKey,
+    /// `OAuth2` authorization-code flow with consumer endpoints.
+    OAuth2(OAuth2Flows),
     /// Transport-layer client certificate authentication.
     MutualTls,
 }
@@ -36,28 +39,14 @@ impl SecurityScheme {
         match self {
             Self::Bearer => "BearerAuth",
             Self::ApiKey => "ApiKeyAuth",
+            Self::OAuth2(_) => "OAuth2Auth",
             Self::MutualTls => "MutualTls",
         }
     }
 
     /// Projects this scheme into its exact `OpenAPI` 3.1 definition.
     fn definition(self) -> JsonValue {
-        let mut map = BTreeMap::new();
-        let ty = match self {
-            Self::Bearer => {
-                map.insert(String::from("scheme"), JsonValue::String(String::from("bearer")));
-                map.insert(String::from("bearerFormat"), JsonValue::String(String::from("JWT")));
-                "http"
-            }
-            Self::ApiKey => {
-                map.insert(String::from("in"), JsonValue::String(String::from("header")));
-                map.insert(String::from("name"), JsonValue::String(String::from("X-API-Key")));
-                "apiKey"
-            }
-            Self::MutualTls => "mutualTLS",
-        };
-        map.insert(String::from("type"), JsonValue::String(String::from(ty)));
-        JsonValue::Object(map)
+        crate::openapi_params::security_scheme_definition(self)
     }
 }
 

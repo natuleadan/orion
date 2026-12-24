@@ -13,6 +13,51 @@ use orion_contracts::{ParamKind, Presence, SchemaDescriptor, Sensitivity};
 use crate::json::JsonValue;
 use crate::openapi::project_field;
 
+/// `OAuth2` authorization-code flow endpoints and scope descriptions
+/// carried by an [`crate::openapi::SecurityScheme::OAuth2`] entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OAuth2Flows {
+    /// Authorization endpoint URL.
+    pub authorization_url: &'static str,
+    /// Token endpoint URL.
+    pub token_url: &'static str,
+    /// Scope name and description pairs.
+    pub scopes: &'static [(&'static str, &'static str)],
+}
+
+/// Projects a security scheme into its exact `OpenAPI` definition.
+pub(crate) fn security_scheme_definition(scheme: crate::openapi::SecurityScheme) -> JsonValue {
+    use crate::openapi::SecurityScheme;
+    let mut map = BTreeMap::new();
+    let ty = match scheme {
+        SecurityScheme::Bearer => {
+            map.insert(String::from("scheme"), JsonValue::String(String::from("bearer")));
+            map.insert(String::from("bearerFormat"), JsonValue::String(String::from("JWT")));
+            "http"
+        }
+        SecurityScheme::ApiKey => {
+            map.insert(String::from("in"), JsonValue::String(String::from("header")));
+            map.insert(String::from("name"), JsonValue::String(String::from("X-API-Key")));
+            "apiKey"
+        }
+        SecurityScheme::MutualTls => "mutualTLS",
+        SecurityScheme::OAuth2(flows) => {
+            let mut scopes = BTreeMap::new();
+            for (scope_name, scope_description) in flows.scopes {
+                scopes.insert(String::from(*scope_name), JsonValue::String(String::from(*scope_description)));
+            }
+            let mut flow = BTreeMap::new();
+            flow.insert(String::from("authorizationUrl"), JsonValue::String(String::from(flows.authorization_url)));
+            flow.insert(String::from("tokenUrl"), JsonValue::String(String::from(flows.token_url)));
+            flow.insert(String::from("scopes"), JsonValue::Object(scopes));
+            map.insert(String::from("flows"), JsonValue::Object(BTreeMap::from([(String::from("authorizationCode"), JsonValue::Object(flow))])));
+            "oauth2"
+        }
+    };
+    map.insert(String::from("type"), JsonValue::String(String::from(ty)));
+    JsonValue::Object(map)
+}
+
 /// Location of an operation parameter in the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
