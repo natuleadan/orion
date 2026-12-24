@@ -38,10 +38,16 @@ pub use pubsub::BusMessage;
 pub mod kv_port;
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub use kv_port::{ByteKvStore, KvConnectionPort};
+pub use build_info::BuildInfo;
+pub use secret::Secret;
+#[cfg(feature = "alloc")]
+pub use secret::SecretText;
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub use pubsub::PubSubPort;
 pub mod protocol;
 pub mod status_codes;
+pub mod build_info;
+pub mod secret;
 pub mod schema;
 pub mod types;
 pub mod validation;

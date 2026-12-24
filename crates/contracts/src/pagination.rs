@@ -184,6 +184,12 @@ impl<'a, T> PageEnvelope<'a, T> {
         if end < self.total { Some(end) } else { None }
     }
 
+    /// Returns the number of pages needed to hold the total.
+    #[must_use]
+    pub const fn total_pages(&self) -> u64 {
+        if self.limit == 0 { 0 } else { self.total.div_ceil(self.limit) }
+    }
+
     /// Returns whether more items exist beyond this page.
     #[must_use]
     pub fn has_more(&self) -> bool {
@@ -340,6 +346,7 @@ fn escape_json_token(token: &str) -> alloc::string::String {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
     use super::{CursorEnvelope, PageEnvelope};
     use crate::limits::PageRequest;
 
@@ -414,5 +421,16 @@ mod tests {
         let short_with_token =
             CursorEnvelope::new(&items, 5, Some("tok")).expect("short page may carry a token");
         assert!(short_with_token.has_more());
+    }
+
+    #[test]
+    fn total_pages_rounds_up_and_handles_zero_limit() {
+        let items: Vec<u32> = (0..25).collect();
+        let page = PageEnvelope::new(&items[..10], 25, 0, 10).expect("page");
+        assert_eq!(page.total_pages(), 3);
+        let exact = PageEnvelope::new(&items[..10], 20, 0, 10).expect("page");
+        assert_eq!(exact.total_pages(), 2);
+        let empty = PageEnvelope::new(&items[..0], 0, 0, 10).expect("page");
+        assert_eq!(empty.total_pages(), 0);
     }
 }

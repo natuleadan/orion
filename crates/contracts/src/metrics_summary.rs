@@ -84,6 +84,23 @@ impl BoundedSummary {
         Some(SUMMARY_BUCKET_BOUNDS_MS[SUMMARY_BUCKET_BOUNDS_MS.len() - 1])
     }
 
+    /// Renders p50/p90/p99 estimate lines in Prometheus summary form.
+    ///
+    /// Each line carries the estimated bound in milliseconds at
+    /// the labeled quantile; quantiles are skipped while the
+    /// corresponding percentile has no observation yet.
+    #[must_use]
+    pub fn render_prometheus_quantiles(&self, metric_name: &str, labels: &str) -> String {
+        let comma = if labels.is_empty() { "" } else { "," };
+        let mut out = String::new();
+        for (label, permille) in [("0.5", 500_u16), ("0.9", 900_u16), ("0.99", 990_u16)] {
+            if let Some(value) = self.quantile_permille(permille) {
+                let _ = writeln!(out, "{metric_name}{{{labels}{comma}quantile=\"{label}\"}} {value}");
+            }
+        }
+        out
+    }
+
     /// Renders this summary as a Prometheus histogram/summary-style bucket family.
     #[must_use]
     pub fn render_prometheus(&self, metric_name: &str, labels: &str) -> String {
@@ -132,5 +149,19 @@ mod tests {
         assert!(prom.contains("orion_op_duration_ms_bucket{route=\"/orders\",le=\"50\"} 5\n"));
         assert!(prom.contains("orion_op_duration_ms_bucket{route=\"/orders\",le=\"+Inf\"} 10\n"));
         assert!(prom.contains("orion_op_duration_ms_count{route=\"/orders\"} 10\n"));
+    }
+
+    #[test]
+    fn quantile_render_emits_labeled_lines() {
+        let mut summary = BoundedSummary::new();
+        for value in [10_u64, 20, 30, 40] {
+            summary.observe(value);
+        }
+        let rendered = summary.render_prometheus_quantiles("latency_ms", "route=\"/x\"");
+        assert!(rendered.contains("quantile=\"0.5\""), "{rendered}");
+        assert!(rendered.contains("quantile=\"0.9\""), "{rendered}");
+        assert!(rendered.contains("quantile=\"0.99\""), "{rendered}");
+        let empty = BoundedSummary::new().render_prometheus_quantiles("latency_ms", "");
+        assert!(empty.is_empty(), "no observations render nothing: {empty}");
     }
 }
