@@ -26,9 +26,11 @@ use crate::ports::BoxFuture;
 /// Values and counters share one namespace on a real connection:
 /// connections must surface type collisions as errors rather than
 /// silently separating them, and compositions namespace keys by
-/// purpose. `incr` windows are per-key and must be constant for a
-/// given key; a `window_ms` of zero is treated as 1 ms by
-/// conforming implementations.
+/// purpose. The in-memory reference implementation used in tests
+/// keeps them disjoint by design. `incr` windows are per-key,
+/// fixed at creation (increments never extend them), and must be
+/// constant for a given key; a `window_ms` of zero is treated as
+/// 1 ms by conforming implementations.
 ///
 /// # Panics
 ///
@@ -63,9 +65,15 @@ pub trait KvConnectionPort: Send + Sync {
  /// Returns [`DomainError`] when the connection fails.
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<bool, DomainError>>;
 
- /// Atomically increments `key` within a fixed `window_ms` window
- /// and returns the updated count (first call in a window returns 1).
- /// The window for a given key must be constant across calls.
+ /// Increments `key` within a fixed `window_ms` window and returns
+ /// the updated count (first call in a window returns 1, including
+ /// after the previous window expired). Implementations should
+ /// increment atomically where the backend supports it; backends
+ /// without an atomic increment must document read-modify-write
+ /// semantics instead of claiming atomicity. The window for a
+ /// given key must be constant across calls and is never extended
+ /// by later increments. A non-numeric existing value is a typed
+ /// `InvalidInput` error, never a fabricated reset.
  ///
  /// # Errors
  ///

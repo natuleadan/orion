@@ -136,3 +136,34 @@ fn serialized_session_error_implements_core_error_unconditionally() {
     fn assert_core_error<T: core::error::Error>() {}
     assert_core_error::<SerializedSessionError>();
 }
+
+
+/// `SessionVaultPort::get` honors idle/absolute expiry and
+/// `list_by_subject` only returns the subject's live ids.
+#[test]
+fn vault_get_honors_expiry_and_list_filters_by_subject() {
+    use crate::session_store::SessionVaultPort;
+    let mut store = VolatileSessionStore::new(10, 100);
+    SessionVaultPort::save(&mut store, "s-alice-1", "alice", 1_000).expect("save a1");
+    SessionVaultPort::save(&mut store, "s-alice-2", "alice", 1_000).expect("save a2");
+    SessionVaultPort::save(&mut store, "s-bob-1", "bob", 1_000).expect("save b1");
+
+    let got = SessionVaultPort::get(&mut store, "s-alice-1", 1_005).expect("live get");
+    assert_eq!(got.subject, "alice");
+    assert!(SessionVaultPort::get(&mut store, "missing", 1_005).is_none());
+
+    let alice = SessionVaultPort::list_by_subject(&mut store, "alice", 1_005);
+    assert_eq!(alice.len(), 2, "both alice sessions listed: {alice:?}");
+    assert!(alice.iter().all(|id| id.starts_with("s-alice")));
+
+    // Idle expiry boundary: at now == idle_expires_at the record is gone.
+    assert!(SessionVaultPort::get(&mut store, "s-alice-1", 1_010).is_none(), "idle-expired at boundary");
+    let alice_after = SessionVaultPort::list_by_subject(&mut store, "alice", 1_010);
+    assert!(alice_after.is_empty(), "expired ids filtered from list: {alice_after:?}");
+
+    // Default impls on a read-less store shape stay honest (covered by
+    // the trait defaults; Volatile overrides both).
+    let bob = SessionVaultPort::list_by_subject(&mut store, "bob", 1_005);
+    assert_eq!(bob.len(), 1);
+    assert_eq!(bob[0], "s-bob-1");
+}

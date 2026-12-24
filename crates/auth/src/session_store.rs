@@ -134,6 +134,14 @@ pub trait SessionVaultPort {
     fn save(&mut self, session_id: &str, subject: &str, now_secs: u64) -> Result<(), AccessFailure>;
     /// Removes and returns a session without validating its TTL.
     fn remove(&mut self, session_id: &str) -> Option<SessionRecord>;
+    /// Reads a live session without removing it; the default serves stores that cannot read.
+    fn get(&mut self, _session_id: &str, _now_secs: u64) -> Option<SessionRecord> { None }
+    /// Lists live session ids owned by `subject`.
+    ///
+    /// The default serves stores without a subject index (empty).
+    fn list_by_subject(&mut self, _subject: &str, _now_secs: u64) -> Vec<String> {
+        Vec::new()
+    }
 }
 /// In-memory session store with idle/absolute TTL, rotation, LRU and flash reads.
 #[derive(Debug, Clone)]
@@ -407,6 +415,19 @@ impl SessionVaultPort for VolatileSessionStore {
         let rec = self.sessions.remove(session_id)?;
         self.unregister(session_id, &rec.subject);
         Some(rec)
+    }
+    fn get(&mut self, session_id: &str, now_secs: u64) -> Option<SessionRecord> {
+        let rec = self.sessions.get(session_id)?.clone();
+        if now_secs >= rec.idle_expires_at || now_secs >= rec.abs_expires_at {
+            self.unregister(session_id, &rec.subject);
+            self.sessions.remove(session_id);
+            return None;
+        }
+        Some(rec)
+    }
+    fn list_by_subject(&mut self, subject: &str, now_secs: u64) -> Vec<String> {
+        let ids: Vec<String> = self.by_subject.get(subject).map(|queue| queue.iter().cloned().collect()).unwrap_or_default();
+        ids.into_iter().filter(|id| self.get(id, now_secs).is_some()).collect()
     }
 }
 
