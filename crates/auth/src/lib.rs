@@ -16,6 +16,7 @@ pub mod jwt_claims;
 pub mod jwt_replay;
 pub mod lockout;
 pub mod mfa;
+pub mod pkce;
 #[cfg(feature = "argon2")]
 pub mod password;
 #[cfg(feature = "pq")]
@@ -47,6 +48,7 @@ pub use introspection::{
 pub use jwt::{TokenClaims, TokenIssuer, b64url_decode, b64url_encode, fuzz_parse_jwt, require_mfa_verified, require_recent_auth};
 #[cfg(feature = "argon2")]
 pub use password::Argon2idPasswordHasher;
+pub use pkce::{PkceChallenge, pkce_s256_challenge, validate_oauth_state, validate_pkce_s256};
 #[cfg(feature = "pq")]
 pub use pq::{HANDSHAKE_LABEL, sign_handshake, verify_handshake};
 pub use jwt_replay::{JwtReplay, replay_jwt};
