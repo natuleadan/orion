@@ -38,7 +38,7 @@ pub use keepalive::{HttpKeepAliveBuffer, KeepAliveView};
 mod response_policies;
 mod identity;
 mod minimal;
-pub use identity::AuthIdentity;
+pub use identity::{AuthIdentity, CredentialTransport};
 #[path = "pipeline/auth_hook.rs"]
 mod auth_hook;
 pub use auth_hook::AuthHook;
@@ -122,7 +122,7 @@ pub struct Pipeline {
     access_refused_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     stages: Vec<PipelineStage>,
     keepalive: HttpKeepAliveBuffer,
-    csrf_cookie_mode: Option<orion_security::CsrfCookieMode>, csrf_signing_key: Option<[u8; 32]>, subject_slot: Option<Arc<std::sync::Mutex<Option<String>>>>, panic_reporting: PanicReporting, auth_challenge_mode: crate::route_policies::AuthChallengeMode,
+    csrf_cookie_mode: Option<orion_security::CsrfCookieMode>, csrf_signing_key: Option<[u8; 32]>, subject_slot: Option<Arc<std::sync::Mutex<Option<String>>>>, query_credential_slot: Option<Arc<std::sync::atomic::AtomicBool>>, identity_transport: CredentialTransport, panic_reporting: PanicReporting, auth_challenge_mode: crate::route_policies::AuthChallengeMode,
     dynamic_etag: bool, outcome_metrics: bool, bypass_unmatched_requests: BypassUnmatchedRequests,
 }
 impl Default for Pipeline {
@@ -147,7 +147,7 @@ impl Default for Pipeline {
             route_table: None, features: BTreeSet::new(), feature_checker: None, chain: None, chain_valid: true,
             hooks: Vec::new(), lifecycle_hooks: None, access_refused_flag: None, stages: Vec::new(),
             keepalive: HttpKeepAliveBuffer::new(),
-            csrf_cookie_mode: None, csrf_signing_key: None, subject_slot: None, panic_reporting: PanicReporting::Silent, auth_challenge_mode: crate::route_policies::AuthChallengeMode::LegacyBasicOnly,
+            csrf_cookie_mode: None, csrf_signing_key: None, subject_slot: None, query_credential_slot: None, identity_transport: CredentialTransport::Header, panic_reporting: PanicReporting::Silent, auth_challenge_mode: crate::route_policies::AuthChallengeMode::PresentedBasicOnly,
             dynamic_etag: false, bypass_unmatched_requests: BypassUnmatchedRequests::Off, outcome_metrics: false,
         }
     }

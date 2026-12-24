@@ -14,12 +14,26 @@ use orion_codec::JsonValue;
 use orion_transport_rest::error::RestError;
 use orion_transport_rest::templates::{TemplateEngine, TemplateHelperFn};
 
+/// How rendering treats a placeholder whose key is absent from
+/// the data document. A key present with a `null` value is not
+/// absent and renders empty under both policies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum MissingKeyPolicy {
+    /// Substitute an empty string for absent keys (default).
+    #[default]
+    Empty,
+    /// Fail the render when a placeholder key is absent.
+    Error,
+}
+
 /// Template engine reading files from a root directory.
 #[derive(Clone)]
 pub struct DirTemplateEngine {
     root: PathBuf,
     cache: Arc<Mutex<BTreeMap<PathBuf, (SystemTime, String)>>>,
     helpers: Arc<RwLock<BTreeMap<String, TemplateHelperFn>>>,
+    missing_key: MissingKeyPolicy,
 }
 
 impl std::fmt::Debug for DirTemplateEngine {
@@ -36,6 +50,7 @@ impl DirTemplateEngine {
             root: root.into(),
             cache: Arc::new(Mutex::new(BTreeMap::new())),
             helpers: Arc::new(RwLock::new(BTreeMap::new())),
+            missing_key: MissingKeyPolicy::Empty,
         }
     }
 
@@ -45,6 +60,13 @@ impl DirTemplateEngine {
         if let Ok(mut slot) = self.helpers.write() {
             slot.insert(name.into(), helper);
         }
+        self
+    }
+
+    /// Sets how absent placeholder keys are treated while rendering.
+    #[must_use]
+    pub fn with_missing_key_policy(mut self, policy: MissingKeyPolicy) -> Self {
+        self.missing_key = policy;
         self
     }
 
@@ -112,16 +134,28 @@ impl DirTemplateEngine {
     }
 }
 
-fn resolve_placeholder(key: &str, data: &BTreeMap<String, JsonValue>, helpers: &BTreeMap<String, TemplateHelperFn>) -> String {
+fn resolve_placeholder(
+    key: &str,
+    data: &BTreeMap<String, JsonValue>,
+    helpers: &BTreeMap<String, TemplateHelperFn>,
+    missing_key: MissingKeyPolicy,
+) -> Result<String, RestError> {
     let mut parts = key.split_whitespace();
     if let (Some(helper_name), Some(argument_key)) = (parts.next(), parts.next())
         && parts.next().is_none()
         && let Some(helper) = helpers.get(helper_name)
     {
-        let argument = data.get(argument_key).cloned().unwrap_or(JsonValue::Null);
-        return helper(&argument);
+        return match data.get(argument_key) {
+            Some(argument) => Ok(helper(argument)),
+            None if missing_key == MissingKeyPolicy::Error => Err(RestError::BadRequest("template key missing")),
+            None => Ok(helper(&JsonValue::Null)),
+        };
     }
-    data.get(key).map(scalar_string).unwrap_or_default()
+    match data.get(key) {
+        Some(value) => Ok(scalar_string(value)),
+        None if missing_key == MissingKeyPolicy::Error => Err(RestError::BadRequest("template key missing")),
+        None => Ok(String::new()),
+    }
 }
 
 fn escape_html(text: &str) -> String {
@@ -157,7 +191,8 @@ fn substitute(
     data: &BTreeMap<String, JsonValue>,
     raw_body: bool,
     helpers: &BTreeMap<String, TemplateHelperFn>,
-) -> String {
+    missing_key: MissingKeyPolicy,
+) -> Result<String, RestError> {
     let mut out = String::with_capacity(template.len() + 64);
     let mut rest = template;
     while let Some(start) = rest.find("{{") {
@@ -175,7 +210,7 @@ fn substitute(
                 rest = tail;
                 continue;
             }
-            let value = resolve_placeholder(key, data, helpers);
+            let value = resolve_placeholder(key, data, helpers, missing_key)?;
             if raw || (raw_body && key == "body") {
                 out.push_str(&value);
             } else {
@@ -188,7 +223,7 @@ fn substitute(
         }
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 
 impl TemplateEngine for DirTemplateEngine {
@@ -200,12 +235,12 @@ impl TemplateEngine for DirTemplateEngine {
             _ => &empty,
         };
         let helpers = self.helpers.read().map_or_else(|_e| BTreeMap::new(), |slot| slot.clone());
-        let mut rendered = substitute(&template, fields, false, &helpers);
+        let mut rendered = substitute(&template, fields, false, &helpers, self.missing_key)?;
         for layout in layouts {
             let layout_text = self.read_template(&format!("{layout}.html")).or_else(|_err| self.read_template(layout))?;
             let mut layout_fields = fields.clone();
             layout_fields.insert(String::from("body"), JsonValue::String(rendered));
-            rendered = substitute(&layout_text, &layout_fields, true, &helpers);
+            rendered = substitute(&layout_text, &layout_fields, true, &helpers, self.missing_key)?;
         }
         Ok(rendered)
     }
@@ -317,6 +352,26 @@ mod tests {
         }));
         let data = JsonValue::Object(BTreeMap::from([(String::from("name"), JsonValue::String(String::from("ada")))]));
         assert_eq!(engine.present("page", &data, &[]).expect("render"), "ADA / ada");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_missing_key_policy_errors_only_on_absent_keys() {
+        use super::MissingKeyPolicy;
+        let dir = scratch_dir();
+        std::fs::write(dir.join("page.html"), "[{{present}}][{{absent}}]").expect("page");
+        std::fs::write(dir.join("helper.html"), "{{shout absent}}").expect("helper page");
+        let strict = DirTemplateEngine::new(&dir).with_missing_key_policy(MissingKeyPolicy::Error);
+        let data = JsonValue::Object(BTreeMap::from([(String::from("present"), JsonValue::Null)]));
+        assert!(strict.present("page", &data, &[]).is_err(), "absent key fails under strict policy");
+        let lax = DirTemplateEngine::new(&dir);
+        assert_eq!(lax.present("page", &data, &[]).expect("empty default"), "[][]", "default renders empty");
+        let with_helper = strict.with_helper("shout", std::sync::Arc::new(|value: &JsonValue| match value {
+            JsonValue::String(text) => text.to_uppercase(),
+            _ => String::new(),
+        }));
+        assert!(with_helper.present("helper", &data, &[]).is_err(), "absent helper argument fails under strict policy");
+        assert_eq!(lax.present("helper", &data, &[]).expect("helper without registry renders empty"), "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

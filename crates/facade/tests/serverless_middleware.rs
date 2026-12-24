@@ -353,9 +353,9 @@ async fn rfc6750_malformed_is_400_and_presented_invalid_carries_error_param() {
     let challenge = res.headers.get("www-authenticate").map_or("", String::as_str);
     assert!(challenge.contains("error=\"invalid_token\""), "presented-invalid carries error param: {challenge}");
 
-    let legacy_app = build(orion_facade::AuthChallengeMode::LegacyBasicOnly);
+    let presented_app = build(orion_facade::AuthChallengeMode::PresentedBasicOnly);
     let mut malformed = ServerlessRequest::new("GET", "/protected");
     malformed.headers.insert(String::from("authorization"), String::from("Bearer"));
-    let res = legacy_app.handle(malformed).await;
+    let res = presented_app.handle(malformed).await;
     assert_eq!(res.status, 401, "legacy mode never synthesizes a 400: {}", String::from_utf8_lossy(&res.body));
 }

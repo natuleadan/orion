@@ -25,6 +25,16 @@ impl AppBuilder {
         self
     }
 
+    /// Binds listeners with `SO_REUSEPORT` so several processes
+    /// can share one port (prefork-style). Requires the
+    /// `reuse-port` Cargo feature for the socket option itself;
+    /// without it the flag is recorded but binding stays plain.
+    #[must_use]
+    pub const fn with_reuse_port(mut self) -> Self {
+        self.reuse_port = true;
+        self
+    }
+
     /// Accepts forwarded headers from loopback peers.
     #[must_use]
     pub const fn trust_loopback(mut self) -> Self {
@@ -95,19 +105,6 @@ impl AppBuilder {
     #[must_use]
     pub fn with_error_handler(mut self, renderer: crate::pipeline::ErrorRendererFn) -> Self {
         self.error_renderer = Some(renderer);
-        self
-    }
-
-    /// Sets extra `WWW-Authenticate` parameters emitted on 401
-    /// responses (`error_description`, `error_uri`, `scope`);
-    /// values containing quotes or controls are dropped whole.
-    #[must_use]
-    pub fn with_auth_challenge_extras(mut self, error_description: Option<&str>, error_uri: Option<&str>, scope: Option<&str>) -> Self {
-        self.auth_challenge_extras = crate::route_policies::ChallengeExtrasOwned {
-            error_description: error_description.map(String::from),
-            error_uri: error_uri.map(String::from),
-            scope: scope.map(String::from),
-        };
         self
     }
 
@@ -391,6 +388,32 @@ impl AppBuilder {
         })?;
         self.tls = Some(acceptor);
         Ok(self)
+    }
+
+    /// Builds the TLS acceptor from PKCS#12 DER bytes (legacy PBE bundles).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when the bundle cannot be parsed or verified.
+    #[cfg(all(feature = "rest", feature = "tls"))]
+    pub fn with_tls_pkcs12(
+        self,
+        der: &[u8],
+        password: &str,
+    ) -> Result<Self, DomainError> {
+        let config = orion_transport_rest::server_tls_config_from_pkcs12(
+            der,
+            password,
+            orion_transport_rest::TlsMinVersion::default(),
+        )
+        .map_err(|_err| {
+            DomainError::new(
+                ErrorKind::InvalidInput,
+                "TLS_CONFIG_INVALID",
+                "invalid PKCS#12 TLS configuration",
+            )
+        })?;
+        self.with_tls_config(&config)
     }
 
     /// Serves Kubernetes-style probes from shared lifecycle state.

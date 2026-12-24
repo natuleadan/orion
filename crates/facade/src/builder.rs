@@ -72,7 +72,7 @@ pub struct AppBuilder {
     pub(crate) transport_family: Option<crate::transport_profile::TransportFamily>,
     hooks: Option<Arc<orion_runtime::HookRegistry>>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, pub(crate) response_compression: bool, pub(crate) compression_level: orion_codec::CompressionLevel, pub(crate) accept_control: Option<std::sync::Arc<crate::tcp_accept::AcceptControl>>, pub(crate) tcp_accept_options: crate::tcp_accept::TcpAcceptOptions,
     uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
-    timeouts: crate::server_config::ServerTimeouts, pub(crate) timeout_exempt_paths: Vec<String>, pub(crate) h2_settings: crate::h2_settings::H2Settings,
+    timeouts: crate::server_config::ServerTimeouts, pub(crate) timeout_exempt_paths: Vec<String>, pub(crate) h2_settings: crate::h2_settings::H2Settings, pub(crate) reuse_port: bool,
     pub(crate) http_limits: crate::server_config::HttpLimits, pub(crate) dispatch_profile: crate::server_config::DispatchProfile, pub(crate) header_case: crate::server_config::HeaderCasePolicy,
     pub(crate) connection_lifetime: crate::server_config::ConnectionLifetime,
     #[cfg(feature = "http3")]
@@ -95,7 +95,7 @@ impl Default for AppBuilder {
             #[cfg(feature = "auth")]
             auth: None,
             #[cfg(feature = "auth")]
-            basic_realm: None, auth_challenge_extras: crate::route_policies::ChallengeExtrasOwned::default(), early_hints: Vec::new(), csrf_signing_key: None, panic_reporting_mode: crate::pipeline::PanicReportingMode::Silent, auth_challenge_mode: crate::route_policies::AuthChallengeMode::LegacyBasicOnly, request_id_mode: crate::route_policies::RequestIdMode::HonorClient, #[cfg(feature = "openapi")] openapi_derived: None, response_time_header_mode: orion_contracts::ResponseTimeHeaderMode::Off,
+            basic_realm: None, auth_challenge_extras: crate::route_policies::ChallengeExtrasOwned::default(), early_hints: Vec::new(), csrf_signing_key: None, panic_reporting_mode: crate::pipeline::PanicReportingMode::Silent, auth_challenge_mode: crate::route_policies::AuthChallengeMode::PresentedBasicOnly, request_id_mode: crate::route_policies::RequestIdMode::HonorClient, #[cfg(feature = "openapi")] openapi_derived: None, response_time_header_mode: orion_contracts::ResponseTimeHeaderMode::Off,
             gzip_threshold_bytes: None,
             #[cfg(feature = "wss")]
             wss: None,
@@ -122,7 +122,7 @@ impl Default for AppBuilder {
             invoker: None, streaming_invoker: None, factory: Arc::new(Pipeline::new),
             shared_guards: crate::shared::SharedGuards::new(),
             cancellation: CancellationToken::new(), shutdown_drain_ms: crate::server_config::ServerTimeouts::default().shutdown_drain_ms,
-            timeouts: crate::server_config::ServerTimeouts::default(), timeout_exempt_paths: Vec::new(), h2_settings: crate::h2_settings::H2Settings::default(),
+            timeouts: crate::server_config::ServerTimeouts::default(), timeout_exempt_paths: Vec::new(), h2_settings: crate::h2_settings::H2Settings::default(), reuse_port: false,
             http_limits: crate::server_config::HttpLimits::default(), dispatch_profile: crate::server_config::DispatchProfile::default(), header_case: crate::server_config::HeaderCasePolicy::default(),
             connection_lifetime: crate::server_config::ConnectionLifetime::default(),
             #[cfg(feature = "http3")]
@@ -372,7 +372,7 @@ impl AppBuilder {
             cancellation: self.cancellation,
             shutdown_drain_ms: self.shutdown_drain_ms,
             timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,
-            timeout_exempt_paths: self.timeout_exempt_paths.clone(),
+            timeout_exempt_paths: self.timeout_exempt_paths.clone(), reuse_port: self.reuse_port,
             h2_settings: self.h2_settings,
             #[cfg(feature = "http3")]
             h3_tls: self.h3_tls,

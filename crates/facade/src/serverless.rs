@@ -297,9 +297,13 @@ impl ServerlessApp {
             );
         }
         if let Some((status, body, headers)) = crate::http_dispatch::get_only_rejection(&http_request, policies) { return ServerlessResponse { status, headers, body }; }
+        #[cfg(feature = "auth")]
+        let query_credential_slot = policies.auth.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        #[cfg(not(feature = "auth"))]
+        let query_credential_slot: Option<Arc<std::sync::atomic::AtomicBool>> = None;
         let outcome = crate::request_hooks::dispatch_with_hooks_tracked(
             &self.mux, self.invoker.as_ref(), self.factory.as_ref(), &mut http_request, peer, policies, &cancellation,
-            self.hooks.clone(), None, self.hooks.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false))), None, &request_id,
+            self.hooks.clone(), None, self.hooks.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false))), None, query_credential_slot.clone(), &request_id,
         ).await;
         // Mirror socket route-status recording so configured policies take effect without a listener.
         let status = match &outcome {
@@ -311,8 +315,11 @@ impl ServerlessApp {
         } else if status == 404 && !path_has_template {
             orion_contracts::record_unmatched();
         }
-        let (response, response_bytes, error_code) =
+        let (mut response, response_bytes, error_code) =
             self.finish_response(outcome, accept_encoding.as_deref(), &request_id, ts_ms, &http_request.headers, started);
+        if query_credential_slot.as_ref().is_some_and(|slot| slot.load(std::sync::atomic::Ordering::SeqCst)) {
+            crate::http_dispatch::mark_cache_control_private(&mut response.headers);
+        }
         if let Some(runtime) = &policies.access_log {
             runtime.emit_captured(
                 log_capture.as_ref(),
@@ -343,7 +350,7 @@ impl ServerlessApp {
                     headers.entry(name).or_insert(value);
                 }
                 if let Some((name, value)) = crate::http_dispatch::response_time_header(self.policies.response_time_header_mode, started) {
-                    headers.entry(String::from(name)).or_insert(value);
+                    crate::http_dispatch::join_list_header(&mut headers, name, &value);
                 }
                 let body = crate::http_server::maybe_compress_response(
                     Some(&self.policies),
@@ -364,7 +371,7 @@ impl ServerlessApp {
                 let mut headers = correlation_headers(request_id, ts_ms);
                 headers.insert(String::from("content-type"), String::from("application/problem+json"));
                 if let Some((name, value)) = crate::http_dispatch::response_time_header(self.policies.response_time_header_mode, started) {
-                    headers.entry(String::from(name)).or_insert(value);
+                    crate::http_dispatch::join_list_header(&mut headers, name, &value);
                 }
                 for (name, value) in crate::http_dispatch::auth_challenge_headers(
                     self.policies.auth_challenge_mode,

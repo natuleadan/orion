@@ -5,6 +5,94 @@ use std::collections::BTreeMap;
 use orion_contracts::{DomainError, ErrorKind};
 use orion_security::HeaderSanitize;
 
+/// Joins a generated response-time value into the headers. The
+/// list-valued `server-timing` header keeps both the handler entry
+/// and the generated total (joined with the list separator); other
+/// response-time headers keep the handler value when one is set.
+pub(crate) fn join_list_header(headers: &mut BTreeMap<String, String>, name: &str, value: &str) {
+    if name.eq_ignore_ascii_case("server-timing")
+        && let Some((_, existing)) = headers.iter_mut().find(|(key, _)| key.eq_ignore_ascii_case(name))
+    {
+        *existing = format!("{existing}, {value}");
+        return;
+    }
+    headers.entry(String::from(name)).or_insert_with(|| String::from(value));
+}
+
+/// Marks the response cache-private: removes any `public`
+/// directive from an existing `Cache-Control` value and adds a
+/// bare `private` unless `no-store` or a bare `private` already
+/// covers the response. An unparseable (unbalanced-quote) value
+/// is replaced by a bare `private`.
+pub(crate) fn mark_cache_control_private(headers: &mut BTreeMap<String, String>) {
+    match headers.iter_mut().find(|(key, _)| key.eq_ignore_ascii_case("cache-control")) {
+        Some((_, existing)) => *existing = privatized_cache_control_value(existing),
+        None => {
+            headers.insert(String::from("cache-control"), String::from("private"));
+        }
+    }
+}
+
+fn privatized_cache_control_value(value: &str) -> String {
+    let (directives, well_formed) = split_cache_directives(value);
+    if !well_formed {
+        return String::from("private");
+    }
+    let mut kept: Vec<String> = Vec::new();
+    let mut covered = false;
+    for directive in directives {
+        let token = directive.split('=').next().unwrap_or("").trim();
+        if token.eq_ignore_ascii_case("public") {
+            continue;
+        }
+        if directive.trim().eq_ignore_ascii_case("no-store") || directive.trim().eq_ignore_ascii_case("private") {
+            covered = true;
+        }
+        kept.push(directive);
+    }
+    if !covered {
+        kept.push(String::from("private"));
+    }
+    kept.join(", ")
+}
+
+fn split_cache_directives(value: &str) -> (Vec<String>, bool) {
+    let mut directives = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in value.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => {
+                current.push(ch);
+                escaped = true;
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+                current.push(ch);
+            }
+            ',' if !in_quotes => {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    directives.push(String::from(trimmed));
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        directives.push(String::from(trimmed));
+    }
+    (directives, !in_quotes)
+}
+
 pub(crate) fn correlation_headers(request_id: &str, timestamp_ms: u64) -> BTreeMap<String, String> { BTreeMap::from([(String::from("x-request-id"), HeaderSanitize::sanitize_component(request_id)), (String::from("x-request-timestamp"), timestamp_ms.to_string())]) }
 
 /// Challenge headers for a 401 response, per the policies' challenge mode.
@@ -31,7 +119,7 @@ pub(crate) fn auth_challenge_headers(
         .get("authorization")
         .is_some_and(|v| v.split_once(' ').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("basic")));
     let scheme = match mode {
-        crate::route_policies::AuthChallengeMode::LegacyBasicOnly => {
+        crate::route_policies::AuthChallengeMode::PresentedBasicOnly => {
             if !is_basic {
                 return out;
             }
@@ -43,7 +131,16 @@ pub(crate) fn auth_challenge_headers(
     let Some(challenge) = format_auth_challenge(scheme, realm, headers, extras) else {
         return out;
     };
-    out.insert(String::from("www-authenticate"), challenge);
+    let mut challenges = vec![challenge];
+    for additional in &extras.additional_schemes {
+        if additional.eq_ignore_ascii_case(scheme) {
+            continue;
+        }
+        if let Some(extra_challenge) = format_auth_challenge(additional, realm, headers, extras) {
+            challenges.push(extra_challenge);
+        }
+    }
+    out.insert(String::from("www-authenticate"), challenges.join(", "));
     out.insert(String::from("cache-control"), String::from("no-store"));
     out.insert(String::from("vary"), String::from("Authorization"));
     out
@@ -211,7 +308,7 @@ pub(crate) fn error_finish_headers(
         headers.entry(name.clone()).or_insert_with(|| value.clone());
     }
     if let Some((name, value)) = response_time_header(response_time_mode, started) {
-        headers.entry(String::from(name)).or_insert(value);
+        join_list_header(&mut headers, name, &value);
     }
     let mut probe_headers = BTreeMap::new();
     if let Some(authorization) = presented_authorization {
@@ -221,7 +318,11 @@ pub(crate) fn error_finish_headers(
         probe_headers.insert(String::from("x-api-key"), api_key.to_owned());
     }
     for (name, value) in auth_challenge_headers(challenge_mode, challenge_realm, &probe_headers, status, extras) {
-        headers.insert(name, value);
+        if name == "www-authenticate" {
+            join_list_header(&mut headers, &name, &value);
+        } else {
+            headers.insert(name, value);
+        }
     }
     headers
 }
@@ -285,4 +386,58 @@ pub(crate) fn get_only_rejection(
         return Some((405, br#"{"error":"method not allowed"}"#.to_vec(), headers));
     }
     None
+}
+
+#[cfg(test)]
+mod append_tests {
+    use super::join_list_header;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn join_merges_into_handler_value_case_insensitively() {
+        let mut headers = BTreeMap::from([(String::from("Server-Timing"), String::from("db;dur=5"))]);
+        join_list_header(&mut headers, "server-timing", "total;dur=3");
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers.get("Server-Timing").map(String::as_str), Some("db;dur=5, total;dur=3"));
+        join_list_header(&mut headers, "x-request-id", "abc");
+        assert_eq!(headers.get("x-request-id").map(String::as_str), Some("abc"));
+    }
+
+    #[test]
+    fn mark_cache_control_private_strips_public_and_covers() {
+        use super::mark_cache_control_private;
+        let mut headers = BTreeMap::from([(String::from("Cache-Control"), String::from("public, max-age=60"))]);
+        mark_cache_control_private(&mut headers);
+        assert_eq!(headers.get("Cache-Control").map(String::as_str), Some("max-age=60, private"));
+        let mut stored = BTreeMap::from([(String::from("cache-control"), String::from("no-store"))]);
+        mark_cache_control_private(&mut stored);
+        assert_eq!(stored.get("cache-control").map(String::as_str), Some("no-store"));
+        let mut scoped = BTreeMap::from([(String::from("cache-control"), String::from("no-store=field"))]);
+        mark_cache_control_private(&mut scoped);
+        assert_eq!(scoped.get("cache-control").map(String::as_str), Some("no-store=field, private"), "field-scoped no-store does not cover the body");
+        let mut bare = BTreeMap::new();
+        mark_cache_control_private(&mut bare);
+        assert_eq!(bare.get("cache-control").map(String::as_str), Some("private"));
+        let mut quoted = BTreeMap::from([(String::from("cache-control"), String::from("public, x-thing=\"a,b\""))]);
+        mark_cache_control_private(&mut quoted);
+        assert_eq!(quoted.get("cache-control").map(String::as_str), Some("x-thing=\"a,b\", private"), "quoted commas stay inside their directive");
+        let mut malformed = BTreeMap::from([(String::from("cache-control"), String::from("public, x=\"open"))]);
+        mark_cache_control_private(&mut malformed);
+        assert_eq!(malformed.get("cache-control").map(String::as_str), Some("private"), "unbalanced quotes fail closed");
+    }
+
+    #[test]
+    fn multi_scheme_challenge_concatenates_without_duplicates() {
+        use crate::route_policies::{AuthChallengeMode, ChallengeExtrasOwned};
+        let extras = ChallengeExtrasOwned {
+            error_description: None,
+            error_uri: None,
+            scope: None,
+            additional_schemes: vec![String::from("Basic"), String::from("bearer"), String::from("ApiKey")],
+        };
+        let headers = BTreeMap::new();
+        let out = super::auth_challenge_headers(AuthChallengeMode::BearerRealm, Some("api"), &headers, 401, &extras);
+        let challenge = out.get("www-authenticate").expect("challenge present");
+        assert_eq!(challenge, "Bearer realm=\"api\", Basic realm=\"api\", charset=\"UTF-8\", ApiKey realm=\"api\"", "primary plus distinct additional schemes, duplicate bearer skipped: {challenge}");
+    }
 }

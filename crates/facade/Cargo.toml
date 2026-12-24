@@ -33,6 +33,7 @@ pq = ["dep:orion-pq", "dep:orion-wire", "orion-wire/alloc", "orion-wire/pq", "or
 serverless = ["resilience"]
 test-util = ["orion-contracts/test-util"]
 socket-keepalive = ["dep:socket2"]
+reuse-port = ["dep:socket2"]
 profiling = []
 
 [dependencies]

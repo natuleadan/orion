@@ -123,7 +123,7 @@ impl<'a, S: AsyncWrite + Unpin + Send> ChunkedSocketSink<'a, S> {
             head.metadata.entry(k).or_insert(v);
         }
         if let Some((name, value)) = crate::http_dispatch::response_time_header(self.response_time_mode, self.started) {
-            head.metadata.entry(String::from(name)).or_insert(value);
+            crate::http_dispatch::join_list_header(&mut head.metadata, name, &value);
         }
         for (name, value) in self.security_headers.iter() {
             head.metadata.entry(name.clone()).or_insert_with(|| value.clone());
@@ -285,7 +285,7 @@ async fn handle_streaming_failure<S: AsyncWrite + Unpin>(
             let mut headers = correlation_headers(req_id, ts_ms);
             headers.insert(String::from("content-type"), String::from("application/problem+json"));
             if let Some((name, value)) = crate::http_dispatch::response_time_header(targets.policies.response_time_header_mode, started) {
-                headers.entry(String::from(name)).or_insert(value);
+                crate::http_dispatch::join_list_header(&mut headers, name, &value);
             }
             let mut options = crate::http_io::ResponseWriteOptions::http11(
                 targets.transport_security,

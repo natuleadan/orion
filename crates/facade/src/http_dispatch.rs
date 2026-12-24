@@ -113,6 +113,7 @@ async fn dispatch_isolated(
     peer: SocketAddr,
     request_id: &str,
     subject_slot: Option<Arc<std::sync::Mutex<Option<String>>>>,
+    query_credential_slot: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
     let ConnectionTargets { mux, invoker, factory, admission: _, policies, cancellation, hooks, transport_security: _, peer_credentials } = targets;
     let started = std::time::Instant::now();
@@ -124,7 +125,7 @@ async fn dispatch_isolated(
     if matches!(policies.dispatch_profile, crate::server_config::DispatchProfile::Inline) {
         let dispatch = dispatch_with_hooks_tracked(
             mux.as_ref(), invoker.as_ref(), factory.as_ref(), &mut request, peer, &policies, &cancellation,
-            hooks, peer_credentials, tracked_destroy, subject_slot, request_id,
+            hooks, peer_credentials, tracked_destroy, subject_slot, query_credential_slot, request_id,
         );
         let outcome = match timeout_ms {
             Some(budget_ms) => tokio::time::timeout(Duration::from_millis(budget_ms), dispatch).await,
@@ -143,7 +144,7 @@ async fn dispatch_isolated(
     let joined_fut = tokio::spawn(async move {
         dispatch_with_hooks_tracked(
             mux.as_ref(), invoker.as_ref(), factory.as_ref(), &mut request, peer, &policies,
-            &cancellation, hooks, peer_credentials, tracked_destroy, subject_slot, &request_id_owned,
+            &cancellation, hooks, peer_credentials, tracked_destroy, subject_slot, query_credential_slot, &request_id_owned,
         )
         .await
     });
@@ -485,7 +486,7 @@ mod errors_impl;
 pub(crate) use errors_impl::{
     TrustedUds, auth_challenge_headers, correlation_headers, effective_client_ip_trusted, error_body,
     error_body_correlated, error_finish_headers, get_only_rejection, inject_server_real_ip,
-    internal, promote_forwarded_host, response_time_header, strict_correlation_id,
+    internal, join_list_header, mark_cache_control_private, promote_forwarded_host, response_time_header, strict_correlation_id,
 };
 
 #[cfg(test)] #[path = "http_dispatch_tests.rs"] mod tests;

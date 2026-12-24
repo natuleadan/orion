@@ -25,7 +25,7 @@ pub fn dispatch_formats_with_auth(
     request: &HttpRequest,
     auth: Option<&orion_auth::AuthRouter>,
 ) -> Option<Result<HttpAdapterResponse, DomainError>> {
-    dispatch_formats_with_policy(request, auth, &FormatsPolicy::legacy_builtins())
+    dispatch_formats_with_policy(request, auth, &FormatsPolicy::sample_fixture_policy())
 }
 
 /// Result of API version negotiation before continuing to format or handler dispatch.
@@ -81,7 +81,7 @@ pub(crate) fn evaluate_version_with_policy(
 /// Unit-test helper using the sample `v2`/`v3` fixture policy (production [`FormatsPolicy`] accepts any `ApiVersion(u16)`).
 #[cfg(test)]
 pub(crate) fn evaluate_version(request: &HttpRequest) -> VersionOutcome {
-    evaluate_version_with_policy(request, &FormatsPolicy::legacy_builtins())
+    evaluate_version_with_policy(request, &FormatsPolicy::sample_fixture_policy())
 }
 
 fn rest_error_response(err: &orion_transport_rest::RestError) -> HttpAdapterResponse {
@@ -183,7 +183,7 @@ pub fn dispatch_formats(request: &HttpRequest) -> Option<Result<HttpAdapterRespo
         request,
         #[cfg(feature = "auth")]
         None,
-        &FormatsPolicy::legacy_builtins(),
+        &FormatsPolicy::sample_fixture_policy(),
     )
 }
 

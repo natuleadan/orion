@@ -64,7 +64,7 @@ pub(crate) fn request_id_from_mode(request: &HttpRequest, mode: crate::route_pol
 /// Normalizes the request id once at ingress: in Strict mode the effective
 /// id (accepted verbatim or minted) is written back to the
 /// `x-request-id` header so every later site reads the same value.
-/// Honor mode leaves the request untouched (historical behaviour).
+/// Honor mode leaves the request untouched.
 pub(crate) fn normalize_request_id(request: &mut HttpRequest, mode: crate::route_policies::RequestIdMode) -> String {
     match mode {
         crate::route_policies::RequestIdMode::HonorClient => request_id_from(request),
@@ -209,7 +209,7 @@ pub async fn dispatch_with_hooks(
     let destroy_emitted = hooks.as_ref().map(|_| Arc::new(AtomicBool::new(false)));
     let request_id = request_id_from_mode(request, policies.request_id_mode);
     let mut owned = request.clone();
-    dispatch_with_hooks_tracked(mux, invoker, factory, &mut owned, peer, policies, cancellation, hooks, None, destroy_emitted, None, &request_id).await
+    dispatch_with_hooks_tracked(mux, invoker, factory, &mut owned, peer, policies, cancellation, hooks, None, destroy_emitted, None, None, &request_id).await
 }
 
 #[expect(clippy::too_many_arguments, reason = "carries optional UDS peer credentials, subject slot, and destroy gate")]
@@ -225,6 +225,7 @@ pub(crate) async fn dispatch_with_hooks_tracked(
     peer_credentials: Option<PeerCredentials>,
     destroy_emitted: Option<Arc<AtomicBool>>,
     subject_slot: Option<Arc<std::sync::Mutex<Option<String>>>>,
+    query_credential_slot: Option<Arc<std::sync::atomic::AtomicBool>>,
     request_id: &str,
 ) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
     if let Some(registry) = &hooks {
@@ -241,7 +242,8 @@ pub(crate) async fn dispatch_with_hooks_tracked(
     let injected_factory = || {
         let mut pipeline = factory()
             .with_lifecycle_hooks_opt(hooks.clone())
-            .with_subject_slot(subject_slot.clone());
+            .with_subject_slot(subject_slot.clone())
+            .with_query_credential_slot(query_credential_slot.clone());
         if let Some(flag) = &denied_flag {
             pipeline = pipeline.with_access_refused_flag(Arc::clone(flag));
         }

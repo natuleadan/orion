@@ -110,6 +110,12 @@ where
     let path_has_template = route_template.is_some() || targets.mux.has_route_template(&request.method, &request.path);
     let request_method = crate::server_span::static_method(&request.method);
     let subject_slot = access_log.as_ref().is_some_and(crate::access_log::AccessLogRuntime::includes_subject).then(|| Arc::new(std::sync::Mutex::new(None)));
+    let query_credential_slot: Option<Arc<std::sync::atomic::AtomicBool>> = {
+        #[cfg(feature = "auth")]
+        { targets.policies.auth.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false))) }
+        #[cfg(not(feature = "auth"))]
+        { None }
+    };
     let graceful = targets.cancellation.clone();
     let body_mode = ResponseBodyMode::for_method(&request.method);
     let write_options = ResponseWriteOptions {
@@ -131,7 +137,7 @@ where
             let _ = tokio::time::timeout(std::time::Duration::from_millis(timeouts.write_chunk_ms.max(1)), stream.write_all(head.as_bytes())).await;
         }
     }
-    let response = dispatch_isolated(targets, request, peer, &request_id, subject_slot.clone()).await;
+    let response = dispatch_isolated(targets, request, peer, &request_id, subject_slot.clone(), query_credential_slot.clone()).await;
     if let (Some(captured), Some(slot)) = (&mut log_capture, &subject_slot) && let Ok(mut guard) = slot.lock() {
         captured.subject = guard.take();
     }
@@ -179,7 +185,10 @@ where
                 extra.entry(name).or_insert(value);
             }
             if let Some((name, value)) = crate::http_dispatch::response_time_header(response_time_mode, started) {
-                extra.entry(String::from(name)).or_insert(value);
+                crate::http_dispatch::join_list_header(&mut extra, name, &value);
+            }
+            if query_credential_slot.as_ref().is_some_and(|slot| slot.load(std::sync::atomic::Ordering::SeqCst)) {
+                crate::http_dispatch::mark_cache_control_private(&mut extra);
             }
             for (name, value) in sec_headers.iter() {
                 extra.entry(name.clone()).or_insert_with(|| value.clone());

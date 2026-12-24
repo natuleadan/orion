@@ -48,6 +48,7 @@ impl Pipeline {
     #[must_use]
     pub const fn with_bypass_unmatched_requests(mut self) -> Self { self.bypass_unmatched_requests = super::BypassUnmatchedRequests::On; self }
     pub(crate) fn with_subject_slot(mut self, slot: Option<Arc<std::sync::Mutex<Option<String>>>>) -> Self { self.subject_slot = slot; self }
+    pub(crate) fn with_query_credential_slot(mut self, slot: Option<Arc<std::sync::atomic::AtomicBool>>) -> Self { self.query_credential_slot = slot; self }
 }
 
 impl Pipeline {
@@ -141,3 +142,46 @@ fn is_cors_preflight(method: &str, headers: &std::collections::BTreeMap<String, 
         && headers.keys().any(|name| name.eq_ignore_ascii_case("access-control-request-method"))
 }
 
+
+#[cfg(test)]
+mod query_credential_slot_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use orion_contracts::{BoxFuture, CallContext, CancellationToken, CorrelationId, DomainError, OperationCall, OperationInvoker, OperationOutput, ProjectionRole, ReadConsistency, TenantScope, Uuid};
+
+    use super::super::{AuthHook, AuthIdentity, CredentialTransport, Pipeline, PipelineRequest};
+
+    struct Echo;
+    impl OperationInvoker for Echo {
+        fn invoke<'a>(&'a self, _ctx: &'a CallContext, _call: OperationCall) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+            Box::pin(async move { Ok(OperationOutput { status: 200, payload: Vec::new(), metadata: BTreeMap::new() }) })
+        }
+    }
+
+    struct TransportHook(CredentialTransport);
+    impl AuthHook for TransportHook {
+        fn authenticate(&self, _headers: &BTreeMap<String, String>) -> Result<Option<String>, DomainError> {
+            Ok(None)
+        }
+        fn authenticate_identity(&self, _headers: &BTreeMap<String, String>) -> Result<Option<AuthIdentity>, DomainError> {
+            Ok(Some(AuthIdentity::new("subject-1").with_transport(self.0)))
+        }
+    }
+
+    #[tokio::test]
+    async fn query_transport_fires_slot_header_transport_does_not() {
+        let ctx = CallContext::new(TenantScope::Global, CorrelationId::new(Uuid::from_bytes([5; 16])), CancellationToken::new(), ReadConsistency::Primary, ProjectionRole::Authenticated);
+        let call = OperationCall { operation: String::from("probe.run"), payload: Vec::new(), metadata: BTreeMap::new() };
+        for (transport, expect_fired) in [(CredentialTransport::QueryTicket, true), (CredentialTransport::Header, false), (CredentialTransport::Cookie, false)] {
+            let slot = Arc::new(AtomicBool::new(false));
+            let mut pipeline = Pipeline::new().with_auth(Box::new(TransportHook(transport))).with_query_credential_slot(Some(Arc::clone(&slot)));
+            let headers = BTreeMap::new();
+            let req = PipelineRequest::new(&ctx, &call, &Echo, &headers, "GET", "/probe");
+            let output = pipeline.invoke(req).await.expect("invoke succeeds");
+            assert_eq!(output.status, 200);
+            assert_eq!(slot.load(Ordering::SeqCst), expect_fired, "transport {transport:?} fired={expect_fired}");
+        }
+    }
+}

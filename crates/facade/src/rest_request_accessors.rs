@@ -123,6 +123,23 @@ impl RestRequest<'_> {
         None
     }
 
+    /// Picks the best available language using extended filtering:
+    /// ranges are tried in preference order and a range matches a
+    /// tag when its subtags align with the tag's, with `*` standing
+    /// for any run of subtags (so `de-*-DE` matches `de-CH-DE`).
+    /// Languages refused with `q=0` never match.
+    #[must_use]
+    pub fn language_matches_extended<'a>(&self, available: &[&'a str]) -> Option<&'a str> {
+        let (ranges, refused) = self.accept_ranges("accept-language");
+        let is_refused = |tag: &str| refused.iter().any(|range| extended_tag_matches(range, tag) || tag.eq_ignore_ascii_case(range) || tag.get(..range.len()).is_some_and(|head| head.eq_ignore_ascii_case(range)) && tag.as_bytes().get(range.len()) == Some(&b'-'));
+        for range in &ranges {
+            if let Some(found) = available.iter().copied().find(|tag| !is_refused(tag) && extended_tag_matches(range, tag)) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     fn accept_ranges(&self, header: &str) -> (Vec<String>, Vec<String>) {
         let Some(raw) = self.header(header) else { return (Vec::new(), Vec::new()) };
         let mut scored: Vec<(u32, usize, String)> = Vec::new();
@@ -244,7 +261,121 @@ fn parse_q_milli(value: &str) -> Option<u32> {
 }
 
 /// Whether `token` is a syntactically valid language range:
-/// `*` or alphanumeric subtags joined by single hyphens.
+/// alphanumeric subtags joined by single hyphens, where a whole
+/// subtag may also be `*` (extended filtering wildcard).
+/// Whether `tag` matches `range` under extended filtering: the
+/// first subtags must agree (or the range opens with `*`), a `*`
+/// range subtag skips any number of tag subtags, concrete range
+/// subtags slide forward over longer tag subtags, and a
+/// single-character tag subtag blocks the slide.
+fn extended_tag_matches(range: &str, tag: &str) -> bool {
+    if tag.is_empty() {
+        return false;
+    }
+    let range_subtags: Vec<&str> = range.split('-').collect();
+    let tag_subtags: Vec<&str> = tag.split('-').collect();
+    if range_subtags[0] != "*" && !range_subtags[0].eq_ignore_ascii_case(tag_subtags[0]) {
+        return false;
+    }
+    let (mut range_idx, mut tag_idx) = (1_usize, 1_usize);
+    while range_idx < range_subtags.len() {
+        if range_subtags[range_idx] == "*" {
+            range_idx += 1;
+            continue;
+        }
+        if tag_idx >= tag_subtags.len() {
+            return false;
+        }
+        if range_subtags[range_idx].eq_ignore_ascii_case(tag_subtags[tag_idx]) {
+            range_idx += 1;
+            tag_idx += 1;
+            continue;
+        }
+        if tag_subtags[tag_idx].len() == 1 {
+            return false;
+        }
+        tag_idx += 1;
+    }
+    true
+}
+
 fn valid_language_token(token: &str) -> bool {
-    token == "*" || (!token.starts_with('-') && !token.ends_with('-') && !token.contains("--") && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    !token.is_empty()
+        && token.split('-').all(|subtag| !subtag.is_empty() && (subtag == "*" || subtag.bytes().all(|b| b.is_ascii_alphanumeric())))
+}
+
+#[cfg(test)]
+mod extended_language_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use orion_contracts::{CallContext, CancellationToken, CorrelationId, OperationCall, ProjectionRole, ReadConsistency, TenantScope};
+
+    use crate::RestRequest;
+
+    fn request_with_headers(headers: &[(&str, &str)]) -> RestRequest<'static> {
+        let ctx: &'static CallContext = Box::leak(Box::new(CallContext::new(
+            TenantScope::default(),
+            CorrelationId::default(),
+            CancellationToken::new(),
+            ReadConsistency::default(),
+            ProjectionRole::default(),
+        )));
+        let call: &'static OperationCall = Box::leak(Box::new(OperationCall {
+            operation: String::from("GET / HTTP/1.1"),
+            payload: Vec::new(),
+            metadata: BTreeMap::new(),
+        }));
+        RestRequest {
+            ctx,
+            call,
+            params: BTreeMap::new(),
+            query: BTreeMap::new(),
+            headers: headers.iter().map(|(k, v)| (String::from(*k), String::from(*v))).collect(),
+            body: b"",
+            route_names: Arc::new(BTreeMap::new()),
+            app_state: None,
+            matched_pattern: None,
+            matched_name: None,
+            binders: Arc::new(BTreeMap::new()),
+            bind_validator: None,
+            host_route_params: BTreeMap::new(),
+        }
+    }
+
+    fn request_with_language(header_value: &str) -> RestRequest<'static> {
+        request_with_headers(&[("accept-language", header_value)])
+    }
+
+    #[test]
+    fn extended_filtering_matches_wildcard_subtags() {
+        let req = request_with_language("de-*-DE");
+        assert_eq!(req.language_matches_extended(&["de-CH-DE", "fr"]), Some("de-CH-DE"));
+        assert_eq!(req.language_matches(&["de-CH-DE"]), Some("de-CH-DE"), "lookup only matches by truncating the range to de");
+        let req = request_with_language("zh-Hans-*, en;q=0.9");
+        assert_eq!(req.language_matches_extended(&["en", "zh-Hans-CN"]), Some("zh-Hans-CN"));
+    }
+
+    #[test]
+    fn extended_filtering_honors_singleton_barrier_and_refusals() {
+        // Tag subtag `a` is a singleton: the slide toward `foo` is blocked.
+        let req = request_with_language("x-foo");
+        assert_eq!(req.language_matches_extended(&["x-a-foo"]), None);
+        let req = request_with_language("de-*-DE;q=0, *;q=0.5");
+        assert_eq!(req.language_matches_extended(&["de-CH-DE", "fr"]), Some("fr"), "refused tag skipped, wildcard picks next");
+    }
+
+    #[test]
+    fn client_copy_delegates_to_shared_etag_matching() {
+        let weak = request_with_headers(&[("if-none-match", "W/\"v1\"")]);
+        assert!(weak.client_copy_is_fresh(Some("\"v1\""), None), "weak candidate matches strong current");
+        let bare = request_with_headers(&[("if-none-match", "v1")]);
+        assert!(!bare.client_copy_is_fresh(Some("\"v1\""), None), "unquoted candidate is malformed");
+        let double_weak = request_with_headers(&[("if-none-match", "W/W/\"v1\"")]);
+        assert!(!double_weak.client_copy_is_fresh(Some("\"v1\""), None), "double weak prefix is malformed");
+        let list = request_with_headers(&[("if-none-match", "\"a\", \"v1\"")]);
+        assert!(list.client_copy_is_fresh(Some("\"v1\""), None), "list member matches");
+        let unquoted_current = request_with_headers(&[("if-none-match", "\"v1\"")]);
+        assert!(!unquoted_current.client_copy_is_fresh(Some("v1"), None), "unquoted current etag is malformed");
+    }
 }

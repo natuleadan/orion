@@ -270,6 +270,7 @@ impl Pipeline {
                     return Err(error);
                 }
             };
+            self.identity_transport = identity.as_ref().map_or(super::identity::CredentialTransport::Header, |resolved| resolved.transport);
             #[cfg(all(feature = "resilience", feature = "auth"))]
             if identity.is_none()
                 && crate::pipeline_auth::presented_malformed(req.headers(), self.auth_challenge_mode)

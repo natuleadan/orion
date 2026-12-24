@@ -226,7 +226,7 @@ pub use chain_impl::PathRegistrar;
 mod request_ext;
 #[path = "rest_request_accessors.rs"]
 mod accessors_impl;
-pub use ext::RestGroup; pub use request_ext::HostParts;
+pub use ext::{PageView, RestGroup}; pub use request_ext::HostParts;
 
 fn split_operation(operation: &str) -> (&str, &str, &str) {
     let (method, target) = operation

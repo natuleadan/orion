@@ -48,8 +48,8 @@ impl FormatsPolicy {
         }
     }
 
-    /// Sample `v2`/`v3` fixture policy used only by direct `dispatch_formats` calls and unit tests (not a version limit).
-    pub(crate) fn legacy_builtins() -> Self {
+    /// Sample `v2`/`v3` fixture policy backing direct `dispatch_formats` calls; its supported versions are enforced for those callers.
+    pub(crate) fn sample_fixture_policy() -> Self {
         Self {
             supported_versions: vec![ApiVersion::new(2), ApiVersion::new(3)],
             deprecated_versions: BTreeMap::from([(ApiVersion::new(2), 1_900_000_000)]),

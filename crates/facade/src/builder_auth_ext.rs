@@ -59,6 +59,26 @@ impl AppBuilder {
         self
     }
 
+    /// Sets extra `WWW-Authenticate` parameters emitted on 401
+    /// responses (`error_description`, `error_uri`, `scope`);
+    /// values containing quotes or controls are dropped whole.
+    #[must_use]
+    pub fn with_auth_challenge_extras(mut self, error_description: Option<&str>, error_uri: Option<&str>, scope: Option<&str>) -> Self {
+        self.auth_challenge_extras.error_description = error_description.map(String::from);
+        self.auth_challenge_extras.error_uri = error_uri.map(String::from);
+        self.auth_challenge_extras.scope = scope.map(String::from);
+        self
+    }
+
+    /// Adds further `WWW-Authenticate` schemes joined after the
+    /// primary challenge on 401 responses; schemes that fail the
+    /// shared challenge formatting are skipped at emission.
+    #[must_use]
+    pub fn with_auth_challenge_schemes(mut self, schemes: &[&str]) -> Self {
+        self.auth_challenge_extras.additional_schemes = schemes.iter().map(|scheme| String::from(*scheme)).collect();
+        self
+    }
+
     /// Sets the minimum response size worth gzipping (default 512 bytes).
     #[must_use]
     pub const fn with_gzip_threshold(mut self, bytes: usize) -> Self {

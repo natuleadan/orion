@@ -376,6 +376,7 @@ pub(crate) async fn dispatch_h3_isolated(
             None,
             tracked_destroy,
             None,
+            None,
             req_id,
         );
         let result = match budget_ms {
@@ -413,6 +414,7 @@ pub(crate) async fn dispatch_h3_isolated(
             hooks,
             None,
             tracked_destroy,
+            None,
             None,
             &req_id_owned,
         )
@@ -475,7 +477,7 @@ async fn handle_h3_stream<S>(
             response_headers.entry(String::from("x-request-id")).or_insert_with(|| req_id.clone());
             response_headers.entry(String::from("x-timestamp-ms")).or_insert_with(|| ts_ms.to_string());
             if let Some((name, value)) = crate::http_dispatch::response_time_header(state.policies.response_time_header_mode, started) {
-                response_headers.entry(String::from(name)).or_insert(value);
+                crate::http_dispatch::join_list_header(&mut response_headers, name, &value);
             }
             for (name, value) in state.policies.security_headers_for(orion_security::TransportPosture::Tls) {
                 response_headers.entry(name.clone()).or_insert_with(|| value.clone());

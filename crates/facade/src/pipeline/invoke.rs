@@ -301,6 +301,9 @@ impl Pipeline {
         if let (Some(slot), Some(sub)) = (&self.subject_slot, subject) && let Ok(mut guard) = slot.lock() {
             *guard = Some(sub.to_owned());
         }
+        if self.identity_transport == super::CredentialTransport::QueryTicket && subject.is_some() && let Some(slot) = &self.query_credential_slot {
+            slot.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let effective_ctx_storage;
         let effective_ctx: &CallContext = match subject.filter(|_| req.ctx().authenticated_subject().is_none()) {
             Some(subject) => {

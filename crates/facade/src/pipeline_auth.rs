@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use orion_auth::{AccessFailure, AuthRouter, RoleHierarchy};
 use orion_contracts::{CallContext, DomainError, ErrorKind};
 
-use crate::pipeline::{AuthHook, AuthIdentity, RouteGuard};
+use crate::pipeline::{AuthHook, AuthIdentity, CredentialTransport, RouteGuard};
 
 /// Extracts the token from an `Authorization` value whose scheme is
 /// `Bearer`, matched case-insensitively (RFC 7235 schemes are
@@ -33,7 +33,7 @@ fn now_unix() -> u64 {
     ) -> bool {
         use crate::route_policies::AuthChallengeMode;
         match mode {
-            AuthChallengeMode::LegacyBasicOnly => false,
+            AuthChallengeMode::PresentedBasicOnly => false,
             AuthChallengeMode::BearerRealm => headers.get("authorization").is_some_and(|value| {
                 let trimmed = value.trim();
                 let bearer_scheme = trimmed.split_once(' ').map_or_else(
@@ -82,11 +82,19 @@ impl AuthHook for RouterAuthHook {
             .map(String::as_str)
             .filter(|v| v.split_once(' ').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("basic")));
         match self.router.authenticate_with_basic(bearer, cookie, api_key, internal, None, basic, now_unix()) {
-            Ok(principal) => Ok(Some(AuthIdentity {
-                subject: principal.subject_id,
-                tenant_id: principal.tenant_id,
-                roles: principal.roles,
-            })),
+            Ok(principal) => {
+                let transport = match principal.source {
+                    orion_auth::CredentialSource::Query => CredentialTransport::QueryTicket,
+                    orion_auth::CredentialSource::Cookie => CredentialTransport::Cookie,
+                    _ => CredentialTransport::Header,
+                };
+                Ok(Some(AuthIdentity {
+                    subject: principal.subject_id,
+                    tenant_id: principal.tenant_id,
+                    roles: principal.roles,
+                    transport,
+                }))
+            }
             Err(AccessFailure::Unauthorized)
                 if bearer.is_none()
                     && cookie.is_none()

@@ -17,7 +17,7 @@ impl Pipeline {
     ///
     /// The scheme is not known at this layer, so the origin comparison is
     /// host-only unless a route policy later supplies scheme context; the
-    /// token check (signed or legacy double-submit) always applies.
+    /// token check (signed or unsigned double-submit) always applies.
     pub(super) fn apply_csrf_stage(
         &self,
         req: &PipelineRequest<'_>,

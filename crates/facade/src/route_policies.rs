@@ -69,10 +69,10 @@ pub type MethodNotAllowedHandlerFn =
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum AuthChallengeMode {
-    /// Historical behaviour: a `Basic` challenge only when the request
-    /// actually presented Basic credentials (default, unchanged).
+    /// A `Basic` challenge only when the request actually
+    /// presented Basic credentials (default).
     #[default]
-    LegacyBasicOnly,
+    PresentedBasicOnly,
     /// Always challenge with `Bearer realm="..."` on 401.
     BearerRealm,
     /// Always challenge with `ApiKey realm="..."` on 401 (nonstandard
@@ -84,8 +84,8 @@ pub enum AuthChallengeMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum RequestIdMode {
-    /// Honor the client header after sanitization, with the historical
-    /// deterministic fallback (default, unchanged).
+    /// Honor the client header after sanitization, with the
+    /// deterministic fallback (default).
     #[default]
     HonorClient,
     /// Accept only trimmed visible-ASCII ids of at most 128 bytes; otherwise
@@ -117,11 +117,11 @@ impl core::fmt::Debug for CodingEncoders {
 /// Owned extra `WWW-Authenticate` parameters (see auth extras).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ChallengeExtrasOwned {
-    pub(crate) error_description: Option<String>, pub(crate) error_uri: Option<String>, pub(crate) scope: Option<String>,
+    pub(crate) error_description: Option<String>, pub(crate) error_uri: Option<String>, pub(crate) scope: Option<String>, pub(crate) additional_schemes: Vec<String>,
 }
 
 /// Per-request dispatch policies assembled from builder configuration.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone)] #[expect(clippy::struct_excessive_bools, reason = "four independent toggles on a wide policy struct; grouping would churn every consumer")]
 #[non_exhaustive]
 pub struct RoutePolicies {
     /// Auth router, WebSocket gateway, and HTTPS enforcement before dispatch.
@@ -177,14 +177,14 @@ pub struct RoutePolicies {
     /// Path prefixes exempt from the transport request timeout (long-lived
     /// streaming or upgrade routes declared by the consumer).
     pub(crate) timeout_exempt_paths: Vec<String>,
+    /// Bind listeners with `SO_REUSEPORT` so several processes can share one port (opt-in).
+    pub(crate) reuse_port: bool,
     /// Optional custom handler for requests matching no route.
     #[cfg(feature = "rest")]
-    pub(crate) not_found_handler:
-        Option<HandlerSlot<NotFoundHandlerFn>>,
+    pub(crate) not_found_handler: Option<HandlerSlot<NotFoundHandlerFn>>,
     /// Optional custom handler for requests matching a path with a disallowed method.
     #[cfg(feature = "rest")]
-    pub(crate) method_not_allowed_handler:
-        Option<HandlerSlot<MethodNotAllowedHandlerFn>>,
+    pub(crate) method_not_allowed_handler: Option<HandlerSlot<MethodNotAllowedHandlerFn>>,
 }
 
 

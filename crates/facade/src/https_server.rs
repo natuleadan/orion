@@ -43,6 +43,15 @@ pub async fn serve_https_with_drain_ms(
     if let Some(gateway) = policies.wss.clone() {
         gateway.spawn_keepalive(cancellation.clone());
     }
+    #[cfg(feature = "reuse-port")]
+    let listener = if policies.reuse_port {
+        crate::http_server::bind_reuse_port(addr)?
+    } else {
+        TcpListener::bind(addr)
+            .await
+            .map_err(|_err| internal("bind failed"))?
+    };
+    #[cfg(not(feature = "reuse-port"))]
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|_err| internal("bind failed"))?;

@@ -50,7 +50,7 @@ pub(crate) struct ProxyTrustConfig {
     flags: u8,
 }
 
-#[expect(dead_code, reason = "legacy flag constructors restored for compatibility")]
+#[expect(dead_code, reason = "flag constructors exercised across builder feature sets")]
 impl ProxyTrustConfig {
     /// Accepts forwarded headers from loopback peers.
     pub(crate) const LOOPBACK: u8 = 1 << 0;

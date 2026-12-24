@@ -141,6 +141,25 @@ pub(crate) async fn write_response_with_security<S: tokio::io::AsyncWrite + Unpi
 #[cfg(feature = "h2c")]
 pub(crate) use h2_conn::serve_h2_stream;
 
+
+/// Binds with `SO_REUSEPORT` (prefork-style shared listeners).
+#[cfg(feature = "reuse-port")]
+pub(crate) fn bind_reuse_port(addr: SocketAddr) -> Result<TcpListener, DomainError> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(
+        Domain::for_address(addr),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )
+    .map_err(|_err| internal("bind failed"))?;
+    socket.set_reuse_port(true).map_err(|_err| internal("bind failed"))?;
+    socket.set_reuse_address(true).map_err(|_err| internal("bind failed"))?;
+    socket.set_nonblocking(true).map_err(|_err| internal("bind failed"))?;
+    socket.bind(&addr.into()).map_err(|_err| internal("bind failed"))?;
+    socket.listen(1024).map_err(|_err| internal("bind failed"))?;
+    TcpListener::from_std(socket.into()).map_err(|_err| internal("bind failed"))
+}
+
 /// Serves the TCP accept loop until cancellation.
 ///
 /// # Errors
@@ -161,6 +180,15 @@ pub async fn serve_http_with_drain_ms(
     if let Some(gateway) = policies.wss.clone() {
         gateway.spawn_keepalive(cancellation.clone());
     }
+    #[cfg(feature = "reuse-port")]
+    let listener = if policies.reuse_port {
+        bind_reuse_port(addr)?
+    } else {
+        TcpListener::bind(addr)
+            .await
+            .map_err(|_err| internal("bind failed"))?
+    };
+    #[cfg(not(feature = "reuse-port"))]
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|_err| internal("bind failed"))?;

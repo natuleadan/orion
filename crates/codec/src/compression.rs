@@ -56,6 +56,13 @@ pub fn gzip_compress_with_level(input: &[u8], level: CompressionLevel) -> Vec<u8
     out
 }
 
+/// Compresses `input` into an RFC 1950 zlib stream (the HTTP
+/// `deflate` content coding) at `level`.
+#[must_use]
+pub fn deflate_compress_with_level(input: &[u8], level: CompressionLevel) -> Vec<u8> {
+    miniz_oxide::deflate::compress_to_vec_zlib(input, level.to_level())
+}
+
 /// Compresses `input` into a minimal RFC 1952 `gzip` container.
 pub fn gzip_compress(input: &[u8]) -> Vec<u8> {
     gzip_compress_with_level(input, CompressionLevel::Default)

@@ -6,6 +6,19 @@ use orion_contracts::{CallContext, DomainError, ErrorKind, ProjectionRole, Tenan
 
 use crate::pipeline_request::PipelineRequest;
 
+/// How the credential that produced an identity was presented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum CredentialTransport {
+    /// Authorization header or other header-carried credential (default).
+    #[default]
+    Header,
+    /// Cookie-carried credential.
+    Cookie,
+    /// URL-carried short-lived ticket credential.
+    QueryTicket,
+}
+
 /// Authenticated principal identity resolved by [`crate::AuthHook`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AuthIdentity {
@@ -15,6 +28,8 @@ pub struct AuthIdentity {
     pub tenant_id: Option<String>,
     /// Assigned authorization roles.
     pub roles: Vec<String>,
+    /// How the credential was presented.
+    pub transport: CredentialTransport,
 }
 
 impl AuthIdentity {
@@ -25,6 +40,7 @@ impl AuthIdentity {
             subject: subject.into(),
             tenant_id: None,
             roles: Vec::new(),
+            transport: CredentialTransport::Header,
         }
     }
 
@@ -39,6 +55,13 @@ impl AuthIdentity {
     #[must_use]
     pub fn with_roles(mut self, roles: Vec<String>) -> Self {
         self.roles = roles;
+        self
+    }
+
+    /// Attaches how the credential was presented.
+    #[must_use]
+    pub fn with_transport(mut self, transport: CredentialTransport) -> Self {
+        self.transport = transport;
         self
     }
 }

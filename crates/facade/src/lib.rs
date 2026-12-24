@@ -116,7 +116,7 @@ pub mod state;
 #[cfg(feature = "rest")]
 pub mod templates;
 #[cfg(feature = "rest")]
-pub use templates::DirTemplateEngine;
+pub use templates::{DirTemplateEngine, MissingKeyPolicy};
 pub use state::{AppState, DispatchExtensions, JsonCodecHandle, NamespacedStateStore};
 pub use net_consts::{NET_TCP, NET_TCP4, NET_TCP6, NET_UDP, NET_UDP4, NET_UDP6, NET_UNIX};
 pub mod mux_dispatch;
@@ -379,7 +379,7 @@ pub use identity_store::{
 };
 #[cfg(feature = "resilience")]
 pub use pipeline::{
-    AuthHook, AuthIdentity, ErrorRendererFn, RouteGuard, PanicReporting, PanicReportingMode, Pipeline,
+    AuthHook, AuthIdentity, CredentialTransport, ErrorRendererFn, RouteGuard, PanicReporting, PanicReportingMode, Pipeline,
     QuotaRefundPolicy, RateLimitHeaderMode,
 };
 #[cfg(feature = "resilience")]
@@ -416,7 +416,7 @@ pub use extractors::{SourceExtractor, resolve_source_chain};
 #[cfg(feature = "rest")]
 pub mod rest_router;
 #[cfg(feature = "rest")]
-pub use rest_router::{RestGroup, RestRequest, RestRouterInvoker};
+pub use rest_router::{PageView, RestGroup, RestRequest, RestRouterInvoker};
 #[cfg(feature = "rest")]
 pub use orion_transport_rest::router::{ConstraintPredicate, ConstraintRegistry};
 pub mod idempotency;

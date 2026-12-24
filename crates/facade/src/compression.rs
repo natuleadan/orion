@@ -194,12 +194,17 @@ pub(crate) fn maybe_compress_response(
     }
     let mut available: Vec<String> = policies.map_or_else(Vec::new, |p| p.response_encoders.0.iter().map(|(token, _)| token.clone()).collect());
     available.push(String::from("gzip"));
+    available.push(String::from("deflate"));
     let Some(coding) = negotiated_coding(accept_encoding, &available) else {
         return body;
     };
-    let compressed = if coding == "gzip" {
+    let compressed = if coding == "gzip" || coding == "deflate" {
         let level = policies.map_or(orion_codec::CompressionLevel::Default, |p| p.compression_level);
-        orion_codec::gzip_compress_with_level(&body, level)
+        if coding == "gzip" {
+            orion_codec::gzip_compress_with_level(&body, level)
+        } else {
+            orion_codec::deflate_compress_with_level(&body, level)
+        }
     } else {
         let encoder = policies.and_then(|p| p.response_encoders.0.iter().find(|(token, _)| token == &coding).map(|(_, f)| std::sync::Arc::clone(f)));
         let Some(encoder) = encoder else { return body };
@@ -303,6 +308,21 @@ mod tests {
         assert_eq!(headers.get("vary").map(String::as_str), Some("Origin, Accept-Encoding"));
         assert_eq!(headers.get("content-encoding").map(String::as_str), Some("gzip"));
         assert!(out.len() < MIN_COMPRESS_BYTES, "compressed body is smaller");
+    }
+
+    #[test]
+    fn deflate_is_a_builtin_coding() {
+        let policies = RoutePolicies { response_compression: true, ..RoutePolicies::default() };
+        let body = vec![b'a'; MIN_COMPRESS_BYTES + 64];
+        let mut headers = BTreeMap::new();
+        let out = maybe_compress_response(Some(&policies), 200, Some("deflate"), None, None, &mut headers, body.clone());
+        assert_eq!(headers.get("content-encoding").map(String::as_str), Some("deflate"));
+        assert!(out.len() < body.len(), "deflate output is smaller");
+        assert_eq!(out[0], 0x78, "zlib header byte for the deflate coding");
+        // gzip still wins when the client prefers it.
+        let mut headers = BTreeMap::new();
+        let _ = maybe_compress_response(Some(&policies), 200, Some("deflate;q=0.4, gzip;q=0.9"), None, None, &mut headers, body);
+        assert_eq!(headers.get("content-encoding").map(String::as_str), Some("gzip"));
     }
 
     #[test]

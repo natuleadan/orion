@@ -29,7 +29,7 @@ define_dto! { /// Generated DTO.
 
 define_dto! { /// Compatibility DTO.
     pub struct CompatDto { /// Count with legacy slots.
-        pub count: u64 => { schema: &U64_NODE, presence: Presence::Required, sensitivity: Sensitivity::Normal, constraints: &[], alias: "legacy_count", default_value: "0" }, } }
+        pub count: u64 => { schema: &U64_NODE, presence: Presence::Required, sensitivity: Sensitivity::Normal, constraints: &[], alias: "v1_count", default_value: "0" }, } }
 
 #[test]
 fn sse_split_frames_and_facade_client() {
@@ -147,7 +147,7 @@ fn alias_and_default_drive_compatibility_reconciliation() {
     assert_eq!(schema.unknown_fields, UnknownFieldsPolicy::Reject);
     let field = schema.fields[0];
     assert_eq!(field.name, "count");
-    assert_eq!(field.alias, Some("legacy_count"));
+    assert_eq!(field.alias, Some("v1_count"));
     assert_eq!(field.default_value, Some("0"));
     assert_eq!(field.schema, &U64_NODE);
 }

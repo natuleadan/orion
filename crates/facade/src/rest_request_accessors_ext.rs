@@ -90,14 +90,10 @@ impl RestRequest<'_> {
             return false;
         }
         if let Some(header) = self.header("if-none-match") {
-            if header.trim() == "*" {
-                return etag.is_some();
-            }
             let Some(etag) = etag else {
                 return false;
             };
-            let wanted = etag.trim().trim_start_matches("W/");
-            return split_etag_list(header).iter().any(|candidate| candidate.trim().trim_start_matches("W/") == wanted);
+            return orion_transport_rest::etag_matches(Some(header), etag);
         }
         if let (Some(modified_ms), Some(since)) = (last_modified_unix_ms, self.header("if-modified-since"))
             && let Some(since_seconds) = crate::http_date::parse_http_date(since)
@@ -464,23 +460,3 @@ where
     }
 }
 
-/// Splits an `If-None-Match` list honoring quoted commas inside etags.
-fn split_etag_list(header: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    for ch in header.chars() {
-        match ch {
-            '"' => {
-                in_quotes = !in_quotes;
-                current.push(ch);
-            }
-            ',' if !in_quotes => out.push(std::mem::take(&mut current)),
-            _ => current.push(ch),
-        }
-    }
-    if !current.trim().is_empty() {
-        out.push(current);
-    }
-    out
-}

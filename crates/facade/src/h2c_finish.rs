@@ -25,7 +25,7 @@ impl H2Service {
                     response_headers.entry(k).or_insert(v);
                 }
                 if let Some((name, value)) = crate::http_dispatch::response_time_header(self.policies.response_time_header_mode, started) {
-                    response_headers.entry(String::from(name)).or_insert(value);
+                    crate::http_dispatch::join_list_header(&mut response_headers, name, &value);
                 }
                 for (name, value) in self.policies.security_headers_for(if matches!(self.transport_security, crate::http_version::TransportSecurity::Tls) { orion_security::TransportPosture::Tls } else { orion_security::TransportPosture::Plain }) {
                     response_headers.entry(name.clone()).or_insert_with(|| value.clone());
