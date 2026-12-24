@@ -32,7 +32,7 @@ pub mod timer;
 pub use error_pressure_breaker::ErrorPressureBreaker;
 pub use pressure_shedder::{PressureShedder, ShedDecision};
 pub use batch::{BatchDrain, BatchExecutor, FlushReason};
-pub use breaker::{BreakerObserver, TripPhase, CallOutcome, TripGate, TumblingPolicy};
+pub use breaker::{BreakerObserver, CallOutcome, ProbeLease, TripGate, TripPhase, TumblingPolicy};
 #[cfg(target_has_atomic = "ptr")]
 pub use breaker::TransitionCounter;
 pub use pair_choice::{EndpointOutcome, PairChoiceBalancer, PairPolicy};

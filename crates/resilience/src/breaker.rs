@@ -110,6 +110,23 @@ pub struct TumblingPolicy {
     pub window_ms: u64,
 }
 
+/// Admission lease for one half-open probe, sealed with the
+/// breaker generation at admission. Recording an outcome with a
+/// ticket from an older generation is a no-op, so a slow probe
+/// cannot move a state it did not start in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeLease {
+    generation: u64,
+}
+
+impl ProbeLease {
+    /// Returns the breaker generation this ticket was issued under.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 /// Deterministic `no_std` circuit breaker driven by explicit millisecond timestamps.
 #[derive(Debug, Clone)]
 pub struct TripGate {
@@ -124,6 +141,7 @@ pub struct TripGate {
     window_requests: u32,
     window_failures: u32,
     probe_in_flight: bool,
+    generation: u64,
 }
 
 impl TripGate {
@@ -141,6 +159,7 @@ impl TripGate {
             window_requests: 0,
             window_failures: 0,
             probe_in_flight: false,
+            generation: 0,
         }
     }
 
@@ -162,11 +181,54 @@ impl TripGate {
  ///
  /// Returns [`ResilienceError::GateLatched`] if open and cooldown has not elapsed.
     pub fn allow(&mut self, now_ms: u64, observer: Option<&dyn BreakerObserver>) -> Result<(), ResilienceError> {
+        self.admit(now_ms, observer).map(|_probe| ())
+    }
+
+    /// Returns the current generation, advanced by every transition.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Admits one half-open probe and seals it in a [`ProbeLease`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResilienceError::GateLatched`] when no probe may start.
+    pub fn try_begin_probe(&mut self, now_ms: u64, observer: Option<&dyn BreakerObserver>) -> Result<ProbeLease, ResilienceError> {
+        if self.admit(now_ms, observer)? {
+            Ok(ProbeLease { generation: self.generation })
+        } else {
+            Err(ResilienceError::GateLatched)
+        }
+    }
+
+    /// Records a probe outcome only when `ticket` belongs to the
+    /// current generation. Returns whether the outcome was applied.
+    pub fn record_probe_outcome(&mut self, ticket: ProbeLease, outcome: CallOutcome, now_ms: u64, observer: Option<&dyn BreakerObserver>) -> bool {
+        if ticket.generation != self.generation {
+            return false;
+        }
+        self.record_outcome(outcome, now_ms, observer);
+        true
+    }
+
+    /// Releases the probe slot only when `ticket` belongs to the
+    /// current generation. Returns whether the slot was released.
+    pub fn release_probe_lease(&mut self, ticket: ProbeLease) -> bool {
+        if ticket.generation != self.generation {
+            return false;
+        }
+        self.probe_in_flight = false;
+        true
+    }
+
+    fn admit(&mut self, now_ms: u64, observer: Option<&dyn BreakerObserver>) -> Result<bool, ResilienceError> {
         if self.state == TripPhase::Open {
             if now_ms.saturating_sub(self.opened_at_ms) >= self.cooldown_ms {
                 self.transition(TripPhase::ProbingTrip, observer);
                 self.probe_in_flight = true;
-                return Ok(());
+                return Ok(true);
             }
             return Err(ResilienceError::GateLatched);
         }
@@ -175,8 +237,9 @@ impl TripGate {
                 return Err(ResilienceError::GateLatched);
             }
             self.probe_in_flight = true;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
  /// Returns whether a half-open probe is currently admitted.
@@ -350,6 +413,7 @@ impl TripGate {
     fn transition(&mut self, to: TripPhase, observer: Option<&dyn BreakerObserver>) {
         let from = self.state;
         self.state = to;
+        self.generation = self.generation.saturating_add(1);
         self.transitions.push((from, to));
         if let Some(obs) = observer {
             obs.on_transition(from, to);

@@ -193,3 +193,24 @@ fn reconnect_jitter_staleness_and_breaker_pause() {
     machine.reset();
     assert!(machine.has_budget());
 }
+
+#[test]
+fn stale_probe_ticket_cannot_move_a_later_generation() {
+    use orion_resilience::{CallOutcome, ProbeLease, TripGate, TripPhase};
+    let mut breaker = TripGate::new(1, 1_000);
+    assert_eq!(breaker.generation(), 0);
+    breaker.open(0, None);
+    let stale: ProbeLease = breaker.try_begin_probe(1_000, None).expect("probe a admitted");
+    assert_eq!(stale.generation(), breaker.generation());
+    breaker.open(2_000, None);
+    let current = breaker.try_begin_probe(3_000, None).expect("probe b admitted");
+    assert!(current.generation() > stale.generation(), "new epoch advances the generation");
+    assert!(!breaker.record_probe_outcome(stale, CallOutcome::ServerFailure, 3_000, None), "stale failure ignored");
+    assert_eq!(breaker.state(), TripPhase::ProbingTrip, "stale outcome must not reopen");
+    assert!(!breaker.release_probe_lease(stale), "stale release ignored");
+    assert!(breaker.probe_in_flight(), "current probe still holds the slot");
+    assert!(breaker.try_begin_probe(3_001, None).is_err(), "concurrent probe still refused");
+    assert!(breaker.record_probe_outcome(current, CallOutcome::Success, 3_002, None), "current outcome applied");
+    assert_eq!(breaker.state(), TripPhase::Closed);
+    assert!(!breaker.record_probe_outcome(current, CallOutcome::ServerFailure, 3_003, None), "replayed ticket ignored after close transition");
+}
