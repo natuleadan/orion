@@ -22,6 +22,7 @@ mod isolated;
 mod parallel_boot;
 
 pub use catalog::{MAX_REQUEST_CACHE, ProviderCatalog, RequestId};
+pub use container_ext::ProviderInventoryEntry;
 pub(crate) use catalog::{ProviderBuild, ProviderRecord};
 pub use deferred_ref::{DeferredRef, DeferredRefState, DeferredWait};
 pub use guard_ref::GuardRef;

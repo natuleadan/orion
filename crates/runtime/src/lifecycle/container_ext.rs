@@ -10,7 +10,51 @@ use crate::error::RuntimeError;
 
 use super::{ProviderBuild, ProviderRecord, Scope, ProviderCatalog};
 
+/// One read-only inventory row for a registered provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderInventoryEntry {
+    /// Registered type name, or its debug identifier when unnamed.
+    pub name: String,
+    /// Lifetime scope label (`singleton`, `transient`, or `request`).
+    pub scope: &'static str,
+    /// Whether the registration resolves through the async path.
+    pub async_provider: bool,
+    /// Whether the provider is constructed eagerly at boot.
+    pub eager: bool,
+    /// Whether a singleton instance is already cached.
+    pub cached: bool,
+    /// Number of declared dependency type ids.
+    pub dependency_count: usize,
+}
+
 impl ProviderCatalog {
+    /// Returns a read-only inventory of every registered provider,
+    /// sorted by scope label, then name.
+    #[must_use]
+    pub fn inventory(&self) -> Vec<ProviderInventoryEntry> {
+        let mut out = Vec::new();
+        let collect = |scope: &'static str, records: &std::collections::BTreeMap<TypeId, ProviderRecord>, async_provider: bool, out: &mut Vec<ProviderInventoryEntry>| {
+            for (type_id, record) in records {
+                out.push(ProviderInventoryEntry {
+                    name: self.type_names.get(type_id).map_or_else(|| format!("{type_id:?}"), |name| String::from(*name)),
+                    scope,
+                    async_provider,
+                    eager: record.eager,
+                    cached: record.cached.is_some(),
+                    dependency_count: record.deps.len(),
+                });
+            }
+        };
+        collect("singleton", &self.singletons, false, &mut out);
+        collect("transient", &self.transients, false, &mut out);
+        collect("request", &self.request_scoped, false, &mut out);
+        collect("singleton", &self.async_singletons, true, &mut out);
+        collect("transient", &self.async_transients, true, &mut out);
+        collect("request", &self.async_request_scoped, true, &mut out);
+        out.sort_by(|left, right| left.scope.cmp(right.scope).then_with(|| left.name.cmp(&right.name)).then_with(|| left.async_provider.cmp(&right.async_provider)));
+        out
+    }
+
     /// Registers a provider rejecting duplicate registrations with [`RuntimeError::ProviderAlreadyRegistered`].
     ///
     /// # Errors
@@ -228,5 +272,28 @@ impl ProviderCatalog {
         perm.insert(id);
         order.push(id);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use std::any::TypeId;
+
+    use super::super::ProviderCatalog;
+
+    #[test]
+    fn inventory_lists_registered_providers_by_scope() {
+        let mut catalog = ProviderCatalog::default();
+        catalog.register_singleton::<String, _>(vec![TypeId::of::<u32>()], || String::from("seed"));
+        catalog.register_transient::<u32, _>(vec![], || 7_u32);
+        let inventory = catalog.inventory();
+        let singleton = inventory.iter().find(|entry| entry.name.ends_with("alloc::string::String")).expect("singleton listed");
+        assert_eq!(singleton.scope, "singleton");
+        assert!(!singleton.async_provider);
+        assert!(!singleton.cached);
+        assert_eq!(singleton.dependency_count, 1);
+        let transient = inventory.iter().find(|entry| entry.scope == "transient").expect("transient listed");
+        assert_eq!(transient.dependency_count, 0);
+        assert!(inventory.windows(2).all(|pair| (pair[0].scope, &pair[0].name) <= (pair[1].scope, &pair[1].name)), "sorted by scope then name");
     }
 }
