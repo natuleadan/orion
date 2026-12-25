@@ -189,11 +189,12 @@ impl PqSession {
     }
     /// Returns a deterministic retransmission delay for an attempt.
     #[must_use]
-    pub fn retry_delay_ms(&self, attempt: u32) -> u64 {
-        let digest = sha3_256(&self.session_id);
-        let mut seed = [0_u8; 8];
-        seed.copy_from_slice(&digest[..8]);
-        next_delay_ms(attempt, u64::from_be_bytes(seed))
+    pub fn retry_delay_ms(&self, attempt: u32) -> u64 { next_delay_ms(attempt, self.backoff_seed()) }
+
+    /// Returns the deterministic backoff seed derived from this session.
+    #[must_use]
+    pub fn backoff_seed(&self) -> u64 {
+        let digest = sha3_256(&self.session_id); let mut seed = [0_u8; 8]; seed.copy_from_slice(&digest[..8]); u64::from_be_bytes(seed)
     }
 
     /// Returns the current epoch.

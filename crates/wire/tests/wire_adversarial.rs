@@ -140,3 +140,10 @@ fn replay_frozen_binary_wire_corpus_with_assertions() {
     let s2 = fs::read(dir.join("seed_02_overlong.bin")).expect("seed_02");
     assert_eq!(decode_varint_u32(&s2), Err(WireError::InvalidVarint));
 }
+
+#[cfg(feature = "pq")]
+#[test]
+fn backoff_policy_bounds_delay() {
+    let policy = orion_wire::BackoffPolicy::default().with_base_delay_ms(10).with_max_delay_ms(25);
+    assert!(orion_wire::next_delay_ms_with_policy(10, 7, &policy) <= 25, "delay bounded by caller policy");
+}

@@ -38,8 +38,10 @@ pub use codec::{
 };
 pub use envelope::{
     Envelope, FrameClass, MAX_METADATA_BYTES, MAX_METADATA_ENTRIES, WireStatus,
-    encode_bounded_metadata, validate_bounded_metadata,
+    encode_bounded_metadata, encode_bounded_metadata_with_limits, validate_bounded_metadata_with_limits, MetadataLimits, validate_bounded_metadata,
 };
+#[cfg(feature = "pq")]
+pub use backoff::{BackoffPolicy, next_delay_ms, next_delay_ms_with_policy};
 pub use error::WireError;
 #[cfg(feature = "pq")]
 pub use backoff::RetransmitPolicy;

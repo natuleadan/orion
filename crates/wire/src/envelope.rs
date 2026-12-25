@@ -7,6 +7,18 @@ use crate::error::WireError;
 use crate::replay::ReplayWindow64;
 
 /// Maximum metadata entries encoded in a wire metadata block.
+/// Caller-chosen metadata ceilings for envelope encode/decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataLimits {
+    /// Maximum metadata entries accepted.
+    pub max_entries: usize,
+    /// Maximum metadata section bytes accepted.
+    pub max_bytes: usize,
+}
+
+impl Default for MetadataLimits { fn default() -> Self { Self { max_entries: MAX_METADATA_ENTRIES, max_bytes: MAX_METADATA_BYTES } } }
+
+/// Maximum metadata entries encoded in a wire metadata block.
 pub const MAX_METADATA_ENTRIES: usize = 16;
 /// Maximum total encoded bytes for a wire metadata block.
 pub const MAX_METADATA_BYTES: usize = 256;
@@ -388,8 +400,21 @@ pub fn encode_bounded_metadata(
     entries: &[(&str, &str)],
     out: &mut [u8],
 ) -> Result<usize, WireError> {
-    if entries.len() > MAX_METADATA_ENTRIES || out.is_empty() {
-        return Err(if entries.len() > MAX_METADATA_ENTRIES {
+    encode_bounded_metadata_with_limits(entries, out, &MetadataLimits::default())
+}
+
+/// Encodes bounded metadata under explicit ceilings.
+///
+/// # Errors
+///
+/// Returns [`WireError::MetadataTooLarge`] or [`WireError::BufferTooSmall`].
+pub fn encode_bounded_metadata_with_limits(
+    entries: &[(&str, &str)],
+    out: &mut [u8],
+    limits: &MetadataLimits,
+) -> Result<usize, WireError> {
+    if entries.len() > limits.max_entries || out.is_empty() {
+        return Err(if entries.len() > limits.max_entries {
             WireError::MetadataTooLarge
         } else {
             WireError::BufferTooSmall {
@@ -406,7 +431,7 @@ pub fn encode_bounded_metadata(
         let needed = 2_usize.saturating_add(kb.len()).saturating_add(vb.len());
         if kb.len() > usize::from(u8::MAX)
             || vb.len() > usize::from(u8::MAX)
-            || pos.saturating_add(needed) > MAX_METADATA_BYTES
+            || pos.saturating_add(needed) > limits.max_bytes
         {
             return Err(WireError::MetadataTooLarge);
         }
@@ -433,14 +458,23 @@ pub fn encode_bounded_metadata(
 ///
 /// Returns [`WireError::MetadataTooLarge`], [`WireError::Truncated`], or [`WireError::InvalidUtf8`].
 pub fn validate_bounded_metadata(buf: &[u8]) -> Result<usize, WireError> {
-    if buf.len() > MAX_METADATA_BYTES {
+    validate_bounded_metadata_with_limits(buf, &MetadataLimits::default())
+}
+
+/// Validates and counts entries under explicit ceilings.
+///
+/// # Errors
+///
+/// Returns [`WireError::MetadataTooLarge`], [`WireError::Truncated`], or [`WireError::InvalidUtf8`].
+pub fn validate_bounded_metadata_with_limits(buf: &[u8], limits: &MetadataLimits) -> Result<usize, WireError> {
+    if buf.len() > limits.max_bytes {
         return Err(WireError::MetadataTooLarge);
     }
     let Some(&count) = buf.first() else {
         return Err(WireError::Truncated);
     };
     let n = usize::from(count);
-    if n > MAX_METADATA_ENTRIES {
+    if n > limits.max_entries {
         return Err(WireError::MetadataTooLarge);
     }
     let mut pos = 1_usize;
