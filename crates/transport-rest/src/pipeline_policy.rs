@@ -26,6 +26,7 @@ impl PipelinePolicy {
             cache: CachePolicy::Public,
             gzip_threshold: 256,
             allowed_hosts: None,
+            mutation_content_type: Some("application/json"),
         }
     }
 
@@ -64,6 +65,23 @@ impl PipelinePolicy {
     pub const fn with_posture(mut self, redirect: RedirectPolicy, cache: CachePolicy) -> Self {
         self.redirect = redirect;
         self.cache = cache;
+        self
+    }
+
+    /// Replaces the header-count and header-block ceilings (`0` in either disables that check).
+    #[must_use]
+    pub const fn with_header_limits(mut self, max_header_count: usize, max_header_bytes: usize) -> Self {
+        self.max_header_count = max_header_count;
+        self.max_header_bytes = max_header_bytes;
+        self
+    }
+
+    /// Replaces the content type required on mutating requests.
+    ///
+    /// `None` disables the mutation content-type requirement.
+    #[must_use]
+    pub const fn with_mutation_content_type(mut self, content_type: Option<&'static str>) -> Self {
+        self.mutation_content_type = content_type;
         self
     }
 

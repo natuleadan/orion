@@ -73,6 +73,7 @@ pub struct PipelinePolicy {
     cache: CachePolicy,
     gzip_threshold: usize,
     allowed_hosts: Option<orion_security::AllowedHosts>,
+    mutation_content_type: Option<&'static str>,
 }
 #[path = "pipeline_policy.rs"]
 mod policy_impl;
@@ -217,7 +218,8 @@ impl HttpPipeline {
             return Self::error_response_for(request, &RestError::BadRequest("invalid query parameter"));
         }
         if request.method().is_mutation()
-            && let Err(error) = require_content_type(request.header("content-type"), "application/json")
+            && let Some(expected) = self.policy.mutation_content_type
+            && let Err(error) = require_content_type(request.header("content-type"), expected)
         {
             return Self::error_response_for(request, &error);
         }
@@ -299,7 +301,8 @@ impl HttpPipeline {
             return Self::error_response_for(request, &RestError::BadRequest("invalid query parameter"));
         }
         if request.method().is_mutation()
-            && let Err(error) = require_content_type(request.header("content-type"), "application/json")
+            && let Some(expected) = self.policy.mutation_content_type
+            && let Err(error) = require_content_type(request.header("content-type"), expected)
         {
             return Self::error_response_for(request, &error);
         }

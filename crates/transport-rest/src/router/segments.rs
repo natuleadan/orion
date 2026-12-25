@@ -387,18 +387,7 @@ pub fn parse_constrained_param<'a>(
 /// # Errors
 ///
 /// Returns [`RestError::BadRequest`] on duplicate query keys.
-pub fn parse_query_strict(query: &str) -> Result<BTreeMap<String, String>, RestError> {
-    let mut map = BTreeMap::new();
-    for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
-        let key = decode_component(raw_key).map_err(|_err| RestError::BadRequest("invalid query parameter"))?;
-        let value = decode_component(raw_value).map_err(|_err| RestError::BadRequest("invalid query parameter"))?;
-        if map.insert(key, value).is_some() {
-            return Err(RestError::BadRequest("duplicate query parameter rejected"));
-        }
-    }
-    Ok(map)
-}
+pub fn parse_query_strict(query: &str) -> Result<BTreeMap<String, String>, RestError> { parse_query_strict_with_policy(query, DuplicateParamPolicy::Reject) }
 
 /// Policy for repeated keys in `application/x-www-form-urlencoded` payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -413,25 +402,39 @@ pub enum DuplicateParamPolicy {
 /// Maximum total values accepted by [`parse_form_urlencoded`] per body.
 pub const MAX_FORM_VALUES: usize = 2048;
 
-/// Parses `application/x-www-form-urlencoded` with explicit HPP policy.
-///
-/// Keys ending in `[]` fold onto their base key, so repeated array
-/// notation collects under one entry (and counts as duplicates under
-/// the strict policy). The total number of values is capped at
-/// [`MAX_FORM_VALUES`]. This folding is form-only; strict query
-/// parsing keeps every key distinct.
+/// Parses strict query parameters under an explicit duplicate policy (`Reject` fails on repeats; `Collect` keeps the last value).
 ///
 /// # Errors
 ///
-/// Returns [`RestError::BadRequest`] on duplicate keys under [`DuplicateParamPolicy::Reject`],
-/// on malformed percent escapes, on an empty key (including an empty
-/// array base), or when the value cap is exceeded. Checks run in
-/// order: empty key, value decode, value cap, then duplicates; the
-/// cap counts values, not bytes.
-pub fn parse_form_urlencoded(
-    input: &str,
-    policy: DuplicateParamPolicy,
-) -> Result<BTreeMap<String, Vec<String>>, RestError> {
+/// Returns [`RestError::BadRequest`] on malformed escapes or (under `Reject`) duplicate keys.
+pub fn parse_query_strict_with_policy(query: &str, policy: DuplicateParamPolicy) -> Result<BTreeMap<String, String>, RestError> {
+    let mut map = BTreeMap::new();
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = decode_component(raw_key).map_err(|_err| RestError::BadRequest("invalid query parameter"))?;
+        let value = decode_component(raw_value).map_err(|_err| RestError::BadRequest("invalid query parameter"))?;
+        if map.insert(key, value).is_some() && policy == DuplicateParamPolicy::Reject {
+            return Err(RestError::BadRequest("duplicate query parameter rejected"));
+        }
+    }
+    Ok(map)
+}
+
+/// Parses `application/x-www-form-urlencoded` with explicit HPP policy and the [`MAX_FORM_VALUES`] cap.
+///
+/// Keys ending in `[]` fold onto their base key. Checks run in order: empty key, value decode, value cap, then duplicates.
+///
+/// # Errors
+///
+/// Returns [`RestError::BadRequest`] on duplicate keys under [`DuplicateParamPolicy::Reject`], malformed escapes, empty keys, or cap overflow.
+pub fn parse_form_urlencoded(input: &str, policy: DuplicateParamPolicy) -> Result<BTreeMap<String, Vec<String>>, RestError> { parse_form_urlencoded_with_limit(input, policy, MAX_FORM_VALUES) }
+
+/// Parses `application/x-www-form-urlencoded` with an explicit value cap.
+///
+/// # Errors
+///
+/// Returns [`RestError::BadRequest`] like [`parse_form_urlencoded`], or when the value count exceeds `max_values`.
+pub fn parse_form_urlencoded_with_limit(input: &str, policy: DuplicateParamPolicy, max_values: usize) -> Result<BTreeMap<String, Vec<String>>, RestError> {
     let mut values: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut total = 0_usize;
     for pair in input.split('&').filter(|part| !part.is_empty()) {
@@ -443,7 +446,7 @@ pub fn parse_form_urlencoded(
         }
         let value = decode_component(raw)?;
         total += 1;
-        if total > MAX_FORM_VALUES {
+        if total > max_values {
             return Err(RestError::BadRequest("too many form parameters"));
         }
         let entry = values.entry(key.to_owned()).or_default();

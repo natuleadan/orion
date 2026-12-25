@@ -194,6 +194,8 @@ pub struct ServerTlsConfig {
     pub client_ca_pem: Option<Vec<u8>>,
  /// Minimum TLS protocol version accepted by the server.
     pub min_tls_version: TlsMinVersion,
+ /// Opt-in: accept TLS early data (0-RTT) when clients offer it.
+    pub enable_early_data: bool,
 }
 
 /// Minimum TLS protocol version accepted by the server.
@@ -381,9 +383,9 @@ pub fn build_tls_acceptor(cfg: &ServerTlsConfig) -> Result<tokio_rustls::TlsAcce
             .with_single_cert(certs, key)
             .map_err(|_e| RestError::TlsConfigError)?
     };
-    // 0-RTT stays disabled explicitly: enabling it is a deliberate,
-    // reviewable decision (replayable early data), not a default drift.
-    server_cfg.max_early_data_size = 0;
+    // Early data stays off unless the configuration opted in
+    // explicitly (replayable by construction, never a default drift).
+    server_cfg.max_early_data_size = if cfg.enable_early_data { 64 * 1024 } else { 0 };
     server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg)))
 }
@@ -440,6 +442,7 @@ mod tests {
             private_key_pem: key,
             client_ca_pem: None,
             min_tls_version: TlsMinVersion::Tls13,
+            enable_early_data: false,
         };
         assert!(
             build_tls_acceptor(&strict).is_ok(),

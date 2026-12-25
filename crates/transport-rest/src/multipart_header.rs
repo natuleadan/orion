@@ -2,12 +2,6 @@
 
 use crate::error::RestError;
 
-/// Maximum bytes accepted for one part header block.
-pub(crate) const MAX_PART_HEADER_BYTES: usize = 8 * 1024;
-
-/// Maximum header lines accepted inside one part header block.
-pub(crate) const MAX_PART_HEADER_LINES: usize = 32;
-
 /// Maximum boundary length allowed by RFC 2046.
 pub(crate) const MAX_BOUNDARY_BYTES: usize = 70;
 
@@ -27,8 +21,9 @@ const fn is_tchar(byte: u8) -> bool {
 /// line cap, or [`RestError::BadRequest`] on malformed/nested headers.
 pub(crate) fn parse_part_header_block(
     raw: &[u8],
+    limits: &crate::multipart::MultipartLimits,
 ) -> Result<(String, Option<String>, Option<String>), RestError> {
-    if raw.len() > MAX_PART_HEADER_BYTES {
+    if raw.len() > limits.max_part_header_bytes {
         return Err(RestError::PayloadLimitExceeded);
     }
     let head = std::str::from_utf8(raw).map_err(|_err| RestError::BadRequest("invalid multipart header"))?;
@@ -42,7 +37,7 @@ pub(crate) fn parse_part_header_block(
             continue;
         }
         lines += 1;
-        if lines > MAX_PART_HEADER_LINES {
+        if lines > limits.max_part_header_lines {
             return Err(RestError::PayloadLimitExceeded);
         }
         let (key, val) = validate_line(line)?;

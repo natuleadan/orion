@@ -8,7 +8,7 @@ use crate::multipart::{
     MultipartLimits, boundary_from, check_safe_upload_name, check_upload_extension,
     detect_mime_from_bytes, find_subslice,
 };
-use crate::multipart_header::{MAX_BOUNDARY_BYTES, MAX_PART_HEADER_BYTES, parse_part_header_block};
+use crate::multipart_header::{MAX_BOUNDARY_BYTES, parse_part_header_block};
 use crate::server::upload::{SpoolError, BodyStorageMode, SpoolStorage, UploadSpool};
 
 const READER_CHUNK_SIZE: usize = 8 * 1024;
@@ -278,16 +278,16 @@ impl StreamingMultipartParser {
                 }
                 ParseState::ReadPartHeaders => {
                     let Some(split) = find_subslice(&self.buf, b"\r\n\r\n") else {
-                        if self.buf.len() > MAX_PART_HEADER_BYTES {
+                        if self.buf.len() > self.limits.max_part_header_bytes {
                             return Err(RestError::PayloadLimitExceeded);
                         }
                         self.state = ParseState::ReadPartHeaders;
                         return Ok(());
                     };
-                    if split > MAX_PART_HEADER_BYTES {
+                    if split > self.limits.max_part_header_bytes {
                         return Err(RestError::PayloadLimitExceeded);
                     }
-                    let (name, filename, content_type) = parse_part_header_block(&self.buf[..split])?;
+                    let (name, filename, content_type) = parse_part_header_block(&self.buf[..split], &self.limits)?;
                     self.buf.drain(..split + 4);
                     let active = self.open_part(name, filename, content_type)?;
                     self.state = ParseState::StreamPartBody(active);

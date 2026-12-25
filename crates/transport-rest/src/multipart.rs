@@ -1,7 +1,7 @@
 //! Bounded `multipart/form-data` extractor without external dependencies.
 
 use crate::error::RestError;
-use crate::multipart_header::{MAX_BOUNDARY_BYTES, MAX_PART_HEADER_BYTES, parse_part_header_block};
+use crate::multipart_header::{MAX_BOUNDARY_BYTES, parse_part_header_block};
 
 /// Limits applied while parsing an untrusted multipart body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +18,10 @@ pub struct MultipartLimits {
     pub max_file_bytes: usize,
  /// Maximum number of file parts in one body.
     pub max_files: usize,
+ /// Maximum bytes in one part header block.
+    pub max_part_header_bytes: usize,
+ /// Maximum header lines in one part header block.
+    pub max_part_header_lines: usize,
 }
 
 impl Default for MultipartLimits {
@@ -29,6 +33,8 @@ impl Default for MultipartLimits {
             max_field_bytes: 65_536,
             max_file_bytes: 1_048_576,
             max_files: 8,
+            max_part_header_bytes: 8 * 1024,
+            max_part_header_lines: 32,
         }
     }
 }
@@ -363,12 +369,12 @@ pub fn parse_multipart(
         }
         let split = find_subslice(segment, b"\r\n\r\n")
             .ok_or(RestError::BadRequest("multipart part has no header terminator"))?;
-        if split > MAX_PART_HEADER_BYTES {
+        if split > limits.max_part_header_bytes {
             return Err(RestError::PayloadLimitExceeded);
         }
         let raw_value = &segment[split + 4..];
         let value = raw_value.strip_suffix(b"\r\n").unwrap_or(raw_value);
-        let (name, filename, part_type) = parse_part_header_block(&segment[..split])?;
+        let (name, filename, part_type) = parse_part_header_block(&segment[..split], &limits)?;
         let is_upload = filename.is_some();
         let over_limit = value.len() > limits.max_part_bytes
             || (is_upload && value.len() > limits.max_file_bytes)

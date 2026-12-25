@@ -42,6 +42,10 @@ pub struct PaginationPolicy {
     /// HMAC key for signed cursors (required by `SignedCursor` mode and
     /// by a present cursor in `Page` mode; never optional there).
     pub cursor_key: Option<[u8; 32]>,
+    /// Maximum accepted `limit` value.
+    pub max_limit: u64,
+    /// Maximum accepted `offset` value.
+    pub max_offset: u64,
 }
 
 impl Default for PaginationPolicy {
@@ -50,11 +54,27 @@ impl Default for PaginationPolicy {
             mode: PaginationMode::OffsetOnly,
             sort_whitelist: Vec::new(),
             cursor_key: None,
+            max_limit: PaginationQuery::MAX_LIMIT,
+            max_offset: orion_contracts::MAX_OFFSET,
         }
     }
 }
 
 impl PaginationPolicy {
+    /// Replaces the maximum accepted pagination limit.
+    #[must_use]
+    pub const fn with_max_limit(mut self, max_limit: u64) -> Self {
+        self.max_limit = max_limit;
+        self
+    }
+
+    /// Replaces the maximum accepted pagination offset.
+    #[must_use]
+    pub const fn with_max_offset(mut self, max_offset: u64) -> Self {
+        self.max_offset = max_offset;
+        self
+    }
+
     /// Offset-only policy (the historical default window).
     #[must_use]
     pub fn offset_only() -> Self {
@@ -77,6 +97,8 @@ impl PaginationPolicy {
             mode: PaginationMode::SignedCursor,
             sort_whitelist: Vec::new(),
             cursor_key: Some(key),
+            max_limit: PaginationQuery::MAX_LIMIT,
+            max_offset: orion_contracts::MAX_OFFSET,
         }
     }
 
@@ -250,7 +272,7 @@ pub fn extract_pagination_with_policy(
     if limit == 0 {
         return Err(bad_request("pagination limit must be at least 1"));
     }
-    if limit > PaginationQuery::MAX_LIMIT {
+    if limit > policy.max_limit {
         return Err(bad_request("pagination limit exceeds maximum page size"));
     }
     let sorts = parse_sorts(&params, &policy.sort_whitelist)?;
@@ -288,10 +310,10 @@ pub fn extract_pagination_with_policy(
     } else {
         None
     };
-    if offset > orion_contracts::MAX_OFFSET {
+    if offset > policy.max_offset {
         return Err(bad_request("pagination offset exceeds maximum"));
     }
-    let window = PageRequest::new(offset, limit, PaginationQuery::MAX_LIMIT)
+    let window = PageRequest::new(offset, limit, policy.max_limit)
         .map_err(|_err| bad_request("invalid pagination parameters"))?;
     Ok(PaginationQuery::from_parts(window, page_number, sorts, keyset))
 }
@@ -380,5 +402,15 @@ mod tests {
         let mut tampered = token;
         tampered.replace_range(0..1, "f");
         assert!(extract_pagination_with_policy(&request(&format!("cursor={tampered}")), &policy).is_err());
+    }
+
+    #[test]
+    fn policy_caps_replace_the_fixed_window_bounds() {
+        let tight_limit = PaginationPolicy::default().with_max_limit(5);
+        assert!(extract_pagination_with_policy(&request("limit=10"), &tight_limit).is_err(), "limit above policy cap rejected");
+        assert!(extract_pagination_with_policy(&request("limit=5"), &tight_limit).is_ok(), "limit at cap accepted");
+        let tight_offset = PaginationPolicy::default().with_max_offset(5);
+        assert!(extract_pagination_with_policy(&request("offset=10"), &tight_offset).is_err(), "offset above policy cap rejected");
+        assert!(extract_pagination_with_policy(&request("offset=100001"), &PaginationPolicy::default()).is_err(), "default offset cap still enforced");
     }
 }

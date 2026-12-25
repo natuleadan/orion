@@ -133,6 +133,18 @@ pub async fn connect_tls(
         .map_err(|_e| RestError::TlsConfigError)
 }
 
+impl crate::server::ServerTlsConfig {
+    /// Opts in to TLS early data (0-RTT) for this configuration.
+    ///
+    /// Early data is replayable by construction; enabling it is
+    /// a deliberate consumer choice, never the default.
+    #[must_use]
+    pub const fn with_early_data(mut self) -> Self {
+        self.enable_early_data = true;
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +157,7 @@ mod tests {
             private_key_pem: key,
             client_ca_pem: None,
             min_tls_version: TlsMinVersion::default(),
+            enable_early_data: false,
         }
     }
 
@@ -157,6 +170,7 @@ mod tests {
             private_key_pem: b"also invalid".to_vec(),
             client_ca_pem: None,
             min_tls_version: TlsMinVersion::default(),
+            enable_early_data: false,
         };
         assert!(live.reload(&bad).is_err());
         assert_eq!(live.reload_count(), 0);
@@ -179,5 +193,11 @@ mod tests {
         live.reload(&config()).expect("reloaded");
         assert_eq!(other.reload_count(), 1);
         assert!(Arc::ptr_eq(&other.acceptor(), &live.acceptor()));
+    }
+
+    #[test]
+    fn early_data_is_off_unless_opted_in() {
+        assert!(!config().enable_early_data, "default config keeps 0-RTT off");
+        assert!(config().with_early_data().enable_early_data, "explicit opt-in enables it");
     }
 }

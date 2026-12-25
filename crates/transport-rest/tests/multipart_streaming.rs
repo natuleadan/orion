@@ -94,3 +94,16 @@ fn streaming_multipart_enforces_limits_and_reader_entry() {
     assert!(matches!(parts[0].storage(), SpoolStorage::Disk { bytes: 10 }));
     assert_eq!(parts[0].read_bytes().expect("bytes"), b"0123456789");
 }
+
+#[test]
+fn part_header_limits_are_caller_supplied() {
+    let ct = "multipart/form-data; boundary=b";
+    let body = b"--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nvalue\r\n--b--\r\n";
+    let tight = MultipartLimits { max_part_header_bytes: 16, ..MultipartLimits::default() };
+    assert!(orion_transport_rest::parse_multipart(body, ct, tight).is_err(), "part header over the caller limit rejected");
+    let roomy = MultipartLimits { max_part_header_bytes: 8192, ..MultipartLimits::default() };
+    let parts = orion_transport_rest::parse_multipart(body, ct, roomy).expect("raised limit admits");
+    assert_eq!(parts.len(), 1);
+    let few_lines = MultipartLimits { max_part_header_lines: 0, ..MultipartLimits::default() };
+    assert!(orion_transport_rest::parse_multipart(body, ct, few_lines).is_err(), "zero header lines admits no part header");
+}

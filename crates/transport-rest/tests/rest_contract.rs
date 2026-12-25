@@ -308,28 +308,28 @@ fn tls_acceptor_builds_valid_server_and_mtls_without_leaking_types() {
         cert_chain_pem: b"not a certificate".to_vec(),
         private_key_pem: b"not a key".to_vec(),
         client_ca_pem: None,
-        min_tls_version: TlsMinVersion::default(),
+        min_tls_version: TlsMinVersion::default(), enable_early_data: false,
     };
     assert!(build_tls_acceptor(&bad).is_err());
     let server = ServerTlsConfig {
         cert_chain_pem: cert.clone(),
         private_key_pem: key.clone(),
         client_ca_pem: None,
-        min_tls_version: TlsMinVersion::default(),
+        min_tls_version: TlsMinVersion::default(), enable_early_data: false,
     };
     assert!(build_tls_acceptor(&server).is_ok());
     let mtls = ServerTlsConfig {
         cert_chain_pem: cert,
         private_key_pem: key,
         client_ca_pem: Some(ca),
-        min_tls_version: TlsMinVersion::default(),
+        min_tls_version: TlsMinVersion::default(), enable_early_data: false,
     };
     assert!(build_tls_acceptor(&mtls).is_ok());
     let bad_ca = ServerTlsConfig {
         cert_chain_pem: b"not a certificate".to_vec(),
         private_key_pem: b"not a key".to_vec(),
         client_ca_pem: Some(b"not a CA".to_vec()),
-        min_tls_version: TlsMinVersion::default(),
+        min_tls_version: TlsMinVersion::default(), enable_early_data: false,
     };
     assert!(build_tls_acceptor(&bad_ca).is_err());
 }

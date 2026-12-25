@@ -86,7 +86,7 @@ pub use router::{
     DuplicateParamPolicy, RouteGroup, RouteMatch, RoutePolicy, Router, apply_rate_limit, build_pagination_link, check_header_block_limits, pagination_link_header,
     check_max_response_bytes, etag_matches, if_match_precondition, if_range_applies,
     https_redirect_location, negotiate_accept,
-    MAX_FORM_VALUES, parse_constrained_param, parse_form_urlencoded, parse_query_strict, parse_uuid_param,
+    MAX_FORM_VALUES, parse_constrained_param, parse_form_urlencoded, parse_query_strict, parse_query_strict_with_policy, parse_form_urlencoded_with_limit, parse_uuid_param,
     require_content_type,
     sanitize_csv_cell,
 };

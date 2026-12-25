@@ -22,7 +22,7 @@ use pattern::{MatchOptions, Segment, parse_pattern_expansions, split_path};
 pub use group::GroupRegistrar;
 pub use url_build::build_route_url;
 use segments::{materialize_params, segments_conflict};
-pub use segments::{DuplicateParamPolicy, MAX_FORM_VALUES, parse_constrained_param, parse_form_urlencoded, parse_query_strict, parse_uuid_param};
+pub use segments::{DuplicateParamPolicy, MAX_FORM_VALUES, parse_constrained_param, parse_form_urlencoded, parse_query_strict, parse_query_strict_with_policy, parse_form_urlencoded_with_limit, parse_uuid_param};
 
 /// Route match with extracted path parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]

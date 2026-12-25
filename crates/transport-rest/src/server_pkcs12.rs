@@ -48,6 +48,7 @@ pub fn server_tls_config_from_pkcs12(
         private_key_pem: pem_encode("PRIVATE KEY", key).into_bytes(),
         client_ca_pem: None,
         min_tls_version,
+        enable_early_data: false,
     })
 }
 

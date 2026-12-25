@@ -18,6 +18,19 @@ use crate::error::RestError;
 /// ```
 pub const MAX_PRESIGN_TTL_MS: u64 = 86_400_000;
 
+/// Caller-chosen presign ceiling (defaults to [`MAX_PRESIGN_TTL_MS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresignConfig {
+    /// Maximum accepted presign lifetime in milliseconds.
+    pub max_ttl_ms: u64,
+}
+
+impl Default for PresignConfig {
+    fn default() -> Self {
+        Self { max_ttl_ms: MAX_PRESIGN_TTL_MS }
+    }
+}
+
 /// Signed URL parameters returned to callers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresignedUrl {
@@ -39,10 +52,26 @@ pub fn presign_asset_url(
     ttl_ms: u64,
     now_ms: u64,
 ) -> Result<PresignedUrl, RestError> {
+    presign_asset_url_with_config(key, base_url, secret, ttl_ms, now_ms, &PresignConfig::default())
+}
+
+/// Creates a signed URL under an explicit TTL ceiling.
+///
+/// # Errors
+///
+/// Returns [`RestError::BadRequest`] when the key is not a valid asset key.
+pub fn presign_asset_url_with_config(
+    key: &str,
+    base_url: &str,
+    secret: &[u8],
+    ttl_ms: u64,
+    now_ms: u64,
+    config: &PresignConfig,
+) -> Result<PresignedUrl, RestError> {
     let Some(clean) = crate::extract::sanitize_asset_key(key) else {
         return Err(RestError::BadRequest("invalid asset key"));
     };
-    let expires_at_ms = now_ms.saturating_add(ttl_ms.min(MAX_PRESIGN_TTL_MS));
+    let expires_at_ms = now_ms.saturating_add(ttl_ms.min(config.max_ttl_ms));
     let message = canonical_message(&clean, expires_at_ms);
     let tag = hmac_sha256(secret, message.as_bytes());
     Ok(PresignedUrl {
