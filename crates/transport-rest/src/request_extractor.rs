@@ -169,10 +169,7 @@ impl<T, U> TransformedQueryParam<T, U> {
     }
 
     /// Returns the query parameter name.
-    #[must_use]
-    pub const fn name(&self) -> &'static str {
-        self.name
-    }
+    #[must_use] pub const fn name(&self) -> &'static str { self.name }
 }
 
 impl<T, U> TransformedQueryParam<T, U>
@@ -228,21 +225,15 @@ impl PaginationQuery {
 
     /// Returns the validated pagination request.
     #[must_use]
-    pub const fn request(&self) -> PageRequest {
-        self.request
-    }
+    pub const fn request(&self) -> PageRequest { self.request }
 
     /// Returns the zero-based item offset.
     #[must_use]
-    pub const fn offset(&self) -> u64 {
-        self.request.offset()
-    }
+    pub const fn offset(&self) -> u64 { self.request.offset() }
 
     /// Returns the effective page limit.
     #[must_use]
-    pub const fn limit(&self) -> u64 {
-        self.request.limit()
-    }
+    pub const fn limit(&self) -> u64 { self.request.limit() }
 
     /// Returns the 1-based page number in page mode, when supplied.
     #[must_use] pub const fn page(&self) -> Option<u64> { self.page }
@@ -267,12 +258,23 @@ impl RequestExtractor for PaginationQuery {
     /// Returns [`RestError::BadRequest`] for malformed or negative
     /// parameters, a zero limit, or a limit above
     /// [`PaginationQuery::MAX_LIMIT`].
-    fn extract(request: &HttpRequest, _body: &SharedBody) -> Result<Self::Output, Self::Rejection> {
-        let default_offset = i64::try_from(Self::DEFAULT_OFFSET)
+    fn extract(request: &HttpRequest, body: &SharedBody) -> Result<Self::Output, Self::Rejection> {
+        extract_pagination(request, body, Self::MAX_LIMIT, Self::DEFAULT_LIMIT)
+    }
+}
+
+/// Extracts and validates a pagination window under caller-chosen bounds.
+///
+/// # Errors
+///
+/// Returns [`RestError::BadRequest`] for malformed or negative
+/// parameters, a zero limit, or a limit above `max_limit`.
+pub(crate) fn extract_pagination(request: &HttpRequest, _body: &SharedBody, max_limit: u64, default_limit: u64) -> Result<PaginationQuery, RestError> {
+        let default_offset = i64::try_from(PaginationQuery::DEFAULT_OFFSET)
             .map_err(|_conversion| RestError::BadRequest("invalid pagination offset"))?;
         let offset = TransformedQueryParam::new("offset", parse_int::<String>().with_default(default_offset))
             .extract(request)?;
-        let default_limit = i64::try_from(Self::DEFAULT_LIMIT)
+        let default_limit = i64::try_from(default_limit)
             .map_err(|_conversion| RestError::BadRequest("invalid pagination limit"))?;
         let limit = TransformedQueryParam::new("limit", parse_int::<String>().with_default(default_limit))
             .extract(request)?;
@@ -286,14 +288,13 @@ impl RequestExtractor for PaginationQuery {
         if limit == 0 {
             return Err(RestError::BadRequest("pagination limit must be at least 1"));
         }
-        if limit > Self::MAX_LIMIT {
+        if limit > max_limit {
             return Err(RestError::BadRequest("pagination limit exceeds maximum page size"));
         }
-        let request = PageRequest::new(offset, limit, Self::MAX_LIMIT)
+        let request = PageRequest::new(offset, limit, max_limit)
             .map_err(|_err| RestError::BadRequest("invalid pagination parameters"))?;
-        Ok(Self { request, page: None, sorts: Vec::new(), keyset: None })
+        Ok(PaginationQuery { request, page: None, sorts: Vec::new(), keyset: None })
     }
-}
 
 /// Required cookie extractor with decided 400 semantics.
 ///
@@ -329,10 +330,7 @@ impl RequiredCookie {
     }
 
     /// Returns the cookie name.
-    #[must_use]
-    pub const fn name(&self) -> &'static str {
-        self.name
-    }
+    #[must_use] pub const fn name(&self) -> &'static str { self.name }
 
     /// Extracts the cookie value from the request headers.
     ///
@@ -399,10 +397,7 @@ impl SchemaValidatedBody {
     }
 
     /// Returns the bound schema.
-    #[must_use]
-    pub const fn schema(&self) -> &'static SchemaDescriptor {
-        self.schema
-    }
+    #[must_use] pub const fn schema(&self) -> &'static SchemaDescriptor { self.schema }
 
     /// Parses and validates the shared body.
     ///

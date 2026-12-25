@@ -25,6 +25,7 @@ pub mod contracts_bridge;
 pub mod body_signature;
 pub mod ceiling;
 pub mod extract;
+pub mod pagination_query_limits;
 pub mod request_extractor;
 pub mod validated_body;
 pub mod params;
