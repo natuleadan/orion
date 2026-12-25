@@ -76,7 +76,7 @@ pub struct ProviderCatalog {
     pub(crate) request_cache: BTreeMap<(TypeId, u64), (u64, Arc<dyn Any + Send + Sync>)>,
     pub(crate) deferred_slots: BTreeMap<TypeId, DeferredSlot>,
     pub(crate) type_names: BTreeMap<TypeId, &'static str>,
-    pub(crate) tick: u64,
+    pub(crate) tick: u64, pub(crate) request_cache_cap: usize,
 }
 
 impl core::fmt::Debug for ProviderCatalog {
@@ -93,6 +93,10 @@ impl ProviderCatalog {
     pub fn new() -> Self {
         Self::default()
     }
+
+ /// Sets the per-request cache capacity (default [`MAX_REQUEST_CACHE`]; `0` restores the default).
+ #[must_use]
+ pub fn with_request_cache_cap(mut self, cap: usize) -> Self { self.request_cache_cap = cap; self }
 
  /// Registers a provider with its [`Scope`] and declared dependency [`TypeId`]s.
     pub fn register<T, F>(&mut self, scope: Scope, deps: Vec<TypeId>, factory: F)
@@ -354,7 +358,8 @@ impl ProviderCatalog {
             ProviderBuild::Async(_) => return None,
         };
         self.tick = self.tick.saturating_add(1);
-        if self.request_cache.len() >= MAX_REQUEST_CACHE
+        let cache_cap = if self.request_cache_cap == 0 { MAX_REQUEST_CACHE } else { self.request_cache_cap.max(1) };
+        if self.request_cache.len() >= cache_cap
             && let Some(evict) = self
                 .request_cache
                 .iter()

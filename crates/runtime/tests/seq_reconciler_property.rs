@@ -29,3 +29,13 @@ fn property_reorder_window_is_bounded_and_never_panics() {
     assert!(edge.accept(u64::MAX));
     assert!(edge.pending_len() <= cap);
 }
+
+#[test]
+fn reconciler_max_window_is_caller_supplied() {
+    let mut rec = orion_runtime::SeqReconciler::new().with_max_window(2).with_reorder_window(100);
+    assert!(rec.accept(1), "base sequence accepted");
+    assert!(!rec.accept(4), "gap of three exceeds caller window of two");
+    let mut wide = orion_runtime::SeqReconciler::new().with_max_window(64).with_reorder_window(100);
+    assert!(wide.accept(1), "base sequence accepted under wide window");
+    assert!(wide.accept(4), "same gap accepted under raised caller window");
+}

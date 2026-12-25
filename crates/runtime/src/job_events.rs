@@ -51,6 +51,14 @@ impl JobEventBroker {
         }
     }
 
+    /// Creates a broker retaining `cap` events per subscriber (minimum 1).
+    #[must_use]
+    pub fn new_with_capacity(cap: usize) -> Self { Self { subscribers: BTreeMap::new(), next_id: 0, cap: cap.max(1) } }
+
+    /// Sets the per-subscriber retention cap (minimum 1).
+    #[must_use]
+    pub fn with_capacity(mut self, cap: usize) -> Self { self.cap = cap.max(1); self }
+
     /// Registers a subscriber and returns its stable identifier.
     ///
     /// # Examples

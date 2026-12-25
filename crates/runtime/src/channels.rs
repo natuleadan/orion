@@ -144,6 +144,7 @@ pub const MAX_WINDOW: u64 = 64;
 pub struct SeqReconciler {
     highest_seq: Option<u64>,
     window: u64,
+    max_window: u64,
     pending: BTreeSet<u64>,
 }
 
@@ -153,6 +154,7 @@ impl SeqReconciler {
         Self {
             highest_seq: None,
             window: 0,
+            max_window: MAX_WINDOW,
             pending: BTreeSet::new(),
         }
     }
@@ -169,8 +171,20 @@ impl SeqReconciler {
     /// Enables a bounded reordering window on an existing reconciler, preserving its state.
     #[must_use]
     pub fn with_reorder_window(mut self, window: u64) -> Self {
-        self.window = window.min(MAX_WINDOW);
+        self.window = window.min(self.effective_max_window());
         self
+    }
+
+    /// Raises (or lowers) the ceiling applied by [`Self::with_reorder_window`]
+    /// (default [`MAX_WINDOW`]); `0` restores the default ceiling.
+    #[must_use]
+    pub fn with_max_window(mut self, max_window: u64) -> Self {
+        self.max_window = max_window;
+        self
+    }
+
+    const fn effective_max_window(&self) -> u64 {
+        if self.max_window == 0 { MAX_WINDOW } else { self.max_window }
     }
 
  /// Returns `true` if `seq` is strictly newer than all previously accepted sequences.
