@@ -27,6 +27,29 @@ impl AppBuilder {
         self
     }
 
+    /// Enables CSRF cookie issuance in `mode` at the builder level.
+    ///
+    /// Signed issuance is the default posture: building fails
+    /// unless a signing key is configured with
+    /// `with_csrf_signing_key` or unsigned tokens are chosen
+    /// explicitly with `with_unsigned_csrf_tokens`.
+    #[must_use]
+    pub const fn with_csrf_cookie_issuance(mut self, mode: orion_security::CsrfCookieMode) -> Self {
+        self.csrf_cookie_mode = Some(mode);
+        self
+    }
+
+    /// Opts out of signed CSRF tokens explicitly.
+    ///
+    /// With this set, cookie issuance builds without a signing
+    /// key and falls back to the unsigned double-submit path.
+    /// Nothing is forced: the choice stays with the consumer.
+    #[must_use]
+    pub const fn with_unsigned_csrf_tokens(mut self) -> Self {
+        self.csrf_unsigned_opt_out = true;
+        self
+    }
+
     /// Registers the auth router enforced before format dispatch.
     #[cfg(feature = "auth")]
     #[must_use]

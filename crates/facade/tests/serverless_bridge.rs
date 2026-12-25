@@ -486,6 +486,3 @@ async fn deprecation_notice_emits_rfc_headers_per_route() {
     assert!(link.contains("rel=\"deprecation\""), "{link}");
     assert!(link.contains("rel=\"successor-version\""), "{link}");
 }
-
-
-

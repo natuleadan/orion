@@ -34,6 +34,7 @@ impl std::fmt::Debug for AppBuilder {
 mod auth_ext_impl;
 
 /// Explicit composition root for an Orion application.
+#[expect(clippy::struct_excessive_bools, reason = "independent builder toggles on a wide composition struct")]
 pub struct AppBuilder {
     mode: StartMode, bind: Option<BindAddress>, admin_bind: Option<SocketAddr>,
     probe_config: Option<crate::mux::ProbeConfig>, admission: Option<crate::admission::ConnectionAdmission>,
@@ -41,7 +42,7 @@ pub struct AppBuilder {
     auth: Option<Arc<orion_auth::AuthRouter>>,
     #[cfg(feature = "auth")]
     basic_realm: Option<String>, pub(crate) auth_challenge_extras: crate::route_policies::ChallengeExtrasOwned, pub(crate) early_hints: Vec<String>,
-    csrf_signing_key: Option<[u8; 32]>, pub(crate) panic_reporting_mode: crate::pipeline::PanicReportingMode, auth_challenge_mode: crate::route_policies::AuthChallengeMode, request_id_mode: crate::route_policies::RequestIdMode, #[cfg(feature = "openapi")] pub(crate) openapi_derived: Option<crate::openapi_adapter::OpenApiDerivedConfig>, pub(crate) response_time_header_mode: orion_contracts::ResponseTimeHeaderMode,
+    csrf_signing_key: Option<[u8; 32]>, pub(crate) panic_reporting_mode: crate::pipeline::PanicReportingMode, auth_challenge_mode: crate::route_policies::AuthChallengeMode, request_id_mode: crate::route_policies::RequestIdMode, #[cfg(feature = "openapi")] pub(crate) openapi_derived: Option<crate::openapi_adapter::OpenApiDerivedConfig>, pub(crate) response_time_header_mode: orion_contracts::ResponseTimeHeaderMode, pub(crate) csrf_cookie_mode: Option<orion_security::CsrfCookieMode>, pub(crate) csrf_unsigned_opt_out: bool,
     gzip_threshold_bytes: Option<usize>,
     #[cfg(feature = "wss")]
     wss: Option<Arc<crate::wss_gateway::WssGateway>>,
@@ -95,7 +96,7 @@ impl Default for AppBuilder {
             #[cfg(feature = "auth")]
             auth: None,
             #[cfg(feature = "auth")]
-            basic_realm: None, auth_challenge_extras: crate::route_policies::ChallengeExtrasOwned::default(), early_hints: Vec::new(), csrf_signing_key: None, panic_reporting_mode: crate::pipeline::PanicReportingMode::Silent, auth_challenge_mode: crate::route_policies::AuthChallengeMode::PresentedBasicOnly, request_id_mode: crate::route_policies::RequestIdMode::HonorClient, #[cfg(feature = "openapi")] openapi_derived: None, response_time_header_mode: orion_contracts::ResponseTimeHeaderMode::Off,
+            basic_realm: None, auth_challenge_extras: crate::route_policies::ChallengeExtrasOwned::default(), early_hints: Vec::new(), csrf_signing_key: None, csrf_cookie_mode: None, csrf_unsigned_opt_out: false, panic_reporting_mode: crate::pipeline::PanicReportingMode::Silent, auth_challenge_mode: crate::route_policies::AuthChallengeMode::PresentedBasicOnly, request_id_mode: crate::route_policies::RequestIdMode::HonorClient, #[cfg(feature = "openapi")] openapi_derived: None, response_time_header_mode: orion_contracts::ResponseTimeHeaderMode::Off,
             gzip_threshold_bytes: None,
             #[cfg(feature = "wss")]
             wss: None,
@@ -309,11 +310,10 @@ impl AppBuilder {
     /// # Errors
     /// Returns [`DomainError`] when the listener, invoker, or eager DI verification fails.
     pub fn build(mut self) -> Result<App, DomainError> {
-        if self.mode.serves() && self.bind.is_none() {
-            return Err(missing("listener address"));
-        }
-        if self.mode != StartMode::Embedded && self.invoker.is_none() {
-            return Err(missing("operation invoker"));
+        if self.mode.serves() && self.bind.is_none() { return Err(missing("listener address")); }
+        if self.mode != StartMode::Embedded && self.invoker.is_none() { return Err(missing("operation invoker")); }
+        if self.csrf_cookie_mode.is_some() && self.csrf_signing_key.is_none() && !self.csrf_unsigned_opt_out {
+            return Err(DomainError::new(orion_contracts::ErrorKind::InvalidInput, "CSRF_SIGNING_KEY_REQUIRED", "csrf cookie issuance requires a signing key or explicit unsigned opt-out"));
         }
         if let Some(mut container) = self.container.take() {
             container.build_eager().map_err(DomainError::from)?;
@@ -329,11 +329,11 @@ impl AppBuilder {
         let outcome_metrics = self.metrics_opt_ins.red || self.metrics_opt_ins.status || self.metrics_opt_ins.duration || self.metrics_registry.is_some();
         let family_factory = crate::transport_quotas::apply_family(unshared_factory, self.transport_family);
         let request_scope = self.request_scope.clone();
-        let bypass_unmatched_requests = self.bypass_unmatched_requests; let csrf_signing_key = self.csrf_signing_key; let auth_challenge_mode = self.auth_challenge_mode; let factory_app_state = self.app_state.clone(); let factory_json_codec = self.json_codec.clone(); let factory_error_renderer = self.error_renderer.clone(); let factory_max_body = self.default_max_body_bytes; let factory_default_layout = self.default_layout.clone();
+        let bypass_unmatched_requests = self.bypass_unmatched_requests; let csrf_signing_key = self.csrf_signing_key; let auth_challenge_mode = self.auth_challenge_mode; let factory_app_state = self.app_state.clone(); let factory_json_codec = self.json_codec.clone(); let factory_error_renderer = self.error_renderer.clone(); let factory_max_body = self.default_max_body_bytes; let factory_default_layout = self.default_layout.clone(); let csrf_cookie_mode = self.csrf_cookie_mode;
         let panic_sink = match self.panic_reporting_mode { crate::pipeline::PanicReportingMode::LogToSink => self.logger.as_ref().map(crate::app_logger::AppLogger::sink), crate::pipeline::PanicReportingMode::Silent => None };
         let factory: Arc<dyn Fn() -> Pipeline + Send + Sync> = Arc::new(move || {
             let pipeline = family_factory().with_shared_bundle(&shared).with_request_scope_opt(request_scope.clone());
-            let pipeline = match csrf_signing_key { Some(key) => pipeline.with_csrf_signing_key(key), None => pipeline };
+            let pipeline = match csrf_signing_key { Some(key) => pipeline.with_csrf_signing_key(key), None => pipeline }; let pipeline = match csrf_cookie_mode { Some(mode) => pipeline.with_csrf_cookie_issuance(mode), None => pipeline };
             let pipeline = pipeline.with_auth_challenge_mode(auth_challenge_mode);
             let pipeline = if bypass_unmatched_requests == crate::pipeline::BypassUnmatchedRequests::On { pipeline.with_bypass_unmatched_requests() } else { pipeline };
             let pipeline = match &factory_app_state { Some(state) => pipeline.with_app_state(Arc::clone(state)), None => pipeline };
