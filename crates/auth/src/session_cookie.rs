@@ -23,8 +23,18 @@ impl SessionId {
     /// Returns [`AccessFailure::InvalidInput`] if empty, longer than `256` bytes or
     /// containing bytes outside `[A-Za-z0-9_.-]`.
     pub fn new(raw: impl Into<String>) -> Result<Self, AccessFailure> {
+        Self::new_with_limit(raw, MAX_SESSION_ID_BYTES)
+    }
+
+    /// Validates and wraps `raw` under a caller-chosen byte limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccessFailure::InvalidInput`] if empty, longer than
+    /// `max_bytes` bytes or containing bytes outside `[A-Za-z0-9_.-]`.
+    pub fn new_with_limit(raw: impl Into<String>, max_bytes: usize) -> Result<Self, AccessFailure> {
         let value = raw.into();
-        if value.is_empty() || value.len() > MAX_SESSION_ID_BYTES {
+        if value.is_empty() || value.len() > max_bytes {
             return Err(AccessFailure::InvalidInput);
         }
         if !value

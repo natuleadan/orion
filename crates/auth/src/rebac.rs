@@ -21,10 +21,17 @@ pub const MAX_DEPTH: usize = 8;
 /// authz.add_relation("alice", "reader", "doc-1");
 /// assert!(authz.check_relation("alice", "reader", "doc-1").is_ok());
 /// ```
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct InMemoryRelationAuthz {
     relations: BTreeMap<(String, String), BTreeSet<String>>,
     parents: BTreeMap<String, String>,
+    max_depth: usize,
+}
+
+impl Default for InMemoryRelationAuthz {
+    fn default() -> Self {
+        Self { relations: BTreeMap::new(), parents: BTreeMap::new(), max_depth: MAX_DEPTH }
+    }
 }
 
 impl InMemoryRelationAuthz {
@@ -41,6 +48,13 @@ impl InMemoryRelationAuthz {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the maximum relation-walk depth (default `MAX_DEPTH`).
+    #[must_use]
+    pub fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
+        self
     }
 
     /// Declares that `subject` holds `relation` on `object`.
@@ -77,7 +91,7 @@ impl InMemoryRelationAuthz {
         let mut names = Vec::new();
         let mut current = Some(subject);
         let mut visited = BTreeSet::new();
-        for _ in 0..MAX_DEPTH {
+        for _ in 0..self.max_depth {
             let Some(name) = current else {
                 break;
             };
@@ -99,7 +113,7 @@ impl RelationAuthzPort for InMemoryRelationAuthz {
     fn check_relation(&self, subject: &str, relation: &str, object: &str) -> Result<(), AccessFailure> {
         let mut current = Some(subject);
         let mut visited = BTreeSet::new();
-        for _ in 0..MAX_DEPTH {
+        for _ in 0..self.max_depth {
             let Some(name) = current else {
                 break;
             };

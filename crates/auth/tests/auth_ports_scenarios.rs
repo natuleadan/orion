@@ -151,3 +151,29 @@ fn secrets_are_digest_indexed_and_never_retained_raw() {
         "wrong password rejected"
     );
 }
+
+#[test]
+fn query_ticket_lifetime_cap_is_caller_supplied() {
+    use orion_auth::{AccessFailure, AuthRouter, CredentialSource, TokenClaims, TokenIssuer};
+    let issuer = TokenIssuer::new("k1", b"super-secret-signing-key".to_vec());
+    let ticket = issuer
+        .issue(&TokenClaims {
+            sub: String::from("guest-9"),
+            purpose: String::from("ticket"),
+            iat: 1_000,
+            exp: 1_000 + 3_600,
+            auth_time: 1_000,
+            ..Default::default()
+        })
+        .expect("sign long ticket");
+    let strict = AuthRouter::new(vec![CredentialSource::Query]).with_issuer(issuer.clone());
+    assert_eq!(
+        strict.authenticate(None, None, None, None, Some(&ticket), 1_100),
+        Err(AccessFailure::Unauthorized),
+        "default 300s cap rejects the hour-long ticket"
+    );
+    let raised = AuthRouter::new(vec![CredentialSource::Query]).with_issuer(issuer.clone()).with_ticket_max_lifetime(7_200);
+    assert!(raised.authenticate(None, None, None, None, Some(&ticket), 1_100).is_ok(), "raised cap admits it");
+    let uncapped = AuthRouter::new(vec![CredentialSource::Query]).with_issuer(issuer).with_ticket_max_lifetime(0);
+    assert!(uncapped.authenticate(None, None, None, None, Some(&ticket), 1_100).is_ok(), "zero means no cap");
+}

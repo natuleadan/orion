@@ -10,8 +10,6 @@ use core::str::FromStr;
 use crate::error::SecurityError;
 use crate::ssrf::SsrfPolicy;
 
-const MAX_CIDRS: usize = 64;
-
 fn mapped(ip: IpAddr) -> [u8; 16] {
     match ip {
         IpAddr::V4(v4) => {
@@ -98,7 +96,7 @@ impl Cidr {
 /// # fn main() -> Result<(), orion_security::SecurityError> {
 /// use orion_security::{SecurityError, TrustedCidrs};
 ///
-/// let cidrs = TrustedCidrs::try_from(["10.0.0.0/8"].as_slice())?;
+/// let cidrs = TrustedCidrs::<64>::try_from(["10.0.0.0/8"].as_slice())?;
 /// let address: std::net::IpAddr = "10.1.2.3"
 ///     .parse()
 ///     .map_err(|_| SecurityError::InvalidCidr)?;
@@ -108,8 +106,8 @@ impl Cidr {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct TrustedCidrs {
-    entries: [Cidr; MAX_CIDRS],
+pub struct TrustedCidrs<const N: usize = 256> {
+    entries: [Cidr; N],
     len: usize,
 }
 
@@ -120,50 +118,45 @@ pub struct TrustedCidrs {
 /// ```
 /// use orion_security::TrustedCidrs;
 ///
-/// assert_eq!(TrustedCidrs::default().len(), 0);
+/// assert_eq!(TrustedCidrs::<64>::default().len(), 0);
 /// ```
-impl Default for TrustedCidrs {
+impl<const N: usize> Default for TrustedCidrs<N> {
     fn default() -> Self {
         Self {
             entries: [Cidr {
                 network: [0_u8; 16],
                 prefix: 0,
-            }; MAX_CIDRS],
+            }; N],
             len: 0,
         }
     }
 }
 
-impl TryFrom<&[&str]> for TrustedCidrs {
+impl<const N: usize> TryFrom<&[&str]> for TrustedCidrs<N> {
     type Error = SecurityError;
 
     fn try_from(values: &[&str]) -> Result<Self, Self::Error> {
-        if values.len() > MAX_CIDRS {
+        if values.len() > N {
             return Err(SecurityError::TooManyCidrs);
         }
         let mut entries = [Cidr {
             network: [0_u8; 16],
             prefix: 0,
-        }; MAX_CIDRS];
+        }; N];
         for (slot, text) in entries.iter_mut().zip(values.iter().copied()) {
             *slot = Cidr::parse(text)?;
         }
-        Ok(Self {
-            entries,
-            len: values.len(),
-        })
+        Ok(Self { entries, len: values.len() })
     }
 }
 
-impl TrustedCidrs {
+impl<const N: usize> TrustedCidrs<N> {
     /// Returns `true` when `ip` is covered by any trusted CIDR.
     #[must_use]
     pub fn allows(&self, ip: IpAddr) -> bool {
         let canonical = mapped(ip);
         let canonical_ip = IpAddr::from(canonical);
-        self.entries[..self.len]
-            .iter()
-            .any(|cidr| cidr.contains(canonical_ip))
+        self.entries[..self.len].iter().any(|cidr| cidr.contains(canonical_ip))
     }
 
     /// Returns the number of accepted CIDRs.
@@ -210,7 +203,7 @@ pub enum SsrfProfile {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct VlanSsrfPolicy {
     base: SsrfPolicy,
@@ -284,7 +277,7 @@ mod tests {
 
     #[test]
     fn mapped_ipv6_matches_ipv4_cidr() {
-        let cidrs = TrustedCidrs::try_from(["10.0.0.0/8"].as_slice()).expect("cidr");
+        let cidrs: TrustedCidrs = TrustedCidrs::try_from(["10.0.0.0/8"].as_slice()).expect("cidr");
         assert!(cidrs.allows("::ffff:10.1.2.3".parse().expect("ip")));
     }
 
@@ -299,14 +292,29 @@ mod tests {
     }
 
     #[test]
-    fn malformed_and_oversized_cidr_sets_are_rejected() {
+    fn malformed_cidr_sets_are_rejected_and_oversized_sets_accepted() {
         assert_eq!(
-            TrustedCidrs::try_from(["10.0.0.0/33"].as_slice()),
+            TrustedCidrs::<64>::try_from(["10.0.0.0/33"].as_slice()),
             Err(SecurityError::InvalidCidr)
         );
         assert_eq!(
-            TrustedCidrs::try_from(["1.0.0.0/8"; 65].as_slice()),
-            Err(SecurityError::TooManyCidrs)
+            TrustedCidrs::<64>::try_from(["1.0.0.0/8"; 65].as_slice()),
+            Err(SecurityError::TooManyCidrs),
+            "explicit capacity of 64 rejects the 65th entry"
         );
+        let wide = TrustedCidrs::<128>::try_from(["1.0.0.0/8"; 65].as_slice()).expect("caller-chosen capacity");
+        assert_eq!(wide.len(), 65);
+    }
+
+    #[test]
+    fn trusted_cidrs_accept_more_than_sixty_four_entries() {
+        use alloc::format;
+        use alloc::string::String;
+        use alloc::vec::Vec;
+        let values: Vec<String> = (0..100).map(|i| format!("10.0.{i}.0/24")).collect();
+        let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+        let cidrs = TrustedCidrs::<128>::try_from(refs.as_slice()).expect("caller-chosen capacity");
+        assert_eq!(cidrs.len(), 100);
+        assert!(cidrs.allows("10.0.42.7".parse().expect("ip")));
     }
 }

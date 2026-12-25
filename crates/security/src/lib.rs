@@ -35,15 +35,15 @@ pub use canonical::canonicalize_path;
 pub use csp_nonce::{nonce_from_entropy, render_with_nonce};
 #[cfg(feature = "alloc")]
 pub use csrf_rules::{
-    CsrfBody, CsrfCookieMode, CsrfRoute, generate_csrf_token, is_exempt_path,
-    issue_csrf_cookie_with_max_age, issue_csrf_cookie_with_mode, verify_csrf_request,
+    CsrfBody, CsrfCookieMode, CsrfRoute, CsrfSameSite, generate_csrf_token, is_exempt_path,
+    issue_csrf_cookie_with_attrs, issue_csrf_cookie_with_max_age, issue_csrf_cookie_with_mode, verify_csrf_request,
 };
 #[cfg(feature = "alloc")]
 pub use csrf_signing::{
     CSRF_TOKEN_TTL_SECS, CsrfContext, mint_signed_csrf_token, verify_signed_csrf_token,
 };
 pub use log::{
-    LogValue, escape_json_string, escape_log_value, format_structured_log,
+    LogValue, escape_json_string, escape_log_value, format_structured_log, redact_pii, redact_pii_with_min_digits,
     format_typed_log, format_typed_log_json,
 };
 pub use outbound::HeaderSanitize;
@@ -54,4 +54,4 @@ pub use policies::{
 #[cfg(feature = "alloc")]
 pub use profiles::{SsrfProfile, TrustedCidrs, VlanSsrfPolicy};
 pub use ssrf::{SsrfPolicy, fuzz_parse_ssrf};
-pub use webhook::{WebhookIdCache, fuzz_parse_webhook, verify_webhook_signature};
+pub use webhook::{WEBHOOK_REPLAY_WINDOW_MS, WebhookIdCache, fuzz_parse_webhook, verify_webhook_signature};

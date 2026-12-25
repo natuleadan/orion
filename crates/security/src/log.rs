@@ -72,8 +72,14 @@ pub const PII_MIN_DIGITS: usize = 8;
 /// hyphenated numbers, and IP literals are preserved.
 #[must_use]
 pub fn redact_pii(input: &str) -> String {
+    redact_pii_with_min_digits(input, PII_MIN_DIGITS)
+}
+
+/// Like [`redact_pii`] with a caller-chosen digit-run threshold.
+#[must_use]
+pub fn redact_pii_with_min_digits(input: &str, min_digits: usize) -> String {
     let mut redacted = String::with_capacity(input.len());
-    redact_pii_into(input, &mut redacted, RedactionMode::Plain);
+    redact_pii_into(input, &mut redacted, RedactionMode::Plain, min_digits);
     redacted
 }
 
@@ -103,16 +109,16 @@ enum RedactionMode {
 /// assert_eq!(line, "note=mail [REDACTED]\\nnext");
 /// ```
 pub fn write_redacted_escaped(out: &mut String, input: &str) {
-    redact_pii_into(input, out, RedactionMode::Escaped);
+    redact_pii_into(input, out, RedactionMode::Escaped, PII_MIN_DIGITS);
 }
 
-fn redact_pii_into(input: &str, redacted: &mut String, mode: RedactionMode) {
+fn redact_pii_into(input: &str, redacted: &mut String, mode: RedactionMode, min_digits: usize) {
     let bytes = input.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index].is_ascii_digit() {
             let end = digit_end(bytes, index);
-            if end - index >= PII_MIN_DIGITS {
+            if end - index >= min_digits {
                 redacted.push_str(PII_REDACTION);
                 index = end;
                 continue;

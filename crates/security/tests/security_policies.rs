@@ -343,7 +343,7 @@ fn vlan_profile_delegates_to_baseline_table() {
         .validate_ip("169.254.169.254".parse::<IpAddr>().expect("ip"))
         .is_err());
     assert_eq!(
-        TrustedCidrs::try_from(["10.0.0.0/33"].as_slice()),
+        TrustedCidrs::<64>::try_from(["10.0.0.0/33"].as_slice()),
         Err(SecurityError::InvalidCidr)
     );
 }
@@ -476,4 +476,19 @@ fn host_parser_adversarial_cases() {
     assert!(hosts.validate("example.org").is_err(), "wildcard excludes apex");
     assert!(AllowedHosts::try_new(["bad_host"]).is_err());
     assert!(AllowedHosts::try_new(["*"]).expect("wildcard-all").validate("anything.example").is_ok());
+}
+
+#[test]
+fn webhook_replay_window_and_pii_threshold_are_caller_supplied() {
+    use orion_security::{WebhookIdCache, redact_pii, redact_pii_with_min_digits};
+    struct StepClock(u64);
+    impl orion_contracts::MonotonicClockPort for StepClock {
+        fn now_ms(&self) -> u64 { self.0 }
+    }
+    let mut cache = WebhookIdCache::new(4).with_replay_window_ms(10);
+    assert!(!cache.check_and_insert_with_clock("id-1", &StepClock(100)).expect("first"));
+    assert!(cache.check_and_insert_with_clock("id-1", &StepClock(105)).expect("within window"));
+    assert!(cache.check_and_insert_with_clock("id-1", &StepClock(200)).is_err(), "stale redelivery rejected under caller window");
+    assert!(redact_pii_with_min_digits("pin 1234 end", 4).contains("[REDACTED]"), "lower caller threshold redacts shorter digit runs");
+    assert!(!redact_pii("pin 1234 end").contains("[REDACTED]"), "default threshold leaves short runs intact");
 }

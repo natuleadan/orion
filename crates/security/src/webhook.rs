@@ -58,6 +58,7 @@ struct Delivery {
 #[derive(Debug, Clone, Default)]
 pub struct WebhookIdCache {
     capacity: usize,
+    replay_window_ms: u64,
     ids: VecDeque<Delivery>,
 }
 
@@ -66,8 +67,16 @@ impl WebhookIdCache {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            replay_window_ms: WEBHOOK_REPLAY_WINDOW_MS,
             ids: VecDeque::new(),
         }
+    }
+
+    /// Sets the redelivery freshness window in milliseconds.
+    #[must_use]
+    pub fn with_replay_window_ms(mut self, window_ms: u64) -> Self {
+        self.replay_window_ms = window_ms;
+        self
     }
 
     /// Returns `true` for a repeated `webhook-id`; otherwise records it.
@@ -100,7 +109,7 @@ impl WebhookIdCache {
     ) -> Result<bool, SecurityError> {
         let now_ms = clock.now_ms();
         if let Some(entry) = self.ids.iter().find(|entry| entry.id.as_str() == webhook_id) {
-            return if entry.inserted_ms.abs_diff(now_ms) <= WEBHOOK_REPLAY_WINDOW_MS {
+            return if entry.inserted_ms.abs_diff(now_ms) <= self.replay_window_ms {
                 Ok(true)
             } else {
                 Err(SecurityError::InvalidWebhookSignature)

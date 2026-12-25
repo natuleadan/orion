@@ -105,6 +105,31 @@ pub fn verify_csrf_request(ctx: &CsrfContext<'_>) -> Result<(), SecurityError> {
     Ok(())
 }
 
+/// `SameSite` attribute carried by an issued CSRF cookie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum CsrfSameSite {
+    /// Restrict the cookie to same-site requests (default).
+    #[default]
+    Strict,
+    /// Allow top-level cross-site safe-method sends.
+    Lax,
+    /// Allow cross-site sends (requires `Secure` in browsers).
+    None,
+}
+
+impl CsrfSameSite {
+    /// Returns the wire spelling of this attribute value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "Strict",
+            Self::Lax => "Lax",
+            Self::None => "None",
+        }
+    }
+}
+
 /// Cookie attributes applied when issuing or rotating a double-submit CSRF cookie.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -170,6 +195,20 @@ pub fn issue_csrf_cookie_with_max_age(
     mode: CsrfCookieMode,
     max_age_secs: Option<u64>,
 ) -> Result<String, SecurityError> {
+    issue_csrf_cookie_with_attrs(token, mode, max_age_secs, CsrfSameSite::Strict)
+}
+
+/// Builds a `Set-Cookie` value with an explicit `SameSite` choice.
+///
+/// # Errors
+///
+/// Returns [`SecurityError`] like [`issue_csrf_cookie_with_max_age`].
+pub fn issue_csrf_cookie_with_attrs(
+    token: &str,
+    mode: CsrfCookieMode,
+    max_age_secs: Option<u64>,
+    same_site: CsrfSameSite,
+) -> Result<String, SecurityError> {
     if has_crlf_or_nul(token) {
         return Err(SecurityError::CrlfInjection);
     }
@@ -178,10 +217,11 @@ pub fn issue_csrf_cookie_with_max_age(
     {
         return Err(SecurityError::CsrfRejected);
     }
-    let base = match mode {
-        CsrfCookieMode::Secure => format!("csrf_token={token}; Path=/; SameSite=Strict; Secure"),
-        CsrfCookieMode::Plain => format!("csrf_token={token}; Path=/; SameSite=Strict"),
+    let secure_suffix = match mode {
+        CsrfCookieMode::Secure => "; Secure",
+        CsrfCookieMode::Plain => "",
     };
+    let base = format!("csrf_token={token}; Path=/; SameSite={}{secure_suffix}", same_site.as_str());
     Ok(match max_age_secs {
         Some(secs) => format!("{base}; Max-Age={secs}"),
         None => base,
@@ -267,5 +307,14 @@ mod tests {
             .with_cookie_token(None)
             .with_header_token(None);
         assert_eq!(verify_csrf_request(&ctx), Err(SecurityError::CsrfRejected));
+    }
+
+    #[test]
+    fn same_site_choice_reaches_the_cookie_string() {
+        let lax = super::issue_csrf_cookie_with_attrs("0123456789abcdef0123456789abcdef", super::CsrfCookieMode::Plain, None, super::CsrfSameSite::Lax).expect("lax cookie");
+        assert!(lax.contains("SameSite=Lax"), "{lax}");
+        assert!(!lax.contains("Strict"), "{lax}");
+        let strict = super::issue_csrf_cookie_with_max_age("0123456789abcdef0123456789abcdef", super::CsrfCookieMode::Secure, None).expect("strict cookie");
+        assert!(strict.contains("SameSite=Strict; Secure"), "{strict}");
     }
 }

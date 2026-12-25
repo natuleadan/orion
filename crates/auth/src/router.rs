@@ -76,6 +76,7 @@ pub struct AuthRouter {
     one_time: Option<InMemoryRevocationList>,
     cookie_aead: Option<CookieAead>,
     expected_peer: Option<PeerCredentials>,
+    ticket_max_lifetime_secs: u64,
     tenant_guard: TenantGuard,
     #[cfg(target_has_atomic = "ptr")]
     pub(crate) asymmetric: Option<alloc::sync::Arc<dyn crate::asymmetric_jwt::AsymmetricBearerVerifier>>,
@@ -98,6 +99,7 @@ impl AuthRouter {
             one_time: None,
             cookie_aead: None,
             expected_peer: None,
+            ticket_max_lifetime_secs: MAX_TICKET_LIFETIME_SECS,
             tenant_guard: TenantGuard::default(),
             #[cfg(target_has_atomic = "ptr")]
             asymmetric: None,
@@ -141,6 +143,10 @@ impl AuthRouter {
     pub fn revoke_internal_token(&mut self, secret: &str) -> bool {
         self.internal_tokens.remove(&secret_digest(secret)).is_some()
     }
+
+    /// Sets the maximum accepted query-ticket lifetime in seconds (`0` = no cap).
+    #[must_use]
+    pub fn with_ticket_max_lifetime(mut self, secs: u64) -> Self { self.ticket_max_lifetime_secs = secs; self }
 
  /// Attaches a [`TokenIssuer`] for `Bearer` / `Cookie` JWT verification.
     #[must_use]
@@ -430,7 +436,7 @@ impl AuthRouter {
     /// correctly signed; bulk revocation applies as for access tokens.
     fn verify_ticket(&self, issuer: &TokenIssuer, ticket: &str, now_unix: u64) -> Option<TokenClaims> {
         let claims = issuer.verify(ticket, "ticket", now_unix).ok()?;
-        if claims.exp.saturating_sub(claims.iat) > MAX_TICKET_LIFETIME_SECS {
+        if self.ticket_max_lifetime_secs > 0 && claims.exp.saturating_sub(claims.iat) > self.ticket_max_lifetime_secs {
             return None;
         }
         if let Some(&min_iat) = self.tokens_valid_after.get(&claims.sub)
