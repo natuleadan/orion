@@ -10,6 +10,7 @@ extern crate std;
 #[cfg(feature = "alloc")]
 pub mod content_codec;
 pub mod error;
+pub mod depth_limits;
 #[cfg(feature = "json")]
 pub mod json;
 #[cfg(feature = "json")]
@@ -53,21 +54,22 @@ pub mod compression;
 pub use content_codec::{CodecEntry, CodecValue, sanitize_csv_cell, select as select_content_codec};
 pub use error::CodecError;
 #[cfg(feature = "json")]
-pub use cbor::{decode_cbor, encode_cbor};
+pub use cbor::{decode_cbor, decode_cbor_with_limits, encode_cbor, encode_cbor_with_limits};
 #[cfg(feature = "json")]
-pub use msgpack::{decode_msgpack, encode_msgpack};
+pub use msgpack::{decode_msgpack, decode_msgpack_with_limits, encode_msgpack, encode_msgpack_with_limits};
 #[cfg(feature = "json")]
-pub use xml_codec::{decode_xml, encode_xml};
+pub use xml_codec::{decode_xml, decode_xml_with_limits, encode_xml, encode_xml_with_limits};
 #[cfg(feature = "json5")]
 pub use json5::{parse_json5, parse_json5_with_limits};
 #[cfg(feature = "json")]
 pub use json_codec::{DefaultJsonCodec, JsonCodec};
+pub use depth_limits::DepthLimits;
 #[cfg(feature = "json")]
 pub use json::{
     JsonLimits, JsonParseError, JsonValue, NdjsonDecoder, fuzz_parse_json, parse_json,
     parse_json_detailed, parse_json_with_limits, parse_json_with_limits_detailed,
     parse_json_with_limits_detailed_and_scanner, parse_json_with_scanner,
-    reject_unknown_fields, to_json_string,
+    reject_unknown_fields, to_json_string, to_json_string_with_limits,
 };
 #[cfg(feature = "json")]
 pub use json_pointer::{
@@ -103,7 +105,7 @@ pub use toml::OsEnvSource;
 #[cfg(feature = "toml")]
 pub use toml::{
     EnvSource, MapEnvSource, TomlValue, check_plaintext_secrets, expand_env_vars,
-    fuzz_parse_toml, parse_byte_size, parse_toml,
+    TomlLimits, fuzz_parse_toml, parse_byte_size, parse_toml, parse_toml_with_limits,
 };
 #[cfg(feature = "toml")]
 pub use toml_config::{

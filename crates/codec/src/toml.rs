@@ -71,7 +71,51 @@ pub enum TomlValue {
 /// # Errors
 ///
 /// Returns [`CodecError::InvalidToml`] on syntax errors or duplicate keys.
-pub fn parse_toml(input: &str) -> Result<BTreeMap<String, TomlValue>, CodecError> {
+/// Size and nesting ceilings for TOML parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TomlLimits {
+    /// Maximum input byte length.
+    pub max_bytes: usize,
+    /// Maximum inline-array nesting depth.
+    pub max_depth: usize,
+}
+
+impl Default for TomlLimits {
+    fn default() -> Self {
+        Self { max_bytes: 1_048_576, max_depth: 256 }
+    }
+}
+
+/// Parses TOML under the default ceilings ([`TomlLimits::default`]).
+///
+/// # Errors
+///
+/// Returns [`CodecError`] on malformed TOML or past a default ceiling.
+pub fn parse_toml(input: &str) -> Result<BTreeMap<String, TomlValue>, CodecError> { parse_toml_with_limits(input, &TomlLimits::default()) }
+
+/// Parses TOML under explicit size and nesting ceilings.
+///
+/// # Errors
+///
+/// Returns [`CodecError`] like [`parse_toml`], or
+/// [`CodecError::SizeLimitExceeded`] past either ceiling.
+pub fn parse_toml_with_limits(input: &str, limits: &TomlLimits) -> Result<BTreeMap<String, TomlValue>, CodecError> {
+    if input.len() > limits.max_bytes {
+        return Err(CodecError::SizeLimitExceeded);
+    }
+    let mut bracket_depth = 0_usize;
+    for byte in input.bytes() {
+        match byte {
+            b'[' => {
+                bracket_depth += 1;
+                if bracket_depth > limits.max_depth {
+                    return Err(CodecError::SizeLimitExceeded);
+                }
+            }
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            _ => {}
+        }
+    }
     let mut root: BTreeMap<String, TomlValue> = BTreeMap::new();
     let mut current_section: Option<String> = None;
 

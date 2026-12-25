@@ -11,7 +11,6 @@ use alloc::vec::Vec;
 use crate::error::CodecError;
 use crate::json::JsonValue;
 
-const MAX_DEPTH: usize = 256;
 
 fn head(out: &mut Vec<u8>, major: u8, arg: u64) {
     let base = major << 5;
@@ -39,13 +38,22 @@ fn head(out: &mut Vec<u8>, major: u8, arg: u64) {
 /// Returns [`CodecError::NonFiniteNumber`] for non-finite floats and
 /// [`CodecError::InvalidJson`] for raw numbers that fit neither `i64` nor `f64`.
 pub fn encode_cbor(value: &JsonValue) -> Result<Vec<u8>, CodecError> {
+    encode_cbor_with_limits(value, &crate::depth_limits::DepthLimits::default())
+}
+
+/// Encodes one value under an explicit depth ceiling.
+///
+/// # Errors
+///
+/// Returns [`CodecError`] on non-finite floats or past the depth ceiling.
+pub fn encode_cbor_with_limits(value: &JsonValue, limits: &crate::depth_limits::DepthLimits) -> Result<Vec<u8>, CodecError> {
     let mut out = Vec::new();
-    encode_into(value, &mut out, 0)?;
+    encode_into(value, &mut out, 0, *limits)?;
     Ok(out)
 }
 
-fn encode_into(value: &JsonValue, out: &mut Vec<u8>, depth: usize) -> Result<(), CodecError> {
-    if depth > MAX_DEPTH {
+fn encode_into(value: &JsonValue, out: &mut Vec<u8>, depth: usize, limits: crate::depth_limits::DepthLimits) -> Result<(), CodecError> {
+    if depth > limits.max_depth {
         return Err(CodecError::SizeLimitExceeded);
     }
     match value {
@@ -61,7 +69,7 @@ fn encode_into(value: &JsonValue, out: &mut Vec<u8>, depth: usize) -> Result<(),
         }
         JsonValue::RawNumber(text) => {
             if let Ok(n) = text.parse::<i64>() {
-                return encode_into(&JsonValue::Integer(n), out, depth + 1);
+                return encode_into(&JsonValue::Integer(n), out, depth + 1, limits);
             }
             if let Ok(n) = text.parse::<u64>() {
                 head(out, 0, n);
@@ -71,7 +79,7 @@ fn encode_into(value: &JsonValue, out: &mut Vec<u8>, depth: usize) -> Result<(),
                 && let Ok(f) = text.parse::<f64>()
                 && f.is_finite()
             {
-                return encode_into(&JsonValue::Float(f), out, depth + 1);
+                return encode_into(&JsonValue::Float(f), out, depth + 1, limits);
             }
             // Bignum: tag 2 (or 3 for negatives) over the magnitude bytes.
             let negative = text.starts_with('-');
@@ -99,7 +107,7 @@ fn encode_into(value: &JsonValue, out: &mut Vec<u8>, depth: usize) -> Result<(),
         JsonValue::Array(items) => {
             head(out, 4, u64::try_from(items.len()).unwrap_or(u64::MAX));
             for item in items {
-                encode_into(item, out, depth + 1)?;
+                encode_into(item, out, depth + 1, limits)?;
             }
         }
         JsonValue::Object(map) => {
@@ -107,7 +115,7 @@ fn encode_into(value: &JsonValue, out: &mut Vec<u8>, depth: usize) -> Result<(),
             for (key, entry) in map {
                 head(out, 3, u64::try_from(key.len()).unwrap_or(u64::MAX));
                 out.extend_from_slice(key.as_bytes());
-                encode_into(entry, out, depth + 1)?;
+                encode_into(entry, out, depth + 1, limits)?;
             }
         }
     }
@@ -117,6 +125,7 @@ fn encode_into(value: &JsonValue, out: &mut Vec<u8>, depth: usize) -> Result<(),
 struct Cursor<'a> {
     bytes: &'a [u8],
     pos: usize,
+    max_depth: usize,
 }
 
 impl Cursor<'_> {
@@ -143,7 +152,16 @@ fn read_exact<'a>(cursor: &mut Cursor<'a>, count: usize) -> Result<&'a [u8], Cod
 /// Returns [`CodecError::InvalidJson`] for malformed CBOR and
 /// [`CodecError::NonFiniteNumber`] for non-finite floats.
 pub fn decode_cbor(bytes: &[u8]) -> Result<JsonValue, CodecError> {
-    let mut cursor = Cursor { bytes, pos: 0 };
+    decode_cbor_with_limits(bytes, &crate::depth_limits::DepthLimits::default())
+}
+
+/// Decodes one CBOR value under an explicit depth ceiling.
+///
+/// # Errors
+///
+/// Returns [`CodecError`] on malformed input or past the depth ceiling.
+pub fn decode_cbor_with_limits(bytes: &[u8], limits: &crate::depth_limits::DepthLimits) -> Result<JsonValue, CodecError> {
+    let mut cursor = Cursor { bytes, pos: 0, max_depth: limits.max_depth };
     let value = decode_value(&mut cursor, 0)?.ok_or(CodecError::InvalidJson)?;
     if cursor.pos != bytes.len() {
         return Err(CodecError::InvalidJson);
@@ -318,7 +336,7 @@ fn decode_map(cursor: &mut Cursor<'_>, arg: Option<u64>, depth: usize) -> Result
 
 /// Decodes one item; `Ok(None)` signals the indefinite-length break byte.
 fn decode_value(cursor: &mut Cursor<'_>, depth: usize) -> Result<Option<JsonValue>, CodecError> {
-    if depth > MAX_DEPTH {
+    if depth > cursor.max_depth {
         return Err(CodecError::SizeLimitExceeded);
     }
     let initial = cursor.byte()?;

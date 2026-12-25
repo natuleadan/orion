@@ -136,3 +136,30 @@ fn codec_property_1000_cases_json_and_gzip_roundtrip() {
         assert!(encoded.contains(&format!("{val}")));
     }
 }
+
+#[test]
+fn binary_decoder_depth_ceilings_are_caller_supplied() {
+    // CBOR: array(1) nested four deep around integer 1.
+    let nested_cbor: &[u8] = &[0x81, 0x81, 0x81, 0x81, 0x01];
+    let tight = orion_codec::DepthLimits { max_depth: 3 };
+    assert!(orion_codec::decode_cbor_with_limits(nested_cbor, &tight).is_err(), "depth four exceeds a ceiling of three");
+    let roomy = orion_codec::DepthLimits { max_depth: 16 };
+    assert!(orion_codec::decode_cbor_with_limits(nested_cbor, &roomy).is_ok(), "raised ceiling admits the same bytes");
+    assert!(orion_codec::decode_cbor(nested_cbor).is_ok(), "default ceiling unchanged");
+
+    let nested_xml = b"<a><b><c><d>x</d></c></b></a>";
+    let tight_xml = orion_codec::DepthLimits { max_depth: 2 };
+    assert!(orion_codec::decode_xml_with_limits(nested_xml, &tight_xml).is_err(), "xml depth ceiling enforced");
+    assert!(orion_codec::decode_xml_with_limits(nested_xml, &roomy).is_ok(), "xml raised ceiling admits");
+}
+
+#[test]
+fn binary_encoders_honor_caller_depth_ceilings() {
+    let deep = orion_codec::JsonValue::Array(vec![orion_codec::JsonValue::Array(vec![orion_codec::JsonValue::Array(vec![orion_codec::JsonValue::Integer(1)])])]);
+    let tight = orion_codec::DepthLimits { max_depth: 1 };
+    assert!(orion_codec::encode_cbor_with_limits(&deep, &tight).is_err(), "cbor encode depth ceiling enforced");
+    assert!(orion_codec::encode_msgpack_with_limits(&deep, &tight).is_err(), "msgpack encode depth ceiling enforced");
+    assert!(orion_codec::encode_cbor(&deep).is_ok(), "default encode ceiling unchanged");
+    assert!(orion_codec::to_json_string_with_limits(&deep, &tight).is_err(), "json writer depth ceiling enforced");
+    assert!(orion_codec::parse_toml_with_limits("a = 1", &orion_codec::TomlLimits { max_bytes: 2, max_depth: 4 }).is_err(), "toml byte ceiling enforced");
+}

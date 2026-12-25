@@ -10,7 +10,6 @@ use alloc::vec::Vec;
 use crate::error::CodecError;
 use crate::json::JsonValue;
 
-const MAX_DEPTH: usize = 256;
 
 /// Encodes `value` as one `MessagePack` object.
 ///
@@ -19,8 +18,17 @@ const MAX_DEPTH: usize = 256;
 /// Returns [`CodecError::NonFiniteNumber`] for non-finite floats and
 /// [`CodecError::InvalidJson`] for raw numbers outside `i64`/`f64` range.
 pub fn encode_msgpack(value: &JsonValue) -> Result<Vec<u8>, CodecError> {
+    encode_msgpack_with_limits(value, &crate::depth_limits::DepthLimits::default())
+}
+
+/// Encodes one value under an explicit depth ceiling.
+///
+/// # Errors
+///
+/// Returns [`CodecError`] on non-finite floats or past the depth ceiling.
+pub fn encode_msgpack_with_limits(value: &JsonValue, limits: &crate::depth_limits::DepthLimits) -> Result<Vec<u8>, CodecError> {
     let mut out = Vec::new();
-    encode_into(value, &mut out, 0)?;
+    encode_into(value, &mut out, 0, *limits)?;
     Ok(out)
 }
 
@@ -113,8 +121,8 @@ fn encode_map_header(out: &mut Vec<u8>, len: usize) -> Result<(), CodecError> {
     Ok(())
 }
 
-fn encode_into(value: &JsonValue, out: &mut Vec<u8>, depth: usize) -> Result<(), CodecError> {
-    if depth > MAX_DEPTH {
+fn encode_into(value: &JsonValue, out: &mut Vec<u8>, depth: usize, limits: crate::depth_limits::DepthLimits) -> Result<(), CodecError> {
+    if depth > limits.max_depth {
         return Err(CodecError::SizeLimitExceeded);
     }
     match value {
@@ -131,7 +139,7 @@ fn encode_into(value: &JsonValue, out: &mut Vec<u8>, depth: usize) -> Result<(),
                 && let Ok(f) = text.parse::<f64>()
                 && f.is_finite()
             {
-                return encode_into(&JsonValue::Float(f), out, depth + 1);
+                return encode_into(&JsonValue::Float(f), out, depth + 1, limits);
             } else {
                 return Err(CodecError::InvalidJson);
             }
@@ -150,7 +158,7 @@ fn encode_into(value: &JsonValue, out: &mut Vec<u8>, depth: usize) -> Result<(),
         JsonValue::Array(items) => {
             encode_array_header(out, items.len())?;
             for item in items {
-                encode_into(item, out, depth + 1)?;
+                encode_into(item, out, depth + 1, limits)?;
             }
         }
         JsonValue::Object(map) => {
@@ -158,7 +166,7 @@ fn encode_into(value: &JsonValue, out: &mut Vec<u8>, depth: usize) -> Result<(),
             for (key, entry) in map {
                 encode_str_header(out, key.len())?;
                 out.extend_from_slice(key.as_bytes());
-                encode_into(entry, out, depth + 1)?;
+                encode_into(entry, out, depth + 1, limits)?;
             }
         }
     }
@@ -168,6 +176,7 @@ fn encode_into(value: &JsonValue, out: &mut Vec<u8>, depth: usize) -> Result<(),
 struct Cursor<'a> {
     bytes: &'a [u8],
     pos: usize,
+    max_depth: usize,
 }
 
 impl Cursor<'_> {
@@ -208,7 +217,16 @@ fn read_be_u64(cursor: &mut Cursor<'_>) -> Result<u64, CodecError> {
 /// Returns [`CodecError::InvalidJson`] for malformed input (including
 /// extension types) and [`CodecError::NonFiniteNumber`] for non-finite floats.
 pub fn decode_msgpack(bytes: &[u8]) -> Result<JsonValue, CodecError> {
-    let mut cursor = Cursor { bytes, pos: 0 };
+    decode_msgpack_with_limits(bytes, &crate::depth_limits::DepthLimits::default())
+}
+
+/// Decodes one `MessagePack` value under an explicit depth ceiling.
+///
+/// # Errors
+///
+/// Returns [`CodecError`] on malformed input or past the depth ceiling.
+pub fn decode_msgpack_with_limits(bytes: &[u8], limits: &crate::depth_limits::DepthLimits) -> Result<JsonValue, CodecError> {
+    let mut cursor = Cursor { bytes, pos: 0, max_depth: limits.max_depth };
     let value = decode_value(&mut cursor, 0)?;
     if cursor.pos != bytes.len() {
         return Err(CodecError::InvalidJson);
@@ -221,7 +239,7 @@ fn decode_len16(cursor: &mut Cursor<'_>) -> Result<usize, CodecError> {
 }
 
 fn decode_value(cursor: &mut Cursor<'_>, depth: usize) -> Result<JsonValue, CodecError> {
-    if depth > MAX_DEPTH {
+    if depth > cursor.max_depth {
         return Err(CodecError::SizeLimitExceeded);
     }
     let marker = cursor.byte()?;

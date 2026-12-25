@@ -168,7 +168,7 @@ pub(crate) fn is_valid_number_lexeme(lexeme: &str) -> bool {
     }
     pos == bytes.len()
 }
-pub use crate::json_write::{to_json_string, to_json_string_pretty, to_json_string_pretty_with_indent};
+pub use crate::json_write::{to_json_string, to_json_string_pretty, to_json_string_pretty_with_indent, to_json_string_with_limits};
 struct JsonParser<'a, 's> {
     bytes: &'a [u8],
     pos: usize,

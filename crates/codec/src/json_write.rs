@@ -14,8 +14,18 @@ use crate::json::{JsonValue, is_valid_number_lexeme};
 /// [`CodecError::InvalidJson`] if a [`JsonValue::RawNumber`] lexeme is not a
 /// syntactically valid JSON number.
 pub fn to_json_string(value: &JsonValue) -> Result<String, CodecError> {
+    to_json_string_with_limits(value, &crate::depth_limits::DepthLimits::default())
+}
+
+/// Serializes under an explicit nesting-depth ceiling.
+///
+/// # Errors
+///
+/// Returns [`CodecError`] like [`to_json_string`], or
+/// [`CodecError::SizeLimitExceeded`] past the depth ceiling.
+pub fn to_json_string_with_limits(value: &JsonValue, limits: &crate::depth_limits::DepthLimits) -> Result<String, CodecError> {
     let mut out = String::new();
-    write_json_value(value, &mut out, None, 0)?;
+    write_json_value(value, &mut out, None, 0, limits.max_depth)?;
     Ok(out)
 }
 
@@ -46,7 +56,7 @@ pub fn to_json_string_pretty_with_indent(value: &JsonValue, indent: &str) -> Res
         return Err(CodecError::InvalidJson);
     }
     let mut out = String::new();
-    write_json_value(value, &mut out, Some(indent), 0)?;
+    write_json_value(value, &mut out, Some(indent), 0, crate::depth_limits::DepthLimits::default().max_depth)?;
     Ok(out)
 }
 
@@ -63,7 +73,10 @@ fn write_newline_indent(out: &mut String, indent: &str, depth: usize) {
     }
 }
 
-fn write_json_value(value: &JsonValue, out: &mut String, indent: Option<&str>, depth: usize) -> Result<(), CodecError> {
+fn write_json_value(value: &JsonValue, out: &mut String, indent: Option<&str>, depth: usize, max_depth: usize) -> Result<(), CodecError> {
+    if depth > max_depth {
+        return Err(CodecError::SizeLimitExceeded);
+    }
     match value {
         JsonValue::Null => out.push_str("null"),
         JsonValue::Bool(true) => out.push_str("true"),
@@ -98,7 +111,7 @@ fn write_json_value(value: &JsonValue, out: &mut String, indent: Option<&str>, d
                 if let Some(indent) = indent {
                     write_newline_indent(out, indent, depth + 1);
                 }
-                write_json_value(item, out, indent, depth + 1)?;
+                write_json_value(item, out, indent, depth + 1, max_depth)?;
             }
             if let Some(indent) = indent {
                 write_newline_indent(out, indent, depth);
@@ -123,7 +136,7 @@ fn write_json_value(value: &JsonValue, out: &mut String, indent: Option<&str>, d
                 if indent.is_some() {
                     out.push(' ');
                 }
-                write_json_value(v, out, indent, depth + 1)?;
+                write_json_value(v, out, indent, depth + 1, max_depth)?;
             }
             if let Some(indent) = indent {
                 write_newline_indent(out, indent, depth);

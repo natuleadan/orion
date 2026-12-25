@@ -16,7 +16,6 @@ use alloc::vec::Vec;
 use crate::error::CodecError;
 use crate::json::JsonValue;
 
-const MAX_DEPTH: usize = 256;
 
 fn is_valid_xml_name(name: &str) -> bool {
     let mut chars = name.chars();
@@ -67,8 +66,8 @@ fn scalar_text(value: &JsonValue) -> Result<String, CodecError> {
     })
 }
 
-fn encode_element(out: &mut String, name: &str, value: &JsonValue, depth: usize) -> Result<(), CodecError> {
-    if depth > MAX_DEPTH {
+fn encode_element(out: &mut String, name: &str, value: &JsonValue, depth: usize, limits: crate::depth_limits::DepthLimits) -> Result<(), CodecError> {
+    if depth > limits.max_depth {
         return Err(CodecError::SizeLimitExceeded);
     }
     if !is_valid_xml_name(name) {
@@ -83,7 +82,7 @@ fn encode_element(out: &mut String, name: &str, value: &JsonValue, depth: usize)
                 return Ok(());
             }
             for item in items {
-                encode_element(out, name, item, depth + 1)?;
+                encode_element(out, name, item, depth + 1, limits)?;
             }
             Ok(())
         }
@@ -108,7 +107,7 @@ fn encode_element(out: &mut String, name: &str, value: &JsonValue, depth: usize)
                 if key == "#text" {
                     escape_text_into(out, &scalar_text(entry)?);
                 } else if !key.starts_with('@') {
-                    encode_element(out, key, entry, depth + 1)?;
+                    encode_element(out, key, entry, depth + 1, limits)?;
                 }
             }
             out.push_str("</");
@@ -135,36 +134,36 @@ fn encode_element(out: &mut String, name: &str, value: &JsonValue, depth: usize)
     }
 }
 
-/// Encodes `value` as an XML document. A single-key top-level object uses
-/// that key as the root element; anything else is wrapped in `<root>`.
-///
+/// Encodes `value` as an XML document (single-key objects become the root element).
 /// # Errors
-///
-/// Returns [`CodecError::InvalidJson`] for invalid element/attribute names
-/// or non-string attribute values, and [`CodecError::NonFiniteNumber`] for
-/// non-finite floats.
-pub fn encode_xml(value: &JsonValue) -> Result<String, CodecError> {
+/// Returns [`CodecError::InvalidJson`] for invalid names, and [`CodecError::NonFiniteNumber`] for non-finite floats.
+pub fn encode_xml(value: &JsonValue) -> Result<String, CodecError> { encode_xml_with_limits(value, &crate::depth_limits::DepthLimits::default()) }
+
+/// Encodes one value under an explicit depth ceiling.
+/// # Errors
+/// Returns [`CodecError`] on invalid names, unsupported shapes, or past the depth ceiling.
+pub fn encode_xml_with_limits(value: &JsonValue, limits: &crate::depth_limits::DepthLimits) -> Result<String, CodecError> {
     let mut out = String::new();
     match value {
         JsonValue::Object(map) if map.len() == 1 => {
             let (name, inner) = map.iter().next().ok_or(CodecError::InvalidJson)?;
-            encode_element(&mut out, name, inner, 0)?;
+            encode_element(&mut out, name, inner, 0, *limits)?;
         }
         JsonValue::Array(items) => {
             out.push_str("<root>");
             for item in items {
-                encode_element(&mut out, "item", item, 0)?;
+                encode_element(&mut out, "item", item, 0, *limits)?;
             }
             out.push_str("</root>");
         }
-        other => encode_element(&mut out, "root", other, 0)?,
+        other => encode_element(&mut out, "root", other, 0, *limits)?,
     }
     Ok(out)
 }
 
 struct Cursor<'a> {
     text: &'a str,
-    pos: usize,
+    pos: usize, max_depth: usize,
 }
 
 impl<'a> Cursor<'a> {
@@ -292,7 +291,7 @@ fn parse_name(cursor: &mut Cursor<'_>) -> Result<String, CodecError> {
 }
 
 fn parse_element(cursor: &mut Cursor<'_>, depth: usize) -> Result<(String, JsonValue), CodecError> {
-    if depth > MAX_DEPTH {
+    if depth > cursor.max_depth {
         return Err(CodecError::SizeLimitExceeded);
     }
     if !cursor.starts_with("<") || cursor.starts_with("</") {
@@ -430,8 +429,15 @@ fn finish_element(
 /// Returns [`CodecError::InvalidJson`] for malformed XML or non-UTF-8
 /// input and [`CodecError::SizeLimitExceeded`] past the depth cap.
 pub fn decode_xml(bytes: &[u8]) -> Result<JsonValue, CodecError> {
+    decode_xml_with_limits(bytes, &crate::depth_limits::DepthLimits::default())
+}
+
+/// Decodes one XML document under an explicit depth ceiling.
+/// # Errors
+/// Returns [`CodecError`] on malformed input or past the depth ceiling.
+pub fn decode_xml_with_limits(bytes: &[u8], limits: &crate::depth_limits::DepthLimits) -> Result<JsonValue, CodecError> {
     let text = core::str::from_utf8(bytes).map_err(|_e| CodecError::InvalidUtf8)?;
-    let mut cursor = Cursor { text, pos: 0 };
+    let mut cursor = Cursor { text, pos: 0, max_depth: limits.max_depth };
     cursor.skip_misc()?;
     let (root_name, inner) = parse_element(&mut cursor, 0)?;
     cursor.skip_misc()?;
