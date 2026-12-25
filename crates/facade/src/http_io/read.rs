@@ -16,18 +16,20 @@ use super::head::{expects_continue, parse_head_lines, write_continue};
 use super::timer::HeaderTimer;
 
 /// Reusable per-read settings shared by the buffered request reader entry points.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct ReadOptions {
     pub(crate) timeouts: ServerTimeouts,
     pub(crate) slot: RequestSlot,
     pub(crate) limits: HttpLimits,
     pub(crate) continue_mode: ContinueMode,
+    pub(crate) request_decoders: crate::http_gunzip::RequestDecoders,
 }
 
 impl ReadOptions {
     /// Builds options with default limits and `100-continue` disabled.
-    pub(crate) const fn new(timeouts: ServerTimeouts, slot: RequestSlot) -> Self {
-        Self { timeouts, slot, limits: HttpLimits::new(), continue_mode: ContinueMode::Disabled }
+    pub(crate) fn new(timeouts: ServerTimeouts, slot: RequestSlot) -> Self {
+        Self { timeouts, slot, limits: HttpLimits::new(), continue_mode: ContinueMode::Disabled,
+            request_decoders: crate::http_gunzip::RequestDecoders::default() }
     }
 }
 
@@ -84,9 +86,8 @@ pub(crate) async fn wait_first_byte_or_eof<S: tokio::io::AsyncRead + Unpin>(
     let budget_ms = match slot {
         RequestSlot::Initial => timeouts.read_header_ms,
         RequestSlot::Subsequent => timeouts.idle_keepalive_ms,
-    }
-    .max(1);
-    let budget = Duration::from_millis(budget_ms);
+    };
+    let budget = crate::server_config::deadline_budget(budget_ms);
     let (timed_out, read_result) = match timer {
         Some(timer) => {
             let mut sleep = timer.armed(budget);
@@ -138,7 +139,7 @@ async fn read_head<S: tokio::io::AsyncRead + Unpin>(
     timer: Option<&mut HeaderTimer>,
 ) -> Result<(String, String, BTreeMap<String, String>, bool), DomainError> {
     let ReadOptions { timeouts, limits, .. } = options;
-    let head_budget = Duration::from_millis(timeouts.read_header_ms.max(1));
+    let head_budget = crate::server_config::deadline_budget(timeouts.read_header_ms);
     let head_end = read_header_end(stream, buffer, head_budget, timeouts.header_progress_window(), timer, limits).await?;
     let head = std::str::from_utf8(&buffer.raw_buf()[..head_end]).map_err(|_err| bad_request("invalid head"))?;
     let parsed = match parse_head_lines(head, limits.max_headers, limits.http_version) {
@@ -168,11 +169,12 @@ async fn finish_body<S>(
     timeouts: ServerTimeouts,
     limits: HttpLimits,
     timer: Option<&mut HeaderTimer>,
+    request_decoders: &crate::http_gunzip::RequestDecoders,
 ) -> Result<ReadRequestOutcome, DomainError>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
-    let body_budget = Duration::from_millis(timeouts.read_body_ms.max(1));
+    let body_budget = crate::server_config::deadline_budget(timeouts.read_body_ms);
     let body = if let Some(bound) = resolve_body_framing(headers, max_body)? {
         let body_len = headers.get("content-length").map(|value| value.parse::<usize>().map_err(|_err| bad_request("invalid length"))).transpose()?.unwrap_or(0);
         if body_len > bound {
@@ -180,10 +182,9 @@ where
         }
         read_fixed_body(stream, buffer, body_len, body_budget, timer).await?
     } else {
-        crate::http_chunked::decode_chunked_body(stream, buffer, max_body, body_budget).await?
+        crate::http_chunked::decode_chunked_body_with_limits(stream, buffer, max_body, body_budget, &limits).await?
     };
-    let body = crate::http_gunzip::decode_gzip_if_needed(headers, body, max_body)?;
-    let _ = limits;
+    let body = crate::http_gunzip::decode_gzip_if_needed(headers, body, max_body, request_decoders)?;
     Ok(ReadRequestOutcome::Request(HttpRequest {
         method,
         path,
@@ -393,7 +394,7 @@ async fn finish_parsed<S: tokio::io::AsyncRead + Unpin>(
     timer: Option<&mut HeaderTimer>,
 ) -> Result<ReadRequestOutcome, DomainError> {
     let ParsedHead { method, path, mut headers, max_body, .. } = head;
-    finish_body(stream, buffer, method, path, &mut headers, max_body, options.timeouts, options.limits, timer).await
+    finish_body(stream, buffer, method, path, &mut headers, max_body, options.timeouts, options.limits, timer, &options.request_decoders).await
 }
 
 /// Parses the next HTTP/1.1 request from a reusable socket buffer.
@@ -411,11 +412,12 @@ where
     S: tokio::io::AsyncRead + Unpin,
     F: FnOnce(&str) -> usize,
 {
+    let request_decoders = options.request_decoders.clone(); let timeouts_copy = options.timeouts; let limits_copy = options.limits;
     let Some(head) = read_request_head(stream, buffer, max_body_for, options, None).await? else {
         return Ok(ReadRequestOutcome::Eof);
     };
     let ParsedHead { method, path, mut headers, max_body, .. } = head;
-    finish_body(stream, buffer, method, path, &mut headers, max_body, options.timeouts, options.limits, None).await
+    finish_body(stream, buffer, method, path, &mut headers, max_body, timeouts_copy, limits_copy, None, &request_decoders).await
 }
 
 /// Reads with an optional reusable header timer and `100 Continue` support.
@@ -430,7 +432,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     F: FnOnce(&str) -> usize,
 {
-    let Some(head) = read_request_head(stream, buffer, max_body_for, options, timer.as_deref_mut()).await? else {
+    let options = options.clone(); let Some(head) = read_request_head(stream, buffer, max_body_for, options.clone(), timer.as_deref_mut()).await? else {
         return Ok(ReadRequestOutcome::Eof);
     };
     if head.continue_requested {
@@ -452,7 +454,8 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     F: FnOnce(&str) -> usize,
 {
-    let Some(head) = read_request_head(stream, buffer, max_body_for, options, timer.as_deref_mut()).await? else {
+    let options = options.clone();
+    let Some(head) = read_request_head(stream, buffer, max_body_for, options.clone(), timer.as_deref_mut()).await? else {
         return Ok(ReadRequestOutcome::Eof);
     };
     finish_parsed(stream, buffer, head, options, timer).await

@@ -139,7 +139,7 @@ fn serve_https_jwks(cert: Vec<u8>, key: Vec<u8>, body: String) -> u16 {
                 cert_chain_pem: cert,
                 private_key_pem: key,
                 client_ca_pem: None,
-                min_tls_version: TlsMinVersion::default(),
+                min_tls_version: TlsMinVersion::default(), enable_early_data: false,
             })
             .expect("acceptor");
             let listener = tokio::net::TcpListener::from_std(listener).expect("listener");

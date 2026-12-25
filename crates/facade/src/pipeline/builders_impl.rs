@@ -12,6 +12,18 @@ impl Pipeline {
     /// Installs the CSRF signing key: enables signed expiring tokens.
     #[must_use]
     pub const fn with_csrf_signing_key(mut self, key: [u8; 32]) -> Self { self.csrf_signing_key = Some(key); self }
+
+    /// Opts out of signed CSRF tokens explicitly at pipeline level.
+    #[must_use]
+    pub const fn with_unsigned_csrf_tokens(mut self) -> Self { self.csrf_unsigned_opt_out = true; self }
+
+    /// Sets the signed CSRF token lifetime in seconds (default 1800).
+    #[must_use]
+    pub const fn with_csrf_token_ttl(mut self, ttl_secs: u64) -> Self { self.csrf_token_ttl_secs = ttl_secs; self }
+
+    /// Sets the `SameSite` attribute for issued CSRF cookies (default `Strict`).
+    #[must_use]
+    pub const fn with_csrf_cookie_same_site(mut self, same_site: orion_security::CsrfSameSite) -> Self { self.csrf_same_site = same_site; self }
     /// Records RED outcome counters at the `invoke` exit (opt-in).
     ///
     /// Off by default so the hot path pays no counter updates unless a

@@ -31,6 +31,13 @@ impl Pipeline {
         if matches!(csrf, CsrfEnforcement::Disabled) {
             return Ok(());
         }
+        if self.csrf_cookie_mode.is_some()
+            && self.csrf_signing_key.is_none()
+            && !self.csrf_unsigned_opt_out
+            && !super::response_policies::is_safe_http_method(req.method())
+        {
+            return Err(DomainError::new(ErrorKind::Forbidden, "CSRF_SIGNING_KEY_REQUIRED", "csrf signing key required"));
+        }
         let headers = req.headers();
         let scheme_is = |expected: &str| {
             headers.get("authorization").is_some_and(|value| {

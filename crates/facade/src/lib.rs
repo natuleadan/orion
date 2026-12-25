@@ -78,8 +78,8 @@ pub mod http_probe;
 pub(crate) mod http_gunzip;
 pub mod http_proxy;
 pub mod ip_filter;
-#[cfg(feature = "profiling")]
 pub mod profiling;
+pub use profiling::{ProfileCapturePort, ProfileFormat};
 pub mod stats_reporter;
 pub use stats_reporter::{StatsReporter, StatsSnapshot};
 pub use http_proxy::{HttpProxyAdapter, ProxyExchange, ProxyRequestModifier, ProxyResponseModifier};

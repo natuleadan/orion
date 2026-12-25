@@ -36,13 +36,13 @@ mod auth_ext_impl;
 /// Explicit composition root for an Orion application.
 #[expect(clippy::struct_excessive_bools, reason = "independent builder toggles on a wide composition struct")]
 pub struct AppBuilder {
-    mode: StartMode, bind: Option<BindAddress>, admin_bind: Option<SocketAddr>,
+    mode: StartMode, bind: Option<BindAddress>, admin_bind: Option<SocketAddr>, pub(crate) admin_max_connections: usize, pub(crate) profiler: Option<Arc<dyn crate::profiling::ProfileCapturePort>>,
     probe_config: Option<crate::mux::ProbeConfig>, admission: Option<crate::admission::ConnectionAdmission>,
     #[cfg(feature = "auth")]
     auth: Option<Arc<orion_auth::AuthRouter>>,
     #[cfg(feature = "auth")]
     basic_realm: Option<String>, pub(crate) auth_challenge_extras: crate::route_policies::ChallengeExtrasOwned, pub(crate) early_hints: Vec<String>,
-    csrf_signing_key: Option<[u8; 32]>, pub(crate) panic_reporting_mode: crate::pipeline::PanicReportingMode, auth_challenge_mode: crate::route_policies::AuthChallengeMode, request_id_mode: crate::route_policies::RequestIdMode, #[cfg(feature = "openapi")] pub(crate) openapi_derived: Option<crate::openapi_adapter::OpenApiDerivedConfig>, pub(crate) response_time_header_mode: orion_contracts::ResponseTimeHeaderMode, pub(crate) csrf_cookie_mode: Option<orion_security::CsrfCookieMode>, pub(crate) csrf_unsigned_opt_out: bool,
+    csrf_signing_key: Option<[u8; 32]>, pub(crate) panic_reporting_mode: crate::pipeline::PanicReportingMode, auth_challenge_mode: crate::route_policies::AuthChallengeMode, request_id_mode: crate::route_policies::RequestIdMode, #[cfg(feature = "openapi")] pub(crate) openapi_derived: Option<crate::openapi_adapter::OpenApiDerivedConfig>, pub(crate) response_time_header_mode: orion_contracts::ResponseTimeHeaderMode, pub(crate) csrf_cookie_mode: Option<orion_security::CsrfCookieMode>, pub(crate) csrf_unsigned_opt_out: bool, pub(crate) csrf_token_ttl_secs: Option<u64>, pub(crate) csrf_same_site: Option<orion_security::CsrfSameSite>, pub(crate) request_decoders: Vec<(String, crate::http_gunzip::RequestDecoderFn)>,
     gzip_threshold_bytes: Option<usize>,
     #[cfg(feature = "wss")]
     wss: Option<Arc<crate::wss_gateway::WssGateway>>,
@@ -70,7 +70,7 @@ pub struct AppBuilder {
     pub(crate) invoker: Option<Arc<dyn OperationInvoker>>, pub(crate) streaming_invoker: Option<crate::route_policies::StreamingInvokerSlot>, factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
     shared_guards: crate::shared::SharedGuards,
     cancellation: CancellationToken, pub(crate) shutdown_drain_ms: u64,
-    pub(crate) transport_family: Option<crate::transport_profile::TransportFamily>,
+    pub(crate) transport_family: Option<crate::transport_profile::TransportFamily>, pub(crate) transport_profile: Option<crate::transport_profile::TransportProfile>,
     hooks: Option<Arc<orion_runtime::HookRegistry>>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, pub(crate) response_compression: bool, pub(crate) compression_level: orion_codec::CompressionLevel, pub(crate) accept_control: Option<std::sync::Arc<crate::tcp_accept::AcceptControl>>, pub(crate) tcp_accept_options: crate::tcp_accept::TcpAcceptOptions,
     uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
     timeouts: crate::server_config::ServerTimeouts, pub(crate) timeout_exempt_paths: Vec<String>, pub(crate) h2_settings: crate::h2_settings::H2Settings, pub(crate) reuse_port: bool,
@@ -96,13 +96,13 @@ impl Default for AppBuilder {
             #[cfg(feature = "auth")]
             auth: None,
             #[cfg(feature = "auth")]
-            basic_realm: None, auth_challenge_extras: crate::route_policies::ChallengeExtrasOwned::default(), early_hints: Vec::new(), csrf_signing_key: None, csrf_cookie_mode: None, csrf_unsigned_opt_out: false, panic_reporting_mode: crate::pipeline::PanicReportingMode::Silent, auth_challenge_mode: crate::route_policies::AuthChallengeMode::PresentedBasicOnly, request_id_mode: crate::route_policies::RequestIdMode::HonorClient, #[cfg(feature = "openapi")] openapi_derived: None, response_time_header_mode: orion_contracts::ResponseTimeHeaderMode::Off,
+            basic_realm: None, auth_challenge_extras: crate::route_policies::ChallengeExtrasOwned::default(), early_hints: Vec::new(), csrf_signing_key: None, csrf_cookie_mode: None, csrf_unsigned_opt_out: false, csrf_token_ttl_secs: None, csrf_same_site: None, request_decoders: Vec::new(), panic_reporting_mode: crate::pipeline::PanicReportingMode::Silent, auth_challenge_mode: crate::route_policies::AuthChallengeMode::PresentedBasicOnly, request_id_mode: crate::route_policies::RequestIdMode::HonorClient, #[cfg(feature = "openapi")] openapi_derived: None, response_time_header_mode: orion_contracts::ResponseTimeHeaderMode::Off,
             gzip_threshold_bytes: None,
             #[cfg(feature = "wss")]
             wss: None,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             operational: None,
-            admin_bind: None,
+            admin_bind: None, admin_max_connections: 0, profiler: None,
             #[cfg(feature = "resilience")]
             access_log: None, #[cfg(feature = "resilience")] access_log_subject_mode: crate::access_log::AccessLogSubjectMode::Omit, access_log_format: crate::access_log::AccessLogFormat::KeyValue, #[cfg(feature = "resilience")] access_log_redirect_level: crate::access_log::RedirectLogLevel::Info, access_log_extra_fields: Vec::new(), access_log_excluder: None, access_log_completion_hook: None,
             #[cfg(feature = "rest")]
@@ -133,7 +133,7 @@ impl Default for AppBuilder {
             #[cfg(feature = "rest-formats")]
             sse_hub: None,
             hooks: None, uds_peer_policy: None, request_scope: None, response_compression: false, compression_level: orion_codec::CompressionLevel::Default,
-            container: None, transport_family: None,
+            container: None, transport_family: None, transport_profile: None,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             reload: None,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
@@ -321,19 +321,17 @@ impl AppBuilder {
         let base_factory = Arc::clone(&self.factory);
         let (unshared_factory, admission, trusted_proxies, live_trusted_proxies, mut shared_guards) =
             self.compose_guards_and_config(base_factory); #[cfg(all(feature = "resilience", feature = "toml-config"))] let operational_snapshot = self.operational.clone().or_else(|| self.live_config.clone().map(|gate| gate.config())).or_else(|| self.reload.as_ref().and_then(|cfg| cfg.config.as_ref().map(|(_, gate)| gate.config())));
-        if let Some(family) = self.transport_family {
-            let profile = crate::transport_profile::TransportProfile::for_family(family);
-            shared_guards.fill_missing(profile.shared_guards());
-        }
+        let profile = self.transport_profile.take().or_else(|| self.transport_family.map(crate::transport_profile::TransportProfile::for_family));
+        if let Some(profile) = profile { if self.transport_family.is_none() { self.transport_family = Some(profile.family()); } shared_guards.fill_missing(profile.shared_guards()); }
         let shared = Arc::new(shared_guards);
         let outcome_metrics = self.metrics_opt_ins.red || self.metrics_opt_ins.status || self.metrics_opt_ins.duration || self.metrics_registry.is_some();
         let family_factory = crate::transport_quotas::apply_family(unshared_factory, self.transport_family);
         let request_scope = self.request_scope.clone();
-        let bypass_unmatched_requests = self.bypass_unmatched_requests; let csrf_signing_key = self.csrf_signing_key; let auth_challenge_mode = self.auth_challenge_mode; let factory_app_state = self.app_state.clone(); let factory_json_codec = self.json_codec.clone(); let factory_error_renderer = self.error_renderer.clone(); let factory_max_body = self.default_max_body_bytes; let factory_default_layout = self.default_layout.clone(); let csrf_cookie_mode = self.csrf_cookie_mode;
+        let bypass_unmatched_requests = self.bypass_unmatched_requests; let csrf_signing_key = self.csrf_signing_key; let auth_challenge_mode = self.auth_challenge_mode; let factory_app_state = self.app_state.clone(); let factory_json_codec = self.json_codec.clone(); let factory_error_renderer = self.error_renderer.clone(); let factory_max_body = self.default_max_body_bytes; let factory_default_layout = self.default_layout.clone(); let csrf_cookie_mode = self.csrf_cookie_mode; let csrf_token_ttl_secs = self.csrf_token_ttl_secs; let csrf_same_site = self.csrf_same_site; let csrf_unsigned_opt_out = self.csrf_unsigned_opt_out;
         let panic_sink = match self.panic_reporting_mode { crate::pipeline::PanicReportingMode::LogToSink => self.logger.as_ref().map(crate::app_logger::AppLogger::sink), crate::pipeline::PanicReportingMode::Silent => None };
         let factory: Arc<dyn Fn() -> Pipeline + Send + Sync> = Arc::new(move || {
             let pipeline = family_factory().with_shared_bundle(&shared).with_request_scope_opt(request_scope.clone());
-            let pipeline = match csrf_signing_key { Some(key) => pipeline.with_csrf_signing_key(key), None => pipeline }; let pipeline = match csrf_cookie_mode { Some(mode) => pipeline.with_csrf_cookie_issuance(mode), None => pipeline };
+            let pipeline = match csrf_signing_key { Some(key) => pipeline.with_csrf_signing_key(key), None => pipeline }; let pipeline = match csrf_cookie_mode { Some(mode) => pipeline.with_csrf_cookie_issuance(mode), None => pipeline }; let pipeline = if csrf_unsigned_opt_out { pipeline.with_unsigned_csrf_tokens() } else { pipeline }; let pipeline = match csrf_token_ttl_secs { Some(ttl) => pipeline.with_csrf_token_ttl(ttl), None => pipeline }; let pipeline = match csrf_same_site { Some(site) => pipeline.with_csrf_cookie_same_site(site), None => pipeline };
             let pipeline = pipeline.with_auth_challenge_mode(auth_challenge_mode);
             let pipeline = if bypass_unmatched_requests == crate::pipeline::BypassUnmatchedRequests::On { pipeline.with_bypass_unmatched_requests() } else { pipeline };
             let pipeline = match &factory_app_state { Some(state) => pipeline.with_app_state(Arc::clone(state)), None => pipeline };
@@ -350,7 +348,7 @@ impl AppBuilder {
         Ok(App {
             started_at: std::time::Instant::now(), #[cfg(all(feature = "resilience", feature = "toml-config"))] operational_config: operational_snapshot, mode: self.mode,
             bind: self.bind,
-            admin_bind: self.admin_bind,
+            admin_bind: self.admin_bind, admin_max_connections: self.admin_max_connections, profiler: self.profiler,
             probe_config: self.probe_config,
             admission,
             #[cfg(feature = "auth")]
@@ -368,7 +366,7 @@ impl AppBuilder {
             stats_reporter: self.stats_reporter.clone(), default_layout: self.default_layout.clone(), writer: self.writer.clone(), get_only: self.get_only, max_ranges: self.max_ranges, unix_socket_mode: self.unix_socket_mode,
             logger: self.logger.clone(),
             health_probes: crate::health_probes::RegisteredHealthProbes(Arc::from(self.health_probes)),
-            metrics_registry: self.metrics_registry.clone(), metrics_opt_ins: self.metrics_opt_ins, response_compression: self.response_compression, response_encoders: self.response_encoders.clone(), compression_level: self.compression_level, accept_control: self.accept_control, tcp_accept_options: self.tcp_accept_options, slo_window: self.slo_window,
+            metrics_registry: self.metrics_registry.clone(), metrics_opt_ins: self.metrics_opt_ins, response_compression: self.response_compression, response_encoders: self.response_encoders.clone(), request_decoders: self.request_decoders.clone(), compression_level: self.compression_level, accept_control: self.accept_control, tcp_accept_options: self.tcp_accept_options, slo_window: self.slo_window,
             cancellation: self.cancellation,
             shutdown_drain_ms: self.shutdown_drain_ms,
             timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,

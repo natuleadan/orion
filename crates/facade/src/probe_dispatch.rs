@@ -186,6 +186,7 @@ fn cached_probe_response(
         crate::http_io::ResponseVersion::Http11,
         header_case,
         crate::http_io::ResponseBodyMode::Normal,
+        crate::http_io::write::SecurityHeaderDefaults::Enabled,
     );
     let mut bytes = head.into_bytes();
     bytes.extend_from_slice(body);

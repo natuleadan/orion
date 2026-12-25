@@ -283,6 +283,21 @@
     }
 
     #[tokio::test]
+    async fn zero_max_body_bytes_means_unlimited() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let echo = invoker(&calls);
+        let ctx = context();
+        let call = call();
+        let mut unlimited = Pipeline::new().with_max_body_bytes(0);
+        let out = unlimited
+            .invoke(PipelineRequest::new(&ctx, &call, &echo, &BTreeMap::new(), "POST", "/probe"))
+            .await
+            .expect("zero cap is unlimited");
+        assert_eq!(out.status, 201, "payload reaches the invoker without a cap");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn owned_call_is_moved_on_the_minimal_path() {
         let calls = Arc::new(AtomicUsize::new(0));
         let echo = invoker(&calls);

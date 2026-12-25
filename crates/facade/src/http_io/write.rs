@@ -53,6 +53,16 @@ impl ResponseBodyMode {
     }
 }
 
+/// Whether the writer emits its default security headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SecurityHeaderDefaults {
+    /// Emit the default security headers.
+    #[default]
+    Enabled,
+    /// Suppress the default security headers entirely.
+    Suppressed,
+}
+
 /// Transport, disposition and rendering options for one response write.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ResponseWriteOptions {
@@ -72,6 +82,8 @@ pub(crate) struct ResponseWriteOptions {
     pub(crate) omit_date: bool,
     /// Suppress the default `Content-Type` for responses without one.
     pub(crate) omit_default_content_type: bool,
+    /// Suppress the default security headers entirely.
+    pub(crate) suppress_default_security_headers: SecurityHeaderDefaults,
 }
 
 impl ResponseWriteOptions {
@@ -90,6 +102,7 @@ impl ResponseWriteOptions {
             body_mode: ResponseBodyMode::Normal,
             omit_date: false,
             omit_default_content_type: false,
+                    suppress_default_security_headers: SecurityHeaderDefaults::Enabled,
         }
     }
 
@@ -108,10 +121,13 @@ pub(crate) const fn status_forbids_body(status: u16) -> bool {
 ///
 /// The default policy is immutable configuration: it is sanitised and lower-cased
 /// once and cached, never rebuilt per response.
-fn default_security_headers(security: TransportSecurity) -> &'static [(&'static str, &'static str)] {
+fn default_security_headers(security: TransportSecurity, defaults: SecurityHeaderDefaults) -> &'static [(&'static str, &'static str)] {
     use std::sync::OnceLock;
     static PLAIN: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
     static TLS: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
+    if defaults == SecurityHeaderDefaults::Suppressed {
+        return &[];
+    }
     let slot = match security {
         TransportSecurity::Plain => &PLAIN,
         TransportSecurity::Tls => &TLS,
@@ -147,6 +163,7 @@ pub(crate) fn format_response_head(
         ResponseVersion::Http11,
         HeaderCasePolicy::Lowercase,
         ResponseBodyMode::Normal,
+        SecurityHeaderDefaults::Enabled,
     )
 }
 
@@ -161,9 +178,10 @@ pub(crate) fn format_response_head_styled(
     version: ResponseVersion,
     header_case: HeaderCasePolicy,
     body_mode: ResponseBodyMode,
+    security_defaults: SecurityHeaderDefaults,
 ) -> String {
     let mut out = String::new();
-    format_response_head_styled_into(&mut out, status, content_len, extra, security, disposition, version, header_case, body_mode);
+    format_response_head_styled_into(&mut out, status, content_len, extra, security, disposition, version, header_case, body_mode, security_defaults);
     out
 }
 
@@ -171,54 +189,39 @@ pub(crate) fn format_response_head_styled(
 /// entry so a retained buffer never bleeds bytes between responses.
 #[expect(clippy::too_many_arguments, reason = "head writer mirrors framing, casing and body mode")]
 pub(crate) fn format_response_head_styled_into(
-    out: &mut String,
-    status: u16,
-    content_len: Option<usize>,
-    extra: &BTreeMap<String, String>,
-    security: TransportSecurity,
-    disposition: ConnectionDisposition,
-    version: ResponseVersion,
-    header_case: HeaderCasePolicy,
-    body_mode: ResponseBodyMode,
+    out: &mut String, status: u16, content_len: Option<usize>, extra: &BTreeMap<String, String>, security: TransportSecurity,
+    disposition: ConnectionDisposition, version: ResponseVersion, header_case: HeaderCasePolicy, body_mode: ResponseBodyMode, security_defaults: SecurityHeaderDefaults,
 ) {
     out.clear();
-    let defaults = default_security_headers(security);
+    let defaults = default_security_headers(security, security_defaults);
     let fields = sweep_extra(extra, defaults);
-    format_response_head_styled_with_fields(out, status, content_len, extra, &fields, security, disposition, version, header_case, body_mode);
+    format_response_head_styled_with_fields(out, status, content_len, extra, &fields, security, disposition, version, header_case, body_mode, security_defaults);
 }
 
 /// Formats a styled head honoring an omit mask (bit0 `Date`, bit1 default `Content-Type`).
 #[expect(clippy::too_many_arguments, reason = "head writer mirrors framing, casing, body mode and omit mask")]
 pub(crate) fn format_response_head_styled_omitting(
-    out: &mut String, status: u16, content_len: Option<usize>, extra: &BTreeMap<String, String>, security: TransportSecurity, disposition: ConnectionDisposition, version: ResponseVersion, header_case: HeaderCasePolicy, body_mode: ResponseBodyMode, omit_mask: u8,
+    out: &mut String, status: u16, content_len: Option<usize>, extra: &BTreeMap<String, String>, security: TransportSecurity, disposition: ConnectionDisposition, version: ResponseVersion, header_case: HeaderCasePolicy, body_mode: ResponseBodyMode, omit_mask: u8, security_defaults: SecurityHeaderDefaults,
 ) {
     out.clear();
-    let defaults = default_security_headers(security);
+    let defaults = default_security_headers(security, security_defaults);
     let mut fields = sweep_extra(extra, defaults);
     fields.omit_mask = omit_mask;
-    format_response_head_styled_with_fields(out, status, content_len, extra, &fields, security, disposition, version, header_case, body_mode);
+    format_response_head_styled_with_fields(out, status, content_len, extra, &fields, security, disposition, version, header_case, body_mode, security_defaults);
 }
 
 /// Formats a styled head from pre-swept `extra` fields into `out`.
 #[expect(clippy::too_many_arguments, reason = "head writer mirrors framing, casing and body mode")]
 fn format_response_head_styled_with_fields(
-    out: &mut String,
-    status: u16,
-    content_len: Option<usize>,
-    extra: &BTreeMap<String, String>,
-    fields: &HeadFields<'_>,
-    security: TransportSecurity,
-    disposition: ConnectionDisposition,
-    version: ResponseVersion,
-    header_case: HeaderCasePolicy,
-    body_mode: ResponseBodyMode,
+    out: &mut String, status: u16, content_len: Option<usize>, extra: &BTreeMap<String, String>, fields: &HeadFields<'_>,
+    security: TransportSecurity, disposition: ConnectionDisposition, version: ResponseVersion, header_case: HeaderCasePolicy, body_mode: ResponseBodyMode, security_defaults: SecurityHeaderDefaults,
 ) {
     if matches!(header_case, HeaderCasePolicy::Lowercase) {
-        format_response_head_into(out, status, content_len, extra, fields, security, disposition, version, body_mode);
+        format_response_head_into(out, status, content_len, extra, fields, security, disposition, version, body_mode, security_defaults);
         return;
     }
     let mut head = String::with_capacity(256);
-    format_response_head_into(&mut head, status, content_len, extra, fields, security, disposition, version, body_mode);
+    format_response_head_into(&mut head, status, content_len, extra, fields, security, disposition, version, body_mode, security_defaults);
     // Rebuild preserving the exact trailing CRLFCRLF: only header names change case.
     let (body, tail) = head.split_once("\r\n\r\n").map_or((head.as_str(), ""), |(b, t)| (b, t));
     let mut first = true;
@@ -253,10 +256,10 @@ pub(crate) fn format_response_head_for(
 fn format_response_head_for_mode(
     status: u16, content_len: Option<usize>, extra: &BTreeMap<String, String>, security: TransportSecurity, disposition: ConnectionDisposition, version: ResponseVersion, body_mode: ResponseBodyMode,
 ) -> String {
-    let defaults = default_security_headers(security);
+    let defaults = default_security_headers(security, SecurityHeaderDefaults::Enabled);
     let fields = sweep_extra(extra, defaults);
     let mut head = String::with_capacity(256);
-    format_response_head_into(&mut head, status, content_len, extra, &fields, security, disposition, version, body_mode);
+    format_response_head_into(&mut head, status, content_len, extra, &fields, security, disposition, version, body_mode, SecurityHeaderDefaults::Enabled);
     head
 }
 
@@ -272,6 +275,7 @@ fn format_response_head_into(
     disposition: ConnectionDisposition,
     version: ResponseVersion,
     body_mode: ResponseBodyMode,
+    security_defaults: SecurityHeaderDefaults,
 ) {
     let reason = reason_phrase(status);
     let version = match version {
@@ -319,7 +323,7 @@ fn format_response_head_into(
         }
     }
     let _ = write!(out, "connection: {conn_val}\r\n");
-    let defaults = default_security_headers(security);
+    let defaults = default_security_headers(security, security_defaults);
     for (index, (sec_name, sec_value)) in defaults.iter().enumerate() {
         let already_present = if fields.defaults_overflow {
             extra.keys().any(|name| name.eq_ignore_ascii_case(sec_name))
@@ -409,7 +413,7 @@ pub(crate) async fn write_response_with_version_scratch<S: tokio::io::AsyncWrite
     options: ResponseWriteOptions,
     scratch: &mut String,
 ) -> Result<(), DomainError> {
-    let ResponseWriteOptions { security, timeouts, disposition, version, header_case, body_mode, omit_date, omit_default_content_type } = options;
+    let ResponseWriteOptions { security, timeouts, disposition, version, header_case, body_mode, omit_date, omit_default_content_type, suppress_default_security_headers } = options;
     let disposition = match version {
         ResponseVersion::Http11 => disposition,
         ResponseVersion::Http10 => ConnectionDisposition::Close,
@@ -417,7 +421,7 @@ pub(crate) async fn write_response_with_version_scratch<S: tokio::io::AsyncWrite
     let forbidden = status_forbids_body(status);
     let head_only = matches!(body_mode, ResponseBodyMode::HeadOnly);
     let effective_body = if forbidden || head_only { &[][..] } else { body };
-    let defaults = default_security_headers(security);
+    let defaults = default_security_headers(security, suppress_default_security_headers);
     let mut fields = sweep_extra(extra, defaults);
     fields.omit_mask = u8::from(omit_date) | (u8::from(omit_default_content_type) << 1);
     let explicit_len = fields.explicit_len;
@@ -435,7 +439,7 @@ pub(crate) async fn write_response_with_version_scratch<S: tokio::io::AsyncWrite
         effective_body.len()
     };
     scratch.clear();
-    format_response_head_styled_with_fields(scratch, status, Some(content_len), extra, &fields, security, disposition, version, header_case, body_mode);
+    format_response_head_styled_with_fields(scratch, status, Some(content_len), extra, &fields, security, disposition, version, header_case, body_mode, suppress_default_security_headers);
     let write_budget = Duration::from_millis(timeouts.write_chunk_ms.max(1));
     if scratch.len() + effective_body.len() <= WRITE_CHUNK_SIZE {
         return write_small_response(stream, scratch.as_str(), effective_body, disposition, write_budget).await;

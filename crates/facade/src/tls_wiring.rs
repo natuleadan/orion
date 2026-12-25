@@ -49,7 +49,7 @@ impl ReloadSource<ServerTlsConfig> for PemReloadSource {
                 .map(std::fs::read)
                 .transpose()
                 .map_err(|_err| tls_failure("TLS_CA_READ"))?,
-            min_tls_version: TlsMinVersion::default(),
+            min_tls_version: TlsMinVersion::default(), enable_early_data: false,
         };
         build_tls_acceptor(&config).map_err(|_err| tls_failure("TLS_PEM_VALIDATION"))?;
         Ok(config)
@@ -184,7 +184,7 @@ mod tests {
             cert_chain_pem: std::fs::read(cert_path).expect("cert"),
             private_key_pem: std::fs::read(key_path).expect("key"),
             client_ca_pem: None,
-            min_tls_version: TlsMinVersion::default(),
+            min_tls_version: TlsMinVersion::default(), enable_early_data: false,
         }
     }
 

@@ -5,7 +5,6 @@ use std::time::Duration;
 use orion_contracts::{DomainError, ErrorKind};
 
 use crate::http_io::{read_into_buffer, validate_header_line_borrowed};
-use crate::http_server::MAX_HEADER_BYTES;
 use crate::http_util::{bad_request, headers_too_large, is_tchar};
 use crate::pipeline::HttpKeepAliveBuffer;
 
@@ -46,9 +45,6 @@ async fn ensure_crlf_line<S: tokio::io::AsyncRead + Unpin>(
         }
     }
 }
-
-/// Maximum number of trailer header lines accepted after the final chunk.
-const MAX_TRAILERS: usize = 32;
 
 fn parse_chunk_size(line: &[u8]) -> Result<usize, DomainError> {
     let hex_end = line.iter().position(|b| *b == b';').unwrap_or(line.len());
@@ -158,23 +154,35 @@ fn is_quoted_pair_byte(byte: u8) -> bool {
 /// # Errors
 ///
 /// Returns [`DomainError`] (`PayloadTooLarge` `413`, `RequestTimeout` `408`, or `400`).
+#[cfg(test)]
 pub(crate) async fn decode_chunked_body<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
     buffer: &mut HttpKeepAliveBuffer,
     max_body: usize,
     body_budget: Duration,
 ) -> Result<Vec<u8>, DomainError> {
+    decode_chunked_body_with_limits(stream, buffer, max_body, body_budget, &crate::server_config::HttpLimits::default()).await
+}
+
+/// Chunked decoder under explicit [`crate::server_config::HttpLimits`].
+pub(crate) async fn decode_chunked_body_with_limits<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    buffer: &mut HttpKeepAliveBuffer,
+    max_body: usize,
+    body_budget: Duration,
+    limits: &crate::server_config::HttpLimits,
+) -> Result<Vec<u8>, DomainError> {
     tokio::time::timeout(body_budget, async {
         let mut out = Vec::new();
         loop {
-            let size_len = ensure_crlf_line(stream, buffer, 1_024, LineLimit::BadRequest).await?;
+            let size_len = ensure_crlf_line(stream, buffer, limits.max_chunk_size_line_bytes, LineLimit::BadRequest).await?;
             let chunk_len = parse_chunk_size(&buffer.raw_buf()[..size_len])?;
             buffer.drain_raw(size_len + 2);
             if chunk_len == 0 {
                 let mut trailer_bytes = 0_usize;
                 let mut trailer_lines = 0_usize;
                 loop {
-                    let trailer_len = ensure_crlf_line(stream, buffer, MAX_HEADER_BYTES, LineLimit::HeadersTooLarge).await?;
+                    let trailer_len = ensure_crlf_line(stream, buffer, limits.max_header_bytes, LineLimit::HeadersTooLarge).await?;
                     if trailer_len == 0 {
                         buffer.drain_raw(trailer_len + 2);
                         return Ok(out);
@@ -206,11 +214,11 @@ pub(crate) async fn decode_chunked_body<S: tokio::io::AsyncRead + Unpin>(
                     );
                     buffer.drain_raw(trailer_len + 2);
                     trailer_lines += 1;
-                    if trailer_lines > MAX_TRAILERS {
+                    if trailer_lines > limits.max_trailers {
                         return Err(headers_too_large("too many trailer headers"));
                     }
                     trailer_bytes = trailer_bytes.saturating_add(trailer_len + 2);
-                    if trailer_bytes > MAX_HEADER_BYTES {
+                    if trailer_bytes > limits.max_header_bytes {
                         return Err(headers_too_large("chunk trailers too large"));
                     }
                     if forbidden {
@@ -250,7 +258,7 @@ pub(crate) async fn decode_chunked_body<S: tokio::io::AsyncRead + Unpin>(
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_chunked_body, parse_chunk_size};
+    use super::{decode_chunked_body, decode_chunked_body_with_limits, parse_chunk_size};
     use crate::pipeline::HttpKeepAliveBuffer;
     use orion_contracts::ErrorKind;
     use std::time::Duration;
@@ -361,4 +369,24 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::HeadersTooLarge, "long trailer line is 431");
         });
     }
+
+    #[test]
+    fn chunked_limits_are_caller_supplied() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        runtime.block_on(async {
+            // Zero trailers allowed: a single trailer line is rejected.
+            let (mut client, mut server) = tokio::io::duplex(4_096);
+            client.write_all(b"5\r\nhello\r\n0\r\nx-t: 1\r\n\r\n").await.expect("write chunked");
+            let mut buffer = HttpKeepAliveBuffer::new();
+            let limits = crate::server_config::HttpLimits::default().with_max_trailers(0);
+            assert!(decode_chunked_body_with_limits(&mut server, &mut buffer, 1_024, Duration::from_secs(2), &limits).await.is_err(), "trailer over caller cap rejected");
+            // Tiny chunk-size line cap rejects a long size line.
+            let (mut client2, mut server2) = tokio::io::duplex(4_096);
+            client2.write_all(b"5;ext=1\r\nhello\r\n0\r\n\r\n").await.expect("write chunked 2");
+            let mut buffer2 = HttpKeepAliveBuffer::new();
+            let limits2 = crate::server_config::HttpLimits::default().with_max_chunk_size_line_bytes(4);
+            assert!(decode_chunked_body_with_limits(&mut server2, &mut buffer2, 1_024, Duration::from_secs(2), &limits2).await.is_err(), "size line over caller cap rejected");
+        });
+    }
+
 }

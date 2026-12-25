@@ -377,7 +377,7 @@ impl H2Service {
                 return Err(Box::new(problem_response(status, &error, req_id, ts_ms, self.transport_security, crate::http_io::ResponseBodyMode::for_method(&req_id_probe.method))));
             }
         };
-        match crate::http_gunzip::decode_gzip_if_needed(headers, body, max_bytes) {
+        match crate::http_gunzip::decode_gzip_if_needed(headers, body, max_bytes, &self.policies.request_decoders) {
             Ok(body) => Ok(body),
             Err(error) => {
                 let status = error.kind().http_status();

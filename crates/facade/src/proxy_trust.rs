@@ -145,7 +145,8 @@ impl ProxyTrustConfig {
 /// one lock, swapped atomically by the reload callback.
 pub(crate) type LiveTrustedProxies = std::sync::Arc<std::sync::RwLock<(Vec<String>, TrustedCidrs)>>;
 
-/// Parses a proxy CIDR list once; an invalid list parses to the empty set.
+/// Parses a proxy CIDR list once; an invalid list, or one longer than the
+/// `TrustedCidrs` default capacity (256), parses to the empty set (fail-closed: trust nobody).
 pub(crate) fn parse_trusted_cidrs(list: &[String]) -> TrustedCidrs {
     let refs: Vec<&str> = list.iter().map(String::as_str).collect();
     TrustedCidrs::try_from(refs.as_slice()).unwrap_or_default()
@@ -272,4 +273,11 @@ mod tests {
         let cidrs = parse_trusted_cidrs(&[String::from("not-a-cidr")]);
         assert_eq!(cidrs.len(), 0, "invalid entries trust nobody");
     }
+
+    #[test]
+    fn sixty_five_proxy_cidrs_do_not_collapse_to_empty() {
+        let list: Vec<String> = (0..65_u32).map(|i| format!("10.{i}.0.0/16")).collect();
+        assert_eq!(parse_trusted_cidrs(&list).len(), 65, "lists above the old 64 cap parse fully");
+    }
+
 }

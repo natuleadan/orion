@@ -87,7 +87,7 @@ fn reloadable_tls_and_hsts_header() {
         "openssl identity generation failed: {}",
         String::from_utf8_lossy(&eph_output.stderr)
     );
-    let config = ServerTlsConfig { cert_chain_pem: std::fs::read(&eph_cert).expect("cert"), private_key_pem: std::fs::read(&eph_key).expect("key"), client_ca_pem: None, min_tls_version: TlsMinVersion::default() };
+    let config = ServerTlsConfig { cert_chain_pem: std::fs::read(&eph_cert).expect("cert"), private_key_pem: std::fs::read(&eph_key).expect("key"), client_ca_pem: None, min_tls_version: TlsMinVersion::default(), enable_early_data: false };
     let _ = std::fs::remove_dir_all(&eph_dir);
     let acceptor = ReloadableTlsAcceptor::new(&config).expect("acceptor"); let first = acceptor.acceptor(); acceptor.reload(&config).expect("reload"); assert_eq!(acceptor.reload_count(), 1);
     assert!(!std::ptr::eq(first.as_ref(), acceptor.acceptor().as_ref()), "cloned handles survive reload");

@@ -422,7 +422,7 @@ fn https_outbound_client_verifies_cert_and_extracted_spki_pins() {
     let dir = TempDirGuard::create("spki");
     let (ca_pem, cert_pem, key_pem, cert_pin, spki_pin, spki_b64_pin) = generate_ephemeral_cert_and_pins(&dir.0);
     let acceptor = orion_facade::ReloadableTlsAcceptor::new(&orion_facade::ServerTlsConfig {
-        cert_chain_pem: cert_pem, private_key_pem: key_pem, client_ca_pem: None, min_tls_version: orion_facade::TlsMinVersion::default(),
+        cert_chain_pem: cert_pem, private_key_pem: key_pem, client_ca_pem: None, min_tls_version: orion_facade::TlsMinVersion::default(), enable_early_data: false,
     }).expect("tls acceptor");
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral");

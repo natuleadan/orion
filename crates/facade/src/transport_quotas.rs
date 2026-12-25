@@ -88,6 +88,15 @@ impl AppBuilder {
         self.transport_family = Some(family);
         self
     }
+
+    /// Installs an explicit transport profile (full override of the family preset).
+    #[must_use] pub fn with_transport_profile(mut self, profile: crate::transport_profile::TransportProfile) -> Self { self.transport_profile = Some(profile); self }
+
+    /// Sets the admin listener connection cap (`0` = default).
+    #[must_use] pub const fn with_admin_max_connections(mut self, max_connections: usize) -> Self { self.admin_max_connections = max_connections; self }
+
+    /// Wires a consumer profile capture port into the admin listener (`/debug/pprof/*`).
+    #[must_use] pub fn with_profiler(mut self, profiler: Arc<dyn crate::profiling::ProfileCapturePort>) -> Self { self.profiler = Some(profiler); self }
 }
 
 /// Installs the selected family's uniform profile on every pipeline the factory builds.

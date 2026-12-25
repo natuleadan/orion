@@ -394,6 +394,7 @@ where
         slot,
         limits: targets.policies.http_limits,
         continue_mode: crate::server_config::ContinueMode::Enabled,
+        request_decoders: targets.policies.request_decoders.clone(),
     };
     let read_outcome = read_request_buffered_with_continue(
         stream,

@@ -171,6 +171,7 @@ fn live_wss_socket_loop_handles_ping_message_broadcast_and_revocation() {
             .expect("write upgrade");
             let (head, mut rem) = read_until_double_crlf(&mut ws);
             assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+            for _ in 0..40 { if gw.active_live_sessions() == 1 { break; } std::thread::sleep(Duration::from_millis(15)); }
             assert_eq!(gw.active_live_sessions(), 1);
 
             let client_codec = WssFrameCodec::new(WssRole::Client, 64 * 1024);
@@ -360,7 +361,7 @@ fn csrf_pipeline_issues_cookie_on_safe_request_and_rotates_on_mutation() {
         .build()
         .expect("runtime");
     rt.block_on(async {
-        let mut pipeline = Pipeline::new().with_csrf_cookie_issuance(CsrfCookieMode::Secure);
+        let mut pipeline = Pipeline::new().with_csrf_cookie_issuance(CsrfCookieMode::Secure).with_unsigned_csrf_tokens();
         let ctx = CallContext::new(
             TenantScope::Global,
             CorrelationId::new(Uuid::from_bytes([1; 16])),

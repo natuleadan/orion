@@ -11,6 +11,9 @@ use super::{AdminRuntimeConfig, evaluate_registered_probe};
 /// Minimum seconds between two profile captures on the admin listener.
 pub(super) const PROFILE_COOLDOWN_SECS: u64 = 60;
 
+/// Admin response triple: status, headers, body.
+type AdminResponse = (u16, Vec<(String, String)>, Vec<u8>);
+
 pub(super) async fn render_admin_response(
     request: &crate::http_server::HttpRequest,
     runtime: &AdminRuntimeConfig,
@@ -39,6 +42,9 @@ pub(super) async fn render_admin_response(
     }
     if request.path == "/metrics" {
         return (405, Vec::new(), b"{\"error\":\"method not allowed\"}".to_vec());
+    }
+    if let Some(response) = render_pprof_route(request, runtime) {
+        return response;
     }
     #[cfg(feature = "profiling")]
     {
@@ -110,4 +116,48 @@ pub(super) async fn render_admin_response(
             |(status, text)| (status, Vec::new(), text.as_bytes().to_vec()),
         ),
     }
+}
+
+fn render_pprof_route(
+    request: &crate::http_server::HttpRequest,
+    runtime: &AdminRuntimeConfig,
+) -> Option<AdminResponse> {
+    let profiler = runtime.profiler.as_ref()?;
+    let (base_path, query) = request.path.split_once('?').map_or((request.path.as_str(), ""), |(p, q)| (p, q));
+    if !matches!(base_path, "/debug/pprof/" | "/debug/pprof/profile" | "/debug/pprof/flamegraph") {
+        return None;
+    }
+    if !request.method.eq_ignore_ascii_case("GET") {
+        return Some((405, Vec::new(), b"{\"error\":\"method not allowed\"}".to_vec()));
+    }
+    if base_path == "/debug/pprof/" {
+        let body = b"<html><head><title>/debug/pprof/</title></head><body>/debug/pprof/profile?seconds=N (protobuf) /debug/pprof/flamegraph?seconds=N (svg)</body></html>".to_vec();
+        return Some((200, vec![(String::from("content-type"), String::from("text/html"))], body));
+    }
+    let Some(seconds) = parse_pprof_seconds(query) else {
+        return Some((400, Vec::new(), b"{\"error\":\"seconds must be 1..=30\"}".to_vec()));
+    };
+    let now_secs = crate::access_log::unix_ms_u64() / 1_000;
+    let last = runtime.profile_last_capture_secs.load(std::sync::atomic::Ordering::SeqCst);
+    if last != 0 && now_secs.saturating_sub(last) < PROFILE_COOLDOWN_SECS {
+        let remaining = PROFILE_COOLDOWN_SECS - now_secs.saturating_sub(last);
+        return Some((429, vec![(String::from("retry-after"), remaining.to_string())], b"{\"error\":\"profile cooldown\"}".to_vec()));
+    }
+    runtime.profile_last_capture_secs.store(now_secs, std::sync::atomic::Ordering::SeqCst);
+    let (format, content_type) = if base_path.ends_with("flamegraph") {
+        (crate::profiling::ProfileFormat::Flamegraph, "image/svg+xml")
+    } else {
+        (crate::profiling::ProfileFormat::Protobuf, "application/octet-stream")
+    };
+    Some(match profiler.capture_profile(format, seconds) {
+        Ok(body) => (200, vec![(String::from("content-type"), String::from(content_type))], body),
+        Err(_) => (500, Vec::new(), b"{\"error\":\"profile capture failed\"}".to_vec()),
+    })
+}
+
+/// Parses the `seconds` query value for pprof captures (default 1, range 1..=30).
+fn parse_pprof_seconds(query: &str) -> Option<u32> {
+    let Some(raw) = query.split('&').find_map(|pair| pair.strip_prefix("seconds=")) else { return Some(1) };
+    let seconds: u32 = raw.parse().ok()?;
+    (1..=30).contains(&seconds).then_some(seconds)
 }

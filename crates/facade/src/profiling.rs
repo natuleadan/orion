@@ -1,4 +1,8 @@
-//! On-demand profiling diagnostic behind the `profiling` feature.
+//! On-demand profiling diagnostics. The backtrace text endpoint
+//! (`/_profile`) stays behind the `profiling` feature; the
+//! consumer-supplied capture port ([`ProfileCapturePort`]) is
+//! always available and its `debug/pprof` routes activate only
+//! when a port is configured on the application.
 //!
 //! Served only by the admin listener at `GET /_profile`: captures one
 //! backtrace snapshot of the current task/thread on request and renders it
@@ -8,6 +12,38 @@
 //! names in a backtrace describe the host binary. The admin listener has
 //! no authentication of its own: only enable this behind a private bind
 //! or equivalent network control.
+
+use orion_contracts::DomainError;
+
+/// Output format requested from a [`ProfileCapturePort`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProfileFormat {
+    /// Flame-graph SVG rendering.
+    Flamegraph,
+    /// `google-pprof` protobuf profile bytes.
+    Protobuf,
+}
+
+/// Consumer-supplied profile capture wired into the admin listener.
+///
+/// The framework serves the results at `GET /debug/pprof/profile`
+/// (protobuf) and `GET /debug/pprof/flamegraph` (SVG) on the admin
+/// listener only when a port is configured via
+/// `AppBuilder::with_profiler` (or an `AdminRuntimeConfig`
+/// carrying one). Captures are bounded by the framework
+/// (`seconds` is validated to `1..=30`) and share the admin
+/// profile cooldown.
+pub trait ProfileCapturePort: Send + Sync {
+    /// Captures one profile of the running process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when the capture cannot be produced;
+    /// the admin listener maps it to a generic `500` without
+    /// leaking the detail.
+    fn capture_profile(&self, format: ProfileFormat, seconds: u32) -> Result<Vec<u8>, DomainError>;
+}
 
 /// Maximum rendered profile body size in bytes (truncated at a char boundary).
 pub const PROFILE_MAX_BYTES: usize = 16 * 1024;

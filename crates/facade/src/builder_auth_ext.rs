@@ -50,6 +50,20 @@ impl AppBuilder {
         self
     }
 
+    /// Sets the signed CSRF token lifetime in seconds.
+    #[must_use]
+    pub const fn with_csrf_token_ttl(mut self, ttl_secs: u64) -> Self {
+        self.csrf_token_ttl_secs = Some(ttl_secs);
+        self
+    }
+
+    /// Sets the `SameSite` attribute for issued CSRF cookies (default `Strict`).
+    #[must_use]
+    pub const fn with_csrf_cookie_same_site(mut self, same_site: orion_security::CsrfSameSite) -> Self {
+        self.csrf_same_site = Some(same_site);
+        self
+    }
+
     /// Registers the auth router enforced before format dispatch.
     #[cfg(feature = "auth")]
     #[must_use]

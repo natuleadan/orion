@@ -132,6 +132,9 @@ impl AppBuilder {
         self
     }
 
+    /// Registers an inbound content decoder for `token` (gzip stays builtin).
+    #[must_use] pub fn with_request_decoder(mut self, token: impl Into<String>, decoder: crate::http_gunzip::RequestDecoderFn) -> Self { let token = token.into(); self.request_decoders.retain(|(e, _)| !e.eq_ignore_ascii_case(&token)); self.request_decoders.push((token, decoder)); self }
+
     /// Registers a consumer response encoder for one content
     /// coding token (e.g. `br` from the consumer's own brotli
     /// crate): negotiation then considers it alongside builtin
@@ -148,21 +151,22 @@ impl AppBuilder {
             && token.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'));
         if valid {
             let mut encoders: Vec<(String, crate::route_policies::CodingEncoderFn)> = self.response_encoders.0.iter().cloned().collect();
-            encoders.retain(|(existing, _)| *existing != token);
-            encoders.push((token, encoder));
-            self.response_encoders = crate::route_policies::CodingEncoders::from_vec(encoders);
+            encoders.retain(|(existing, _)| *existing != token); encoders.push((token, encoder)); self.response_encoders = crate::route_policies::CodingEncoders::from_vec(encoders);
         }
         self
     }
 
     /// Sets the default maximum inbound body size (bytes) applied
-    /// when a route declares no tighter cap. Zero resets to the
-    /// built-in default.
+    /// when a route declares no tighter cap. Zero means unlimited.
     #[must_use]
     pub fn with_default_max_body_bytes(mut self, max_bytes: u64) -> Self {
-        self.default_max_body_bytes = (max_bytes != 0).then_some(max_bytes);
+        self.default_max_body_bytes = Some(if max_bytes == 0 { u64::MAX } else { max_bytes });
         self
     }
+
+    /// Suppresses the writer's default security headers on socket paths.
+    #[must_use]
+    pub fn without_default_security_headers(mut self) -> Self { self.writer.suppress_default_security_headers = true; self }
 
     /// Emits a `Server` header on dispatched, streaming and correlated-error
     /// responses (pre-dispatch rejections and the admin listener keep defaults).
@@ -174,10 +178,7 @@ impl AppBuilder {
 
     /// Suppresses the default `Date` header on the same paths as [`Self::with_server_header`].
     #[must_use]
-    pub const fn with_no_default_date(mut self) -> Self {
-        self.writer.no_default_date = true;
-        self
-    }
+    pub const fn with_no_default_date(mut self) -> Self { self.writer.no_default_date = true; self }
 
     /// Suppresses the default `Content-Type` (responses without one) on the same paths.
     #[must_use]

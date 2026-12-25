@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::http_server::{HttpRequest, wait_cancelled};
 use crate::wss_gateway::WssGateway;
 
-const MAX_WSS_FRAME_BYTES: usize = 64 * 1024;
+pub(crate) const DEFAULT_MAX_WSS_FRAME_BYTES: usize = 64 * 1024;
 
 /// Outbound messages pushed from `WssGateway` to an active socket session.
 #[derive(Debug, Clone)]
@@ -26,12 +26,13 @@ pub(crate) fn deliver_live_broadcast(
     live: &std::sync::Mutex<std::collections::BTreeMap<String, tokio::sync::mpsc::Sender<WssOutbound>>>,
     targets: Vec<String>,
     payload: &[u8],
+    max_frame_bytes: usize,
 ) {
     if targets.is_empty() {
         return;
     }
     let opcode = if std::str::from_utf8(payload).is_ok() { WssOpcode::Text } else { WssOpcode::Binary };
-    let encoded = WssFrameCodec::new(WssRole::Server, MAX_WSS_FRAME_BYTES).encode(
+    let encoded = WssFrameCodec::new(WssRole::Server, max_frame_bytes).encode(
         &WssFrame { fin: true, opcode, payload: payload.to_vec() },
         None,
     );
@@ -230,7 +231,7 @@ pub(crate) async fn run_wss_session<S>(
         gateway: Arc::clone(&gateway),
         client_id: client_id.clone(),
     };
-    let codec = WssFrameCodec::new(WssRole::Server, MAX_WSS_FRAME_BYTES);
+    let codec = WssFrameCodec::new(WssRole::Server, gateway.max_frame_bytes());
     let mut read_buf = Vec::new();
     let mut tmp = [0_u8; 4_096];
 

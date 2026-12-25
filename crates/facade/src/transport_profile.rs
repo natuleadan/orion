@@ -108,7 +108,7 @@ pub struct TransportProfile {
     in_flight: usize,
     rate_limit: u32,
     allowed_origins: Vec<String>,
-    uniform_quota: UniformQuota,
+    uniform_quota: UniformQuota, pub(crate) breaker_failure_threshold: u32, pub(crate) breaker_reset_timeout_ms: u64, pub(crate) policy_window_ms: u64,
 }
 
 impl TransportProfile {
@@ -131,7 +131,7 @@ impl TransportProfile {
             in_flight,
             rate_limit,
             allowed_origins: Vec::new(),
-            uniform_quota: UniformQuota::new(family.max_payload_bytes(), GIB_PER_SEC, family.max_payload_bytes()),
+            uniform_quota: UniformQuota::new(family.max_payload_bytes(), GIB_PER_SEC, family.max_payload_bytes()), breaker_failure_threshold: BREAKER_FAILURE_THRESHOLD, breaker_reset_timeout_ms: BREAKER_RESET_TIMEOUT_MS, policy_window_ms: POLICY_WINDOW_MS,
         }
     }
 
@@ -142,11 +142,22 @@ impl TransportProfile {
     }
 
     /// Sets the origins accepted by the edge stage.
-    #[must_use]
-    pub fn with_origins(mut self, origins: Vec<String>) -> Self {
-        self.allowed_origins = origins;
-        self
-    }
+    #[must_use] pub fn with_origins(mut self, origins: Vec<String>) -> Self { self.allowed_origins = origins; self }
+
+    /// Replaces the payload ceiling (and rebuilds the quota from it).
+    #[must_use] pub fn with_max_payload_bytes(mut self, max: u64) -> Self { self.max_payload_bytes = max; self.uniform_quota = UniformQuota::new(max, GIB_PER_SEC, max); self }
+    /// Replaces the socket connection ceiling.
+    #[must_use] pub fn with_max_connections(mut self, max: usize) -> Self { self.max_connections = max; self }
+    /// Replaces the in-flight request ceiling.
+    #[must_use] pub fn with_in_flight(mut self, max: usize) -> Self { self.in_flight = max; self }
+    /// Replaces the per-window rate limit (`0` disables it in `configure`).
+    #[must_use] pub fn with_rate_limit(mut self, rate: u32) -> Self { self.rate_limit = rate; self }
+    /// Replaces the breaker failure threshold (default 3).
+    #[must_use] pub fn with_breaker_failure_threshold(mut self, threshold: u32) -> Self { self.breaker_failure_threshold = threshold.max(1); self }
+    /// Replaces the breaker reset timeout in milliseconds (default 30s).
+    #[must_use] pub fn with_breaker_reset_timeout_ms(mut self, ms: u64) -> Self { self.breaker_reset_timeout_ms = ms; self }
+    /// Replaces the shared policy window in milliseconds (default 60s).
+    #[must_use] pub fn with_policy_window_ms(mut self, ms: u64) -> Self { self.policy_window_ms = ms.max(1); self }
 
     /// Builds the orthogonal socket/request admission controller.
     #[must_use]
@@ -160,24 +171,16 @@ impl TransportProfile {
     }
 
     /// Returns the payload ceiling.
-    pub const fn max_payload_bytes(&self) -> u64 {
-        self.max_payload_bytes
-    }
+    pub const fn max_payload_bytes(&self) -> u64 { self.max_payload_bytes }
 
     /// Returns the socket ceiling.
-    pub const fn max_connections(&self) -> usize {
-        self.max_connections
-    }
+    pub const fn max_connections(&self) -> usize { self.max_connections }
 
     /// Returns the in-flight request ceiling.
-    pub const fn in_flight(&self) -> usize {
-        self.in_flight
-    }
+    pub const fn in_flight(&self) -> usize { self.in_flight }
 
     /// Returns the per-window rate limit.
-    pub const fn rate_limit(&self) -> u32 {
-        self.rate_limit
-    }
+    pub const fn rate_limit(&self) -> u32 { self.rate_limit }
 
     /// Applies this profile to a pipeline using Sans-IO policies.
     #[must_use]
@@ -186,12 +189,12 @@ impl TransportProfile {
             .with_uniform_quota(self.uniform_quota)
             .with_max_body_bytes(self.max_payload_bytes)
             .with_bulkhead(Bulkhead::new(self.in_flight.max(1)))
-            .with_breaker(TripGate::new(BREAKER_FAILURE_THRESHOLD, BREAKER_RESET_TIMEOUT_MS));
+            .with_breaker(TripGate::new(self.breaker_failure_threshold, self.breaker_reset_timeout_ms));
         if self.rate_limit > 0 {
-            pipeline = pipeline.with_pre_rate_limit(RateLimiter::new(self.rate_limit, POLICY_WINDOW_MS));
+            pipeline = pipeline.with_pre_rate_limit(RateLimiter::new(self.rate_limit, self.policy_window_ms));
         }
         if self.family.supports_idempotency() {
-            pipeline = pipeline.with_idempotency(IdempotencyGuard::new(POLICY_WINDOW_MS));
+            pipeline = pipeline.with_idempotency(IdempotencyGuard::new(self.policy_window_ms));
         }
         if !self.allowed_origins.is_empty() {
             pipeline = pipeline.with_allowed_origins(self.allowed_origins.clone());

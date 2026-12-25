@@ -268,3 +268,57 @@ async fn config_endpoint_renders_effective_fields_only_when_installed() {
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("orion_process_cpu_milli 250"), "sampled process stats appended: {text}");
     }
+
+#[tokio::test]
+async fn admin_pprof_routes_serve_configured_capture_port() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use super::render::render_admin_response;
+    use crate::http_server::{AdminRuntimeConfig, HttpRequest};
+    use crate::profiling::{ProfileCapturePort, ProfileFormat};
+
+    struct StubProfiler;
+    impl ProfileCapturePort for StubProfiler {
+        fn capture_profile(&self, format: ProfileFormat, seconds: u32) -> Result<Vec<u8>, orion_contracts::DomainError> {
+            if !(1..=30).contains(&seconds) {
+                return Err(orion_contracts::DomainError::new(orion_contracts::ErrorKind::InvalidInput, "STUB_SECONDS_OUT_OF_RANGE", "seconds out of range"));
+            }
+            Ok(match format {
+                ProfileFormat::Flamegraph => b"<svg>stub</svg>".to_vec(),
+                ProfileFormat::Protobuf => vec![0x0a, 0x03, 1, 2, 3],
+            })
+        }
+    }
+
+    let runtime = AdminRuntimeConfig { profiler: Some(Arc::new(StubProfiler)), ..AdminRuntimeConfig::default() };
+    let req = |method: &str, path: &str| HttpRequest {
+        method: String::from(method),
+        path: String::from(path),
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+        is_http2: false,
+    };
+    let (status, _, body) = render_admin_response(&req("GET", "/debug/pprof/"), &runtime, &orion_contracts::CancellationToken::new()).await;
+    assert_eq!(status, 200, "index served");
+    assert!(String::from_utf8_lossy(&body).contains("flamegraph"), "index lists the formats");
+
+    let (status, headers, body) = render_admin_response(&req("GET", "/debug/pprof/flamegraph?seconds=2"), &runtime, &orion_contracts::CancellationToken::new()).await;
+    assert_eq!(status, 200, "flamegraph capture served");
+    assert!(headers.iter().any(|(n, v)| n == "content-type" && v == "image/svg+xml"), "{headers:?}");
+    assert_eq!(body, b"<svg>stub</svg>");
+
+    let (status, _, _) = render_admin_response(&req("GET", "/debug/pprof/profile"), &runtime, &orion_contracts::CancellationToken::new()).await;
+    assert_eq!(status, 429, "shared cooldown applies across pprof captures");
+
+    let fresh = AdminRuntimeConfig { profiler: Some(Arc::new(StubProfiler)), ..AdminRuntimeConfig::default() };
+    fresh.profile_last_capture_secs.store(0, std::sync::atomic::Ordering::SeqCst);
+    let (status, _, _) = render_admin_response(&req("GET", "/debug/pprof/profile?seconds=99"), &fresh, &orion_contracts::CancellationToken::new()).await;
+    assert_eq!(status, 400, "out-of-range seconds refused before capture");
+    let (status, _, _) = render_admin_response(&req("POST", "/debug/pprof/flamegraph"), &fresh, &orion_contracts::CancellationToken::new()).await;
+    assert_eq!(status, 405, "only GET captures");
+
+    let bare = AdminRuntimeConfig::default();
+    let (status, _, _) = render_admin_response(&req("GET", "/debug/pprof/flamegraph"), &bare, &orion_contracts::CancellationToken::new()).await;
+    assert_eq!(status, 404, "no profiler configured means no pprof surface");
+}

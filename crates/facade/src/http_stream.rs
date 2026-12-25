@@ -133,7 +133,7 @@ impl<'a, S: AsyncWrite + Unpin + Send> ChunkedSocketSink<'a, S> {
         }
         let mut raw = String::new();
         let omit_mask = u8::from(self.writer.no_default_date) | (u8::from(self.writer.no_default_content_type) << 1);
-        format_response_head_styled_omitting(&mut raw, head.status, content_len, &head.metadata, self.security, self.disposition, self.version, self.header_case, self.body_mode, omit_mask);
+        format_response_head_styled_omitting(&mut raw, head.status, content_len, &head.metadata, self.security, self.disposition, self.version, self.header_case, self.body_mode, omit_mask, if self.writer.suppress_default_security_headers { crate::http_io::write::SecurityHeaderDefaults::Suppressed } else { crate::http_io::write::SecurityHeaderDefaults::Enabled });
         let budget = Duration::from_millis(self.timeouts.write_chunk_ms.max(1));
         tokio::time::timeout(budget, self.stream.write_all(raw.as_bytes()))
             .await

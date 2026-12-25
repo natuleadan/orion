@@ -113,7 +113,7 @@ where
     let query_credential_slot: Option<Arc<std::sync::atomic::AtomicBool>> = Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let graceful = targets.cancellation.clone();
     let body_mode = ResponseBodyMode::for_method(&request.method);
-    let write_options = ResponseWriteOptions {
+    let write_options = ResponseWriteOptions { suppress_default_security_headers: if targets.policies.writer.suppress_default_security_headers { crate::http_io::write::SecurityHeaderDefaults::Suppressed } else { crate::http_io::write::SecurityHeaderDefaults::Enabled },
         security: transport_security,
         timeouts,
         disposition: requested,
@@ -132,7 +132,7 @@ where
             let _ = tokio::time::timeout(std::time::Duration::from_millis(timeouts.write_chunk_ms.max(1)), stream.write_all(head.as_bytes())).await;
         }
     }
-    let response = dispatch_isolated(targets, request, peer, &request_id, subject_slot.clone(), query_credential_slot.clone()).await;
+    let response = Box::pin(dispatch_isolated(targets, request, peer, &request_id, subject_slot.clone(), query_credential_slot.clone())).await;
     if let (Some(captured), Some(slot)) = (&mut log_capture, &subject_slot) && let Ok(mut guard) = slot.lock() {
         captured.subject = guard.take();
     }

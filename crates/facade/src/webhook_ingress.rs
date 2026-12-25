@@ -3,7 +3,9 @@
 use orion_contracts::{DomainError, ErrorKind};
 use orion_security::{WebhookIdCache, verify_webhook_signature};
 
-const FRESHNESS_WINDOW_MS: i64 = 300_000;
+#[expect(clippy::as_conversions, reason = "security const is 300_000, far below i64::MAX")]
+#[expect(clippy::cast_possible_wrap, reason = "security const is 300_000, far below i64::MAX")]
+const FRESHNESS_WINDOW_MS: i64 = orion_security::WEBHOOK_REPLAY_WINDOW_MS as i64;
 
 /// Exactly the raw bytes covered by the accepted HMAC tag.
 #[derive(Debug, Clone, PartialEq, Eq)]

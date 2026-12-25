@@ -64,7 +64,7 @@ pub(crate) struct AdminRuntimeConfig {
     pub(crate) access_log: Option<AccessLogRuntime>,
     pub(crate) trusted_proxies: Vec<String>,
     pub(crate) live_trusted_proxies: Option<crate::proxy_trust::LiveTrustedProxies>,
-    pub(crate) timeouts: Option<ServerTimeouts>,
+    pub(crate) timeouts: Option<ServerTimeouts>, pub(crate) max_connections: usize,
     /// Optional runtime switch pausing TCP acceptance across clones.
     pub(crate) accept_control: Option<std::sync::Arc<crate::tcp_accept::AcceptControl>>,
     /// Per-socket options applied to every accepted admin TCP connection.
@@ -76,6 +76,8 @@ pub(crate) struct AdminRuntimeConfig {
     /// Unix-seconds of the last profile capture (shared across connections
     /// for the 60 s profile cooldown; `0` means never captured).
     pub(crate) profile_last_capture_secs: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Consumer-supplied profile capture served at `/debug/pprof/*` when set.
+    pub(crate) profiler: Option<std::sync::Arc<dyn crate::profiling::ProfileCapturePort>>,
 }
 
 /// Evaluates registered health indicators on `/_live`, `/_ready`, `/_health`,
@@ -182,10 +184,8 @@ pub(crate) async fn serve_admin_runtime(
     runtime: AdminRuntimeConfig,
 ) -> Result<(), DomainError> {
     let config = Arc::new(runtime.probe_config.clone().unwrap_or_default());
-    let admission = runtime
-        .admission
-        .clone()
-        .unwrap_or_else(|| ConnectionAdmission::new(ADMIN_MAX_CONNECTIONS, ADMIN_MAX_CONNECTIONS));
+    let default_cap = if runtime.max_connections == 0 { ADMIN_MAX_CONNECTIONS } else { runtime.max_connections };
+    let admission = runtime.admission.clone().unwrap_or_else(|| ConnectionAdmission::new(default_cap, default_cap));
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|_err| internal("admin bind failed"))?;

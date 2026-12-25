@@ -145,7 +145,7 @@ async fn https_proxy_forwards_over_tls_to_upstream() {
         cert_chain_pem: cert,
         private_key_pem: key,
         client_ca_pem: None,
-        min_tls_version: TlsMinVersion::default(),
+        min_tls_version: TlsMinVersion::default(), enable_early_data: false,
     };
     let upstream_addr = ephemeral_addr();
     let (hooks, ready) = ready_hooks();

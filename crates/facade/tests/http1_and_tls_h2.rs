@@ -378,7 +378,7 @@ fn app_builder_tls_serves_alpn_h2_with_settings_and_graceful_goaway() {
             cert_chain_pem: cert,
             private_key_pem: key,
             client_ca_pem: None,
-            min_tls_version: TlsMinVersion::default(),
+            min_tls_version: TlsMinVersion::default(), enable_early_data: false,
         };
         let addr = ephemeral_addr();
         let token = CancellationToken::new();

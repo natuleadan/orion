@@ -128,6 +128,7 @@ fn styled_head_scratch_is_cleared_between_responses() {
             ResponseVersion::Http11,
             HeaderCasePolicy::Lowercase,
             ResponseBodyMode::Normal,
+            crate::http_io::write::SecurityHeaderDefaults::Enabled,
         );
     }
     fn without_date(head: &str) -> String {
@@ -156,6 +157,7 @@ fn styled_head_scratch_is_cleared_between_responses() {
             ResponseVersion::Http11,
             HeaderCasePolicy::Title,
             ResponseBodyMode::Normal,
+            crate::http_io::write::SecurityHeaderDefaults::Enabled,
         );
     };
     render_title(&mut scratch, &with_once);

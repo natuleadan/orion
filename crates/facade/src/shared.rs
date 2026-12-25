@@ -353,15 +353,15 @@ impl crate::transport_profile::TransportProfile {
     /// Builds the listener-wide guard bundle for this profile, created
     /// once at composition time instead of per pipeline.
     pub(crate) fn shared_guards(&self) -> SharedGuards {
-        use crate::transport_profile::{BREAKER_FAILURE_THRESHOLD, BREAKER_RESET_TIMEOUT_MS, POLICY_WINDOW_MS};
+
         let mut bundle = SharedGuards::new()
             .with_bulkhead(Bulkhead::new(self.in_flight().max(1)))
-            .with_breaker(TripGate::new(BREAKER_FAILURE_THRESHOLD, BREAKER_RESET_TIMEOUT_MS));
+            .with_breaker(TripGate::new(self.breaker_failure_threshold, self.breaker_reset_timeout_ms));
         if self.rate_limit() > 0 {
-            bundle = bundle.with_pre_rate_limiter(RateLimiter::new(self.rate_limit(), POLICY_WINDOW_MS));
+            bundle = bundle.with_pre_rate_limiter(RateLimiter::new(self.rate_limit(), self.policy_window_ms));
         }
         if self.family().supports_idempotency() {
-            bundle = bundle.with_idempotency(IdempotencyGuard::new(POLICY_WINDOW_MS));
+            bundle = bundle.with_idempotency(IdempotencyGuard::new(self.policy_window_ms));
         }
         bundle
     }

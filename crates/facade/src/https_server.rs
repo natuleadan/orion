@@ -139,7 +139,7 @@ pub async fn serve_https(
     cancellation: CancellationToken,
     hooks: Option<Arc<HookRegistry>>,
 ) -> Result<(), DomainError> {
-    serve_https_with_drain_ms(addr, tls, mux, invoker, factory, admission, policies, cancellation, hooks, crate::server_config::ServerTimeouts::default().shutdown_drain_ms).await
+    Box::pin(serve_https_with_drain_ms(addr, tls, mux, invoker, factory, admission, policies, cancellation, hooks, crate::server_config::ServerTimeouts::default().shutdown_drain_ms)).await
 }
 
 #[cfg(test)]
@@ -208,7 +208,7 @@ mod tests {
             cert_chain_pem: cert.clone(),
             private_key_pem: key.clone(),
             client_ca_pem: None,
-            min_tls_version: orion_transport_rest::TlsMinVersion::default(),
+            min_tls_version: orion_transport_rest::TlsMinVersion::default(), enable_early_data: false,
         };
         let acceptor = orion_transport_rest::ReloadableTlsAcceptor::new(&initial).expect("acceptor");
         acceptor.reload(&initial).expect("reload");
@@ -247,7 +247,7 @@ mod tests {
             cert_chain_pem: cert,
             private_key_pem: key,
             client_ca_pem: None,
-            min_tls_version: orion_transport_rest::TlsMinVersion::default(),
+            min_tls_version: orion_transport_rest::TlsMinVersion::default(), enable_early_data: false,
         };
         let acceptor = orion_transport_rest::ReloadableTlsAcceptor::new(&initial).expect("acceptor");
         let ready = Arc::new(AtomicBool::new(false));

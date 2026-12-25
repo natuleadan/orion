@@ -31,15 +31,19 @@ struct CookieRecord {
 /// Thread-safe bounded cookie jar shared by client clones.
 #[derive(Debug, Default)]
 pub struct OutboundCookieStore {
-    records: Mutex<Vec<CookieRecord>>,
+    records: Mutex<Vec<CookieRecord>>, max_hosts: usize, max_per_host: usize,
 }
 
 impl OutboundCookieStore {
     /// Creates an empty store.
     #[must_use]
     pub fn new() -> Self {
-        Self { records: Mutex::new(Vec::new()) }
+        Self { records: Mutex::new(Vec::new()), max_hosts: MAX_COOKIE_HOSTS, max_per_host: MAX_COOKIES_PER_HOST }
     }
+
+    /// Creates a store with caller-chosen host/cookie caps (minimum 1 each).
+    #[must_use]
+    pub fn new_with_limits(max_hosts: usize, max_per_host: usize) -> Self { Self { records: Mutex::new(Vec::new()), max_hosts: max_hosts.max(1), max_per_host: max_per_host.max(1) } }
 
     /// Stores every `Set-Cookie` value received from `host` at
     /// `request_path`, expiring entries at `now_ms + Max-Age`. A
@@ -57,7 +61,7 @@ impl OutboundCookieStore {
             records.retain(|existing| !(existing.name == record.name && existing.domain == record.domain && existing.path == record.path));
             records.push(record);
         }
-        evict(&mut records);
+        evict(&mut records, if self.max_hosts == 0 { MAX_COOKIE_HOSTS } else { self.max_hosts }, if self.max_per_host == 0 { MAX_COOKIES_PER_HOST } else { self.max_per_host });
     }
 
     /// Returns the `Cookie` header value for a request to `host`
@@ -101,7 +105,7 @@ impl OutboundCookieStore {
     }
 }
 
-fn evict(records: &mut Vec<CookieRecord>) {
+fn evict(records: &mut Vec<CookieRecord>, max_hosts: usize, max_per_host: usize) {
     // Per-host cap first: drop the oldest entries of over-full hosts.
     let mut hosts: Vec<String> = Vec::new();
     for record in records.iter() {
@@ -112,7 +116,7 @@ fn evict(records: &mut Vec<CookieRecord>) {
     for host in &hosts {
         let mut count = records.iter().filter(|record| &record.domain == host).count();
         let mut index = 0;
-        while count > MAX_COOKIES_PER_HOST && index < records.len() {
+        while count > max_per_host && index < records.len() {
             if &records[index].domain == host {
                 records.remove(index);
                 count -= 1;
@@ -128,7 +132,7 @@ fn evict(records: &mut Vec<CookieRecord>) {
             remaining_hosts.push(record.domain.clone());
         }
     }
-    while remaining_hosts.len() > MAX_COOKIE_HOSTS {
+    while remaining_hosts.len() > max_hosts {
         let oldest = remaining_hosts.remove(0);
         records.retain(|record| record.domain != oldest);
     }
@@ -297,7 +301,7 @@ impl OutboundCookieStore {
             secure: options.secure,
             expires_at_ms,
         });
-        evict(&mut records);
+        evict(&mut records, if self.max_hosts == 0 { MAX_COOKIE_HOSTS } else { self.max_hosts }, if self.max_per_host == 0 { MAX_COOKIES_PER_HOST } else { self.max_per_host });
         true
     }
 }

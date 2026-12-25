@@ -27,6 +27,10 @@ pub enum ServerListener {
     Udp(String),
 }
 
+/// Converts a millisecond timeout field into a deadline budget: `0` means no deadline.
+#[must_use]
+pub(crate) const fn deadline_budget(ms: u64) -> std::time::Duration { if ms == 0 { std::time::Duration::MAX } else { std::time::Duration::from_millis(ms) } }
+
 /// Millisecond timeout set for serve paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerTimeouts {
@@ -180,14 +184,17 @@ pub struct HttpLimits {
     pub max_headers: Option<usize>,
     /// Accepted request-line version policy (default `Require11`).
     pub http_version: HttpVersionPolicy,
+    /// Maximum chunk-size line bytes in chunked bodies (default 1024).
+    pub max_chunk_size_line_bytes: usize,
+    /// Maximum chunked-trailer lines after the final chunk (default 32).
+    pub max_trailers: usize,
 }
 
 impl Default for HttpLimits {
     fn default() -> Self {
         Self {
             max_header_bytes: 8 * 1024,
-            max_headers: None,
-            http_version: HttpVersionPolicy::Require11,
+            max_headers: None, max_chunk_size_line_bytes: 1_024, max_trailers: 32, http_version: HttpVersionPolicy::Require11,
         }
     }
 }
@@ -196,22 +203,18 @@ impl HttpLimits {
     /// Creates limits with default values.
     #[must_use]
     pub const fn new() -> Self {
-        Self { max_header_bytes: 8 * 1024, max_headers: None, http_version: HttpVersionPolicy::Require11 }
+        Self { max_header_bytes: 8 * 1024, max_headers: None, max_chunk_size_line_bytes: 1_024, max_trailers: 32, http_version: HttpVersionPolicy::Require11 }
     }
 
     /// Sets the header block byte cap.
-    #[must_use]
-    pub const fn with_max_header_bytes(mut self, bytes: usize) -> Self {
-        self.max_header_bytes = bytes;
-        self
-    }
+    #[must_use] pub const fn with_max_header_bytes(mut self, bytes: usize) -> Self { self.max_header_bytes = bytes; self }
+    /// Sets the chunk-size line byte cap (default 1024).
+    #[must_use] pub const fn with_max_chunk_size_line_bytes(mut self, bytes: usize) -> Self { self.max_chunk_size_line_bytes = bytes; self }
+    /// Sets the chunked-trailer line count cap (default 32).
+    #[must_use] pub const fn with_max_trailers(mut self, count: usize) -> Self { self.max_trailers = count; self }
 
     /// Sets the header line count cap.
-    #[must_use]
-    pub const fn with_max_headers(mut self, count: usize) -> Self {
-        self.max_headers = Some(count);
-        self
-    }
+    #[must_use] pub const fn with_max_headers(mut self, count: usize) -> Self { self.max_headers = Some(count); self }
 
     /// Allows `HTTP/1.0` requests in addition to `HTTP/1.1`.
     #[must_use]
@@ -346,6 +349,12 @@ impl HostSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deadline_budget_zero_means_no_deadline() {
+        assert_eq!(deadline_budget(0), std::time::Duration::MAX);
+        assert_eq!(deadline_budget(5), std::time::Duration::from_millis(5));
+    }
 
     fn sample() -> HostSettings {
         HostSettings::try_new(
@@ -484,4 +493,5 @@ impl StartMode {
     pub const fn works(self) -> bool {
         matches!(self, Self::WorkOnly | Self::ServeAndWork | Self::All)
     }
+
 }

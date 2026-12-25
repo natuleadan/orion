@@ -29,7 +29,6 @@ pub(crate) use admin_server::serve_admin_with_registry;
 mod compression;
 pub(crate) use compression::maybe_compress_response;
 pub use crate::http_version::TransportSecurity;
-pub(crate) const MAX_HEADER_BYTES: usize = 8 * 1024;
 pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024;
 /// Parsed HTTP request head and bounded body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,11 +223,11 @@ pub async fn serve_http_with_drain_ms(
                     if h2c::is_http2_preface(&stream).await {
                         h2_conn::serve_h2_stream(stream, peer, targets, conn_guard).await;
                     } else {
-                        handle_connection_guarded(stream, peer, targets, HttpTransportVersion::Http1, conn_guard).await;
+                        Box::pin(handle_connection_guarded(stream, peer, targets, HttpTransportVersion::Http1, conn_guard)).await;
                     }
                 });
                 #[cfg(not(feature = "h2c"))]
-                tokio::spawn(handle_connection_guarded(stream, peer, targets, HttpTransportVersion::Http1, conn_guard));
+                tokio::spawn(Box::pin(handle_connection_guarded(stream, peer, targets, HttpTransportVersion::Http1, conn_guard)));
             }
             () = wait_cancelled(&cancellation) => {
                 if let Some(hooks) = &hooks {

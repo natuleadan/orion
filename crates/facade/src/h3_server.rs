@@ -141,7 +141,7 @@ pub(crate) async fn serve_h3_with_drain_ms(
                 let conn_state = state.clone();
                 tokio::spawn(async move {
                     let _count_guard = crate::http_metrics::ConnectionCountGuard::new();
-                    handle_h3_connection(conn_state, peer, incoming, conn_guard).await;
+                    Box::pin(handle_h3_connection(conn_state, peer, incoming, conn_guard)).await;
                 });
             }
             () = wait_cancelled(&cancellation) => {

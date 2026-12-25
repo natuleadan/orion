@@ -128,6 +128,7 @@ fn cached_probe_response_matches_the_generic_renderer() {
             crate::http_io::ResponseVersion::Http11,
             HeaderCasePolicy::Lowercase,
             crate::http_io::ResponseBodyMode::Normal,
+            crate::http_io::write::SecurityHeaderDefaults::Enabled,
         );
         let mut expected = expected_head.into_bytes();
         expected.extend_from_slice(body);
@@ -162,6 +163,7 @@ fn cached_probe_response_matches_the_generic_renderer() {
             crate::http_io::ResponseVersion::Http11,
             casing,
             crate::http_io::ResponseBodyMode::Normal,
+            crate::http_io::write::SecurityHeaderDefaults::Enabled,
         );
         let mut expected = expected_head.into_bytes();
         expected.extend_from_slice(body);

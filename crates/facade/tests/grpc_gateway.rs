@@ -77,7 +77,7 @@ fn mtls_peer_identity_and_trusted_cidrs() {
     let peer: GrpcPeerIdentity = config.verify_peer(Some("h2"), Some("CN=ledger"), Some(fp)).expect("verify").expect("identity");
     assert_eq!(peer.subject, "CN=ledger"); assert_eq!(peer.fingerprint_sha256, fp);
     assert_eq!(config.verify_peer(Some("h2"), None, Some(fp)), Err(GrpcStatus::Unauthenticated));
-    let cidrs = TrustedCidrs::try_from(&["10.0.0.0/8"][..]).expect("cidr"); assert!(cidrs.allows("10.1.2.3".parse().expect("ip"))); assert!(!cidrs.allows("203.0.113.9".parse().expect("ip")));
+    let cidrs = TrustedCidrs::<64>::try_from(&["10.0.0.0/8"][..]).expect("cidr"); assert!(cidrs.allows("10.1.2.3".parse().expect("ip"))); assert!(!cidrs.allows("203.0.113.9".parse().expect("ip")));
     let pinned = AuthRouter::new(vec![CredentialSource::Bearer]).with_expected_peer(PeerCredentials { uid: 1, gid: 2, pid: Some(3) });
     assert!(pinned.check_peer(&PeerCredentials { uid: 1, gid: 2, pid: Some(3) }).is_ok());
 }

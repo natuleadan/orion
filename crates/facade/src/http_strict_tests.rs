@@ -138,7 +138,7 @@ fn host_length_and_header_duplicates_are_strict() {
             (&b"POST / HTTP/1.0\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n"[..], "te on 1.0"),
             (&b"POST / HTTP/1.0\r\nhost: a\r\n\r\n"[..], "post 1.0 without length"),
         ] {
-            let err = read_raw(raw, options).await.expect_err(label);
+            let err = read_raw(raw, options.clone()).await.expect_err(label);
             assert_eq!(err.kind(), ErrorKind::BadRequest, "{label}: {err:?}");
         }
     });

@@ -100,7 +100,7 @@ pub enum RequestIdMode {
 pub(crate) struct WriterPolicy {
     pub(crate) server_header: Option<String>,
     pub(crate) no_default_date: bool,
-    pub(crate) no_default_content_type: bool,
+    pub(crate) no_default_content_type: bool, pub(crate) suppress_default_security_headers: bool,
 }
 
 /// Consumer response encoder: plain body to compressed bytes, or `None` to decline.
@@ -144,7 +144,7 @@ pub struct RoutePolicies {
     /// Request-id derivation mode applied at ingress (see enum).
     pub(crate) request_id_mode: RequestIdMode, pub(crate) response_time_header_mode: orion_contracts::ResponseTimeHeaderMode,
     /// Minimum response size worth gzipping (default 512 when unset).
-    pub(crate) gzip_threshold_bytes: Option<usize>, pub(crate) response_encoders: CodingEncoders, // Access-log runtime and span exporter emitted after dispatched responses.
+    pub(crate) gzip_threshold_bytes: Option<usize>, pub(crate) response_encoders: CodingEncoders, pub(crate) request_decoders: crate::http_gunzip::RequestDecoders, // Access-log runtime and span exporter emitted after dispatched responses.
     #[cfg(feature = "resilience")]
     pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>, #[cfg(feature = "resilience")] pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
     /// Opt-in metrics surfaces, effective RED gate, and response compression flag.

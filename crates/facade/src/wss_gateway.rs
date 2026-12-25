@@ -37,7 +37,7 @@ pub struct WssGateway {
     outbox: Mutex<VecDeque<(String, Vec<u8>)>>,
     live: Mutex<BTreeMap<String, tokio::sync::mpsc::Sender<WssOutbound>>>,
     default_room: Option<String>,
-    on_message: Option<WssMessageHandler>,
+    on_message: Option<WssMessageHandler>, max_outbox_frames: usize, keepalive_interval_ms: u64, keepalive_timeout_ms: u64, max_frame_bytes: usize,
 }
 
 impl std::fmt::Debug for WssGateway {
@@ -49,15 +49,19 @@ impl WssGateway {
     /// Creates a gateway over a shared room hub with an explicit origin policy.
     #[must_use]
     pub fn new(policy: HandshakePolicy, hub: Arc<Mutex<RoomHub>>) -> Self {
-        Self { policy, hub, outbox: Mutex::new(VecDeque::new()), live: Mutex::new(BTreeMap::new()), default_room: None, on_message: None }
+        Self { policy, hub, outbox: Mutex::new(VecDeque::new()), live: Mutex::new(BTreeMap::new()), default_room: None, on_message: None, max_outbox_frames: MAX_OUTBOX_FRAMES, keepalive_interval_ms: KEEPALIVE_INTERVAL_MS, keepalive_timeout_ms: KEEPALIVE_TIMEOUT_MS, max_frame_bytes: crate::wss_session::DEFAULT_MAX_WSS_FRAME_BYTES }
     }
 
     /// Joins every newly upgraded WebSocket client into `room`.
-    #[must_use]
-    pub fn with_default_room(mut self, room: impl Into<String>) -> Self {
-        self.default_room = Some(room.into());
-        self
-    }
+    #[must_use] pub fn with_default_room(mut self, room: impl Into<String>) -> Self { self.default_room = Some(room.into()); self }
+    /// Sets the per-session outbound queue depth (default 64).
+    #[must_use] pub fn with_max_outbox_frames(mut self, frames: usize) -> Self { self.max_outbox_frames = frames.max(1); self }
+    /// Sets the keepalive ping interval in milliseconds (default 23s).
+    #[must_use] pub fn with_keepalive_interval_ms(mut self, ms: u64) -> Self { self.keepalive_interval_ms = ms; self }
+    /// Sets the keepalive stale-session timeout in milliseconds (default 60s).
+    #[must_use] pub fn with_keepalive_timeout_ms(mut self, ms: u64) -> Self { self.keepalive_timeout_ms = ms; self }
+    /// Sets the maximum frame bytes for live sessions (default 64 KiB).
+    #[must_use] pub fn with_max_frame_bytes(mut self, bytes: usize) -> Self { self.max_frame_bytes = bytes; self }
 
     /// Attaches an inbound message callback for live WebSocket sessions.
     #[must_use]
@@ -77,9 +81,8 @@ impl WssGateway {
     }
 
     /// Returns the number of live socket-backed WebSocket sessions currently attached.
-    pub fn active_live_sessions(&self) -> usize {
-        self.live.lock().map_or(0, |map| map.len())
-    }
+    pub fn active_live_sessions(&self) -> usize { self.live.lock().map_or(0, |map| map.len()) }
+    pub(crate) const fn max_frame_bytes(&self) -> usize { self.max_frame_bytes }
 
     pub(crate) fn on_message(&self) -> Option<WssMessageHandler> {
         self.on_message.clone()
@@ -89,7 +92,7 @@ impl WssGateway {
         &self,
         client_id: &str,
     ) -> tokio::sync::mpsc::Receiver<WssOutbound> {
-        let (tx, rx) = tokio::sync::mpsc::channel(MAX_OUTBOX_FRAMES);
+        let (tx, rx) = tokio::sync::mpsc::channel(self.max_outbox_frames);
         if let Ok(mut live) = self.live.lock() {
             live.insert(String::from(client_id), tx);
         }
@@ -167,7 +170,7 @@ impl WssGateway {
     /// Emits due `Ping` frames and closes stale sessions at `now_ms`.
     pub fn tick(&self, now_ms: u64) {
         let frames = match self.hub.lock() {
-            Ok(mut hub) => hub.keepalive_tick(now_ms, KEEPALIVE_INTERVAL_MS, KEEPALIVE_TIMEOUT_MS),
+            Ok(mut hub) => hub.keepalive_tick(now_ms, self.keepalive_interval_ms, self.keepalive_timeout_ms),
             Err(_) => Vec::new(),
         };
         self.push_frames(&frames);
@@ -196,7 +199,7 @@ impl WssGateway {
         } else {
             Vec::new()
         };
-        crate::wss_session::deliver_live_broadcast(&self.live, targets, payload);
+        crate::wss_session::deliver_live_broadcast(&self.live, targets, payload, self.max_frame_bytes);
         delivered
     }
 
@@ -291,7 +294,7 @@ impl WssGateway {
         if frames.is_empty() { return; }
         if let Ok(mut outbox) = self.outbox.lock() {
             for frame in frames {
-                if outbox.len() >= MAX_OUTBOX_FRAMES { outbox.pop_front(); }
+                if outbox.len() >= self.max_outbox_frames { outbox.pop_front(); }
                 outbox.push_back(frame.clone());
             }
         }

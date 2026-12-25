@@ -227,3 +227,28 @@ fn builder_redirect_table_reaches_route_policies() {
         "unrestricted rules keep the table default method policy (GET/HEAD)"
     );
 }
+
+#[test]
+fn explicit_transport_profile_and_admin_cap_reach_app() {
+    let addr: std::net::SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
+    let profile = crate::transport_profile::TransportProfile::for_family(crate::transport_profile::TransportFamily::Rest).with_rate_limit(1);
+    let app = AppBuilder::default()
+        .with_bind(crate::server_config::BindAddress::Tcp(addr))
+        .with_invoker(Arc::new(Echo))
+        .with_transport_profile(profile)
+        .with_admin_max_connections(7)
+        .build()
+        .expect("build app with explicit profile");
+    assert_eq!(app.admin_max_connections, 7, "admin cap reaches app");
+    tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime").block_on(async {
+        let ctx = CallContext::new(TenantScope::Global, CorrelationId::new(Uuid::from_bytes([9; 16])), CancellationToken::new(), ReadConsistency::Primary, ProjectionRole::Authenticated);
+        let call = OperationCall { operation: "GET /x".to_owned(), payload: Vec::new(), metadata: BTreeMap::new() };
+        let empty = BTreeMap::new();
+        let mut first = (app.factory)();
+        assert_eq!(first.invoke(crate::PipelineRequest::new(&ctx, &call, &Echo, &empty, "GET", "/x")).await.expect("first passes").status, 200, "first request passes profile limiter");
+        let mut second = (app.factory)();
+        assert_eq!(second.invoke(crate::PipelineRequest::new(&ctx, &call, &Echo, &empty, "GET", "/x")).await.expect("second limited").status, 429, "caller-chosen profile rate reaches shared guards");
+    });
+    let bare = AppBuilder::default().with_bind(crate::server_config::BindAddress::Tcp(addr)).with_invoker(Arc::new(Echo)).build().expect("build bare app");
+    assert_eq!(bare.admin_max_connections, 0, "admin cap defaults to unset (64 at serve time)");
+}

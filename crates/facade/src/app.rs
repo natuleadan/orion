@@ -36,13 +36,13 @@ impl std::fmt::Debug for App {
 pub struct App {
     pub(crate) mode: StartMode, pub(crate) started_at: std::time::Instant,
     pub(crate) bind: Option<BindAddress>,
-    pub(crate) admin_bind: Option<SocketAddr>,
+    pub(crate) admin_bind: Option<SocketAddr>, pub(crate) admin_max_connections: usize, pub(crate) profiler: Option<Arc<dyn crate::profiling::ProfileCapturePort>>,
     pub(crate) probe_config: Option<crate::mux::ProbeConfig>,
     pub(crate) admission: Option<crate::admission::ConnectionAdmission>,
     #[cfg(feature = "auth")]
     pub(crate) auth: Option<Arc<orion_auth::AuthRouter>>,
     #[cfg(feature = "auth")]
-    pub(crate) basic_realm: Option<String>, pub(crate) response_encoders: crate::route_policies::CodingEncoders, pub(crate) auth_challenge_extras: crate::route_policies::ChallengeExtrasOwned, pub(crate) early_hints: Vec<String>, pub(crate) auth_challenge_mode: crate::route_policies::AuthChallengeMode, pub(crate) request_id_mode: crate::route_policies::RequestIdMode, pub(crate) response_time_header_mode: orion_contracts::ResponseTimeHeaderMode,
+    pub(crate) basic_realm: Option<String>, pub(crate) response_encoders: crate::route_policies::CodingEncoders, pub(crate) request_decoders: Vec<(String, crate::http_gunzip::RequestDecoderFn)>, pub(crate) auth_challenge_extras: crate::route_policies::ChallengeExtrasOwned, pub(crate) early_hints: Vec<String>, pub(crate) auth_challenge_mode: crate::route_policies::AuthChallengeMode, pub(crate) request_id_mode: crate::route_policies::RequestIdMode, pub(crate) response_time_header_mode: orion_contracts::ResponseTimeHeaderMode,
     pub(crate) gzip_threshold_bytes: Option<usize>,
     #[cfg(feature = "wss")]
     pub(crate) wss: Option<Arc<crate::wss_gateway::WssGateway>>,
@@ -141,7 +141,7 @@ impl App {
             https_policy: self.https_policy,
             access_log: self.access_log.clone(),
             span_exporter: self.span_exporter.clone(),
-            metrics_opt_ins: self.metrics_opt_ins, red_metrics: self.metrics_opt_ins.red || self.metrics_opt_ins.status || self.metrics_opt_ins.duration || self.metrics_registry.is_some(), response_compression: self.response_compression, response_encoders: self.response_encoders.clone(), compression_level: self.compression_level, accept_control: self.accept_control.clone(), tcp_accept_options: self.tcp_accept_options,
+            metrics_opt_ins: self.metrics_opt_ins, red_metrics: self.metrics_opt_ins.red || self.metrics_opt_ins.status || self.metrics_opt_ins.duration || self.metrics_registry.is_some(), response_compression: self.response_compression, response_encoders: self.response_encoders.clone(), request_decoders: crate::http_gunzip::RequestDecoders::from_vec(self.request_decoders.clone()), compression_level: self.compression_level, accept_control: self.accept_control.clone(), tcp_accept_options: self.tcp_accept_options,
             health_probes: self.health_probes.clone(),
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             trusted_proxies: self.trusted_proxies.clone(),
@@ -449,7 +449,7 @@ impl App {
                     timeouts: Some(self.timeouts),
                     accept_control: self.accept_control.clone(),
                     tcp_accept_options: self.tcp_accept_options, started_at: Some(self.started_at), #[cfg(all(feature = "resilience", feature = "toml-config"))] operational_config: self.operational_config.clone(), #[cfg(all(feature = "resilience", feature = "toml-config"))] operational_gate: self.config_handle.as_ref().map(|(_, gate)| std::sync::Arc::clone(gate)),
-                    profile_last_capture_secs: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                    profile_last_capture_secs: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), max_connections: self.admin_max_connections, profiler: self.profiler.clone(),
                 };
                 tokio::select! {
                     result = serve_fut => result,

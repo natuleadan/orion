@@ -475,3 +475,17 @@ fn udp_bind_without_h3_tls_is_rejected_at_runtime() {
     #[cfg(not(feature = "http3"))]
     assert_eq!(err.code(), "APP_UNSUPPORTED_BIND");
 }
+
+#[test]
+fn profile_setters_replace_family_defaults() {
+    let profile = orion_facade::transport_profile::TransportProfile::for_family(orion_facade::transport_profile::TransportFamily::Rest)
+        .with_max_payload_bytes(123_456)
+        .with_max_connections(9)
+        .with_in_flight(3)
+        .with_rate_limit(7);
+    assert_eq!(profile.max_payload_bytes(), 123_456);
+    assert_eq!(profile.max_connections(), 9);
+    assert_eq!(profile.in_flight(), 3);
+    assert_eq!(profile.rate_limit(), 7);
+    assert_eq!(profile.uniform_quota().max_response_bytes(), 123_456, "quota rebuilds from the new payload ceiling");
+}

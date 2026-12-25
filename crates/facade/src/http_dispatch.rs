@@ -101,7 +101,10 @@ pub(crate) fn transport_request_budget_ms(policies: &RoutePolicies, request: &Ht
     if policies.timeout_exempt_paths.iter().any(|prefix| request.path.starts_with(prefix.as_str())) {
         return None;
     }
-    Some(policies.timeouts.request_ms.max(1))
+    match policies.timeouts.request_ms {
+        0 => None,
+        ms => Some(ms),
+    }
 }
 
 /// Completes the load-shedding permit after the exchange outcome is known.
@@ -190,7 +193,7 @@ pub(crate) async fn handle_connection<S>(mut stream: S, peer: SocketAddr, target
         }
         None => None,
     };
-    handle_connection_guarded(stream, peer, targets, version, conn_guard).await;
+    Box::pin(handle_connection_guarded(stream, peer, targets, version, conn_guard)).await;
 }
 
 pub(crate) async fn handle_connection_guarded<S>(

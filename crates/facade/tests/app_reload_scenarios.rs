@@ -122,7 +122,7 @@ fn sighup_rotates_pem_material_through_tls_bridge() {
         cert_chain_pem: std::fs::read(&eph_cert).expect("cert"),
         private_key_pem: std::fs::read(&eph_key).expect("key"),
         client_ca_pem: Some(std::fs::read(dir.join("client-ca.pem")).expect("ca")),
-        min_tls_version: TlsMinVersion::default(),
+        min_tls_version: TlsMinVersion::default(), enable_early_data: false,
     };
     let bridge = Arc::new(TlsReloadBridge::new(&initial).expect("bridge"));
     let source = PemReloadSource::new(eph_cert, eph_key);

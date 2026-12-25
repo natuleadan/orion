@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use orion_contracts::{DomainError, ErrorKind, OperationOutput};
-use orion_security::{CsrfCookieMode, generate_csrf_token, issue_csrf_cookie_with_mode};
+use orion_security::{CsrfCookieMode, generate_csrf_token};
 
 use super::identity::csrf_cookie;
 use super::stages::denied;
@@ -42,7 +42,7 @@ fn mint_csrf_token(previous: Option<&str>) -> String {
     candidate
 }
 
-fn is_safe_http_method(method: &str) -> bool {
+pub(super) fn is_safe_http_method(method: &str) -> bool {
     matches!(method, "GET" | "HEAD" | "OPTIONS")
 }
 
@@ -178,6 +178,9 @@ impl Pipeline {
         if !enforced {
             return;
         }
+        if self.csrf_cookie_mode.is_some() && self.csrf_signing_key.is_none() && !self.csrf_unsigned_opt_out {
+            return;
+        }
         let existing = csrf_cookie(req.headers());
         if let Some(key) = self.csrf_signing_key {
             let now_secs = crate::access_log::unix_ms_u64() / 1000;
@@ -191,12 +194,13 @@ impl Pipeline {
             let nonce_mac = orion_crypto::hmac_sha256(&key, format!("{seq}|{now_ms}").as_bytes());
             let mut nonce = [0u8; 16];
             nonce.copy_from_slice(&nonce_mac[..16]);
-            let exp = now_secs + orion_security::CSRF_TOKEN_TTL_SECS;
+            let exp = now_secs + self.csrf_token_ttl_secs;
             let token = orion_security::mint_signed_csrf_token(&key, &nonce, exp);
-            if let Ok(cookie) = orion_security::issue_csrf_cookie_with_max_age(
+            if let Ok(cookie) = orion_security::issue_csrf_cookie_with_attrs(
                 &token,
                 mode,
-                Some(orion_security::CSRF_TOKEN_TTL_SECS),
+                Some(self.csrf_token_ttl_secs),
+                self.csrf_same_site,
             ) {
                 match output.metadata.iter_mut().find(|(key, _)| key.eq_ignore_ascii_case("set-cookie")) {
                     Some((_, existing)) => { existing.push('\n'); existing.push_str(&cookie); }
@@ -215,7 +219,7 @@ impl Pipeline {
             return;
         }
         let token = mint_csrf_token(existing);
-        if let Ok(cookie) = issue_csrf_cookie_with_mode(&token, mode) {
+        if let Ok(cookie) = orion_security::issue_csrf_cookie_with_attrs(&token, mode, None, self.csrf_same_site) {
             match output.metadata.iter_mut().find(|(key, _)| key.eq_ignore_ascii_case("set-cookie")) {
                 Some((_, existing)) => {
                     existing.push('\n');

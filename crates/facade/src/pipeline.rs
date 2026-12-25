@@ -93,6 +93,7 @@ pub enum BypassUnmatchedRequests {
 pub type ErrorRendererFn = Arc<dyn Fn(&CallContext, &DomainError) -> Option<OperationOutput> + Send + Sync>;
 
 /// Seven-stage pipeline composed from Sans-IO policies and the operation port.
+#[expect(clippy::struct_excessive_bools, reason = "independent stage toggles on a wide pipeline struct")]
 pub struct Pipeline {
     allowed_hosts: Option<AllowedHosts>, allowed_origins: Option<Vec<String>>, skip_paths: Vec<String>, skip_rules: Vec<orion_runtime::SkipRule>,
     max_body_bytes: Option<u64>, max_response_bytes: Option<u64>, uniform_quota: Option<UniformQuota>,
@@ -122,7 +123,7 @@ pub struct Pipeline {
     access_refused_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     stages: Vec<PipelineStage>,
     keepalive: HttpKeepAliveBuffer,
-    csrf_cookie_mode: Option<orion_security::CsrfCookieMode>, csrf_signing_key: Option<[u8; 32]>, subject_slot: Option<Arc<std::sync::Mutex<Option<String>>>>, query_credential_slot: Option<Arc<std::sync::atomic::AtomicBool>>, identity_transport: CredentialTransport, panic_reporting: PanicReporting, auth_challenge_mode: crate::route_policies::AuthChallengeMode,
+    csrf_cookie_mode: Option<orion_security::CsrfCookieMode>, csrf_signing_key: Option<[u8; 32]>, csrf_unsigned_opt_out: bool, csrf_token_ttl_secs: u64, csrf_same_site: orion_security::CsrfSameSite, subject_slot: Option<Arc<std::sync::Mutex<Option<String>>>>, query_credential_slot: Option<Arc<std::sync::atomic::AtomicBool>>, identity_transport: CredentialTransport, panic_reporting: PanicReporting, auth_challenge_mode: crate::route_policies::AuthChallengeMode,
     dynamic_etag: bool, outcome_metrics: bool, bypass_unmatched_requests: BypassUnmatchedRequests,
 }
 impl Default for Pipeline {
@@ -147,7 +148,7 @@ impl Default for Pipeline {
             route_table: None, features: BTreeSet::new(), feature_checker: None, chain: None, chain_valid: true,
             hooks: Vec::new(), lifecycle_hooks: None, access_refused_flag: None, stages: Vec::new(),
             keepalive: HttpKeepAliveBuffer::new(),
-            csrf_cookie_mode: None, csrf_signing_key: None, subject_slot: None, query_credential_slot: None, identity_transport: CredentialTransport::Header, panic_reporting: PanicReporting::Silent, auth_challenge_mode: crate::route_policies::AuthChallengeMode::PresentedBasicOnly,
+            csrf_cookie_mode: None, csrf_signing_key: None, csrf_unsigned_opt_out: false, csrf_token_ttl_secs: orion_security::CSRF_TOKEN_TTL_SECS, csrf_same_site: orion_security::CsrfSameSite::Strict, subject_slot: None, query_credential_slot: None, identity_transport: CredentialTransport::Header, panic_reporting: PanicReporting::Silent, auth_challenge_mode: crate::route_policies::AuthChallengeMode::PresentedBasicOnly,
             dynamic_etag: false, bypass_unmatched_requests: BypassUnmatchedRequests::Off, outcome_metrics: false,
         }
     }
@@ -234,7 +235,7 @@ impl Pipeline {
     }
     /// Sets the maximum accepted request body in bytes.
     #[must_use]
-    pub const fn with_max_body_bytes(mut self, max: u64) -> Self { self.max_body_bytes = Some(max); self }
+    pub const fn with_max_body_bytes(mut self, max: u64) -> Self { self.max_body_bytes = if max == 0 { None } else { Some(max) }; self }
     /// Sets the maximum response payload size in bytes (`MaxResponseBytes`).
     #[must_use]
     pub const fn with_max_response_bytes(mut self, max: u64) -> Self { self.max_response_bytes = Some(max); self }

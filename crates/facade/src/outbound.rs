@@ -68,6 +68,10 @@ impl SseClient {
         }
     }
 
+ /// Sets the reconnect heartbeat stale timeout in milliseconds (default 30s).
+ #[must_use]
+ pub const fn with_reconnect_stale_timeout_ms(mut self, ms: u64) -> Self { self.reconnect_stale_timeout_ms = ms; self }
+
  /// Returns `true` while the reconnect policy still allows an attempt.
  ///
  /// # Examples
