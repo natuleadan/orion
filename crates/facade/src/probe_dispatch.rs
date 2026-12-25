@@ -274,7 +274,7 @@ where
         return None;
     }
     let (status, body, _extra) = crate::http_probe::fast_get_probe_response(request, &targets.policies)?;
-    let requested = crate::http_conn::compute_disposition(request, request_count, &targets.cancellation);
+    let requested = crate::http_conn::compute_disposition(request, request_count, &targets.cancellation, targets.policies.http_limits.max_keepalive_requests);
     let requested = crate::http_conn::apply_connection_lifetime(
         requested,
         connection_started.elapsed(),

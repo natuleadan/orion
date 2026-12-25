@@ -294,6 +294,7 @@
             .await
             .expect("zero cap is unlimited");
         assert_eq!(out.status, 201, "payload reaches the invoker without a cap");
+        assert_eq!(unlimited.effective_max_body_bytes("/probe"), usize::MAX, "zero cap reaches the reader layer as unlimited");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 

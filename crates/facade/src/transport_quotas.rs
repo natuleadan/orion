@@ -95,6 +95,9 @@ impl AppBuilder {
     /// Sets the admin listener connection cap (`0` = default).
     #[must_use] pub const fn with_admin_max_connections(mut self, max_connections: usize) -> Self { self.admin_max_connections = max_connections; self }
 
+    /// Sets the admin listener per-request body cap (`0` = 64 KiB default).
+    #[must_use] pub const fn with_admin_max_body_bytes(mut self, max_body_bytes: usize) -> Self { self.admin_max_body_bytes = max_body_bytes; self }
+
     /// Wires a consumer profile capture port into the admin listener (`/debug/pprof/*`).
     #[must_use] pub fn with_profiler(mut self, profiler: Arc<dyn crate::profiling::ProfileCapturePort>) -> Self { self.profiler = Some(profiler); self }
 }

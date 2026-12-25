@@ -6,7 +6,7 @@ use std::time::Duration;
 use orion_contracts::{DomainError, ErrorKind};
 use tokio::io::AsyncReadExt;
 
-use crate::http_server::{HttpRequest, MAX_BODY_BYTES};
+use crate::http_server::HttpRequest;
 use crate::http_util::{bad_request, headers_too_large};
 use crate::pipeline::HttpKeepAliveBuffer;
 use crate::server_config::{ContinueMode, HttpLimits, ServerTimeouts};
@@ -471,7 +471,6 @@ where
     S: tokio::io::AsyncRead + Unpin,
     F: FnOnce(&str) -> usize,
 {
-    let _ = MAX_BODY_BYTES;
     read_request_with_timeouts(stream, max_body_for, ServerTimeouts::default()).await
 }
 

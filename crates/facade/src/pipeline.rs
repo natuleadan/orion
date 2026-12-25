@@ -233,9 +233,9 @@ impl Pipeline {
         }
         self
     }
-    /// Sets the maximum accepted request body in bytes.
+    /// Sets the maximum accepted request body in bytes (`0` = unlimited at every layer).
     #[must_use]
-    pub const fn with_max_body_bytes(mut self, max: u64) -> Self { self.max_body_bytes = if max == 0 { None } else { Some(max) }; self }
+    pub const fn with_max_body_bytes(mut self, max: u64) -> Self { self.max_body_bytes = Some(if max == 0 { u64::MAX } else { max }); self }
     /// Sets the maximum response payload size in bytes (`MaxResponseBytes`).
     #[must_use]
     pub const fn with_max_response_bytes(mut self, max: u64) -> Self { self.max_response_bytes = Some(max); self }

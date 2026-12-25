@@ -23,18 +23,15 @@ use crate::pipeline::HttpKeepAliveBuffer;
 mod helpers_impl;
 pub(crate) use helpers_impl::{header_requests_close, rejection_version_for};
 
-/// Upper bound on sequential HTTP/1.1 requests served on one persistent socket.
-pub(crate) const MAX_KEEPALIVE_REQUESTS: usize = 1_000;
-
-
 /// Computes whether the persistent socket may remain open after this exchange.
 pub(crate) fn compute_disposition(
     request: &HttpRequest,
     request_count: usize,
     cancellation: &CancellationToken,
+    max_keepalive_requests: usize,
 ) -> ConnectionDisposition {
     if cancellation.is_cancelled()
-        || request_count.saturating_add(1) >= MAX_KEEPALIVE_REQUESTS
+        || request_count.saturating_add(1) >= max_keepalive_requests
         || header_requests_close(&request.headers)
     {
         ConnectionDisposition::Close
@@ -446,7 +443,7 @@ where
         return ConnectionDisposition::Close;
     }
 
-    let requested = if response_version == ResponseVersion::Http10 { ConnectionDisposition::Close } else { compute_disposition(&request, request_count, &targets.cancellation) };
+    let requested = if response_version == ResponseVersion::Http10 { ConnectionDisposition::Close } else { compute_disposition(&request, request_count, &targets.cancellation, targets.policies.http_limits.max_keepalive_requests) };
     let requested = apply_connection_lifetime(
         requested,
         state.connection_started.elapsed(),
@@ -479,7 +476,7 @@ pub(crate) async fn handle_connection_loop<S>(
         keepalive_buffer: HttpKeepAliveBuffer::new(), header_timer: HeaderTimer::new(), head_scratch: String::new(),
         connection_started: std::time::Instant::now(),
     };
-    for request_count in 0..MAX_KEEPALIVE_REQUESTS {
+    for request_count in 0..targets.policies.http_limits.max_keepalive_requests {
         if Box::pin(run_one_http_request(&mut stream, peer, &targets, version, &mut state, request_count)).await
             == ConnectionDisposition::Close
         {

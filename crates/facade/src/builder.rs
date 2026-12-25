@@ -36,7 +36,7 @@ mod auth_ext_impl;
 /// Explicit composition root for an Orion application.
 #[expect(clippy::struct_excessive_bools, reason = "independent builder toggles on a wide composition struct")]
 pub struct AppBuilder {
-    mode: StartMode, bind: Option<BindAddress>, admin_bind: Option<SocketAddr>, pub(crate) admin_max_connections: usize, pub(crate) profiler: Option<Arc<dyn crate::profiling::ProfileCapturePort>>,
+    mode: StartMode, bind: Option<BindAddress>, admin_bind: Option<SocketAddr>, pub(crate) admin_max_connections: usize, pub(crate) admin_max_body_bytes: usize, pub(crate) profiler: Option<Arc<dyn crate::profiling::ProfileCapturePort>>,
     probe_config: Option<crate::mux::ProbeConfig>, admission: Option<crate::admission::ConnectionAdmission>,
     #[cfg(feature = "auth")]
     auth: Option<Arc<orion_auth::AuthRouter>>,
@@ -102,7 +102,7 @@ impl Default for AppBuilder {
             wss: None,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             operational: None,
-            admin_bind: None, admin_max_connections: 0, profiler: None,
+            admin_bind: None, admin_max_connections: 0, admin_max_body_bytes: 0, profiler: None,
             #[cfg(feature = "resilience")]
             access_log: None, #[cfg(feature = "resilience")] access_log_subject_mode: crate::access_log::AccessLogSubjectMode::Omit, access_log_format: crate::access_log::AccessLogFormat::KeyValue, #[cfg(feature = "resilience")] access_log_redirect_level: crate::access_log::RedirectLogLevel::Info, access_log_extra_fields: Vec::new(), access_log_excluder: None, access_log_completion_hook: None,
             #[cfg(feature = "rest")]
@@ -348,7 +348,7 @@ impl AppBuilder {
         Ok(App {
             started_at: std::time::Instant::now(), #[cfg(all(feature = "resilience", feature = "toml-config"))] operational_config: operational_snapshot, mode: self.mode,
             bind: self.bind,
-            admin_bind: self.admin_bind, admin_max_connections: self.admin_max_connections, profiler: self.profiler,
+            admin_bind: self.admin_bind, admin_max_connections: self.admin_max_connections, admin_max_body_bytes: self.admin_max_body_bytes, profiler: self.profiler,
             probe_config: self.probe_config,
             admission,
             #[cfg(feature = "auth")]

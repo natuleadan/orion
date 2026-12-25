@@ -188,13 +188,15 @@ pub struct HttpLimits {
     pub max_chunk_size_line_bytes: usize,
     /// Maximum chunked-trailer lines after the final chunk (default 32).
     pub max_trailers: usize,
+    /// Maximum sequential requests served on one persistent connection (default 1000).
+    pub max_keepalive_requests: usize,
 }
 
 impl Default for HttpLimits {
     fn default() -> Self {
         Self {
             max_header_bytes: 8 * 1024,
-            max_headers: None, max_chunk_size_line_bytes: 1_024, max_trailers: 32, http_version: HttpVersionPolicy::Require11,
+            max_headers: None, max_chunk_size_line_bytes: 1_024, max_trailers: 32, max_keepalive_requests: 1_000, http_version: HttpVersionPolicy::Require11,
         }
     }
 }
@@ -203,7 +205,7 @@ impl HttpLimits {
     /// Creates limits with default values.
     #[must_use]
     pub const fn new() -> Self {
-        Self { max_header_bytes: 8 * 1024, max_headers: None, max_chunk_size_line_bytes: 1_024, max_trailers: 32, http_version: HttpVersionPolicy::Require11 }
+        Self { max_header_bytes: 8 * 1024, max_headers: None, max_chunk_size_line_bytes: 1_024, max_trailers: 32, max_keepalive_requests: 1_000, http_version: HttpVersionPolicy::Require11 }
     }
 
     /// Sets the header block byte cap.
@@ -212,16 +214,14 @@ impl HttpLimits {
     #[must_use] pub const fn with_max_chunk_size_line_bytes(mut self, bytes: usize) -> Self { self.max_chunk_size_line_bytes = bytes; self }
     /// Sets the chunked-trailer line count cap (default 32).
     #[must_use] pub const fn with_max_trailers(mut self, count: usize) -> Self { self.max_trailers = count; self }
+    /// Sets the persistent-connection request cap (default 1000, minimum 1).
+    #[must_use] pub const fn with_max_keepalive_requests(mut self, count: usize) -> Self { self.max_keepalive_requests = if count == 0 { 1 } else { count }; self }
 
     /// Sets the header line count cap.
     #[must_use] pub const fn with_max_headers(mut self, count: usize) -> Self { self.max_headers = Some(count); self }
 
     /// Allows `HTTP/1.0` requests in addition to `HTTP/1.1`.
-    #[must_use]
-    pub const fn with_allow_http10(mut self) -> Self {
-        self.http_version = HttpVersionPolicy::Allow10;
-        self
-    }
+    #[must_use] pub const fn with_allow_http10(mut self) -> Self { self.http_version = HttpVersionPolicy::Allow10; self }
 }
 
 /// PEM paths for TLS termination.

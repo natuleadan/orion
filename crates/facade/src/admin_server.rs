@@ -65,6 +65,8 @@ pub(crate) struct AdminRuntimeConfig {
     pub(crate) trusted_proxies: Vec<String>,
     pub(crate) live_trusted_proxies: Option<crate::proxy_trust::LiveTrustedProxies>,
     pub(crate) timeouts: Option<ServerTimeouts>, pub(crate) max_connections: usize,
+    /// Per-request body cap for admin connections (`0` = the 64 KiB default).
+    pub(crate) max_body_bytes: usize,
     /// Optional runtime switch pausing TCP acceptance across clones.
     pub(crate) accept_control: Option<std::sync::Arc<crate::tcp_accept::AcceptControl>>,
     /// Per-socket options applied to every accepted admin TCP connection.
@@ -227,7 +229,7 @@ async fn handle_admin_connection(
     let timeouts = runtime.timeouts.unwrap_or_default();
     let mut request = match read_request_with_timeouts(
         &mut stream,
-        |_| crate::http_server::MAX_BODY_BYTES,
+        |_| if runtime.max_body_bytes == 0 { crate::http_server::MAX_BODY_BYTES } else { runtime.max_body_bytes },
         timeouts,
     )
     .await

@@ -237,9 +237,11 @@ fn explicit_transport_profile_and_admin_cap_reach_app() {
         .with_invoker(Arc::new(Echo))
         .with_transport_profile(profile)
         .with_admin_max_connections(7)
+        .with_admin_max_body_bytes(1234)
         .build()
         .expect("build app with explicit profile");
     assert_eq!(app.admin_max_connections, 7, "admin cap reaches app");
+    assert_eq!(app.admin_max_body_bytes, 1234, "admin body cap reaches app");
     tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime").block_on(async {
         let ctx = CallContext::new(TenantScope::Global, CorrelationId::new(Uuid::from_bytes([9; 16])), CancellationToken::new(), ReadConsistency::Primary, ProjectionRole::Authenticated);
         let call = OperationCall { operation: "GET /x".to_owned(), payload: Vec::new(), metadata: BTreeMap::new() };

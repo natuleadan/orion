@@ -322,3 +322,46 @@ async fn admin_pprof_routes_serve_configured_capture_port() {
     let (status, _, _) = render_admin_response(&req("GET", "/debug/pprof/flamegraph"), &bare, &orion_contracts::CancellationToken::new()).await;
     assert_eq!(status, 404, "no profiler configured means no pprof surface");
 }
+
+#[test]
+fn admin_body_cap_rejects_oversized_requests_before_dispatch() {
+    use std::net::TcpStream as StdTcpStream;
+
+    use crate::http_server::AdminRuntimeConfig;
+
+    fn roundtrip(runtime: AdminRuntimeConfig) -> String {
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+        let addr = probe.local_addr().expect("probe addr");
+        drop(probe);
+        let cancellation = orion_contracts::CancellationToken::new();
+        let token = cancellation.clone();
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+            rt.block_on(super::serve_admin_runtime(addr, token, runtime))
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut stream = loop {
+            match StdTcpStream::connect(addr) {
+                Ok(s) => break s,
+                Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(err) => panic!("connect admin: {err}"),
+            }
+        };
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("read timeout");
+        let body = "x".repeat(200);
+        stream
+            .write_all(format!("POST /metrics HTTP/1.1\r\nhost: localhost\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes())
+            .expect("write request");
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).expect("read response");
+        cancellation.cancel();
+        let _ = server.join();
+        raw
+    }
+
+    let capped = roundtrip(AdminRuntimeConfig { max_body_bytes: 64, ..AdminRuntimeConfig::default() });
+    assert!(capped.contains("413"), "body over the admin cap rejected before dispatch: {}", &capped[..capped.len().min(200)]);
+
+    let defaulted = roundtrip(AdminRuntimeConfig::default());
+    assert!(defaulted.contains("405"), "same body under the default cap reaches the handler: {}", &defaulted[..defaulted.len().min(200)]);
+}
