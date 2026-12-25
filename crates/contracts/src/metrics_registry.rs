@@ -238,7 +238,7 @@ enum MetricKind {
 /// Registry of consumer-owned custom metrics, keyed by validated name.
 pub struct InstrumentCatalog {
     inner: Mutex<BTreeMap<SeriesKey, MetricKind>>,
-    max_total_series: usize,
+    max_total_series: usize, max_series_per_metric: usize,
 }
 
 impl InstrumentCatalog {
@@ -251,7 +251,14 @@ impl InstrumentCatalog {
     /// Creates an empty registry capped at `max_total_series` distinct series.
     #[must_use]
     pub fn with_max_total_series(max_total_series: usize) -> Self {
-        Self { inner: Mutex::new(BTreeMap::new()), max_total_series }
+        Self { inner: Mutex::new(BTreeMap::new()), max_total_series, max_series_per_metric: MAX_SERIES_PER_METRIC }
+    }
+
+    /// Sets the per-metric series cap (default [`MAX_SERIES_PER_METRIC`], minimum 1).
+    #[must_use]
+    pub fn with_max_series_per_metric(mut self, max_series_per_metric: usize) -> Self {
+        self.max_series_per_metric = max_series_per_metric.max(1);
+        self
     }
 
     /// Returns the number of registered series across all metrics.
@@ -407,7 +414,7 @@ impl InstrumentCatalog {
                 series += 1;
             }
         }
-        if series >= MAX_SERIES_PER_METRIC {
+        if series >= self.max_series_per_metric {
             return Err(DomainError::new(
                 ErrorKind::InvalidInput,
                 "METRICS_SERIES_CARDINALITY",
@@ -451,3 +458,20 @@ const _: () = {
     assert_send_sync::<MetricHistogram>();
 };
 
+#[cfg(test)]
+mod catalog_cap_tests {
+    use super::InstrumentCatalog;
+
+    #[test]
+    fn per_metric_series_cap_is_caller_supplied() {
+        let catalog = InstrumentCatalog::new().with_max_series_per_metric(2);
+        catalog.counter_labeled("jobs_total", "jobs", &[("state", "open")]).expect("first series");
+        catalog.counter_labeled("jobs_total", "jobs", &[("state", "done")]).expect("second series");
+        let rejected = catalog.counter_labeled("jobs_total", "jobs", &[("state", "failed")]);
+        assert!(rejected.is_err(), "third series exceeds the chosen per-metric cap");
+        let roomy = InstrumentCatalog::new().with_max_series_per_metric(3);
+        roomy.counter_labeled("jobs_total", "jobs", &[("state", "open")]).expect("first");
+        roomy.counter_labeled("jobs_total", "jobs", &[("state", "done")]).expect("second");
+        roomy.counter_labeled("jobs_total", "jobs", &[("state", "failed")]).expect("third within raised cap");
+    }
+}
