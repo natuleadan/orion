@@ -50,6 +50,7 @@ pub const MAX_GRPC_BREAKERS: usize = 4_096;
 /// records both hops separately, so loopback counting should use one
 /// instance per side (or attach resilience to only one side).
 pub struct GrpcResilience {
+    max_breakers: usize,
     breakers: Mutex<BTreeMap<String, ErrorPressureBreaker>>,
     seed: u64,
     breaker_threshold: f64,
@@ -72,6 +73,7 @@ impl GrpcResilience {
     #[must_use]
     pub fn new(seed: u64) -> Self {
         Self {
+            max_breakers: MAX_GRPC_BREAKERS,
             breakers: Mutex::new(BTreeMap::new()),
             seed,
             breaker_threshold: 1.5,
@@ -80,6 +82,14 @@ impl GrpcResilience {
             metrics: None,
         }
     }
+
+    /// Creates resilience state retaining at most `max_breakers` per-method breakers.
+    #[must_use]
+    pub fn new_with_capacity(seed: u64, max_breakers: usize) -> Self { Self::new(seed).with_max_breakers(max_breakers) }
+
+    /// Sets the per-method breaker retention cap (minimum 1).
+    #[must_use]
+    pub fn with_max_breakers(mut self, max_breakers: usize) -> Self { self.max_breakers = max_breakers.max(1); self }
 
     /// Sets the error-pressure breaker failure threshold (finite values above zero;
     /// other values are ignored). Recording skips silently when a lock is
@@ -124,7 +134,7 @@ impl GrpcResilience {
             let mut breakers = self.breakers.lock().map_err(|_poison| GrpcStatus::Internal)?;
             let seed = self.seed ^ fnv1a(operation.as_bytes());
             let threshold = self.breaker_threshold;
-            let at_cap = breakers.len() >= MAX_GRPC_BREAKERS;
+            let at_cap = breakers.len() >= self.max_breakers;
             match breakers.get_mut(operation) {
                 Some(breaker) => {
                     breaker.allow(now_ms).map_err(|_err| GrpcStatus::Unavailable)?;

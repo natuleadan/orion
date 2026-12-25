@@ -16,6 +16,8 @@ pub mod grpc_resilience;
 pub mod metadata;
 pub mod discovery;
 pub mod discovery_watch;
+pub mod ext_authz;
+mod ext_authz_codec;
 pub mod typed;
 #[cfg(feature = "tls")]
 pub mod tls;
@@ -36,6 +38,11 @@ pub use gateway::{
 #[cfg(feature = "wire-gateway")]
 pub use gateway_schema::{translate_json_to_tlv, translate_tlv_to_json};
 pub use discovery_watch::{DynamicEndpointWatcher, MethodTimeouts, select_subset};
+pub use ext_authz::{
+    AuthorizationChecker, ExtAuthzDecision, ExtAuthzHttpRequest, ExtAuthzService, HeaderGateChecker,
+    RequiredHeader, decode_check_request, decode_check_response, encode_check_request,
+    encode_check_response,
+};
 #[cfg(any(
     feature = "k8s-discovery",
     feature = "wire-gateway",

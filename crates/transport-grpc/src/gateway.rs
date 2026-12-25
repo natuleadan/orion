@@ -171,7 +171,7 @@ pub struct WireGateway {
     rx_buf: Vec<u8>,
     interceptor_chain: &'static GrpcInterceptorChain<'static>,
     mux: GatewayMux,
-    credits: Option<CreditFlowController>,
+    credits: Option<CreditFlowController>, max_message_bytes: usize,
 }
 
 impl WireGateway {
@@ -185,19 +185,14 @@ impl WireGateway {
             rx_buf: vec![0_u8; rx_cap],
             interceptor_chain: &DEFAULT_INTERCEPTOR_CHAIN,
             mux: GatewayMux::new(DEFAULT_GATEWAY_MAX_IN_FLIGHT),
-            credits: None,
+            credits: None, max_message_bytes: crate::DEFAULT_MAX_GRPC_MESSAGE_BYTES,
         }
     }
 
     /// Replaces the interceptor chain applied before each gRPC handler call.
-    #[must_use]
-    pub const fn with_interceptor_chain(
-        mut self,
-        chain: &'static GrpcInterceptorChain<'static>,
-    ) -> Self {
-        self.interceptor_chain = chain;
-        self
-    }
+    #[must_use] pub const fn with_interceptor_chain(mut self, chain: &'static GrpcInterceptorChain<'static>) -> Self { self.interceptor_chain = chain; self }
+    /// Sets the maximum accepted gRPC message bytes (default 4 MiB).
+    #[must_use] pub const fn with_max_message_bytes(mut self, max: usize) -> Self { self.max_message_bytes = max; self }
 
     /// Replaces the in-flight multiplexer used by the uplink path.
     #[must_use]
@@ -410,7 +405,7 @@ impl WireGateway {
                 .get(&(env.service_id, env.method_id))
                 .ok_or(GatewayRejectCode::G07.status())?;
 
-            if env.payload.len() > crate::DEFAULT_MAX_GRPC_MESSAGE_BYTES {
+            if env.payload.len() > self.max_message_bytes {
                 return Err(GatewayRejectCode::G14.status());
             }
 
