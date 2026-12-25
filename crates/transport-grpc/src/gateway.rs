@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use orion_contracts::{CancellationToken, MonotonicClockPort, Priority, ProtocolVersion};
 
-use crate::frame::validate_grpc_metadata;
+use crate::frame::validate_grpc_metadata_with_limit;
 use crate::{DEFAULT_INTERCEPTOR_CHAIN, GrpcInterceptorChain};
 use orion_wire::{
     Envelope, FeedOutcome, FrameClass, FramingMode, Reassembler, WireStatus, append_crc32c,
@@ -171,7 +171,7 @@ pub struct WireGateway {
     rx_buf: Vec<u8>,
     interceptor_chain: &'static GrpcInterceptorChain<'static>,
     mux: GatewayMux,
-    credits: Option<CreditFlowController>, max_message_bytes: usize,
+    credits: Option<CreditFlowController>, max_message_bytes: usize, max_gateway_headers: usize, max_gateway_header_bytes: usize, max_bin_metadata_bytes: usize,
 }
 
 impl WireGateway {
@@ -185,7 +185,7 @@ impl WireGateway {
             rx_buf: vec![0_u8; rx_cap],
             interceptor_chain: &DEFAULT_INTERCEPTOR_CHAIN,
             mux: GatewayMux::new(DEFAULT_GATEWAY_MAX_IN_FLIGHT),
-            credits: None, max_message_bytes: crate::DEFAULT_MAX_GRPC_MESSAGE_BYTES,
+            credits: None, max_message_bytes: crate::DEFAULT_MAX_GRPC_MESSAGE_BYTES, max_gateway_headers: MAX_GATEWAY_HEADERS, max_gateway_header_bytes: MAX_GATEWAY_HEADER_BYTES, max_bin_metadata_bytes: crate::MAX_BIN_METADATA_BYTES,
         }
     }
 
@@ -193,6 +193,12 @@ impl WireGateway {
     #[must_use] pub const fn with_interceptor_chain(mut self, chain: &'static GrpcInterceptorChain<'static>) -> Self { self.interceptor_chain = chain; self }
     /// Sets the maximum accepted gRPC message bytes (default 4 MiB).
     #[must_use] pub const fn with_max_message_bytes(mut self, max: usize) -> Self { self.max_message_bytes = max; self }
+    /// Sets the retained inbound header count cap (default 16).
+    #[must_use] pub const fn with_max_gateway_headers(mut self, max: usize) -> Self { self.max_gateway_headers = max; self }
+    /// Sets the retained inbound header byte cap (default 1024).
+    #[must_use] pub const fn with_max_gateway_header_bytes(mut self, max: usize) -> Self { self.max_gateway_header_bytes = max; self }
+    /// Sets the accepted binary metadata byte cap (default 8192).
+    #[must_use] pub const fn with_max_bin_metadata_bytes(mut self, max: usize) -> Self { self.max_bin_metadata_bytes = max; self }
 
     /// Replaces the in-flight multiplexer used by the uplink path.
     #[must_use]
@@ -284,8 +290,8 @@ impl WireGateway {
                 continue;
             }
             let added = k.len().saturating_add(v.len());
-            if out.len() >= MAX_GATEWAY_HEADERS
-                || bytes.saturating_add(added) > MAX_GATEWAY_HEADER_BYTES
+            if out.len() >= self.max_gateway_headers
+                || bytes.saturating_add(added) > self.max_gateway_header_bytes
             {
                 break;
             }
@@ -350,7 +356,7 @@ impl WireGateway {
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_bytes()))
             .collect();
-        validate_grpc_metadata(&pairs)?;
+        validate_grpc_metadata_with_limit(&pairs, self.max_bin_metadata_bytes)?;
 
         let outcome = self
             .reassembler

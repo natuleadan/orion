@@ -28,7 +28,7 @@ pub use frame::{decode_grpc_gzip_frame, encode_grpc_gzip_frame};
 pub use frame::{
     DEFAULT_MAX_GRPC_MESSAGE_BYTES, GrpcCompression, GrpcHttpProtocol, MAX_BIN_METADATA_BYTES,
     build_trailers_only_headers, decode_grpc_frame, encode_grpc_frame, reject_http1_grpc,
-    validate_grpc_metadata,
+    validate_grpc_metadata, validate_grpc_metadata_with_limit,
 };
 #[cfg(feature = "wire-gateway")]
 pub use gateway::{

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::frame::{MAX_BIN_METADATA_BYTES, validate_grpc_metadata};
+use crate::frame::{MAX_BIN_METADATA_BYTES, validate_grpc_metadata_with_limit};
 use crate::status::GrpcStatus;
 
 fn valid_key(key: &str) -> bool {
@@ -19,7 +19,7 @@ fn valid_key(key: &str) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GrpcMetadata {
     text: BTreeMap<String, String>,
-    binary: BTreeMap<String, Vec<u8>>,
+    binary: BTreeMap<String, Vec<u8>>, max_bin_metadata_bytes: usize,
 }
 
 impl GrpcMetadata {
@@ -27,6 +27,13 @@ impl GrpcMetadata {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the accepted binary-value ceiling (`0` = the 8192-byte default).
+    #[must_use]
+    pub fn with_max_bin_metadata_bytes(mut self, max: usize) -> Self {
+        self.max_bin_metadata_bytes = max;
+        self
     }
 
     /// Inserts a text entry; keys must be valid tokens without the `-bin` suffix.
@@ -54,7 +61,8 @@ impl GrpcMetadata {
         if !key.ends_with("-bin") {
             return Err(GrpcStatus::InvalidArgument);
         }
-        if value.len() > MAX_BIN_METADATA_BYTES * 3 / 4 {
+        let cap = if self.max_bin_metadata_bytes == 0 { MAX_BIN_METADATA_BYTES } else { self.max_bin_metadata_bytes };
+        if value.len() > cap.saturating_mul(3) / 4 {
             return Err(GrpcStatus::ResourceExhausted);
         }
         self.binary.insert(key, value);
@@ -109,7 +117,7 @@ impl GrpcMetadata {
     /// UTF-8 text values, or invalid base64, and
     /// [`GrpcStatus::ResourceExhausted`] when a `-bin` value is oversized.
     pub fn decode_headers(headers: &[(&str, &[u8])]) -> Result<Self, GrpcStatus> {
-        validate_grpc_metadata(headers)?;
+        validate_grpc_metadata_with_limit(headers, MAX_BIN_METADATA_BYTES)?;
         let mut out = Self::new();
         for &(name, value) in headers {
             let key = normalize_key(name)?;

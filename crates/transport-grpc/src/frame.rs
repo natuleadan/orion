@@ -98,8 +98,17 @@ pub fn decode_grpc_gzip_frame(buf: &[u8], max_bytes: usize) -> Result<Vec<u8>, G
 ///
 /// Returns [`GrpcStatus::ResourceExhausted`] if any `*-bin` entry exceeds 8 KiB.
 pub fn validate_grpc_metadata(headers: &[(&str, &[u8])]) -> Result<(), GrpcStatus> {
+    validate_grpc_metadata_with_limit(headers, MAX_BIN_METADATA_BYTES)
+}
+
+/// Validates metadata under a caller-chosen binary-value ceiling.
+///
+/// # Errors
+///
+/// Returns [`GrpcStatus::ResourceExhausted`] if any `*-bin` entry exceeds `max_bin_bytes`.
+pub fn validate_grpc_metadata_with_limit(headers: &[(&str, &[u8])], max_bin_bytes: usize) -> Result<(), GrpcStatus> {
     for &(name, value) in headers {
-        if name.to_ascii_lowercase().ends_with("-bin") && value.len() > MAX_BIN_METADATA_BYTES {
+        if name.to_ascii_lowercase().ends_with("-bin") && value.len() > max_bin_bytes {
             return Err(GrpcStatus::ResourceExhausted);
         }
     }
