@@ -600,6 +600,10 @@ dependencies = [
 name = "orion-facade"
 version = "0.2.0"
 dependencies = [
+ "bytes",
+ "h3",
+ "h3-quinn",
+ "http",
  "http-body",
  "hyper",
  "orion-auth",
@@ -618,6 +622,9 @@ dependencies = [
  "orion-transport-rest",
  "orion-transport-wss",
  "orion-wire",
+ "quinn",
+ "rustls",
+ "rustls-pki-types",
  "socket2",
  "tokio",
 ]
