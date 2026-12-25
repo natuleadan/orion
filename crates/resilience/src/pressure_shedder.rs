@@ -28,6 +28,7 @@ pub enum ShedDecision {
 #[derive(Debug, Clone)]
 pub struct PressureShedder {
     cpu_threshold_milli: u32,
+    smoothing: f64,
     window: BucketWindow<ShedBucket>,
     inflight: u64,
     smoothed_inflight: f64,
@@ -45,10 +46,18 @@ impl PressureShedder {
     pub fn new(cpu_threshold_milli: u32) -> Self {
         Self {
             cpu_threshold_milli: cpu_threshold_milli.clamp(100, 1_000),
+            smoothing: SMOOTHING,
             window: BucketWindow::new(BUCKETS, BUCKET_MS),
             inflight: 0,
             smoothed_inflight: 0.0,
         }
+    }
+
+    /// Sets the in-flight smoothing factor (clamped to `0.001..=1.0`).
+    #[must_use]
+    pub fn with_smoothing(mut self, smoothing: f64) -> Self {
+        self.smoothing = smoothing.clamp(0.001, 1.0);
+        self
     }
 
     /// Evaluates admission at `now_ms` given current `cpu_milli` (`0..=1000`).
@@ -120,7 +129,7 @@ impl PressureShedder {
     #[expect(clippy::as_conversions, reason = "bounded in-flight count conversion for smoothing")]
     fn settle_inflight(&mut self) {
         let current = self.inflight as f64;
-        self.smoothed_inflight += (current - self.smoothed_inflight) * SMOOTHING;
+        self.smoothed_inflight += (current - self.smoothed_inflight) * self.smoothing;
         self.inflight = self.inflight.saturating_sub(1);
     }
 

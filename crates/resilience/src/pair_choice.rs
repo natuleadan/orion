@@ -31,14 +31,14 @@ impl<T> EndpointSlot<T> {
         }
     }
 
-    fn healthy(&self) -> bool {
-        self.trust > TRUST_HEALTHY
+    fn healthy(&self, trust_healthy: u64) -> bool {
+        self.trust > trust_healthy
     }
 
     #[expect(clippy::cast_precision_loss, reason = "inflight counts fit the f64 mantissa")]
     #[expect(clippy::as_conversions, reason = "bounded inflight conversion for load scoring")]
-    fn load_score(&self) -> f64 {
-        let trust_share = (self.trust as f64) / (TRUST_START as f64);
+    fn load_score(&self, trust_start: u64) -> f64 {
+        let trust_share = (self.trust as f64) / (trust_start.max(1) as f64);
         (self.lag_ewma_ms.max(0.0) + 2.0) * (self.inflight as f64 + 1.0) * (1.5 - trust_share.clamp(0.0, 1.0))
     }
 }
@@ -70,6 +70,10 @@ pub struct PairChoiceBalancer<T> {
     rng_state: u64,
     rr_cursor: usize,
     policy: PairPolicy,
+    decay_span_ms: f64,
+    inflight_cap: u64,
+    trust_start: u64,
+    trust_healthy: u64,
 }
 
 impl<T: Clone + PartialEq> PairChoiceBalancer<T> {
@@ -81,6 +85,10 @@ impl<T: Clone + PartialEq> PairChoiceBalancer<T> {
             rng_state: if seed == 0 { 0x243F_6A88_85A3_08D3 } else { seed },
             rr_cursor: 0,
             policy: PairPolicy::Current,
+            decay_span_ms: DECAY_SPAN_MS,
+            inflight_cap: INFLIGHT_CAP,
+            trust_start: TRUST_START,
+            trust_healthy: TRUST_HEALTHY,
         }
     }
 
@@ -114,7 +122,7 @@ impl<T: Clone + PartialEq> PairChoiceBalancer<T> {
         let mut chosen = start;
         for offset in 0..len {
             let idx = (start + offset) % len;
-            if self.slots[idx].healthy() {
+            if self.slots[idx].healthy(self.trust_healthy) {
                 chosen = idx;
                 break;
             }
@@ -124,6 +132,15 @@ impl<T: Clone + PartialEq> PairChoiceBalancer<T> {
         slot.inflight = slot.inflight.saturating_add(1);
         Some((chosen, slot.endpoint.clone()))
     }
+
+    /// Sets the lag-decay span in milliseconds.
+    #[must_use] pub fn with_decay_span_ms(mut self, decay_span_ms: f64) -> Self { self.decay_span_ms = decay_span_ms.max(1.0); self }
+    /// Sets the in-flight cap that escapes a preferred endpoint.
+    #[must_use] pub fn with_inflight_cap(mut self, inflight_cap: u64) -> Self { self.inflight_cap = inflight_cap.max(1); self }
+    /// Sets the starting/healthy-max trust score and reseeds fresh slots.
+    #[must_use] pub fn with_trust_start(mut self, trust_start: u64) -> Self { self.trust_start = trust_start.max(1); for s in &mut self.slots { if s.samples == 0 { s.trust = self.trust_start; } } self }
+    /// Sets the trust threshold above which an endpoint counts healthy.
+    #[must_use] pub fn with_trust_healthy(mut self, trust_healthy: u64) -> Self { self.trust_healthy = trust_healthy; self }
 
     /// Sets the selection policy (builder style).
     #[must_use]
@@ -188,7 +205,7 @@ impl<T: Clone + PartialEq> PairChoiceBalancer<T> {
         let weight = if elapsed_since_sample <= 0.0 {
             0.0
         } else {
-            DECAY_SPAN_MS / (DECAY_SPAN_MS + elapsed_since_sample)
+            self.decay_span_ms / (self.decay_span_ms + elapsed_since_sample)
         };
         // A failed attempt contributes at least 1 ms of lag: a
         // connection refused in 0 ms must not look free, or the
@@ -205,15 +222,15 @@ impl<T: Clone + PartialEq> PairChoiceBalancer<T> {
         slot.samples = slot.samples.saturating_add(1);
         slot.last_sample_ms = now_ms;
         let sample = match outcome {
-            EndpointOutcome::Success => TRUST_START,
+            EndpointOutcome::Success => self.trust_start,
             EndpointOutcome::Failure => 0,
         };
         slot.trust = ((slot.trust as f64) * weight + (sample as f64) * (1.0 - weight)) as u64;
     }
 
     fn better_of(&self, a: usize, b: usize, _now_ms: u64) -> usize {
-        let (preferred, other) = if self.slots[a].load_score() <= self.slots[b].load_score() { (a, b) } else { (b, a) };
-        if self.slots[preferred].inflight >= INFLIGHT_CAP && self.slots[other].inflight < self.slots[preferred].inflight {
+        let (preferred, other) = if self.slots[a].load_score(self.trust_start) <= self.slots[b].load_score(self.trust_start) { (a, b) } else { (b, a) };
+        if self.slots[preferred].inflight >= self.inflight_cap && self.slots[other].inflight < self.slots[preferred].inflight {
             return other;
         }
         preferred

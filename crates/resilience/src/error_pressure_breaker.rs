@@ -22,6 +22,8 @@ struct PressureBucket {
 pub struct ErrorPressureBreaker {
     window: BucketWindow<PressureBucket>,
     sensitivity: f64,
+    probe_interval_ms: u64,
+    streak_slack: f64,
     last_pass_ms: u64,
     consecutive_failures: u64,
     rng_state: u64,
@@ -40,11 +42,21 @@ impl ErrorPressureBreaker {
         Self {
             window: BucketWindow::new(BUCKETS, BUCKET_MS),
             sensitivity: sensitivity.max(MIN_SENSITIVITY),
+            probe_interval_ms: PROBE_INTERVAL_MS,
+            streak_slack: STREAK_SLACK,
             last_pass_ms: 0,
             consecutive_failures: 0,
             rng_state: if seed == 0 { 0xA5A5_5A5A_1234_5678 } else { seed },
         }
     }
+
+    /// Sets the half-open probe interval in milliseconds.
+    #[must_use]
+    pub fn with_probe_interval_ms(mut self, probe_interval_ms: u64) -> Self { self.probe_interval_ms = probe_interval_ms; self }
+
+    /// Sets the consecutive-failure slack before pressure accrues.
+    #[must_use]
+    pub fn with_streak_slack(mut self, streak_slack: f64) -> Self { self.streak_slack = streak_slack.max(0.0); self }
 
     /// Evaluates whether a request at `now_ms` should proceed or be shed.
     ///
@@ -54,7 +66,7 @@ impl ErrorPressureBreaker {
     #[expect(clippy::cast_precision_loss, reason = "bucket and request counters fit the f64 mantissa")]
     #[expect(clippy::as_conversions, reason = "bounded counter conversions for pressure math")]
     pub fn allow(&mut self, now_ms: u64) -> Result<(), ResilienceError> {
-        if self.last_pass_ms > 0 && now_ms.saturating_sub(self.last_pass_ms) > PROBE_INTERVAL_MS {
+        if self.last_pass_ms > 0 && now_ms.saturating_sub(self.last_pass_ms) > self.probe_interval_ms {
             self.last_pass_ms = now_ms;
             return Ok(());
         }
@@ -63,7 +75,7 @@ impl ErrorPressureBreaker {
         let live = self.window.len() as f64;
         let failure_share = (failing as f64) / live;
         let streak = self.consecutive_failures as f64;
-        let burden = ((streak - STREAK_SLACK).max(0.0)) / (streak + 8.0);
+        let burden = ((streak - self.streak_slack).max(0.0)) / (streak + 8.0);
         let pressure = burden * (0.4 + failure_share) * self.sensitivity;
         let idle_relief = 1.0 - (working as f64 / live) * 0.5;
         let drop_probability = (pressure * idle_relief).clamp(0.0, 0.9);
