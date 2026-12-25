@@ -46,7 +46,7 @@ fn lock_cache(
 pub struct RemoteJwksProvider {
     client: Arc<OutboundHttpClient>,
     jwks_url: String,
-    ttl_ms: u64,
+    ttl_ms: u64, max_document_bytes: u64, fetch_timeout_ms: u64,
     cache: Mutex<BTreeMap<String, (Vec<u8>, u64)>>,
     refresh_lock: Mutex<()>,
 }
@@ -73,10 +73,18 @@ impl RemoteJwksProvider {
         Self {
             client,
             jwks_url: jwks_url.into(),
-            ttl_ms,
+            ttl_ms, max_document_bytes: MAX_DOCUMENT_BYTES, fetch_timeout_ms: FETCH_TIMEOUT_MS,
             cache: Mutex::new(BTreeMap::new()),
             refresh_lock: Mutex::new(()),
         }
+    }
+
+    /// Sets the fetch document ceiling and timeout (`1 MiB` / `10 s` by default).
+    #[must_use]
+    pub fn with_fetch_limits(mut self, max_document_bytes: u64, fetch_timeout_ms: u64) -> Self {
+        self.max_document_bytes = max_document_bytes;
+        self.fetch_timeout_ms = fetch_timeout_ms;
+        self
     }
 
     fn fresh_key(&self, kid: &str, now_ms: u64) -> Option<Vec<u8>> {
@@ -88,7 +96,7 @@ impl RemoteJwksProvider {
         let target = ClientTarget::Url(self.jwks_url.clone());
         let bytes = self
             .client
-            .fetch(&target, MAX_DOCUMENT_BYTES, FETCH_TIMEOUT_MS)
+            .fetch(&target, self.max_document_bytes, self.fetch_timeout_ms)
             .map_err(|_err| AccessFailure::Unauthorized)?;
         let parsed = parse_jwks_keys(&bytes).ok_or(AccessFailure::Unauthorized)?;
         let mut cache = lock_cache(&self.cache);
@@ -253,7 +261,7 @@ fn parse_jwks_keys(bytes: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
 pub struct RemoteOAuthIntrospector {
     client: Arc<OutboundHttpClient>,
     endpoint_url: String,
-    authorization: Option<String>,
+    authorization: Option<String>, max_document_bytes: u64, fetch_timeout_ms: u64,
 }
 
 impl std::fmt::Debug for RemoteOAuthIntrospector {
@@ -266,6 +274,14 @@ impl std::fmt::Debug for RemoteOAuthIntrospector {
 }
 
 impl RemoteOAuthIntrospector {
+    /// Sets the fetch document ceiling and timeout (`1 MiB` / `10 s` by default).
+    #[must_use]
+    pub fn with_fetch_limits(mut self, max_document_bytes: u64, fetch_timeout_ms: u64) -> Self {
+        self.max_document_bytes = max_document_bytes;
+        self.fetch_timeout_ms = fetch_timeout_ms;
+        self
+    }
+
     /// Creates an introspector for `endpoint_url` through `client`.
     ///
     /// `authorization`, when set, is sent verbatim as the
@@ -277,7 +293,7 @@ impl RemoteOAuthIntrospector {
         endpoint_url: impl Into<String>,
         authorization: Option<String>,
     ) -> Self {
-        Self { client, endpoint_url: endpoint_url.into(), authorization }
+        Self { client, endpoint_url: endpoint_url.into(), authorization, max_document_bytes: MAX_DOCUMENT_BYTES, fetch_timeout_ms: FETCH_TIMEOUT_MS }
     }
 }
 
@@ -307,8 +323,8 @@ impl OAuthIntrospector for RemoteOAuthIntrospector {
                 "POST",
                 body.as_bytes(),
                 &headers,
-                MAX_DOCUMENT_BYTES,
-                FETCH_TIMEOUT_MS,
+                self.max_document_bytes,
+                self.fetch_timeout_ms,
             )
             .map_err(|_err| AccessFailure::Unauthorized)?;
         let text = core::str::from_utf8(&bytes).map_err(|_err| AccessFailure::Unauthorized)?;

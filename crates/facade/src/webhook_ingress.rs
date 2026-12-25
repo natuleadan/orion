@@ -113,14 +113,34 @@ pub fn verify_ingress(
     delivery_id: &str,
     cache: &mut WebhookIdCache,
 ) -> Result<VerifiedWebhook, DomainError> {
-    let lower = now_ms.checked_sub(FRESHNESS_WINDOW_MS).ok_or_else(|| {
+    verify_ingress_with_window(raw, event_ts_ms, now_ms, tag, secret, previous_secret, delivery_id, cache, FRESHNESS_WINDOW_MS)
+}
+
+/// Verifies tag, freshness and deduplication under a caller-chosen window.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] like [`verify_ingress`].
+#[expect(clippy::too_many_arguments, reason = "verification inputs are independent signed fields plus the chosen window")]
+pub fn verify_ingress_with_window(
+    raw: &[u8],
+    event_ts_ms: i64,
+    now_ms: i64,
+    tag: &[u8; 32],
+    secret: &[u8],
+    previous_secret: Option<&[u8]>,
+    delivery_id: &str,
+    cache: &mut WebhookIdCache,
+    window_ms: i64,
+) -> Result<VerifiedWebhook, DomainError> {
+    let lower = now_ms.checked_sub(window_ms).ok_or_else(|| {
         DomainError::new(
             ErrorKind::InvalidInput,
             "FACADE_WEBHOOK_TIME_OVERFLOW",
             "freshness lower bound overflow",
         )
     })?;
-    let upper = now_ms.checked_add(FRESHNESS_WINDOW_MS).ok_or_else(|| {
+    let upper = now_ms.checked_add(window_ms).ok_or_else(|| {
         DomainError::new(
             ErrorKind::InvalidInput,
             "FACADE_WEBHOOK_TIME_OVERFLOW",
@@ -239,4 +259,15 @@ mod tests {
         assert!(count >= 4, "corpus must keep four frozen seeds");
         assert!(accepted >= 1, "at least one frozen HMAC must verify");
     }
+
+    #[test]
+    fn caller_chosen_freshness_window_applies() {
+        let raw = br#"{ "b":1, "a":2 }"#;
+        let expected = tag(b"secret", raw);
+        let mut cache = WebhookIdCache::new(8);
+        assert!(verify_ingress_with_window(raw, -50, 0, &expected, b"secret", None, "w-1", &mut cache, 10).is_err(), "outside the chosen 10 ms window");
+        assert!(verify_ingress_with_window(raw, -5, 0, &expected, b"secret", None, "w-2", &mut cache, 10).is_ok(), "inside the chosen window");
+        assert!(verify_ingress(raw, -50, 0, &expected, b"secret", None, "w-3", &mut cache).is_ok(), "default window still admits");
+    }
+
 }

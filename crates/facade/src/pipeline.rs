@@ -104,7 +104,7 @@ pub struct Pipeline {
     window_limiter: Option<Shared<SlidingWindowLimiter>>, auth: Option<Box<dyn AuthHook>>,
     participants: Vec<Participant>,
     error_renderer: Option<ErrorRendererFn>, json_codec: Option<Arc<dyn orion_codec::JsonCodec>>, default_layout: Option<String>,
-    idempotency: Option<Shared<IdempotencyGuard>>,
+    idempotency: Option<Shared<IdempotencyGuard>>, idempotency_key_max_bytes: usize,
     breaker: Option<Shared<TripGate>>, route_breakers: std::collections::BTreeMap<String, Shared<TripGate>>, bulkhead: Option<Shared<Bulkhead>>, breaker_probe: Option<quota_headers::BreakerProbeGuard>,
     breaker_observer: Option<Arc<dyn orion_resilience::BreakerObserver>>,
     shedder: Option<LoadShedder>,
@@ -140,7 +140,7 @@ impl Default for Pipeline {
             auth: None,
             participants: Vec::new(),
             error_renderer: None, json_codec: None, default_layout: None,
-            idempotency: None, breaker: None, breaker_probe: None,
+            idempotency: None, idempotency_key_max_bytes: crate::idempotency::MAX_KEY_BYTES, breaker: None, breaker_probe: None,
             route_breakers: std::collections::BTreeMap::new(), breaker_observer: None,
             bulkhead: None, shedder: None, bruteforce: None, retry: None, retry_predicate: None,
             failure_policy: FailurePolicy::FailClosed,
@@ -284,6 +284,8 @@ impl Pipeline {
     /// Sets the idempotency guard for stages 5 and 6.
     #[must_use]
     pub fn with_idempotency(mut self, guard: IdempotencyGuard) -> Self { self.idempotency = Some(Shared::Shared(Arc::new(std::sync::Mutex::new(guard)))); self }
+    /// Sets the maximum accepted idempotency key length in bytes (default 256).
+    #[must_use] pub const fn with_idempotency_key_max_bytes(mut self, max_key_bytes: usize) -> Self { self.idempotency_key_max_bytes = max_key_bytes; self }
     /// Installs the application state bag exposed to stages and handlers (opt-in).
     #[must_use]
     pub fn with_app_state(mut self, state: Arc<crate::state::AppState>) -> Self { self.app_state = Some(state); self }

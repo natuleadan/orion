@@ -8,7 +8,7 @@ use orion_contracts::{
     OperationInvoker, OperationOutput, StoredIdempotencyReplay,
 };
 
-const MAX_KEY_BYTES: usize = 256;
+pub(crate) const MAX_KEY_BYTES: usize = 256;
 
 /// Maximum replay payload handed to [`IdempotencyStore::complete`]
 /// (mirrors the resilience guard default; oversized outputs stay local-only).
@@ -29,10 +29,11 @@ pub(crate) enum IdempotencyParticipation {
 
 /// Single gating rule shared by the pipeline and [`IdempotencyInvoker`]:
 /// unsafe methods (outside `GET`/`HEAD`/`OPTIONS`, case-insensitive) with a
-/// present, non-empty key of at most 256 bytes participate.
+/// present, non-empty key of at most `max_key_bytes` participate.
 pub(crate) fn idempotency_participation(
     method: &str,
     key: Option<&str>,
+    max_key_bytes: usize,
 ) -> IdempotencyParticipation {
     if !is_unsafe_method(method) {
         return IdempotencyParticipation::Skip;
@@ -41,7 +42,7 @@ pub(crate) fn idempotency_participation(
         None => IdempotencyParticipation::Absent,
         Some(raw) => {
             let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.len() > MAX_KEY_BYTES {
+            if trimmed.is_empty() || trimmed.len() > max_key_bytes {
                 IdempotencyParticipation::Invalid
             } else {
                 IdempotencyParticipation::Present(String::from(trimmed))
@@ -70,7 +71,7 @@ pub struct IdempotencyConfig {
     ttl_ms: u64,
     max_cached_entries: usize,
     require_key: bool,
-    header_name: String,
+    header_name: String, max_key_bytes: usize, max_stored_replay_bytes: usize,
 }
 
 impl Default for IdempotencyConfig {
@@ -87,7 +88,7 @@ impl IdempotencyConfig {
             ttl_ms: 60_000,
             max_cached_entries: 4096,
             require_key: false,
-            header_name: String::from("idempotency-key"),
+            header_name: String::from("idempotency-key"), max_key_bytes: MAX_KEY_BYTES, max_stored_replay_bytes: MAX_STORED_REPLAY_BYTES,
         }
     }
 
@@ -113,6 +114,20 @@ impl IdempotencyConfig {
     #[must_use]
     pub const fn require_key(mut self) -> Self {
         self.require_key = true;
+        self
+    }
+
+    /// Sets the maximum accepted idempotency key length in bytes (default 256).
+    #[must_use]
+    pub const fn with_max_key_bytes(mut self, max_key_bytes: usize) -> Self {
+        self.max_key_bytes = max_key_bytes;
+        self
+    }
+
+    /// Sets the maximum stored replay payload in bytes (default 1 MiB).
+    #[must_use]
+    pub const fn with_max_stored_replay_bytes(mut self, max_stored_replay_bytes: usize) -> Self {
+        self.max_stored_replay_bytes = max_stored_replay_bytes;
         self
     }
 
@@ -286,7 +301,7 @@ impl<I: OperationInvoker, S: IdempotencyStore> IdempotencyInvoker<I, S> {
     ) -> Result<OperationOutput, DomainError> {
         match self.inner.invoke(ctx, call).await {
             Ok(output) => {
-                if output.payload.len() <= MAX_STORED_REPLAY_BYTES {
+                if output.payload.len() <= self.config.max_stored_replay_bytes {
                     let replay = StoredIdempotencyReplay {
                         fingerprint,
                         status: output.status,
@@ -335,6 +350,7 @@ where
             let trimmed = match idempotency_participation(
                 Self::operation_method(&call.operation),
                 supplied_key.as_deref(),
+                self.config.max_key_bytes,
             ) {
                 IdempotencyParticipation::Skip => return self.inner.invoke(ctx, call).await,
                 IdempotencyParticipation::Absent => {
@@ -351,7 +367,7 @@ where
                     return Err(DomainError::new(
                         ErrorKind::InvalidInput,
                         "IDEMPOTENCY_KEY_INVALID",
-                        "idempotency key must be non-empty and at most 256 bytes",
+                        "idempotency key must be non-empty and within the configured length",
                     ));
                 }
                 IdempotencyParticipation::Present(trimmed) => trimmed,
@@ -404,5 +420,18 @@ where
                 )),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod config_cap_tests {
+    use super::{IdempotencyConfig, IdempotencyParticipation, idempotency_participation};
+
+    #[test]
+    fn key_length_cap_is_caller_supplied() {
+        assert_eq!(idempotency_participation("POST", Some("12345"), 4), IdempotencyParticipation::Invalid, "over the chosen cap");
+        assert_eq!(idempotency_participation("POST", Some("12345"), 8), IdempotencyParticipation::Present(String::from("12345")), "within the chosen cap");
+        let config = IdempotencyConfig::new().with_max_key_bytes(4).with_max_stored_replay_bytes(99);
+        assert_eq!(idempotency_participation("POST", Some("12345"), config.max_key_bytes), IdempotencyParticipation::Invalid);
     }
 }

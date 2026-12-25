@@ -67,6 +67,8 @@ pub(crate) struct AdminRuntimeConfig {
     pub(crate) timeouts: Option<ServerTimeouts>, pub(crate) max_connections: usize,
     /// Per-request body cap for admin connections (`0` = the 64 KiB default).
     pub(crate) max_body_bytes: usize,
+    /// Seconds between profile captures (`0` = the 60 s default).
+    pub(crate) profile_cooldown_secs: u64,
     /// Optional runtime switch pausing TCP acceptance across clones.
     pub(crate) accept_control: Option<std::sync::Arc<crate::tcp_accept::AcceptControl>>,
     /// Per-socket options applied to every accepted admin TCP connection.

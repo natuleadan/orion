@@ -254,3 +254,11 @@ fn explicit_transport_profile_and_admin_cap_reach_app() {
     let bare = AppBuilder::default().with_bind(crate::server_config::BindAddress::Tcp(addr)).with_invoker(Arc::new(Echo)).build().expect("build bare app");
     assert_eq!(bare.admin_max_connections, 0, "admin cap defaults to unset (64 at serve time)");
 }
+
+#[test]
+fn page_params_limits_are_caller_supplied() {
+    let call = OperationCall { operation: String::from("GET /items"), payload: Vec::new(), metadata: BTreeMap::from([(String::from("limit"), String::from("150"))]) };
+    assert!(crate::PageParams::extract_with_limits(&call, 100, 20).is_err(), "150 over the chosen cap of 100");
+    let page = crate::PageParams::extract_with_limits(&call, 200, 20).expect("150 within the chosen cap");
+    assert_eq!(page.limit, 150);
+}

@@ -44,10 +44,23 @@ fn find_or_create_entry<'a>(
 pub struct ScopedProviderRegistry {
     factories: Mutex<HashMap<TypeId, AnyFactoryCell>>,
     instances: Mutex<ScopedInstances>,
-    durable: Mutex<DurableInstances>,
+    durable: Mutex<DurableInstances>, max_durable_scopes: usize,
 }
 
 impl ScopedProviderRegistry {
+    /// Creates a registry retaining at most `max_durable_scopes` durable scope groups.
+    #[must_use]
+    pub fn new_with_capacity(max_durable_scopes: usize) -> Self {
+        Self { max_durable_scopes, ..Self::default() }
+    }
+
+    /// Sets the durable scope group capacity (`0` = the 256 default).
+    #[must_use]
+    pub fn with_max_durable_scopes(mut self, max_durable_scopes: usize) -> Self {
+        self.max_durable_scopes = max_durable_scopes;
+        self
+    }
+
     /// Creates a provider map with no registered factories.
     #[must_use]
     pub fn new() -> Self {
@@ -248,7 +261,7 @@ impl ScopedProviderRegistry {
         let mut durable = self.durable.lock().map_err(|_poisoned| {
             DomainError::new(ErrorKind::Internal, "DURABLE_SCOPE_LOCK", "durable scope lock poisoned")
         })?;
-        if !durable.contains_key(group) && durable.len() >= MAX_DURABLE_SCOPES {
+        if !durable.contains_key(group) && durable.len() >= if self.max_durable_scopes == 0 { crate::durable_scope::MAX_DURABLE_SCOPES } else { self.max_durable_scopes } {
             return Err(DomainError::new(
                 ErrorKind::Unavailable,
                 "DURABLE_SCOPE_CAPACITY",

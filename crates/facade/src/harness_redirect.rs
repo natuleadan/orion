@@ -7,7 +7,7 @@ use orion_security::HeaderSanitize;
 
 use crate::harness::HarnessResponse;
 
-const MAX_HARNESS_REDIRECTS: usize = 3;
+pub(crate) const MAX_HARNESS_REDIRECTS: usize = 3;
 
 /// Follows a bounded chain of `Location` headers using `handler`.
 ///
@@ -18,6 +18,7 @@ pub(crate) fn follow_redirects<F>(
     method: &str,
     path: &str,
     body: &[u8],
+    max_redirects: usize,
     mut handler: F,
 ) -> Result<HarnessResponse, DomainError>
 where
@@ -26,7 +27,7 @@ where
     let mut current = String::from(path);
     let mut visited = BTreeSet::new();
     visited.insert(current.clone());
-    for _ in 0..=MAX_HARNESS_REDIRECTS {
+    for _ in 0..=max_redirects {
         let response = handler(method, &current, body);
         if !(300..400).contains(&response.status) {
             return Ok(response);

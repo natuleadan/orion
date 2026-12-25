@@ -98,6 +98,9 @@ impl AppBuilder {
     /// Sets the admin listener per-request body cap (`0` = 64 KiB default).
     #[must_use] pub const fn with_admin_max_body_bytes(mut self, max_body_bytes: usize) -> Self { self.admin_max_body_bytes = max_body_bytes; self }
 
+    /// Sets seconds between admin profile captures (`0` = 60 s default).
+    #[must_use] pub const fn with_profile_cooldown_secs(mut self, secs: u64) -> Self { self.profile_cooldown_secs = secs; self }
+
     /// Wires a consumer profile capture port into the admin listener (`/debug/pprof/*`).
     #[must_use] pub fn with_profiler(mut self, profiler: Arc<dyn crate::profiling::ProfileCapturePort>) -> Self { self.profiler = Some(profiler); self }
 }

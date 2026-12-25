@@ -452,3 +452,21 @@ fn server_timeouts_and_admin_parity_enforced_over_real_tcp() {
     assert!(spans.iter().any(|sp| sp.status == 200), "admin exports span for healthy probe");
     assert!(spans.iter().any(|sp| sp.status == 422), "admin exports span for rejected probe");
 }
+
+#[test]
+fn durable_scope_capacity_is_caller_supplied() {
+    let registry = orion_facade::ScopedProviderRegistry::new_with_capacity(1);
+    registry.register(|_ctx| Arc::new(String::from("shared"))).expect("register factory");
+    let ctx = CallContext::new(
+        TenantScope::Global,
+        CorrelationId::new(Uuid::from_bytes([3; 16])),
+        orion_contracts::CancellationToken::new(),
+        ReadConsistency::Primary,
+        ProjectionRole::Authenticated,
+    );
+    let group_a = orion_facade::DurableScopeId::new("cap-alpha").expect("group a");
+    let group_b = orion_facade::DurableScopeId::new("cap-beta").expect("group b");
+    assert!(registry.get_durable::<String>(&group_a, &ctx).expect("first group").is_some(), "first group within chosen capacity");
+    let rejected = registry.get_durable::<String>(&group_b, &ctx);
+    assert!(rejected.is_err(), "second group exceeds the chosen capacity of one");
+}

@@ -213,12 +213,13 @@ impl PageParams {
     pub const DEFAULT_LIMIT: u32 = 20;
 }
 
-impl CallExtractor for PageParams {
-    fn extract_from_call(
-        _ctx: &CallContext,
-        call: &OperationCall,
-        _headers: &BTreeMap<String, String>,
-    ) -> Result<Self, DomainError> {
+impl PageParams {
+    /// Extracts pagination parameters under caller-chosen bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] when `limit` or `offset` is malformed or out of range.
+    pub fn extract_with_limits(call: &OperationCall, max_limit: u32, default_limit: u32) -> Result<Self, DomainError> {
         let limit = match call.metadata.get("limit") {
             Some(raw) => {
                 let parsed = raw.trim().parse::<u32>().map_err(|_err| {
@@ -228,28 +229,33 @@ impl CallExtractor for PageParams {
                         "limit must be a positive integer",
                     )
                 })?;
-                if parsed == 0 || parsed > Self::MAX_LIMIT {
+                if parsed == 0 || parsed > max_limit {
                     return Err(DomainError::new(
                         ErrorKind::InvalidInput,
                         "EXTRACTOR_LIMIT_OUT_OF_RANGE",
-                        "limit must be between 1 and 100",
+                        "limit must be a positive integer within the configured maximum",
                     ));
                 }
                 parsed
             }
-            None => Self::DEFAULT_LIMIT,
+            None => default_limit,
         };
         let offset = match call.metadata.get("offset") {
-            Some(raw) => raw.trim().parse::<u32>().map_err(|_err| {
-                DomainError::new(
-                    ErrorKind::InvalidInput,
-                    "EXTRACTOR_INVALID_OFFSET",
-                    "offset must be a non-negative integer",
-                )
-            })?,
+            Some(raw) => raw.trim().parse::<u32>().map_err(|_err| DomainError::new(ErrorKind::InvalidInput, "EXTRACTOR_INVALID_OFFSET", "offset must be a non-negative integer"))?,
             None => 0,
         };
         Ok(Self { limit, offset })
+    }
+}
+
+impl CallExtractor for PageParams {
+    fn extract_from_call(
+        ctx: &CallContext,
+        call: &OperationCall,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<Self, DomainError> {
+        let _ = (ctx, headers);
+        Self::extract_with_limits(call, Self::MAX_LIMIT, Self::DEFAULT_LIMIT)
     }
 }
 

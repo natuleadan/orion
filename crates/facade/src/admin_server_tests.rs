@@ -318,6 +318,18 @@ async fn admin_pprof_routes_serve_configured_capture_port() {
     let (status, _, _) = render_admin_response(&req("POST", "/debug/pprof/flamegraph"), &fresh, &orion_contracts::CancellationToken::new()).await;
     assert_eq!(status, 405, "only GET captures");
 
+    let cooling = AdminRuntimeConfig {
+        profiler: Some(Arc::new(StubProfiler)),
+        profile_cooldown_secs: 3600,
+        ..AdminRuntimeConfig::default()
+    };
+    let now_secs = crate::access_log::unix_ms_u64() / 1_000;
+    cooling.profile_last_capture_secs.store(now_secs, std::sync::atomic::Ordering::SeqCst);
+    let (status, headers, _) = render_admin_response(&req("GET", "/debug/pprof/profile"), &cooling, &orion_contracts::CancellationToken::new()).await;
+    assert_eq!(status, 429, "chosen cooldown still active");
+    let retry_after: u64 = headers.iter().find(|(n, _)| n == "retry-after").and_then(|(_, v)| v.parse().ok()).expect("retry-after header");
+    assert!(retry_after > 3_000, "retry-after reflects the chosen cooldown: {retry_after}");
+
     let bare = AdminRuntimeConfig::default();
     let (status, _, _) = render_admin_response(&req("GET", "/debug/pprof/flamegraph"), &bare, &orion_contracts::CancellationToken::new()).await;
     assert_eq!(status, 404, "no profiler configured means no pprof surface");

@@ -184,3 +184,18 @@ fn grpc_resolver_ignores_empty_lists_and_expires_idle() {
  fuzz_parse_grpc(&[0xff, 0x00, 0x00, 0x00, 0x02, b'x']); fuzz_parse_gateway(b"{\"msg\":\"x\"}"); let frame = encode_grpc_frame(GrpcCompression::Uncompressed, b"ok", 64).expect("encode");
  assert_eq!(decode_grpc_frame(&frame, 64).expect("decode").1, b"ok", "grpc frame roundtrip");
 }
+
+#[test]
+fn wire_gateway_header_caps_are_caller_supplied() {
+    let headers = [("x-request-id", "abc"), ("x-request-id", "de"), ("x-tenant-id", "zz")];
+    let pairs: Vec<(String, String)> = headers.iter().map(|(k, v)| (String::from(*k), String::from(*v))).collect();
+
+    let counted = WireGateway::new(512, ProtocolVersion::CURRENT).with_max_gateway_headers(1);
+    assert_eq!(counted.filter_metadata(&pairs).len(), 1, "count cap keeps one header");
+
+    let byted = WireGateway::new(512, ProtocolVersion::CURRENT).with_max_gateway_header_bytes(8);
+    assert!(byted.filter_metadata(&pairs).is_empty(), "byte cap below the first header keeps none");
+
+    let roomy = WireGateway::new(512, ProtocolVersion::CURRENT).with_max_gateway_headers(16).with_max_gateway_header_bytes(1024);
+    assert_eq!(roomy.filter_metadata(&pairs).len(), 3, "raised caps admit the same headers");
+}

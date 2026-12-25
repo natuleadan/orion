@@ -59,8 +59,9 @@ pub(super) async fn render_admin_response(
             }
             let now_secs = crate::access_log::unix_ms_u64() / 1_000;
             let last = runtime.profile_last_capture_secs.load(std::sync::atomic::Ordering::SeqCst);
-            if last != 0 && now_secs.saturating_sub(last) < PROFILE_COOLDOWN_SECS {
-                let remaining = PROFILE_COOLDOWN_SECS - now_secs.saturating_sub(last);
+            let cooldown_secs = if runtime.profile_cooldown_secs == 0 { PROFILE_COOLDOWN_SECS } else { runtime.profile_cooldown_secs };
+            if last != 0 && now_secs.saturating_sub(last) < cooldown_secs {
+                let remaining = cooldown_secs - now_secs.saturating_sub(last);
                 return (
                     429,
                     vec![(String::from("retry-after"), remaining.to_string())],
@@ -139,8 +140,9 @@ fn render_pprof_route(
     };
     let now_secs = crate::access_log::unix_ms_u64() / 1_000;
     let last = runtime.profile_last_capture_secs.load(std::sync::atomic::Ordering::SeqCst);
-    if last != 0 && now_secs.saturating_sub(last) < PROFILE_COOLDOWN_SECS {
-        let remaining = PROFILE_COOLDOWN_SECS - now_secs.saturating_sub(last);
+    let cooldown_secs = if runtime.profile_cooldown_secs == 0 { PROFILE_COOLDOWN_SECS } else { runtime.profile_cooldown_secs };
+    if last != 0 && now_secs.saturating_sub(last) < cooldown_secs {
+        let remaining = cooldown_secs - now_secs.saturating_sub(last);
         return Some((429, vec![(String::from("retry-after"), remaining.to_string())], b"{\"error\":\"profile cooldown\"}".to_vec()));
     }
     runtime.profile_last_capture_secs.store(now_secs, std::sync::atomic::Ordering::SeqCst);

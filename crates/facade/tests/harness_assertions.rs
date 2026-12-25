@@ -230,3 +230,36 @@ fn builder_send_carries_bearer_query_and_custom_headers() {
         .expect("builder override dispatch");
     assert_eq!(*seen2.lock().expect("seen lock"), vec![String::from("Bearer override-token")]);
 }
+
+#[test]
+fn harness_redirect_and_mesh_caps_are_caller_supplied() {
+    use std::cell::Cell;
+
+    use orion_facade::{HarnessRedirectPolicy, HarnessResponse, TestHarness, TestMesh};
+
+    let hops = Cell::new(0_usize);
+    let harness = TestHarness::new().with_redirect_policy(HarnessRedirectPolicy::Follow).with_max_redirects(1);
+    let looped = harness.request_rest_following("GET", "/loop", &[], |_, _, _| {
+        hops.set(hops.get() + 1);
+        HarnessResponse { status: 302, headers: BTreeMap::from([(String::from("location"), String::from("/loop"))]), body: Vec::new() }
+    });
+    assert!(looped.is_err(), "redirect loop stops at the chosen cap of one: {looped:?}");
+
+    let default_harness = TestHarness::new().with_redirect_policy(HarnessRedirectPolicy::Follow);
+    let settled = Cell::new(0_usize);
+    let ok = default_harness.request_rest_following("GET", "/start", &[], |_, _, _| {
+        let n = settled.get();
+        settled.set(n + 1);
+        if n < 2 {
+            let next = if n == 0 { "/next" } else { "/final" };
+            HarnessResponse { status: 302, headers: BTreeMap::from([(String::from("location"), String::from(next))]), body: Vec::new() }
+        } else {
+            HarnessResponse { status: 200, headers: BTreeMap::new(), body: b"done".to_vec() }
+        }
+    });
+    assert_eq!(ok.expect("default cap follows two redirects").status, 200);
+
+    let mut mesh = TestMesh::default().with_max_events(1);
+    mesh.try_send("a", "b", b"one".to_vec()).expect("first event within chosen cap");
+    assert!(mesh.try_send("a", "b", b"two".to_vec()).is_err(), "second event exceeds the chosen mesh cap");
+}

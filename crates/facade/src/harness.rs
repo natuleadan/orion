@@ -129,9 +129,12 @@ impl TokenForger {
 #[derive(Debug, Default)]
 pub struct TestMesh {
     links: BTreeMap<(String, String), Vec<Vec<u8>>>,
-    events: usize,
+    events: usize, max_events: usize,
 }
 impl TestMesh {
+    /// Sets the queued-payload cap (`0` = the 1024 default).
+    #[must_use] pub fn with_max_events(mut self, max_events: usize) -> Self { self.max_events = max_events; self }
+
     /// Sends `payload` from `from` to `to`, dropping it when the global cap is reached.
     pub fn send(&mut self, from: &str, to: &str, payload: Vec<u8>) {
         let _ = self.try_send(from, to, payload);
@@ -140,9 +143,10 @@ impl TestMesh {
     ///
     /// # Errors
     ///
-    /// Returns [`DomainError`] (`RateLimited`) after 1024 queued payloads.
+    /// Returns [`DomainError`] (`RateLimited`) after the configured queued-payload cap.
     pub fn try_send(&mut self, from: &str, to: &str, payload: Vec<u8>) -> Result<(), DomainError> {
-        if self.events >= MAX_MESH_EVENTS {
+        let cap = if self.max_events == 0 { MAX_MESH_EVENTS } else { self.max_events };
+        if self.events >= cap {
             return Err(DomainError::new(
                 ErrorKind::RateLimited,
                 "HARNESS_MESH_OVERFLOW",
@@ -205,7 +209,7 @@ pub struct TestHarness {
     pub(crate) shutdown_tx: watch::Sender<bool>,
     pub(crate) shut_down: Arc<AtomicBool>,
     pub(crate) tasks: Vec<JoinHandle<()>>,
-    redirect_policy: HarnessRedirectPolicy,
+    redirect_policy: HarnessRedirectPolicy, max_redirects: usize,
     clock: HarnessClock,
     entropy: HarnessEntropy,
     fault: HarnessFault,
@@ -225,7 +229,7 @@ impl TestHarness {
             shutdown_tx,
             shut_down: Arc::new(AtomicBool::new(false)),
             tasks: Vec::new(),
-            redirect_policy: HarnessRedirectPolicy::NoFollow,
+            redirect_policy: HarnessRedirectPolicy::NoFollow, max_redirects: crate::harness_redirect::MAX_HARNESS_REDIRECTS,
             clock: HarnessClock::new(0),
             entropy: HarnessEntropy::new(0x9E37_79B9_7F4A_7C15),
             fault: HarnessFault::None,
@@ -245,10 +249,9 @@ impl TestHarness {
     }
  /// Configures [`HarnessRedirectPolicy`].
     #[must_use]
-    pub const fn with_redirect_policy(mut self, policy: HarnessRedirectPolicy) -> Self {
-        self.redirect_policy = policy;
-        self
-    }
+    pub const fn with_redirect_policy(mut self, policy: HarnessRedirectPolicy) -> Self { self.redirect_policy = policy; self }
+    /// Sets how many redirects are followed before the hop limit errors (default 3).
+    #[must_use] pub const fn with_max_redirects(mut self, max_redirects: usize) -> Self { self.max_redirects = max_redirects; self }
  /// Reads an override value.
     pub fn get_override(&self, key: &str) -> Option<&str> {
         self.overrides.get(key).map(String::as_str)
@@ -327,7 +330,7 @@ impl TestHarness {
         F: FnMut(&str, &str, &[u8]) -> HarnessResponse,
     {
         self.ensure_active()?;
-        crate::harness_redirect::follow_redirects(method, path, body, handler)
+        crate::harness_redirect::follow_redirects(method, path, body, self.max_redirects, handler)
     }
  /// Executes a raw byte request without implicit JSON wrapping.
  ///

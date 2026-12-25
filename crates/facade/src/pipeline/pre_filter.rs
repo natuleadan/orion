@@ -150,12 +150,13 @@ impl Pipeline {
             match crate::idempotency::idempotency_participation(
                 eff_req.method(),
                 eff_req.headers().get("idempotency-key").map(String::as_str),
+                self.idempotency_key_max_bytes,
             ) {
                 crate::idempotency::IdempotencyParticipation::Invalid => {
                     return Err(DomainError::new(
                         ErrorKind::InvalidInput,
                         "IDEMPOTENCY_KEY_INVALID",
-                        "idempotency key must be non-empty and at most 256 bytes",
+                        "idempotency key must be non-empty and within the configured length",
                     ));
                 }
                 crate::idempotency::IdempotencyParticipation::Present(_) => IdempotencyContext {

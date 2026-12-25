@@ -36,7 +36,7 @@ impl std::fmt::Debug for App {
 pub struct App {
     pub(crate) mode: StartMode, pub(crate) started_at: std::time::Instant,
     pub(crate) bind: Option<BindAddress>,
-    pub(crate) admin_bind: Option<SocketAddr>, pub(crate) admin_max_connections: usize, pub(crate) admin_max_body_bytes: usize, pub(crate) profiler: Option<Arc<dyn crate::profiling::ProfileCapturePort>>,
+    pub(crate) admin_bind: Option<SocketAddr>, pub(crate) admin_max_connections: usize, pub(crate) admin_max_body_bytes: usize, pub(crate) profile_cooldown_secs: u64, pub(crate) profiler: Option<Arc<dyn crate::profiling::ProfileCapturePort>>,
     pub(crate) probe_config: Option<crate::mux::ProbeConfig>,
     pub(crate) admission: Option<crate::admission::ConnectionAdmission>,
     #[cfg(feature = "auth")]
@@ -449,7 +449,7 @@ impl App {
                     timeouts: Some(self.timeouts),
                     accept_control: self.accept_control.clone(),
                     tcp_accept_options: self.tcp_accept_options, started_at: Some(self.started_at), #[cfg(all(feature = "resilience", feature = "toml-config"))] operational_config: self.operational_config.clone(), #[cfg(all(feature = "resilience", feature = "toml-config"))] operational_gate: self.config_handle.as_ref().map(|(_, gate)| std::sync::Arc::clone(gate)),
-                    profile_last_capture_secs: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), max_connections: self.admin_max_connections, max_body_bytes: self.admin_max_body_bytes, profiler: self.profiler.clone(),
+                    profile_last_capture_secs: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), max_connections: self.admin_max_connections, max_body_bytes: self.admin_max_body_bytes, profile_cooldown_secs: self.profile_cooldown_secs, profiler: self.profiler.clone(),
                 };
                 tokio::select! {
                     result = serve_fut => result,

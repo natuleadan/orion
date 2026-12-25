@@ -401,3 +401,15 @@ fn oauth2_authorization_code_pkce_loopback_roundtrip() {
     assert_eq!(sha256_b64url(verifier), expected_challenge);
     assert_ne!(sha256_b64url("tampered-verifier"), expected_challenge);
 }
+
+#[test]
+fn jwks_fetch_caps_are_caller_supplied() {
+    let jwks = http_response(r#"{"keys":[{"kid":"k1","kty":"oct","k":"a2V5MQ"}]}"#);
+    let (port, _captured, server) = serve_queue(vec![jwks], 2);
+    let url = format!("http://127.0.0.1:{port}/jwks");
+    let capped = RemoteJwksProvider::new(loopback_client(), url.clone(), 60_000).with_fetch_limits(16, 10_000);
+    assert_eq!(capped.key_for("k1", 1_000), Err(orion_auth::AccessFailure::Unauthorized), "document over the chosen byte cap refused");
+    let roomy = RemoteJwksProvider::new(loopback_client(), url, 60_000).with_fetch_limits(1_048_576, 10_000);
+    assert_eq!(roomy.key_for("k1", 1_000).expect("same document under a raised cap"), b"key1");
+    server.join().expect("server finished");
+}
