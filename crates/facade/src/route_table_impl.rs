@@ -74,3 +74,19 @@ impl RouteTable {
     
 }
 }
+
+impl super::RoutePolicy {
+    /// Queues one `Link` value toward this route's `103 Early Hints`.
+    #[must_use]
+    pub fn with_early_hint(mut self, hint: impl Into<String>) -> Self {
+        self.early_hints.push(hint.into());
+        self
+    }
+
+    /// Replaces this route's queued early hints.
+    #[must_use]
+    pub fn with_early_hints(mut self, hints: &[&str]) -> Self {
+        self.early_hints = hints.iter().map(|hint| String::from(*hint)).collect();
+        self
+    }
+}

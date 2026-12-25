@@ -295,6 +295,8 @@ pub struct RoutePolicy {
     pub mfa_step_up_max_age_secs: Option<u64>,
     /// Opt-in: answer `307` when only the trailing slash differs from this route.
     pub trailing_slash_redirect: bool,
+    /// Per-route `Link` values queued as early hints for this route.
+    pub early_hints: Vec<String>,
 }
 
 impl RoutePolicy {
@@ -307,11 +309,9 @@ impl RoutePolicy {
     /// Sets the CORS policy for the route.
     #[must_use]
     pub fn with_cors(mut self, cors: CorsPolicy) -> Self { self.cors = Some(cors); self }
-
     /// Sets CSRF enforcement for the route.
     #[must_use]
     pub fn with_csrf(mut self, csrf: CsrfEnforcement) -> Self { self.csrf = csrf; self }
-
     /// Sets the prebuilt `Content-Security-Policy` header value.
     #[must_use]
     pub fn with_csp(mut self, csp: &str) -> Self { self.csp = Some(String::from(csp)); self }

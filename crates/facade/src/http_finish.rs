@@ -191,7 +191,17 @@ where
             if let Some(server) = &server_header {
                 extra.entry(String::from("server")).or_insert_with(|| server.clone());
             }
+            let route_hints = crate::http_dispatch::take_early_hints(&mut extra);
             let body = crate::http_server::maybe_compress_response(compression_policies.as_ref(), status, accept_encoding.as_deref(), request_cache_control.as_deref(), request_range.as_deref(), &mut extra, body);
+            if response_version == ResponseVersion::Http11 && let Some(raw_hints) = route_hints {
+                let hints: Vec<&str> = raw_hints.split('\n').filter(|hint| !hint.is_empty() && hint.bytes().all(|byte| byte >= 0x20 && byte != 0x7f)).collect();
+                if !hints.is_empty() {
+                    let mut head = String::from("HTTP/1.1 103 Early Hints\r\nLink: ");
+                    head.push_str(&hints.join(", "));
+                    head.push_str("\r\n\r\n");
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(timeouts.write_chunk_ms.max(1)), stream.write_all(head.as_bytes())).await;
+                }
+            }
             let options = ResponseWriteOptions { disposition: actual, ..write_options };
             if crate::http_io::write_response_with_version_scratch(stream, status, &body, &extra, options, head_scratch).await.is_err() {
                 actual = ConnectionDisposition::Close;

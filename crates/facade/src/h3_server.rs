@@ -353,6 +353,7 @@ pub(crate) async fn dispatch_h3_isolated(
     http_request: &HttpRequest,
     peer: SocketAddr,
     req_id: &str,
+    query_credential_slot: Arc<std::sync::atomic::AtomicBool>,
 ) -> DispatchResult {
     let started = std::time::Instant::now();
     let mut shed_permit = match crate::load_shedder::admit_policies(&state.policies, crate::access_log::unix_ms_u64(), &http_request.path, &http_request.headers, peer) {
@@ -361,8 +362,7 @@ pub(crate) async fn dispatch_h3_isolated(
     };
     let budget_ms = crate::http_dispatch::transport_request_budget_ms(&state.policies, http_request);
     if matches!(state.policies.dispatch_profile, crate::server_config::DispatchProfile::Inline) {
-        let destroy_emitted = state.hooks.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)));
-        let tracked_destroy = destroy_emitted.clone();
+        let destroy_emitted = state.hooks.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false))); let tracked_destroy = destroy_emitted.clone();
         let mut owned_request = http_request.clone();
         let dispatch = dispatch_with_hooks_tracked(
             &state.mux,
@@ -376,7 +376,7 @@ pub(crate) async fn dispatch_h3_isolated(
             None,
             tracked_destroy,
             None,
-            None,
+            Some(Arc::clone(&query_credential_slot)),
             req_id,
         );
         let result = match budget_ms {
@@ -392,15 +392,13 @@ pub(crate) async fn dispatch_h3_isolated(
         crate::load_shedder::complete_permit(shed_permit.take(), crate::load_shedder::outcome_status(&result), u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         return result;
     }
-    let destroy_emitted = state.hooks.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)));
-    let tracked_destroy = destroy_emitted.clone();
-    let mux = Arc::clone(&state.mux);
-    let invoker = Arc::clone(&state.invoker);
+    let destroy_emitted = state.hooks.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false))); let tracked_destroy = destroy_emitted.clone();
+    let mux = Arc::clone(&state.mux); let invoker = Arc::clone(&state.invoker);
     let factory = Arc::clone(&state.factory);
     let mut req_clone = http_request.clone();
     let policies = state.policies.clone();
     let cancellation = state.cancellation.clone();
-    let hooks = state.hooks.clone();
+    let hooks = state.hooks.clone(); let query_slot = Arc::clone(&query_credential_slot);
     let req_id_owned = req_id.to_owned();
     let joined = tokio::spawn(async move {
         dispatch_with_hooks_tracked(
@@ -415,7 +413,7 @@ pub(crate) async fn dispatch_h3_isolated(
             None,
             tracked_destroy,
             None,
-            None,
+            Some(query_slot),
             &req_id_owned,
         )
         .await
@@ -471,14 +469,17 @@ async fn handle_h3_stream<S>(
         return;
     };
     let span = state.policies.span_exporter.as_ref().map(|runtime| ServerSpanCapture::capture(&http_request, &state.mux, runtime.clone()));
-    let outcome = dispatch_h3_isolated(state, &http_request, peer, &req_id).await;
+    let query_credential_slot = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let outcome = dispatch_h3_isolated(state, &http_request, peer, &req_id, Arc::clone(&query_credential_slot)).await;
     let (status, resp_len, error_code) = match outcome {
         Ok((status, body, mut response_headers)) => {
+            crate::http_dispatch::take_early_hints(&mut response_headers);
             response_headers.entry(String::from("x-request-id")).or_insert_with(|| req_id.clone());
             response_headers.entry(String::from("x-timestamp-ms")).or_insert_with(|| ts_ms.to_string());
             if let Some((name, value)) = crate::http_dispatch::response_time_header(state.policies.response_time_header_mode, started) {
                 crate::http_dispatch::join_list_header(&mut response_headers, name, &value);
             }
+            if query_credential_slot.load(std::sync::atomic::Ordering::SeqCst) { crate::http_dispatch::mark_cache_control_private(&mut response_headers); }
             for (name, value) in state.policies.security_headers_for(orion_security::TransportPosture::Tls) {
                 response_headers.entry(name.clone()).or_insert_with(|| value.clone());
             }

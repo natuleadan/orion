@@ -93,6 +93,13 @@ fn split_cache_directives(value: &str) -> (Vec<String>, bool) {
     (directives, !in_quotes)
 }
 
+/// Removes the internal early-hints metadata entry (any casing)
+/// from finished headers, returning its raw value when present.
+pub(crate) fn take_early_hints(headers: &mut BTreeMap<String, String>) -> Option<String> {
+    let key = headers.keys().find(|key| key.eq_ignore_ascii_case(crate::respond::EARLY_HINTS_KEY))?.clone();
+    headers.remove(&key)
+}
+
 pub(crate) fn correlation_headers(request_id: &str, timestamp_ms: u64) -> BTreeMap<String, String> { BTreeMap::from([(String::from("x-request-id"), HeaderSanitize::sanitize_component(request_id)), (String::from("x-request-timestamp"), timestamp_ms.to_string())]) }
 
 /// Challenge headers for a 401 response, per the policies' challenge mode.

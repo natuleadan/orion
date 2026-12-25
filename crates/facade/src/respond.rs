@@ -74,6 +74,20 @@ pub fn empty(status: u16) -> OperationOutput {
 pub(crate) const SILENT_CLOSE_KEY: &str = "x-orion-silent-close";
 /// See [`SILENT_CLOSE_KEY`].
 pub(crate) const SEND_AND_CLOSE_KEY: &str = "x-orion-send-and-close";
+/// Internal metadata carrying per-route early hints from pipeline to finish.
+pub(crate) const EARLY_HINTS_KEY: &str = "x-orion-early-hints";
+
+/// Attaches a route policy's early hints to a successful output
+/// for the finish stage to emit (and strip) as a `103` response.
+pub(crate) fn attach_early_hints(output: &mut OperationOutput, policy: &crate::route_policies::RoutePolicy) {
+    if policy.early_hints.is_empty() {
+        return;
+    }
+    let hints: Vec<String> = policy.early_hints.iter().filter(|hint| !hint.is_empty() && !hint.bytes().any(|byte| byte < 0x20 || byte == 0x7f)).cloned().collect();
+    if !hints.is_empty() {
+        output.metadata.insert(String::from(EARLY_HINTS_KEY), hints.join("\n"));
+    }
+}
 
 /// Builds an output asking the socket path to terminate the connection without sending any response.
 #[must_use]

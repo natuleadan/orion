@@ -487,7 +487,7 @@ fn h3_dispatch_profile_inline_runs_on_the_calling_task() {
                 is_http2: true,
             };
             let peer: std::net::SocketAddr = "127.0.0.1:4321".parse().expect("peer");
-            let caller = tokio::spawn(async move { crate::h3_server::dispatch_h3_isolated(&state, &request, peer, "req").await });
+            let caller = tokio::spawn(async move { crate::h3_server::dispatch_h3_isolated(&state, &request, peer, "req", std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).await });
             let caller_id = caller.id();
             let outcome = caller.await.expect("caller task");
             assert!(outcome.is_ok(), "h3 dispatch succeeds: {outcome:?}");

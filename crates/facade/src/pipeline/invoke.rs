@@ -82,6 +82,7 @@ impl Pipeline {
         let Some((_, policy)) = route else {
             return Ok(output);
         };
+        crate::respond::attach_early_hints(&mut output, policy);
         let Some(schema) = policy.output_schema else {
             return Ok(output);
         };

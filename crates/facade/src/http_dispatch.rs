@@ -486,7 +486,7 @@ mod errors_impl;
 pub(crate) use errors_impl::{
     TrustedUds, auth_challenge_headers, correlation_headers, effective_client_ip_trusted, error_body,
     error_body_correlated, error_finish_headers, get_only_rejection, inject_server_real_ip,
-    internal, join_list_header, mark_cache_control_private, promote_forwarded_host, response_time_header, strict_correlation_id,
+    internal, join_list_header, mark_cache_control_private, promote_forwarded_host, response_time_header, strict_correlation_id, take_early_hints,
 };
 
 #[cfg(test)] #[path = "http_dispatch_tests.rs"] mod tests;

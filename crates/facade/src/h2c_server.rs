@@ -440,7 +440,7 @@ impl H2Service {
         };
         let observability = self.begin_observability(&http_request);
         let budget_ms = crate::http_dispatch::transport_request_budget_ms(&self.policies, &http_request);
-        let destroy_emitted = self.hooks.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let destroy_emitted = self.hooks.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false))); let query_credential_slot = Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let dispatch_fut = crate::request_hooks::dispatch_with_hooks_tracked(
             &self.mux,
             self.invoker.as_ref(),
@@ -452,7 +452,7 @@ impl H2Service {
             self.hooks.clone(),
             None,
             destroy_emitted.clone(),
-            None, None, &req_id,
+            None, query_credential_slot.clone(), &req_id,
         );
         let outcome = match budget_ms {
             Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), dispatch_fut).await {
@@ -473,7 +473,7 @@ impl H2Service {
         };
         crate::load_shedder::complete_permit(shed_permit.take(), crate::load_shedder::outcome_status(&outcome), u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         let (response, status, response_bytes, error_code) =
-            self.finish_h2c_response(outcome, accept_encoding.as_deref(), &http_request.headers, &req_id, ts_ms, crate::http_io::ResponseBodyMode::for_method(&http_request.method), started);
+            self.finish_h2c_response(outcome, accept_encoding.as_deref(), &http_request.headers, &req_id, ts_ms, crate::http_io::ResponseBodyMode::for_method(&http_request.method), started, query_credential_slot.as_ref());
         self.finish_observability(&observability, started, status, response_bytes, error_code.as_deref());
         response
     }

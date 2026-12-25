@@ -1,5 +1,7 @@
 //! H2C response finishing: compression, security headers, and body framing.
 
+use std::sync::Arc;
+
 use hyper::header::{HeaderName, HeaderValue};
 
 use super::{H2Service, OwnedBody, apply_h2c_security_headers, problem_response};
@@ -17,15 +19,20 @@ impl H2Service {
         ts_ms: u64,
         body_mode: ResponseBodyMode,
         started: std::time::Instant,
+        query_credential_slot: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) -> (hyper::Response<OwnedBody>, u16, u64, Option<String>) {
         let is_head = matches!(body_mode, ResponseBodyMode::HeadOnly);
         match outcome {
             Ok((status, body, mut response_headers)) => {
+                crate::http_dispatch::take_early_hints(&mut response_headers);
                 for (k, v) in correlation_headers(req_id, ts_ms) {
                     response_headers.entry(k).or_insert(v);
                 }
                 if let Some((name, value)) = crate::http_dispatch::response_time_header(self.policies.response_time_header_mode, started) {
                     crate::http_dispatch::join_list_header(&mut response_headers, name, &value);
+                }
+                if query_credential_slot.as_ref().is_some_and(|slot| slot.load(std::sync::atomic::Ordering::SeqCst)) {
+                    crate::http_dispatch::mark_cache_control_private(&mut response_headers);
                 }
                 for (name, value) in self.policies.security_headers_for(if matches!(self.transport_security, crate::http_version::TransportSecurity::Tls) { orion_security::TransportPosture::Tls } else { orion_security::TransportPosture::Plain }) {
                     response_headers.entry(name.clone()).or_insert_with(|| value.clone());
@@ -170,7 +177,7 @@ mod tests {
     fn finish_head_suppresses_body_but_keeps_content_length() {
         let svc = service();
         let outcome: crate::http_dispatch::DispatchResult = Ok((200, b"hello world".to_vec(), BTreeMap::new()));
-        let (response, status, bytes, _) = svc.finish_h2c_response(outcome, None, &std::collections::BTreeMap::new(), "req", 0, crate::http_io::ResponseBodyMode::HeadOnly, std::time::Instant::now());
+        let (response, status, bytes, _) = svc.finish_h2c_response(outcome, None, &std::collections::BTreeMap::new(), "req", 0, crate::http_io::ResponseBodyMode::HeadOnly, std::time::Instant::now(), None);
         assert_eq!(status, 200);
         assert_eq!(bytes, 11, "logged bytes stay the GET length");
         assert_eq!(
@@ -218,7 +225,7 @@ mod tests {
     fn finish_get_keeps_the_body() {
         let svc = service();
         let outcome: crate::http_dispatch::DispatchResult = Ok((200, b"hello world".to_vec(), BTreeMap::new()));
-        let (response, _, _, _) = svc.finish_h2c_response(outcome, None, &std::collections::BTreeMap::new(), "req", 0, crate::http_io::ResponseBodyMode::Normal, std::time::Instant::now());
+        let (response, _, _, _) = svc.finish_h2c_response(outcome, None, &std::collections::BTreeMap::new(), "req", 0, crate::http_io::ResponseBodyMode::Normal, std::time::Instant::now(), None);
         assert_eq!(collect_body(response.into_body()), b"hello world".to_vec(), "GET body intact");
     }
 

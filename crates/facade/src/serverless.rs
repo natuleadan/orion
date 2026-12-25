@@ -343,6 +343,7 @@ impl ServerlessApp {
     ) -> (ServerlessResponse, u64, Option<String>) {
         match outcome {
             Ok((status, body, mut headers)) => {
+                crate::http_dispatch::take_early_hints(&mut headers);
                 for (name, value) in correlation_headers(request_id, ts_ms) {
                     headers.entry(name).or_insert(value);
                 }
