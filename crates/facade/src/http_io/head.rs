@@ -223,6 +223,15 @@ fn insert_request_header(
             }
             headers.insert(key.into_owned(), String::from(value));
         }
+        "authorization" | "x-api-key" => {
+            if headers.contains_key(key.as_ref()) {
+                return Err(bad_request("duplicate credential header"));
+            }
+            if value.is_empty() || value.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+                return Err(bad_request("invalid credential header"));
+            }
+            headers.insert(key.into_owned(), String::from(value));
+        }
         "transfer-encoding" => {
             if headers.contains_key("transfer-encoding") {
                 return Err(bad_request("duplicate transfer-encoding header"));
@@ -261,4 +270,32 @@ fn validate_request_headers(
         return Err(bad_request("http/1.0 post requires content-length"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod duplicate_credential_tests {
+    use super::parse_head_lines;
+    use crate::server_config::HttpVersionPolicy;
+
+    #[test]
+    fn duplicate_credential_headers_are_rejected() {
+        let duplicated = parse_head_lines(
+            "GET / HTTP/1.1\r\nhost: example.test\r\nauthorization: Bearer one\r\nAuthorization: Bearer two\r\n\r\n",
+            None,
+            HttpVersionPolicy::Require11,
+        );
+        assert!(duplicated.is_err(), "duplicate Authorization must be rejected before authz");
+        let duplicated_key = parse_head_lines(
+            "GET / HTTP/1.1\r\nhost: example.test\r\nx-api-key: one\r\nX-Api-Key: two\r\n\r\n",
+            None,
+            HttpVersionPolicy::Require11,
+        );
+        assert!(duplicated_key.is_err(), "duplicate X-API-Key must be rejected");
+        let single = parse_head_lines(
+            "GET / HTTP/1.1\r\nhost: example.test\r\nauthorization: Bearer one\r\ncookie: a=1\r\nCookie: b=2\r\n\r\n",
+            None,
+            HttpVersionPolicy::Require11,
+        );
+        assert!(single.is_ok(), "single credential header and folded cookies stay valid");
+    }
 }

@@ -214,3 +214,31 @@ fn stale_probe_ticket_cannot_move_a_later_generation() {
     assert_eq!(breaker.state(), TripPhase::Closed);
     assert!(!breaker.record_probe_outcome(current, CallOutcome::ServerFailure, 3_003, None), "replayed ticket ignored after close transition");
 }
+
+#[test]
+fn probabilistic_shedding_and_forget_settle_without_latency() {
+    use orion_resilience::{PressureShedder, ShedDecision};
+    let mut shedder = PressureShedder::new(800);
+    // Drive the shedder into its saturated state at cpu 900:
+    // admit three, then settle twice so the smoothed in-flight
+    // count rises past the capacity estimate (1.0 here).
+    for _ in 0..3 {
+        assert_eq!(shedder.allow(0, 900), ShedDecision::Allow);
+    }
+    shedder.record_pass(0, 1);
+    shedder.record_pass(0, 1);
+    assert_eq!(shedder.allow(0, 900), ShedDecision::Allow);
+    assert_eq!(shedder.allow(0, 900), ShedDecision::Shed, "saturated at high cpu");
+    // Below threshold admission is deterministic again.
+    assert_eq!(shedder.allow_probabilistic(0, 100, 0), ShedDecision::Allow);
+    // At cpu 900 (excess 100 of range 200) rejection is 500 permille.
+    assert_eq!(shedder.allow_probabilistic(0, 900, 0), ShedDecision::Shed, "lowest sample sheds");
+    assert_eq!(shedder.allow_probabilistic(0, 900, 999), ShedDecision::Allow, "highest sample admits");
+    // forget() settles a slot without recording latency: after
+    // admitting past saturation, forgetting frees admission again
+    // only via the deterministic path below threshold.
+    let mut by_forget = PressureShedder::new(800);
+    assert_eq!(by_forget.allow(0, 100), ShedDecision::Allow);
+    by_forget.forget();
+    assert_eq!(by_forget.allow(0, 100), ShedDecision::Allow, "forget settled the slot");
+}

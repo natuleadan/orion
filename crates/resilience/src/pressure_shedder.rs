@@ -81,6 +81,41 @@ impl PressureShedder {
         self.settle_inflight();
     }
 
+    /// Settles an admitted slot without recording the call at all.
+    ///
+    /// Pair this with calls rejected by an outer layer (quota,
+    /// breaker) before the shedder admitted them: their latency
+    /// must not feed the capacity estimate. Accounting matches
+    /// [`Self::record_fail`] (settle only); the distinct name
+    /// marks caller intent (external rejection vs own failure).
+    pub fn forget(&mut self) {
+        self.settle_inflight();
+    }
+
+    /// Admission under CPU pressure with linear probabilistic shedding.
+    ///
+    /// Below the CPU threshold (or below estimated capacity)
+    /// admission is deterministic. At or above the threshold the
+    /// rejection probability grows linearly with the excess CPU
+    /// up to the sampler ceiling; `sample_permille` is the
+    /// caller's uniform draw in `0..1000`, so no entropy source
+    /// is required here and an absent sampler stays fail-open at
+    /// the caller (it simply calls [`Self::allow`] instead).
+    pub fn allow_probabilistic(&mut self, now_ms: u64, cpu_milli: u32, sample_permille: u32) -> ShedDecision {
+        if cpu_milli < self.cpu_threshold_milli || !self.saturated(now_ms, cpu_milli, self.cpu_threshold_milli) {
+            return self.allow_with_threshold(now_ms, cpu_milli, self.cpu_threshold_milli);
+        }
+        let range = 1_000_u32.saturating_sub(self.cpu_threshold_milli).max(1);
+        let excess = cpu_milli.saturating_sub(self.cpu_threshold_milli).min(range);
+        let rejection_permille = excess.saturating_mul(1_000) / range;
+        if rejection_permille >= 1_000 || sample_permille < rejection_permille {
+            ShedDecision::Shed
+        } else {
+            self.inflight = self.inflight.saturating_add(1);
+            ShedDecision::Allow
+        }
+    }
+
     #[expect(clippy::cast_precision_loss, reason = "in-flight counts fit the f64 mantissa")]
     #[expect(clippy::as_conversions, reason = "bounded in-flight count conversion for smoothing")]
     fn settle_inflight(&mut self) {
