@@ -168,3 +168,11 @@ fn typed_row_accessors_return_values_and_reject_mismatches() {
     assert_eq!(row_text(&row, "deleted_at"), None);
     assert_eq!(row_i64(&row, "missing"), None);
 }
+
+#[test]
+fn query_spec_caps_are_caller_supplied_with_documented_defaults() {
+    assert_eq!(QuerySpec::new(5_000, 9_999_999).effective_limit(), 1_000, "default limit cap unchanged");
+    let capped = QuerySpec::new(5_000, 9_999_999).with_max_limit(10).with_max_offset(20);
+    assert_eq!(capped.effective_limit(), 10, "caller limit cap applies");
+    assert_eq!(capped.effective_offset(), 20, "caller offset cap applies");
+}

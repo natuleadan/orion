@@ -84,6 +84,7 @@ struct PoolState<T, F> {
 
 struct PoolInner<T, F, L: LockFactory> {
     max_sessions: usize,
+    degraded_utilization_pct: u8,
     state: L::Lock<PoolState<T, F>>,
 }
 
@@ -173,6 +174,19 @@ where
         Self {
             inner: Arc::new(PoolInner {
                 max_sessions,
+                degraded_utilization_pct: DEGRADED_UTILIZATION_PCT,
+                state: L::Lock::new(PoolState { idle: Vec::new(), in_use: 0, factory }),
+            }),
+        }
+    }
+
+    /// Creates a pool with a caller-chosen degraded-utilization threshold (percent).
+    #[must_use]
+    pub fn new_with_degraded_utilization_pct(max_sessions: usize, factory: F, degraded_utilization_pct: u8) -> Self {
+        Self {
+            inner: Arc::new(PoolInner {
+                max_sessions,
+                degraded_utilization_pct,
                 state: L::Lock::new(PoolState { idle: Vec::new(), in_use: 0, factory }),
             }),
         }
@@ -288,7 +302,7 @@ where
         };
         let state = if max == 0 || guard.in_use >= max {
             PoolHealthState::Saturated
-        } else if utilization_pct >= DEGRADED_UTILIZATION_PCT {
+        } else if utilization_pct >= self.inner.degraded_utilization_pct {
             PoolHealthState::Degraded
         } else {
             PoolHealthState::Healthy

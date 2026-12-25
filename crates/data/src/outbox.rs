@@ -100,6 +100,7 @@ pub trait OutboxContract: Send + Sync {
 pub struct GenericInMemoryOutbox<F: LockFactory> {
     records: Arc<F::Lock<Vec<OutboxRecord>>>,
     leases: Arc<F::Lock<BTreeMap<String, u64>>>,
+    lease_ttl_ms: u64,
 }
 
 impl<F: LockFactory> fmt::Debug for GenericInMemoryOutbox<F> {
@@ -118,11 +119,19 @@ impl<F: LockFactory> Default for GenericInMemoryOutbox<F> {
         Self {
             records: Arc::new(F::Lock::new(Vec::new())),
             leases: Arc::new(F::Lock::new(BTreeMap::new())),
+            lease_ttl_ms: OUTBOX_LEASE_TTL_MS,
         }
     }
 }
 
 impl<F: LockFactory> GenericInMemoryOutbox<F> {
+
+    /// Sets the dispatch lease duration in milliseconds.
+    #[must_use]
+    pub fn with_lease_ttl_ms(mut self, lease_ttl_ms: u64) -> Self {
+        self.lease_ttl_ms = lease_ttl_ms;
+        self
+    }
 
     /// Creates an empty in-memory outbox store.
     #[must_use]
@@ -298,7 +307,7 @@ where
         now_ms: u64,
     ) -> BoxFuture<'a, Result<Vec<OutboxRecord>, DomainError>> {
         Box::pin(async move {
-            let Some(token) = lock.try_acquire("orion:outbox:dispatch", 5_000).await? else {
+            let Some(token) = lock.try_acquire("orion:outbox:dispatch", self.lease_ttl_ms).await? else {
                 return Ok(Vec::new());
             };
             let claimed = {
@@ -324,7 +333,7 @@ where
                     if rec.status == OutboxStatus::Pending {
                         rec.status = OutboxStatus::InFlight;
                         rec.lease_token = Some(token);
-                        rec.leased_until_ms = Some(now_ms.saturating_add(OUTBOX_LEASE_TTL_MS));
+                        rec.leased_until_ms = Some(now_ms.saturating_add(self.lease_ttl_ms));
                         lease_guard.insert(rec.id.clone(), token);
                         out.push(rec.clone());
                     }

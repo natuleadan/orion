@@ -194,7 +194,7 @@ pub struct TableContract {
 }
 
 /// Parameterized, bounds-checked query specification.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuerySpec {
 
     /// Validated filter predicates.
@@ -219,6 +219,25 @@ pub struct QuerySpec {
     pub timeout_ms: u64,
     /// Keyset position: only rows strictly after it are returned.
     pub keyset_after: Option<orion_contracts::KeysetCursor>,
+    /// Maximum effective limit (defaults to `MAX_QUERY_LIMIT`).
+    pub max_limit: u32,
+    /// Maximum effective offset (defaults to `MAX_QUERY_OFFSET`).
+    pub max_offset: u64,
+}
+
+impl Default for QuerySpec {
+    fn default() -> Self {
+        Self {
+            filters: Vec::new(), sorts: Vec::new(),
+            projection: Projection::default(),
+            limit: 0,
+            offset: 0,
+            include_deleted: false, timeout_ms: 0,
+            keyset_after: None,
+            max_limit: MAX_QUERY_LIMIT,
+            max_offset: MAX_QUERY_OFFSET,
+        }
+    }
 }
 
 impl QuerySpec {
@@ -229,12 +248,19 @@ impl QuerySpec {
             filters: Vec::new(),
             sorts: Vec::new(),
             projection: Projection::default(),
-            limit: limit.min(MAX_QUERY_LIMIT),
-            offset: offset.min(MAX_QUERY_OFFSET),
+            limit,
+            offset,
+            max_limit: MAX_QUERY_LIMIT,
+            max_offset: MAX_QUERY_OFFSET,
             include_deleted: false,
             timeout_ms: 0, keyset_after: None,
         }
     }
+
+    /// Replaces the effective limit ceiling (default [`MAX_QUERY_LIMIT`]).
+    #[must_use] pub fn with_max_limit(mut self, max_limit: u32) -> Self { self.max_limit = max_limit; self }
+    /// Replaces the effective offset ceiling (default [`MAX_QUERY_OFFSET`]).
+    #[must_use] pub fn with_max_offset(mut self, max_offset: u64) -> Self { self.max_offset = max_offset; self }
 
     /// Sets the execution budget in milliseconds (`0` = no limit).
     #[must_use]
@@ -250,16 +276,16 @@ impl QuerySpec {
         self
     }
 
-    /// Returns the effective clamped limit (`<= MAX_QUERY_LIMIT`).
+    /// Returns the effective clamped limit (at most `max_limit`).
     #[must_use]
     pub fn effective_limit(&self) -> u32 {
-        self.limit.min(MAX_QUERY_LIMIT)
+        self.limit.min(self.max_limit)
     }
 
-    /// Returns the effective clamped offset (`<= MAX_QUERY_OFFSET`).
+    /// Returns the effective clamped offset (at most `max_offset`).
     #[must_use]
     pub fn effective_offset(&self) -> u64 {
-        self.offset.min(MAX_QUERY_OFFSET)
+        self.offset.min(self.max_offset)
     }
 
 
