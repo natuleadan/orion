@@ -10,7 +10,7 @@ fn tx_scope_commits_once_then_reports_closed() {
     use core::task::{Context, Poll, Waker};
     use orion_data::{GenericInMemoryUnitOfWork, TxScope};
     fn block_on<F: Future>(f: F) -> F::Output {
-        let mut f = Box::pin(f);
+        let mut f = core::pin::pin!(f);
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
         match f.as_mut().poll(&mut cx) {

@@ -70,8 +70,8 @@ impl LastEventId {
     }
 }
 
-impl TryFrom<&str> for LastEventId {
-    type Error = ReplayError;
+impl core::str::FromStr for LastEventId {
+    type Err = ReplayError;
 
     /// Parses a `tenant:sequence` cursor.
     ///
@@ -79,7 +79,7 @@ impl TryFrom<&str> for LastEventId {
     ///
     /// Returns [`ReplayError::Malformed`] when the tenant is empty, the colon
     /// separator is absent, or the sequence is not a decimal `u64`.
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let (tenant, digits) = value.split_once(':').ok_or(ReplayError::Malformed)?;
         if tenant.is_empty() {
             return Err(ReplayError::Malformed);
@@ -230,7 +230,7 @@ impl SseReplayGuard {
         let Some(raw) = last_event_id else {
             return Ok(0);
         };
-        let cursor = LastEventId::try_from(raw)?;
+        let cursor: LastEventId = raw.parse()?;
         if cursor.tenant() != self.tenant {
             return Err(ReplayError::WrongTenant);
         }

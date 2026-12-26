@@ -5,7 +5,9 @@ use orion_auth::{SignatureVerifier, anti_oracle_guard, require_mfa_verified, Acc
 use orion_contracts::test_util::SyntheticClock;
 use orion_contracts::{CancellationToken, PeerCredentials, BoxFuture, CallContext, CorrelationId, DomainError, ErrorKind, ErrorTranslator, OperationCall, OperationInvoker, OperationOutput, ProjectionRole, ReadConsistency, TenantScope, Uuid};
 use orion_crypto::sha256;
-use orion_facade::{extract_unix_peer_credentials, UdsPeerPolicy, AuthHook, RouteGuard, RoleRouteGuard, RouterAuthHook};
+#[cfg(unix)]
+use orion_facade::extract_unix_peer_credentials;
+use orion_facade::{UdsPeerPolicy, AuthHook, RouteGuard, RoleRouteGuard, RouterAuthHook};
 use orion_runtime::{HttpCacheKey, HttpCacheMetadata, is_http_response_cacheable};
 use orion_security::{CsrfContext, SsrfPolicy, AuthTransport, CsrfBody, SecurityError, verify_csrf_request, ProxyTrust};
 use std::future::Future;
@@ -52,6 +54,7 @@ fn uds_peer_credentials_authorize() {
     assert_eq!(policy.authorize(&alien).unwrap_err().code(), "UDS_PEER_DENIED", "stranger denied");
 }
 
+#[cfg(unix)]
 #[test]
 fn uds_peer_extraction_and_policy() {
     tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime").block_on(async {

@@ -21,10 +21,10 @@ impl ApiVersion {
     }
 }
 
-impl TryFrom<&str> for ApiVersion {
-    type Error = RestError;
+impl core::str::FromStr for ApiVersion {
+    type Err = RestError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let trimmed = value.trim();
         let digits = trimmed.strip_prefix('v').unwrap_or(trimmed);
         let parsed = digits
@@ -95,7 +95,7 @@ pub fn negotiate_version(
     let Some(header) = requested else {
         return supported.iter().max().copied().ok_or(RestError::NotAcceptable);
     };
-    let wanted = ApiVersion::try_from(header.split(',').next().unwrap_or(header).trim())?;
+    let wanted = header.split(',').next().unwrap_or(header).trim().parse()?;
     if supported.contains(&wanted) {
         return Ok(wanted);
     }

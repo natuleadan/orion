@@ -125,5 +125,5 @@ fn parse_uri_version_segment(segment: &str) -> Option<ApiVersion> {
 
 fn parse_version(value: &str) -> Option<ApiVersion> {
     let lowered = value.trim().to_ascii_lowercase();
-    ApiVersion::try_from(lowered.as_str()).ok()
+    lowered.as_str().parse::<ApiVersion>().ok()
 }

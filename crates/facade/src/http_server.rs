@@ -138,6 +138,7 @@ pub(crate) fn bind_reuse_port(addr: SocketAddr) -> Result<TcpListener, DomainErr
         Some(Protocol::TCP),
     )
     .map_err(|_err| internal("bind failed"))?;
+    #[cfg(unix)]
     socket.set_reuse_port(true).map_err(|_err| internal("bind failed"))?;
     socket.set_reuse_address(true).map_err(|_err| internal("bind failed"))?;
     socket.set_nonblocking(true).map_err(|_err| internal("bind failed"))?;

@@ -168,7 +168,7 @@ fn pool_implements_health_probe_with_saturation_state() {
 
 fn futures_block_on<F: std::future::Future>(future: F) -> F::Output {
     use std::task::{Context, Poll, Waker};
-    let mut future = Box::pin(future);
+    let mut future = core::pin::pin!(future);
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);
     match future.as_mut().poll(&mut context) {

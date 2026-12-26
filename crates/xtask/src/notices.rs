@@ -21,6 +21,12 @@ pub(crate) enum NoticesMode {
 }
 
 pub(crate) fn run(root: &Path, mode: NoticesMode) -> bool {
+    // Download every lockfile package for the repo targets first, so license
+    // texts do not depend on which crates this host already cached.
+    let _ = Command::new("cargo")
+        .args(["fetch", "--locked", "--target", "x86_64-unknown-linux-gnu", "--target", "x86_64-pc-windows-msvc", "--target", "aarch64-apple-darwin", "--target", "wasm32-unknown-unknown", "--target", "riscv32imc-unknown-none-elf", "--target", "thumbv7em-none-eabihf"])
+        .current_dir(root)
+        .output();
     let out = Command::new("cargo")
         .args([
             "metadata",
