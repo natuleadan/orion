@@ -1,4 +1,4 @@
-//! Portable `#![no_std]` wire protocol: LEB128/ZigZag/COBS/CRC, `Envelope`, `Reassembler`, and `BoundedRingQueue`.
+#![doc = include_str!("../README.md")]
 
 #![no_std]
 

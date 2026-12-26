@@ -1,4 +1,4 @@
-//! Pure `core` `#![no_std]` embedded edge node (`256B..=4KiB` static buffers, watchdog, `tx`/`rx`, `Cancel`).
+#![doc = include_str!("../README.md")]
 
 #![no_std]
 #![forbid(unsafe_code)]

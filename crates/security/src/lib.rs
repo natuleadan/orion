@@ -1,4 +1,4 @@
-//! Zero-dependency HTTP security headers, Bidi/host guards, and SSRF policy enforcement.
+#![doc = include_str!("../README.md")]
 
 #![no_std]
 

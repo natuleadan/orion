@@ -1,4 +1,4 @@
-//! HTTP/1.1 and HTTP/2 REST transport adapter with strict OWASP extractors and opt-in TLS.
+#![doc = include_str!("../README.md")]
 
 #[cfg(feature = "assets")]
 pub mod adapters;

@@ -1,4 +1,4 @@
-//! Zero-dependency `#![no_std]` authentication, strict JWT, sessions, TOTP, and RBAC/ReBAC ports.
+#![doc = include_str!("../README.md")]
 
 #![no_std]
 

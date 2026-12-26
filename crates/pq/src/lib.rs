@@ -1,24 +1,4 @@
-//! Sovereign post-quantum and hybrid cryptography.
-//!
-//! Starts with the classical foundation every hybrid needs: X25519 key
-//! agreement (RFC 7748) over secrets that erase themselves. The
-//! [`traits`] module is the generic interface for post-quantum key
-//! encapsulation (ML-KEM) and signatures (ML-DSA, SLH-DSA); those types
-//! implement the same traits, and any external crate can implement them
-//! too. The [`fake`] module holds deterministic test-only providers
-//! proving the interface works.
-//!
-//! # Examples
-//!
-//! ```
-//! use orion_pq::{X25519PublicKey, X25519SecretKey};
-//!
-//! let alice = X25519SecretKey::from_bytes([0x77; 32]);
-//! let bob = X25519SecretKey::from_bytes([0x5d; 32]);
-//! let shared_a = alice.agree(&bob.public_key()).expect("non-zero secret");
-//! let shared_b = bob.agree(&alice.public_key()).expect("non-zero secret");
-//! assert_eq!(shared_a, shared_b);
-//! ```
+#![doc = include_str!("../README.md")]
 
 #![no_std]
 

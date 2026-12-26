@@ -1,4 +1,4 @@
-//! Zero-dependency resilience primitives for Orion.
+#![doc = include_str!("../README.md")]
 
 #![no_std]
 

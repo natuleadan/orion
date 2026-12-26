@@ -1,4 +1,4 @@
-//! Deterministic hexagonal domain module generator (`mod.rs`, `entity`, `dto`, `repository`, `service`, `controller`, `module`, `custom`).
+#![doc = include_str!("../README.md")]
 
 mod deploy;
 pub mod ddl;

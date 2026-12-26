@@ -1,4 +1,4 @@
-//! Operational inspection, code generation, and diagnostics CLI for Orion.
+#![doc = include_str!("../README.md")]
 
 mod deploy;
 mod kube_flags;

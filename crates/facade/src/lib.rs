@@ -1,4 +1,4 @@
-//! Ergonomic facade, `ProtocolMux`, SSRF-guarded outbound clients, UDS peer credentials, and isolated `TestHarness`.
+#![doc = include_str!("../README.md")]
 
 /// Opt-in post-quantum SDK surface, present only with the `pq` feature.
 ///

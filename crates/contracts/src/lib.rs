@@ -1,4 +1,4 @@
-//! Core zero-dependency domain contracts for Orion.
+#![doc = include_str!("../README.md")]
 
 #![no_std]
 

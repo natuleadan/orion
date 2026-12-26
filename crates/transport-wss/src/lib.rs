@@ -1,4 +1,4 @@
-//! Pure Rust RFC 6455/8441 WebSocket frame codec (`#![no_std]`/`wasm32`-safe), `RoomHub`, and `WssClient`.
+#![doc = include_str!("../README.md")]
 
 #![no_std]
 

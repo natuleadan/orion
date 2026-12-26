@@ -1,4 +1,4 @@
-//! Sovereign `#![no_std]` codecs for JSON, NDJSON, SSE, TOML, `OpenAPI`, and bounded compression.
+#![doc = include_str!("../README.md")]
 
 #![no_std]
 

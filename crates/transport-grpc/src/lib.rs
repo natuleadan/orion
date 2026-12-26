@@ -1,4 +1,4 @@
-//! HTTP/2 gRPC transport adapter with 17 status codes, streaming, interceptors, reflection, and `GrpcClient`.
+#![doc = include_str!("../README.md")]
 
 pub mod clock;
 pub mod frame;

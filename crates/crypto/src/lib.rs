@@ -1,21 +1,4 @@
-//! Zero-dependency `no_std` cryptographic primitives for Orion.
-//!
-//! Provides constant-time equality, portable zeroizing secret containers,
-//! incremental SHA-256, `DigestChain`, HMAC-SHA256, HKDF-SHA256,
-//! `ChaCha20-Poly1305`, `XChaCha20-Poly1305`, length-prefixed `AadBuilder`,
-//! versioned `AeadCipher` (`0x01`/`0x02`), and scoped `rfc_compat::sha1`.
-//!
-//! # Examples
-//!
-//! ```
-//! use orion_crypto::{sha256, hmac_sha256, verify_hmac_sha256};
-//!
-//! let digest = sha256(b"orion");
-//! assert_eq!(digest.len(), 32);
-//!
-//! let tag = hmac_sha256(b"key", b"message");
-//! assert!(verify_hmac_sha256(b"key", b"message", &tag));
-//! ```
+#![doc = include_str!("../README.md")]
 
 #![no_std]
 

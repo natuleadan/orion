@@ -1,4 +1,4 @@
-//! Opt-in HTTP/3 QUIC transport adapter (`BindAddress::Udp`, `Alt-Svc`, `0-RTT`, QPACK `431`, migration, `GOAWAY`).
+#![doc = include_str!("../README.md")]
 
 #[cfg(feature = "http3")]
 pub mod client;

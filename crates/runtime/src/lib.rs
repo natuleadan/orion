@@ -1,4 +1,4 @@
-//! Core runtime lifecycle, 19 hooks, DI scopes, plugins, bounded channels, and cron scheduling.
+#![doc = include_str!("../README.md")]
 
 #[cfg(feature = "cache")]
 pub mod bloom;

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license-file = "../../LICENSE"
 description = "Engine-agnostic data ports, query contracts, UnitOfWork, and error translation for Orion."
 
 [lib]

@@ -1,4 +1,4 @@
-//! Engine-agnostic data ports, query contracts, `UnitOfWork`, outbox, ledger, and error translation.
+#![doc = include_str!("../README.md")]
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -9,7 +9,7 @@ extern crate alloc;
 // `std::sync::Mutex`, otherwise the consumer-provided [`Lock`] implementation
 // behind shared `Arc` handles requires atomic compare-and-swap, which targets
 // like `riscv32imc` lack. There the store modules stay compiled out, mirroring
-// the `orion-contracts` policy for atomics-gated items.
+// the `natuleadan-orion-contracts` policy for atomics-gated items.
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub mod driver;
 #[cfg(all(feature = "crypto", any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr"))))]
