@@ -318,9 +318,11 @@ pub use http_probe::readiness_report;
 pub use harness::{EventRecorder, HarnessRedirectPolicy, HarnessResponse, PolicyMatrix, TestHarness, TestMesh, TokenForger};
 mod http_version;
 pub use http_version::HttpTransportVersion;
+pub mod http_request;
+pub use http_request::HttpRequest;
 #[cfg(feature = "resilience")]
 pub use http_server::{
-    HttpRequest, append_set_cookie, read_request, serve_admin, serve_admin_with_stats_reporter, write_response,
+    append_set_cookie, read_request, serve_admin, serve_admin_with_stats_reporter, write_response,
 };
 #[cfg(all(feature = "resilience", feature = "rest", feature = "tls"))]
 pub use https_server::serve_https;
