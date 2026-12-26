@@ -38,11 +38,20 @@ impl OperationInvoker for EchoInvoker {
     }
 }
 
+/// Serializes the SIGHUP scenario tests: they signal their own process,
+/// so parallel scenarios would cross-trigger each other's reload loops.
+#[cfg(all(unix, feature = "resilience", feature = "toml-config"))]
+fn sighup_serial_guard() -> std::sync::MutexGuard<'static, ()> {
+    static SIGHUP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SIGHUP_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(all(unix, feature = "resilience", feature = "toml-config"))]
 #[test]
 fn sighup_reloads_operational_config_from_app_run() {
     const DISABLED: &str = "max_connections = 32\nmax_concurrent_requests = 8\nrate_limit_per_minute = 120\ndisabled_features = [\"beta\"]\ncors_origins = []\n";
     const ENABLED: &str = "max_connections = 32\nmax_concurrent_requests = 8\nrate_limit_per_minute = 120\ndisabled_features = []\ncors_origins = []\n";
+    let _sighup_serial = sighup_serial_guard();
 
     let path = std::env::temp_dir().join(format!("orion-reload-{}.toml", std::process::id()));
     std::fs::write(&path, DISABLED).expect("write initial config");
@@ -98,6 +107,7 @@ fn sighup_reloads_operational_config_from_app_run() {
 fn sighup_rotates_pem_material_through_tls_bridge() {
     use std::sync::Arc;
     use orion_facade::{PemReloadSource, ServerTlsConfig, TlsMinVersion, TlsReloadBridge};
+    let _sighup_serial = sighup_serial_guard();
 
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../transport-rest/tests/corpus/tls");
@@ -178,6 +188,7 @@ fn sighup_survives_invalid_candidate_and_drives_route_flag_gate() {
     const INITIAL: &str = "max_connections = 32\nmax_concurrent_requests = 8\nrate_limit_per_minute = 120\ndisabled_features = [\"beta\"]\ncors_origins = []\n";
     const ENABLED: &str = "max_connections = 32\nmax_concurrent_requests = 8\nrate_limit_per_minute = 120\ndisabled_features = []\ncors_origins = []\n";
 
+    let _sighup_serial = sighup_serial_guard();
     let path = std::env::temp_dir().join(format!("orion-resilient-reload-{}.toml", std::process::id()));
     std::fs::write(&path, INITIAL).expect("write initial");
     let gate = Arc::new(FlagGateGuard::allowlist(

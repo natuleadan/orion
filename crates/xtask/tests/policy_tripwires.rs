@@ -372,7 +372,8 @@ fn collect_sha1_hits(dir: &Path, found: &mut BTreeMap<String, usize>) {
             .strip_prefix(workspace_root())
             .unwrap_or(&path)
             .display()
-            .to_string();
+            .to_string()
+            .replace('\\', "/");
         if rel == "crates/crypto/src/rfc_compat.rs" {
             continue;
         }
