@@ -298,17 +298,22 @@ fn hidden_path_policy_listings_precompressed_and_disposition() {
             .with_url_prefix("/static")
             .with_browse(),
     );
-    std::fs::create_dir_all(root.path.join("list\"q")).expect("quote dir");
-    std::fs::write(root.path.join("list\"q/b.txt"), b"b").expect("write quoted dir file");
     let listing = browse.serve_request("GET", "/static/list", &empty).expect("listing");
     let html = String::from_utf8_lossy(&listing.payload);
     assert!(html.contains("a.txt"), "visible entry listed: {html}");
     assert!(!html.contains(".hidden"), "dot entry omitted from listing: {html}");
-    let escaped = browse
-        .serve_request("GET", "/static/list\"q", &empty)
-        .expect("listing with quote in base path");
-    let escaped_html = String::from_utf8_lossy(&escaped.payload);
-    assert!(escaped_html.contains("href=\"/static/list&quot;q/b.txt\""), "base path escaped in href: {escaped_html}");
+    // A double quote is an invalid filename character on Windows, so the
+    // quoted-directory fixture only exists on non-Windows platforms.
+    #[cfg(not(windows))]
+    {
+        std::fs::create_dir_all(root.path.join("list\"q")).expect("quote dir");
+        std::fs::write(root.path.join("list\"q/b.txt"), b"b").expect("write quoted dir file");
+        let escaped = browse
+            .serve_request("GET", "/static/list\"q", &empty)
+            .expect("listing with quote in base path");
+        let escaped_html = String::from_utf8_lossy(&escaped.payload);
+        assert!(escaped_html.contains("href=\"/static/list&quot;q/b.txt\""), "base path escaped in href: {escaped_html}");
+    }
 
     let br = default
         .serve_request("GET", "/static/app.js", &headers(&[("accept-encoding", "br, gzip")]))

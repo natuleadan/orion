@@ -52,7 +52,7 @@ fn context() -> CallContext {
 fn run<F: std::future::Future>(future: F) -> F::Output {
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
-    let mut future = Box::pin(future);
+    let mut future = core::pin::pin!(future);
     loop {
         match future.as_mut().poll(&mut cx) {
             std::task::Poll::Ready(output) => return output,

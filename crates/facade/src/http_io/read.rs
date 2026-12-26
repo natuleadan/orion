@@ -306,7 +306,7 @@ pub(crate) async fn read_header_end<S: tokio::io::AsyncRead + Unpin>(
         read_header_end_with(stream, buffer, Some(sleep), max_header_bytes, head_budget, progress).await
     } else {
         let sleep = tokio::time::sleep(head_budget);
-        let mut pinned = Box::pin(sleep);
+        let mut pinned = core::pin::pin!(sleep);
         read_header_end_with(stream, buffer, Some(pinned.as_mut()), max_header_bytes, head_budget, progress).await
     }
 }

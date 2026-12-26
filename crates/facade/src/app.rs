@@ -50,7 +50,7 @@ pub struct App {
     pub(crate) metrics: Option<Arc<crate::admission::ProviderVitals>>,
     #[cfg(feature = "rest-formats")] pub(crate) formats_policy: crate::formats_policy::FormatsPolicy, #[cfg(feature = "rest")] pub(crate) redirects: orion_transport_rest::redirect::RedirectTable, #[cfg(feature = "rest")] pub(crate) rewrites: orion_transport_rest::rewrite::RewriteTable, pub(crate) security_headers: Option<orion_security::SecurityHeadersPolicy>, #[cfg(feature = "rest")] pub(crate) ip_filter: Option<crate::ip_filter::SharedIpFilterPolicy>, pub(crate) state_bag: Option<Arc<crate::state::AppState>>, pub(crate) services: Option<Arc<orion_runtime::ComponentRegistry>>, pub(crate) shared_state_store: Option<crate::state::NamespacedStateStore>, pub(crate) proxy_header: Option<String>, pub(crate) proxy_trust: crate::proxy_trust::ProxyTrustConfig, pub(crate) json_codec: Option<crate::state::JsonCodecHandle>, pub(crate) service_lifecycle: tokio::sync::Mutex<()>,
     pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>,
-    pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>, pub(crate) stats_reporter: Option<std::sync::Arc<crate::stats_reporter::StatsReporter>>, pub(crate) writer: crate::route_policies::WriterPolicy, pub(crate) get_only: bool, pub(crate) max_ranges: usize, pub(crate) unix_socket_mode: Option<u32>, pub(crate) default_layout: Option<String>,
+    pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>, pub(crate) stats_reporter: Option<std::sync::Arc<crate::stats_reporter::StatsReporter>>, pub(crate) writer: crate::route_policies::WriterPolicy, pub(crate) get_only: bool, pub(crate) max_ranges: usize, #[cfg_attr(not(unix), allow(dead_code))] pub(crate) unix_socket_mode: Option<u32>, pub(crate) default_layout: Option<String>,
     pub(crate) logger: Option<crate::app_logger::AppLogger>,
     pub(crate) health_probes: crate::health_probes::RegisteredHealthProbes,
     pub(crate) metrics_registry: Option<Arc<orion_contracts::metrics_registry::InstrumentCatalog>>,
@@ -76,7 +76,7 @@ pub struct App {
     #[cfg(feature = "rest-formats")]
     pub(crate) sse_hub: Option<Arc<crate::sse_hub::SseHub>>,
     pub(crate) hooks: Option<Arc<orion_runtime::HookRegistry>>,
-    pub(crate) uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
+    #[cfg_attr(not(unix), allow(dead_code))] pub(crate) uds_peer_policy: Option<crate::peer_auth::UdsPeerPolicy>,
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
     pub(crate) reload: Option<crate::app_reload::ReloadConfig>,
     /// Trusted proxy CIDRs allowed to set `X-Forwarded-For` (from operational config).
@@ -161,6 +161,7 @@ impl App {
     }
 
     /// Socket-serve policies: proxy trust cleared unless Unix-socket trust was opted in.
+    #[cfg(unix)]
     pub(crate) fn route_policies_unix(&self) -> crate::route_policies::RoutePolicies {
         let mut policies = self.route_policies();
         let keep_unix_trust = policies.proxy_trust.include_unix_socket();

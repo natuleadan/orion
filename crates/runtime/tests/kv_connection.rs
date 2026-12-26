@@ -12,7 +12,7 @@ use orion_runtime::{InMemoryKvConnection, KvRateLimitAdapter};
 use orion_runtime::KvCacheAdapter;
 
 fn block_on<F: Future>(future: F) -> F::Output {
-    let mut future = Box::pin(future);
+    let mut future = core::pin::pin!(future);
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);
     match future.as_mut().poll(&mut context) {

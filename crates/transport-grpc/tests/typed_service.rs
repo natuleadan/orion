@@ -54,7 +54,7 @@ where
     // noop waker instead of pulling a runtime dependency into tests.
     let waker = std::task::Waker::noop();
     let mut context = std::task::Context::from_waker(waker);
-    let mut future = Box::pin(future);
+    let mut future = core::pin::pin!(future);
     let mut polls = 0_u64;
     loop {
         match future.as_mut().poll(&mut context) {

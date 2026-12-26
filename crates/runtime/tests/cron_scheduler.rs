@@ -11,7 +11,7 @@ use orion_runtime::deterministic::{deterministic_job_order, deterministic_order,
 use orion_runtime::{CronExpr, OverlapPolicy, RuntimeError, Scheduler};
 
 fn poll<F: Future>(future: F) -> F::Output {
-    let mut future = Box::pin(future);
+    let mut future = core::pin::pin!(future);
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);
     match future.as_mut().poll(&mut context) {

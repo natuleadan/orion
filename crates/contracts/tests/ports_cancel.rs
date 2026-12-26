@@ -63,12 +63,13 @@ fn abrupt_future_drop_reverts_mid_await() {
         reverted: Arc::clone(&reverted),
         committed: Arc::clone(&committed),
     });
-    let mut future = Box::pin(revert_on_cancel(work, &token, || async {
-        core::future::pending::<Result<u8, DomainError>>().await
-    }));
-    let mut context = Context::from_waker(Waker::noop());
-    assert!(matches!(future.as_mut().poll(&mut context), Poll::Pending));
-    drop(future);
+    {
+        let mut future = core::pin::pin!(revert_on_cancel(work, &token, || async {
+            core::future::pending::<Result<u8, DomainError>>().await
+        }));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(future.as_mut().poll(&mut context), Poll::Pending));
+    }
     assert!(reverted.load(Ordering::SeqCst), "mid-await drop must revert");
     assert!(!committed.load(Ordering::SeqCst), "mid-await drop must not commit");
 }
@@ -81,10 +82,9 @@ fn commit_consumes_guard_without_revert() {
         reverted: Arc::clone(&reverted),
         committed: Arc::clone(&committed),
     }));
-    let mut future = Box::pin(guard.commit());
+    let mut future = core::pin::pin!(guard.commit());
     let mut context = Context::from_waker(Waker::noop());
     assert!(matches!(future.as_mut().poll(&mut context), Poll::Ready(Ok(()))));
-    drop(future);
     assert!(committed.load(Ordering::SeqCst), "explicit commit must confirm");
     assert!(!reverted.load(Ordering::SeqCst), "commit must not revert");
 }

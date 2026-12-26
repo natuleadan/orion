@@ -55,7 +55,7 @@ pub trait Backoff: Send + Sync {
     /// when the token was cancelled before the wait completed.
     fn wait_cancellable<'a>(&'a self, delay_ms: u64, token: &'a CancellationToken) -> BoxFuture<'a, bool> {
         Box::pin(async move {
-            let mut fut = Box::pin(self.wait(delay_ms));
+            let mut fut = core::pin::pin!(self.wait(delay_ms));
             loop {
                 if token.is_cancelled() {
                     return true;
@@ -312,7 +312,7 @@ mod tests {
     use super::{classify_status, Backoff, DispatchOutcome, RetryClass, WebhookDispatcher};
 
     fn block_on<F: Future>(future: F) -> F::Output {
-        let mut future = Box::pin(future);
+        let mut future = core::pin::pin!(future);
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
         match future.as_mut().poll(&mut cx) {
