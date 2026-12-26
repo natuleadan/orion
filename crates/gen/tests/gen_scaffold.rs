@@ -121,13 +121,18 @@ fn generated_app_compiles_against_the_workspace_crates() {
         .canonicalize()
         .expect("repo root resolves");
     let mut text = std::fs::read_to_string(&manifest).expect("manifest reads");
+    // Windows canonicalize yields a verbatim UNC path (`\\?\D:\...`) whose
+    // backslashes are invalid escapes inside a TOML basic string; rewrite
+    // the repo path with forward slashes and no UNC prefix.
+    let repo_toml = repo.display().to_string().replace('\\', "/");
+    let repo_toml = repo_toml.strip_prefix("//?/").unwrap_or(&repo_toml);
     text = text.replace(
         "orion-facade = { version = \"0.2\", features = [\"rest\", \"resilience\"] }",
-        &format!("orion-facade = {{ path = \"{}/crates/facade\", features = [\"rest\", \"resilience\"] }}", repo.display()),
+        &format!("orion-facade = {{ path = \"{repo_toml}/crates/facade\", features = [\"rest\", \"resilience\"] }}"),
     );
     text = text.replace(
         "orion-contracts = { version = \"0.2\" }",
-        &format!("orion-contracts = {{ path = \"{}/crates/contracts\" }}", repo.display()),
+        &format!("orion-contracts = {{ path = \"{repo_toml}/crates/contracts\" }}"),
     );
     std::fs::write(&manifest, text).expect("manifest rewritten to path deps");
     let target_dir = repo.join("target/gen-app-check");

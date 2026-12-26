@@ -1,33 +1,33 @@
 use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 
-use super::serve_admin;
+/// Binds the admin listener inside its own runtime and returns its address.
+///
+/// Binding first (instead of probing a port, dropping it, and rebinding
+/// in the server thread) removes the ephemeral-port race against other
+/// parallel tests.
+fn spawn_admin_runtime(
+    runtime: super::AdminRuntimeConfig,
+) -> (std::net::SocketAddr, orion_contracts::CancellationToken, std::thread::JoinHandle<Result<(), orion_contracts::DomainError>>) {
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    let cancellation = orion_contracts::CancellationToken::new();
+    let token = cancellation.clone();
+    let server = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
+            let addr = listener.local_addr().expect("listener addr");
+            let _ = addr_tx.send(addr);
+            super::serve_admin_runtime_with_listener(listener, token, runtime).await
+        })
+    });
+    (addr_rx.recv().expect("listener addr channel"), cancellation, server)
+}
 
 #[test]
 fn stalled_admin_client_does_not_block_concurrent_metrics_scrape() {
-    let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe listener");
-    let addr = probe.local_addr().expect("probe addr");
-    drop(probe);
-    let cancellation = orion_contracts::CancellationToken::new();
-    let server_token = cancellation.clone();
-    let server = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("rt");
-        runtime.block_on(serve_admin(addr, server_token, None))
-    });
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut stalled = loop {
-        match TcpStream::connect(addr) {
-            Ok(s) => break s,
-            Err(_) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(err) => panic!("connect stalled client: {err}"),
-        }
-    };
+    let (addr, cancellation, server) = spawn_admin_runtime(super::AdminRuntimeConfig::default());
+    let mut stalled = TcpStream::connect(addr).expect("connect stalled client");
     stalled
         .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n")
         .expect("partial head");
@@ -52,34 +52,12 @@ fn version_probe_negotiates_json_and_plain_text_content_type() {
         ("0.2.0", "content-type: text/plain; charset=utf-8"),
         ("{\"version\":\"0.2.0\"}", "content-type: application/json; charset=utf-8"),
     ] {
-        let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe listener");
-        let addr = probe.local_addr().expect("probe addr");
-        drop(probe);
-        let cancellation = orion_contracts::CancellationToken::new();
-        let server_token = cancellation.clone();
         let config = crate::mux::ProbeConfig::default().with_version_json(payload);
-        let server = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("rt");
-            runtime.block_on(super::serve_admin_with_config(
-                addr,
-                server_token,
-                None,
-                Some(&config),
-            ))
+        let (addr, cancellation, server) = spawn_admin_runtime(super::AdminRuntimeConfig {
+            probe_config: Some(config),
+            ..super::AdminRuntimeConfig::default()
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut client = loop {
-            match TcpStream::connect(addr) {
-                Ok(s) => break s,
-                Err(_) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(err) => panic!("connect client: {err}"),
-            }
-        };
+        let mut client = TcpStream::connect(addr).expect("connect client");
         client.write_all(b"GET /_version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").expect("write");
         let mut out = Vec::new();
         client.read_to_end(&mut out).expect("read");
@@ -94,28 +72,8 @@ fn version_probe_negotiates_json_and_plain_text_content_type() {
 #[cfg(feature = "profiling")]
 #[test]
 fn profile_endpoint_serves_snapshot_only_behind_the_feature() {
-    let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe listener");
-    let addr = probe.local_addr().expect("probe addr");
-    drop(probe);
-    let cancellation = orion_contracts::CancellationToken::new();
-    let server_token = cancellation.clone();
-    let server = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("rt");
-        runtime.block_on(super::serve_admin(addr, server_token, None))
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut client = loop {
-        match TcpStream::connect(addr) {
-            Ok(s) => break s,
-            Err(_) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(err) => panic!("connect client: {err}"),
-        }
-    };
+    let (addr, cancellation, server) = spawn_admin_runtime(super::AdminRuntimeConfig::default());
+    let mut client = TcpStream::connect(addr).expect("connect client");
     client
         .write_all(b"GET /_profile HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .expect("write");
@@ -153,28 +111,8 @@ fn profile_path_is_renameable_and_disableable_via_probe_config() {
 #[cfg(not(feature = "profiling"))]
 #[test]
 fn profile_endpoint_is_absent_without_the_feature() {
-    let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe listener");
-    let addr = probe.local_addr().expect("probe addr");
-    drop(probe);
-    let cancellation = orion_contracts::CancellationToken::new();
-    let server_token = cancellation.clone();
-    let server = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("rt");
-        runtime.block_on(super::serve_admin(addr, server_token, None))
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut client = loop {
-        match TcpStream::connect(addr) {
-            Ok(s) => break s,
-            Err(_) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(err) => panic!("connect client: {err}"),
-        }
-    };
+    let (addr, cancellation, server) = spawn_admin_runtime(super::AdminRuntimeConfig::default());
+    let mut client = TcpStream::connect(addr).expect("connect client");
     client
         .write_all(b"GET /_profile HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .expect("write");
@@ -342,23 +280,8 @@ fn admin_body_cap_rejects_oversized_requests_before_dispatch() {
     use crate::http_server::AdminRuntimeConfig;
 
     fn roundtrip(runtime: AdminRuntimeConfig) -> String {
-        let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe");
-        let addr = probe.local_addr().expect("probe addr");
-        drop(probe);
-        let cancellation = orion_contracts::CancellationToken::new();
-        let token = cancellation.clone();
-        let server = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
-            rt.block_on(super::serve_admin_runtime(addr, token, runtime))
-        });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut stream = loop {
-            match StdTcpStream::connect(addr) {
-                Ok(s) => break s,
-                Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(10)),
-                Err(err) => panic!("connect admin: {err}"),
-            }
-        };
+        let (addr, cancellation, server) = spawn_admin_runtime(runtime);
+        let mut stream = StdTcpStream::connect(addr).expect("connect admin");
         stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("read timeout");
         let body = "x".repeat(200);
         stream

@@ -187,12 +187,25 @@ pub(crate) async fn serve_admin_runtime(
     cancellation: CancellationToken,
     runtime: AdminRuntimeConfig,
 ) -> Result<(), DomainError> {
-    let config = Arc::new(runtime.probe_config.clone().unwrap_or_default());
-    let default_cap = if runtime.max_connections == 0 { ADMIN_MAX_CONNECTIONS } else { runtime.max_connections };
-    let admission = runtime.admission.clone().unwrap_or_else(|| ConnectionAdmission::new(default_cap, default_cap));
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|_err| internal("admin bind failed"))?;
+    serve_admin_runtime_with_listener(listener, cancellation, runtime).await
+}
+
+/// Serves an already-bound admin listener.
+///
+/// Exists so tests can bind first and hand over the listener instead of
+/// probing a port, dropping the probe, and racing other tests for the
+/// same ephemeral port when the server rebinds.
+pub(crate) async fn serve_admin_runtime_with_listener(
+    listener: TcpListener,
+    cancellation: CancellationToken,
+    runtime: AdminRuntimeConfig,
+) -> Result<(), DomainError> {
+    let config = Arc::new(runtime.probe_config.clone().unwrap_or_default());
+    let default_cap = if runtime.max_connections == 0 { ADMIN_MAX_CONNECTIONS } else { runtime.max_connections };
+    let admission = runtime.admission.clone().unwrap_or_else(|| ConnectionAdmission::new(default_cap, default_cap));
     loop {
         tokio::select! {
             accepted = crate::tcp_accept::accept_tcp_with_options(&listener, runtime.tcp_accept_options, runtime.accept_control.as_deref()) => {
