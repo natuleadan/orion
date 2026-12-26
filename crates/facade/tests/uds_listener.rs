@@ -1,16 +1,22 @@
 //! `BindAddress::Unix` serves the real HTTP pipeline over a UDS listener.
 
+#[cfg(all(feature = "uds", unix))]
 use std::collections::BTreeMap;
+#[cfg(all(feature = "uds", unix))]
 use std::sync::Arc;
 
+#[cfg(all(feature = "uds", unix))]
 use orion_contracts::{
     BoxFuture, CallContext, DomainError, OperationCall, OperationInvoker, OperationOutput,
 };
+#[cfg(all(feature = "uds", unix))]
 use orion_facade::{AppBuilder, BindAddress, StartMode};
 
+#[cfg(all(feature = "uds", unix))]
 #[derive(Debug)]
 struct EchoInvoker;
 
+#[cfg(all(feature = "uds", unix))]
 impl OperationInvoker for EchoInvoker {
     fn invoke<'a>(
         &'a self,

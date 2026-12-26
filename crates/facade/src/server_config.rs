@@ -456,6 +456,7 @@ mod tests {
 
 /// Listener address selected at composition time.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(unix), derive(Copy))]
 #[expect(clippy::exhaustive_enums, reason = "fixed listener address set")]
 pub enum BindAddress {
     /// TCP socket for HTTP/1.1 and HTTP/2 cleartext.

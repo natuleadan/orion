@@ -110,7 +110,7 @@ fn apply_keepalive(stream: &TcpStream, options: TcpAcceptOptions) {
     let _ = socket_ref.set_tcp_keepalive(&keepalive);
 }
 
-#[cfg(all(test, feature = "socket-keepalive"))]
+#[cfg(all(test, feature = "socket-keepalive", unix))]
 fn keepalive_status(stream: &TcpStream) -> Option<(Duration, Duration, bool)> {
     let socket_ref = socket2::SockRef::from(stream);
     let enabled = socket_ref.keepalive().ok()?;
@@ -310,7 +310,7 @@ mod tests {
         assert_eq!(default_socket.linger().expect("default linger query"), None, "default options leave linger unset");
         let _second = second.await.expect("second client task");
     }
-    #[cfg(feature = "socket-keepalive")]
+    #[cfg(all(feature = "socket-keepalive", unix))]
     #[tokio::test]
     async fn accept_tcp_with_options_applies_keepalive_when_configured() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral");

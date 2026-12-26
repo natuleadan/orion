@@ -175,6 +175,7 @@ impl<T> ReadExpect<T> for std::sync::RwLock<T> {
 
 /// Receives reload and shutdown signals from the operating system.
 #[derive(Debug, Default)]
+#[cfg_attr(not(unix), derive(Copy, Clone))]
 pub struct SignalReceiver {
     #[cfg(unix)]
     hangup: Option<tokio::signal::unix::Signal>,

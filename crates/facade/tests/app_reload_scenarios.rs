@@ -1,20 +1,27 @@
 //! `App::run` starts the SIGHUP-driven operational config reload loop.
 
+#[cfg(all(unix, feature = "resilience", feature = "toml-config"))]
 use std::collections::BTreeMap;
+#[cfg(all(unix, feature = "resilience", feature = "toml-config"))]
 use std::net::{SocketAddr, TcpListener};
+#[cfg(all(unix, feature = "resilience", feature = "toml-config"))]
 use std::sync::Arc;
 
+#[cfg(all(unix, feature = "resilience", feature = "toml-config"))]
 use orion_contracts::{
     BoxFuture, CallContext, DomainError, OperationCall, OperationInvoker, OperationOutput,
 };
+#[cfg(all(unix, feature = "resilience", feature = "toml-config"))]
 use orion_facade::{
     AppBuilder, BindAddress, FlagGateGuard, FileConfigSource, StartMode,
     parse_operational_config,
 };
 
+#[cfg(all(unix, feature = "resilience", feature = "toml-config"))]
 #[derive(Debug)]
 struct EchoInvoker;
 
+#[cfg(all(unix, feature = "resilience", feature = "toml-config"))]
 impl OperationInvoker for EchoInvoker {
     fn invoke<'a>(
         &'a self,
