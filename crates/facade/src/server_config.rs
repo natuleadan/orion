@@ -346,6 +346,50 @@ impl HostSettings {
     }
 }
 
+
+/// Listener address selected at composition time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(unix), derive(Copy))]
+#[expect(clippy::exhaustive_enums, reason = "fixed listener address set")]
+pub enum BindAddress {
+    /// TCP socket for HTTP/1.1 and HTTP/2 cleartext.
+    Tcp(SocketAddr),
+    /// UDP socket reserved for datagram adapters.
+    Udp(SocketAddr),
+    /// Unix domain socket (`#[cfg(unix)]`).
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+/// Runtime start mode selected at composition time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[expect(clippy::exhaustive_enums, reason = "fixed start mode set")]
+pub enum StartMode {
+    /// HTTP listener only.
+    Serve,
+    /// HTTP listener plus background worker loop.
+    ServeAndWork,
+    /// Background worker loop only.
+    WorkOnly,
+    /// Library embedding with no owned listener.
+    Embedded,
+    /// Alias for [`StartMode::ServeAndWork`] with all adapters enabled.
+    All,
+}
+
+impl StartMode {
+    /// Returns whether this mode owns a network listener.
+    pub const fn serves(self) -> bool {
+        matches!(self, Self::Serve | Self::ServeAndWork | Self::All)
+    }
+
+    /// Returns whether this mode runs the background worker loop.
+    pub const fn works(self) -> bool {
+        matches!(self, Self::WorkOnly | Self::ServeAndWork | Self::All)
+    }
+
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,47 +496,4 @@ mod tests {
         )
         .is_err());
     }
-}
-
-/// Listener address selected at composition time.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(unix), derive(Copy))]
-#[expect(clippy::exhaustive_enums, reason = "fixed listener address set")]
-pub enum BindAddress {
-    /// TCP socket for HTTP/1.1 and HTTP/2 cleartext.
-    Tcp(SocketAddr),
-    /// UDP socket reserved for datagram adapters.
-    Udp(SocketAddr),
-    /// Unix domain socket (`#[cfg(unix)]`).
-    #[cfg(unix)]
-    Unix(PathBuf),
-}
-
-/// Runtime start mode selected at composition time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[expect(clippy::exhaustive_enums, reason = "fixed start mode set")]
-pub enum StartMode {
-    /// HTTP listener only.
-    Serve,
-    /// HTTP listener plus background worker loop.
-    ServeAndWork,
-    /// Background worker loop only.
-    WorkOnly,
-    /// Library embedding with no owned listener.
-    Embedded,
-    /// Alias for [`StartMode::ServeAndWork`] with all adapters enabled.
-    All,
-}
-
-impl StartMode {
-    /// Returns whether this mode owns a network listener.
-    pub const fn serves(self) -> bool {
-        matches!(self, Self::Serve | Self::ServeAndWork | Self::All)
-    }
-
-    /// Returns whether this mode runs the background worker loop.
-    pub const fn works(self) -> bool {
-        matches!(self, Self::WorkOnly | Self::ServeAndWork | Self::All)
-    }
-
 }

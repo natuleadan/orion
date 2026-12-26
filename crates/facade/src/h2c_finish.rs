@@ -161,7 +161,7 @@ mod tests {
     }
 
     fn collect_body(body: OwnedBody) -> Vec<u8> {
-        let mut body = Box::pin(body);
+        let mut body = core::pin::pin!(body);
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         let mut out = Vec::new();

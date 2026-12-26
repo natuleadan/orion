@@ -152,7 +152,12 @@ fn outbound_client_blocks_ssrf_with_neutral_audit() {
 
 #[test]
 fn unix_binding_and_peer_allowlist() {
-    assert_eq!(binding_support(), UnixBindingSupport::Supported);
+    let expected = if cfg!(unix) {
+        UnixBindingSupport::Supported
+    } else {
+        UnixBindingSupport::UnsupportedPlatform
+    };
+    assert_eq!(binding_support(), expected);
     let policy = UdsPeerPolicy::new([1000], [2000]);
     assert!(policy.authorize(&orion_contracts::PeerCredentials { uid: 1000, gid: 3000, pid: Some(7) }).is_ok());
     assert!(policy.authorize(&orion_contracts::PeerCredentials { uid: 4000, gid: 3000, pid: Some(8) }).is_err()); }

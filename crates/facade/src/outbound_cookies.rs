@@ -216,42 +216,6 @@ fn path_matches(cookie_path: &str, request_path: &str) -> bool {
         && (cookie_path.ends_with('/') || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/'))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::OutboundCookieStore;
-
-    #[test]
-    fn host_only_cookie_matches_only_the_issuing_host() {
-        let store = OutboundCookieStore::new();
-        store.store_from_headers("api.example.com", "/v1/login", "http", &["sid=abc; Path=/".to_string()], 1_000);
-        assert_eq!(store.cookie_header_for("api.example.com", "/v1/me", "http", 2_000).as_deref(), Some("sid=abc"));
-        assert_eq!(store.cookie_header_for("other.example.com", "/v1/me", "http", 2_000), None);
-        assert_eq!(store.cookie_header_for("sub.api.example.com", "/v1/me", "http", 2_000), None);
-    }
-
-    #[test]
-    fn domain_cookie_matches_subdomains_but_rejects_bare_tld() {
-        let store = OutboundCookieStore::new();
-        store.store_from_headers("example.com", "/", "http", &["wide=1; Domain=.example.com".to_string()], 1_000);
-        assert_eq!(store.cookie_header_for("a.example.com", "/", "http", 2_000).as_deref(), Some("wide=1"));
-        let rejected = OutboundCookieStore::new();
-        rejected.store_from_headers("example.com", "/", "http", &["tld=1; Domain=com".to_string()], 1_000);
-        assert!(rejected.is_empty(), "suffix without a dot is not stored");
-    }
-
-    #[test]
-    fn secure_and_expired_cookies_are_withheld() {
-        let store = OutboundCookieStore::new();
-        store.store_from_headers("example.com", "/", "https", &["sec=1; Secure".to_string()], 1_000);
-        store.store_from_headers("example.com", "/", "http", &["old=1; Max-Age=10".to_string()], 1_000);
-        assert_eq!(store.cookie_header_for("example.com", "/", "http", 2_000).as_deref(), Some("old=1"));
-        assert_eq!(
-            store.cookie_header_for("example.com", "/", "https", 20_000).as_deref(),
-            Some("sec=1"),
-            "expired cookie withheld, secure cookie sent over https"
-        );
-    }
-}
 
 /// Options for programmatic cookie storage via [`OutboundCookieStore::set`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -303,5 +267,42 @@ impl OutboundCookieStore {
         });
         evict(&mut records, if self.max_hosts == 0 { MAX_COOKIE_HOSTS } else { self.max_hosts }, if self.max_per_host == 0 { MAX_COOKIES_PER_HOST } else { self.max_per_host });
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OutboundCookieStore;
+
+    #[test]
+    fn host_only_cookie_matches_only_the_issuing_host() {
+        let store = OutboundCookieStore::new();
+        store.store_from_headers("api.example.com", "/v1/login", "http", &["sid=abc; Path=/".to_string()], 1_000);
+        assert_eq!(store.cookie_header_for("api.example.com", "/v1/me", "http", 2_000).as_deref(), Some("sid=abc"));
+        assert_eq!(store.cookie_header_for("other.example.com", "/v1/me", "http", 2_000), None);
+        assert_eq!(store.cookie_header_for("sub.api.example.com", "/v1/me", "http", 2_000), None);
+    }
+
+    #[test]
+    fn domain_cookie_matches_subdomains_but_rejects_bare_tld() {
+        let store = OutboundCookieStore::new();
+        store.store_from_headers("example.com", "/", "http", &["wide=1; Domain=.example.com".to_string()], 1_000);
+        assert_eq!(store.cookie_header_for("a.example.com", "/", "http", 2_000).as_deref(), Some("wide=1"));
+        let rejected = OutboundCookieStore::new();
+        rejected.store_from_headers("example.com", "/", "http", &["tld=1; Domain=com".to_string()], 1_000);
+        assert!(rejected.is_empty(), "suffix without a dot is not stored");
+    }
+
+    #[test]
+    fn secure_and_expired_cookies_are_withheld() {
+        let store = OutboundCookieStore::new();
+        store.store_from_headers("example.com", "/", "https", &["sec=1; Secure".to_string()], 1_000);
+        store.store_from_headers("example.com", "/", "http", &["old=1; Max-Age=10".to_string()], 1_000);
+        assert_eq!(store.cookie_header_for("example.com", "/", "http", 2_000).as_deref(), Some("old=1"));
+        assert_eq!(
+            store.cookie_header_for("example.com", "/", "https", 20_000).as_deref(),
+            Some("sec=1"),
+            "expired cookie withheld, secure cookie sent over https"
+        );
     }
 }
