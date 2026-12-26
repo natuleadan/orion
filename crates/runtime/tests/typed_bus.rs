@@ -216,7 +216,7 @@ fn request_reply_correlates_and_times_out() {
 
     // No server serving: bounded timeout, typed.
     let ping = String::from("ping");
-    let mut impatient = Box::pin(pair.request(&ping, 40));
+    let mut impatient = core::pin::pin!(pair.request(&ping, 40));
     let timed_out = loop {
         match impatient.as_mut().poll(&mut cx) {
             Poll::Ready(result) => break result.expect_err("timeout"),
@@ -228,12 +228,12 @@ fn request_reply_correlates_and_times_out() {
     // The timed-out first request is still queued ahead of the live
     // one; serve_once drains it first (at-least-once), and reply
     // topics keep correlations from crossing.
-    let mut live = Box::pin(pair.request(&ping, 2_000));
+    let mut live = core::pin::pin!(pair.request(&ping, 2_000));
     let reply = loop {
         match live.as_mut().poll(&mut cx) {
             Poll::Ready(result) => break result.expect("reply"),
             Poll::Pending => {
-                let mut serve = Box::pin(
+                let mut serve = core::pin::pin!(
                     server.serve_once(&|request: &String| Ok(format!("echo:{request}"))),
                 );
                 match serve.as_mut().poll(&mut cx) {
@@ -247,12 +247,12 @@ fn request_reply_correlates_and_times_out() {
 
     // Second exchange on the same pair: fresh correlation, own reply.
     let second = String::from("second");
-    let mut live2 = Box::pin(pair.request(&second, 2_000));
+    let mut live2 = core::pin::pin!(pair.request(&second, 2_000));
     let reply2 = loop {
         match live2.as_mut().poll(&mut cx) {
             Poll::Ready(result) => break result.expect("reply 2"),
             Poll::Pending => {
-                let mut serve = Box::pin(
+                let mut serve = core::pin::pin!(
                     server.serve_once(&|request: &String| Ok(format!("re:{request}"))),
                 );
                 match serve.as_mut().poll(&mut cx) {

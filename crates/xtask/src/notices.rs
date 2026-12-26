@@ -21,10 +21,11 @@ pub(crate) enum NoticesMode {
 }
 
 pub(crate) fn run(root: &Path, mode: NoticesMode) -> bool {
-    // Download every lockfile package for the repo targets first, so license
+    // Download the whole lockfile first (no --target filter: target-scoped
+    // fetches skip packages only needed by other platforms), so license
     // texts do not depend on which crates this host already cached.
     let _ = Command::new("cargo")
-        .args(["fetch", "--locked", "--target", "x86_64-unknown-linux-gnu", "--target", "x86_64-pc-windows-msvc", "--target", "aarch64-apple-darwin", "--target", "wasm32-unknown-unknown", "--target", "riscv32imc-unknown-none-elf", "--target", "thumbv7em-none-eabihf"])
+        .args(["fetch", "--locked"])
         .current_dir(root)
         .output();
     let out = Command::new("cargo")
@@ -405,20 +406,32 @@ fn read_crate_license(manifest_path: &Path) -> String {
     let Some(dir) = manifest_path.parent() else {
         return String::new();
     };
-    for candidate in [
-        "LICENSE-APACHE",
-        "LICENSE-MIT",
-        "LICENSE",
-        "LICENSE.md",
-        "LICENSE.txt",
-        "COPYING",
-    ] {
-        let full = dir.join(candidate);
-        if let Ok(text) = fs::read_to_string(&full) {
-            let trimmed = text.replace("\r\n", "\n").trim().to_string();
-            if !trimmed.is_empty() {
-                return trimmed;
-            }
+    // Match case-insensitively: crates such as the windows family ship
+    // `license-mit`/`license-apache-2.0`, which only matched the candidate
+    // names above on case-insensitive filesystems (macOS/Windows) and
+    // silently produced empty texts on Linux.
+    let candidates = ["license-apache", "license-mit", "license", "license.md", "license.txt", "copying"];
+    let Ok(entries) = fs::read_dir(dir) else {
+        return String::new();
+    };
+    let mut names: Vec<(String, String)> = entries
+        .flatten()
+        .map(|entry| {
+            let original = entry.file_name().to_string_lossy().into_owned();
+            (original.to_ascii_lowercase(), original)
+        })
+        .collect();
+    names.sort();
+    for candidate in candidates {
+        let Some((_, original)) = names.iter().find(|(lower, _)| lower == candidate) else {
+            continue;
+        };
+        let Ok(text) = fs::read_to_string(dir.join(original)) else {
+            continue;
+        };
+        let trimmed = text.replace("\r\n", "\n").trim().to_string();
+        if !trimmed.is_empty() {
+            return trimmed;
         }
     }
     String::new()

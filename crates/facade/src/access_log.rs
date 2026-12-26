@@ -29,7 +29,6 @@ pub type AccessLogExcluder = Arc<dyn Fn(&LogCapture) -> bool + Send + Sync>;
 pub type AccessLogCompletionHook = Arc<dyn Fn(&LogCapture, u16) + Send + Sync>;
 
 
-
 /// Runtime access-log configuration shared across connections.
 #[derive(Clone)]
 pub(crate) struct AccessLogRuntime {
@@ -373,7 +372,8 @@ pub(crate) fn record_http_outcome(status: u16, started: Instant) {
 mod reject;
 
 pub(crate) use reject::{
-    reject_observed, reject_observed_with_security_mode, reject_observed_with_version,
+    graceful_reject_close, reject_observed, reject_observed_with_security_mode,
+    reject_observed_with_version,
 };
 
 #[cfg(test)]

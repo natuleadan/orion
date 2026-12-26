@@ -141,6 +141,32 @@ pub(crate) async fn reject_observed_with_security_mode<S>(
     let _ = write_response_with_version(stream, status, &body, &headers, options).await;
 }
 
+/// Closes a rejected connection without resetting it.
+///
+/// Half-closes the write side so the rejection reaches the peer, then
+/// briefly drains whatever the peer already sent: dropping a socket
+/// with unread input makes the kernel RST the connection, which on
+/// some platforms (Windows) discards the rejection before the peer
+/// reads it. The drain is time-bounded so a silent peer cannot stall
+/// the accept loop.
+pub(crate) async fn graceful_reject_close<S>(stream: &mut S)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _ = stream.shutdown().await;
+    let mut scratch = [0_u8; 512];
+    let drain = async {
+        loop {
+            match stream.read(&mut scratch).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(50), drain).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::reject_observed_with_security_mode;

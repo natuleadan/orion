@@ -210,7 +210,7 @@ fn portable_asset_port_returns_the_stored_payload() {
     let mut store = InMemoryAssetStore::new();
     store.put("a.txt", b"abc".to_vec()).expect("put");
     let port = PortAssetStore::from_store(store);
-    let mut future = Box::pin(port.get_asset("a.txt"));
+    let mut future = core::pin::pin!(port.get_asset("a.txt"));
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);
     let result = match future.as_mut().poll(&mut context) {

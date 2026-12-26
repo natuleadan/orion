@@ -189,6 +189,7 @@ pub(crate) async fn handle_connection<S>(mut stream: S, peer: SocketAddr, target
         Some(Err(err)) => {
             drop(crate::http_metrics::ConnectionCountGuard::new());
             crate::access_log::reject_observed_with_security_mode(&mut stream, targets.policies.access_log.as_ref(), None, started, 503, &err, targets.transport_security, crate::http_io::ResponseBodyMode::Normal, crate::http_io::ResponseVersion::Http11).await;
+            crate::access_log::graceful_reject_close(&mut stream).await;
             return;
         }
         None => None,
