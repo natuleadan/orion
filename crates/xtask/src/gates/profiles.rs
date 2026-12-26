@@ -14,7 +14,7 @@ pub(crate) fn run_profiles(root: &Path, profiles: &[ConsumerProfile]) -> bool {
     let mut passed = true;
     for profile in profiles {
         let feature_list = profile.features.join(",");
-        let mut args = vec!["check", "-p", profile.package, "--no-default-features"];
+        let mut args = vec!["check", "-p", profile.package, "--no-default-features", "--target", profile.target];
         if !profile.features.is_empty() {
             args.push("--features");
             args.push(&feature_list);
@@ -40,15 +40,24 @@ mod tests {
     use super::run_profiles;
     use crate::policy::CONSUMER_PROFILES;
 
-    const EXPECTED_NAMES: [&str; 8] = [
-        "web-minimal",
-        "standalone-auth",
-        "esp32-baremetal",
-        "full-mux",
-        "esp32-pq",
-        "edge-pq-wire",
-        "web-pq",
+    const EXPECTED_NAMES: [&str; 17] = [
+        "server-rest",
+        "server-rest-arm64",
+        "server-rest-amd32",
+        "server-rest-arm32",
+        "server-auth",
+        "server-full",
         "server-pq",
+        "server-windows",
+        "arm64-wire-pq",
+        "wasm-pq",
+        "wasm-wire",
+        "mcu-core-riscv",
+        "mcu-core-thumb",
+        "mcu-alloc-riscv",
+        "mcu-alloc-thumb",
+        "mcu-pq-riscv",
+        "mcu-pq-thumb",
     ];
 
     #[test]
@@ -57,7 +66,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_declares_eight_named_consumer_profiles() {
+    fn policy_declares_seventeen_named_consumer_profiles() {
         assert_eq!(CONSUMER_PROFILES.len(), EXPECTED_NAMES.len());
         for (profile, expected) in CONSUMER_PROFILES.iter().zip(EXPECTED_NAMES.iter()) {
             assert_eq!(profile.name, *expected, "consumer profile name and order");

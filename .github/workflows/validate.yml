@@ -101,7 +101,7 @@ jobs:
   consumer-profiles:
     name: Consumer profiles
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
@@ -112,6 +112,9 @@ jobs:
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Install profile targets
+        run: rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu i686-unknown-linux-gnu armv7-unknown-linux-gnueabihf x86_64-pc-windows-msvc wasm32-unknown-unknown riscv32imc-unknown-none-elf thumbv7em-none-eabihf
 
       - name: Check all consumer profiles
         run: cargo xtask profiles

@@ -1,6 +1,10 @@
 //! Shared policy for the consumer profiles validated in CI.
 
-/// A downstream consumption profile expressed with real crate features.
+/// A downstream consumption profile expressed with real crate features
+/// compiled for a real target triple. Profiles are orthogonal cells of
+/// runtime class (server/wasm/mcu) × capability features × target, so a
+/// capability such as `pq` is verified on every runtime class instead of
+/// being married to a device family name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub(crate) struct ConsumerProfile {
@@ -8,58 +12,118 @@ pub(crate) struct ConsumerProfile {
     pub(crate) name: &'static str,
     /// Consumed package.
     pub(crate) package: &'static str,
+    /// Compilation target triple this cell is checked against.
+    pub(crate) target: &'static str,
     /// Feature set enabled for this profile.
     pub(crate) features: &'static [&'static str],
 }
 
-/// The consumer profiles declared by the analysis, including PQ consumers.
-pub(crate) const CONSUMER_PROFILES: [ConsumerProfile; 8] = [
+/// The consumer profiles declared by the analysis. Server cells cover
+/// AMD64/ARM64/AMD32/ARM32 Linux plus Windows MSVC; wasm cells cover the
+/// browser runtime class; MCU cells cover RISC-V and Cortex-M baremetal
+/// targets. Classic Xtensa ESP32 is not in CI (needs the esp toolchain);
+/// `riscv32imc` stands in for the ESP32-C3 class.
+pub(crate) const CONSUMER_PROFILES: [ConsumerProfile; 17] = [
     ConsumerProfile {
-        name: "web-minimal",
+        name: "server-rest",
         package: "orion-facade",
+        target: "x86_64-unknown-linux-gnu",
         features: &["rest"],
     },
     ConsumerProfile {
-        name: "standalone-auth",
+        name: "server-rest-arm64",
         package: "orion-facade",
+        target: "aarch64-unknown-linux-gnu",
+        features: &["rest"],
+    },
+    ConsumerProfile {
+        name: "server-rest-amd32",
+        package: "orion-facade",
+        target: "i686-unknown-linux-gnu",
+        features: &["rest"],
+    },
+    ConsumerProfile {
+        name: "server-rest-arm32",
+        package: "orion-facade",
+        target: "armv7-unknown-linux-gnueabihf",
+        features: &["rest"],
+    },
+    ConsumerProfile {
+        name: "server-auth",
+        package: "orion-facade",
+        target: "x86_64-unknown-linux-gnu",
         features: &["auth", "rest", "resilience"],
     },
     ConsumerProfile {
-        name: "esp32-baremetal",
-        package: "orion-embedded",
-        features: &[],
-    },
-    ConsumerProfile {
-        name: "full-mux",
+        name: "server-full",
         package: "orion-facade",
-        features: &[
-            "rest-formats",
-            "wss",
-            "grpc",
-            "udp",
-            "mcp",
-            "tls",
-            "uds",
-        ],
-    },
-    ConsumerProfile {
-        name: "esp32-pq",
-        package: "orion-pq",
-        features: &[],
-    },
-    ConsumerProfile {
-        name: "edge-pq-wire",
-        package: "orion-wire",
-        features: &["pq"],
-    },
-    ConsumerProfile {
-        name: "web-pq",
-        package: "orion-pq",
-        features: &["alloc"],
+        target: "x86_64-unknown-linux-gnu",
+        features: &["rest-formats", "wss", "grpc", "udp", "mcp", "tls", "uds"],
     },
     ConsumerProfile {
         name: "server-pq",
+        package: "orion-facade",
+        target: "x86_64-unknown-linux-gnu",
+        features: &["pq", "rest"],
+    },
+    ConsumerProfile {
+        name: "server-windows",
+        package: "orion-facade",
+        target: "x86_64-pc-windows-msvc",
+        features: &["rest", "resilience"],
+    },
+    ConsumerProfile {
+        name: "arm64-wire-pq",
+        package: "orion-wire",
+        target: "aarch64-unknown-linux-gnu",
+        features: &["pq", "alloc"],
+    },
+    ConsumerProfile {
+        name: "wasm-pq",
         package: "orion-pq",
-        features: &["std"],
+        target: "wasm32-unknown-unknown",
+        features: &["alloc"],
+    },
+    ConsumerProfile {
+        name: "wasm-wire",
+        package: "orion-wire",
+        target: "wasm32-unknown-unknown",
+        features: &["alloc", "framing-cobs", "framing-crc"],
+    },
+    ConsumerProfile {
+        name: "mcu-core-riscv",
+        package: "orion-embedded",
+        target: "riscv32imc-unknown-none-elf",
+        features: &[],
+    },
+    ConsumerProfile {
+        name: "mcu-core-thumb",
+        package: "orion-embedded",
+        target: "thumbv7em-none-eabihf",
+        features: &[],
+    },
+    ConsumerProfile {
+        name: "mcu-alloc-riscv",
+        package: "orion-embedded",
+        target: "riscv32imc-unknown-none-elf",
+        features: &["alloc"],
+    },
+    ConsumerProfile {
+        name: "mcu-alloc-thumb",
+        package: "orion-embedded",
+        target: "thumbv7em-none-eabihf",
+        features: &["alloc"],
+    },
+    ConsumerProfile {
+        name: "mcu-pq-riscv",
+        package: "orion-wire",
+        target: "riscv32imc-unknown-none-elf",
+        features: &["pq", "alloc"],
+    },
+    ConsumerProfile {
+        name: "mcu-pq-thumb",
+        package: "orion-wire",
+        target: "thumbv7em-none-eabihf",
+        features: &["pq", "alloc"],
     },
 ];

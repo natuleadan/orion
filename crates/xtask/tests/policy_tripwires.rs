@@ -149,9 +149,9 @@ fn consumer_profiles_respect_anti_olla() {
     let policy = fs::read_to_string(workspace_root().join("crates/xtask/src/policy/mod.rs"))
         .expect("policy/mod.rs");
     let features = facade_feature_map(&manifest);
-    let web_tokens = profile_tokens(&policy, "web-minimal");
+    let web_tokens = profile_tokens(&policy, "server-rest");
     let web = expand_features(&features, &web_tokens);
-    assert!(web.contains("rest"), "web-minimal must enable rest");
+    assert!(web.contains("rest"), "server-rest must enable rest");
     for dep in [
         "orion-wire",
         "orion-embedded",
@@ -163,23 +163,23 @@ fn consumer_profiles_respect_anti_olla() {
     ] {
         assert!(
             !web.contains(dep),
-            "web-minimal must not transitively enable {dep}"
+            "server-rest must not transitively enable {dep}"
         );
     }
-    let full_tokens = profile_tokens(&policy, "full-mux");
+    let full_tokens = profile_tokens(&policy, "server-full");
     let full = expand_features(&features, &full_tokens);
     for feature in ["rest-formats", "wss", "grpc", "udp", "mcp", "tls", "uds"] {
         assert!(
             full.contains(feature),
-            "full-mux profile must enable {feature}"
+            "server-full profile must enable {feature}"
         );
     }
-    let sa_tokens = profile_tokens(&policy, "standalone-auth");
+    let sa_tokens = profile_tokens(&policy, "server-auth");
     let standalone = expand_features(&features, &sa_tokens);
     for feature in ["auth", "rest", "resilience"] {
         assert!(
             standalone.contains(feature),
-            "standalone-auth profile must enable {feature}"
+            "server-auth profile must enable {feature}"
         );
     }
     for dep in [
@@ -192,18 +192,18 @@ fn consumer_profiles_respect_anti_olla() {
     ] {
         assert!(
             !standalone.contains(dep),
-            "standalone-auth must not transitively enable {dep}"
+            "server-auth must not transitively enable {dep}"
         );
     }
-    let embedded_tokens = profile_tokens(&policy, "esp32-baremetal");
+    let embedded_tokens = profile_tokens(&policy, "mcu-core-riscv");
     assert_eq!(
         embedded_tokens.len(),
-        2,
-        "esp32-baremetal must enable no features"
+        3,
+        "mcu-core-riscv must enable no features (name, package, target only)"
     );
     assert!(
         embedded_tokens.contains(&String::from("orion-embedded")),
-        "esp32-baremetal must target the orion-embedded package"
+        "mcu-core-riscv must target the orion-embedded package"
     );
 }
 
