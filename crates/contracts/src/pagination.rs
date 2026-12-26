@@ -6,6 +6,7 @@
 //! limit or runs past the reported total, and an opaque continuation
 //! token that is absent exactly when no further page is known.
 
+#[cfg(feature = "alloc")]
 use core::fmt::Write as _;
 
 use crate::error::{DomainError, ErrorKind};

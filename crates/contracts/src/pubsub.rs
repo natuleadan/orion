@@ -7,11 +7,14 @@
 //! the deduplication contract: an acked message id is never
 //! delivered again by a conforming connection.
 
+#[cfg(target_has_atomic = "ptr")]
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+#[cfg(target_has_atomic = "ptr")]
 use crate::error::{DomainError, ErrorKind};
+#[cfg(target_has_atomic = "ptr")]
 use crate::ports::BoxFuture;
 
 /// One message pulled from a topic.

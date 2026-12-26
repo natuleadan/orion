@@ -51,6 +51,7 @@ impl RedirectLogLevel {
 
 /// Wire format for access-log lines.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum AccessLogFormat {
     /// Space-separated `key=value` pairs (default, unchanged).
     #[default]

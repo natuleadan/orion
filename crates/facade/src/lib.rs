@@ -227,7 +227,9 @@ pub mod observability;
 #[cfg(feature = "resilience")]
 pub mod app_logger;
 #[cfg(feature = "resilience")]
-pub use access_log::{AccessLogCompletionHook, AccessLogExcluder, AccessLogExtraFieldProvider, LogCapture};
+pub use access_log::{
+    AccessLogCompletionHook, AccessLogExcluder, AccessLogExtraFieldProvider, AccessLogFormat, LogCapture,
+};
 #[cfg(feature = "resilience")]
 pub use app_logger::{
     AppLogger, LogOutputFormat, global_logger, log_debug, log_error, log_fatal, log_info,
