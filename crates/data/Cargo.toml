@@ -1,25 +1,28 @@
 [package]
-name = "orion-data"
+name = "natuleadan-orion-data"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Engine-agnostic data ports, query contracts, UnitOfWork, and error translation for Orion."
 
+[lib]
+name = "orion_data"
+
 [features]
 default = []
-alloc = ["orion-contracts/alloc", "orion-codec/alloc", "orion-codec/json", "orion-crypto/alloc"]
-std = ["alloc", "orion-contracts/std", "orion-codec/std", "orion-crypto/std"]
-crypto = ["dep:orion-crypto"]
+alloc = ["natuleadan-orion-contracts/alloc", "natuleadan-orion-codec/alloc", "natuleadan-orion-codec/json", "natuleadan-orion-crypto/alloc"]
+std = ["alloc", "natuleadan-orion-contracts/std", "natuleadan-orion-codec/std", "natuleadan-orion-crypto/std"]
+crypto = ["dep:natuleadan-orion-crypto"]
 
 [dependencies]
-orion-contracts = { path = "../contracts", default-features = false }
-orion-codec = { path = "../codec", default-features = false }
-orion-crypto = { path = "../crypto", default-features = false, optional = true }
+natuleadan-orion-contracts = { path = "../contracts", default-features = false }
+natuleadan-orion-codec = { path = "../codec", default-features = false }
+natuleadan-orion-crypto = { path = "../crypto", default-features = false, optional = true }
 
 [dev-dependencies]
-orion-contracts = { path = "../contracts", features = ["std", "test-util"] }
-orion-data = { path = ".", features = ["crypto", "alloc"] }
+natuleadan-orion-contracts = { path = "../contracts", features = ["std", "test-util"] }
+natuleadan-orion-data = { path = ".", features = ["crypto", "alloc"] }
 # Test-only primitive proving the `Lock`/`LockFactory` port accepts an
 # external mutex. Never propagated to consumers: dev-dependencies do not
 # leak into downstream builds.

@@ -1,32 +1,35 @@
 [package]
-name = "orion-transport-grpc"
+name = "natuleadan-orion-transport-grpc"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "gRPC codec, gateway, and outbound port adapter for a protocol-agnostic service framework."
 
+[lib]
+name = "orion_transport_grpc"
+
 [features]
 default = []
-wire-gateway = ["dep:orion-wire", "dep:orion-codec"]
-compression = ["dep:orion-codec"]
+wire-gateway = ["dep:natuleadan-orion-wire", "dep:natuleadan-orion-codec"]
+compression = ["dep:natuleadan-orion-codec"]
 reflection = []
 outbound-grpc = []
-k8s-discovery = ["dep:orion-codec"]
+k8s-discovery = ["dep:natuleadan-orion-codec"]
 tls = []
 
 [dependencies]
-orion-codec = { path = "../codec", optional = true, features = ["compression"] }
-orion-contracts = { path = "../contracts", features = ["std"] }
-orion-resilience = { path = "../resilience", features = ["std"] }
-orion-runtime = { path = "../runtime" }
-orion-security = { path = "../security", features = ["std"] }
-orion-wire = { path = "../wire", optional = true }
+natuleadan-orion-codec = { path = "../codec", optional = true, features = ["compression"] }
+natuleadan-orion-contracts = { path = "../contracts", features = ["std"] }
+natuleadan-orion-resilience = { path = "../resilience", features = ["std"] }
+natuleadan-orion-runtime = { path = "../runtime" }
+natuleadan-orion-security = { path = "../security", features = ["std"] }
+natuleadan-orion-wire = { path = "../wire", optional = true }
 
 [dev-dependencies]
-orion-security = { path = "../security", features = ["std"] }
-orion-contracts = { path = "../contracts", features = ["std", "test-util"] }
-orion-transport-grpc = { path = ".", features = ["wire-gateway", "compression", "reflection", "outbound-grpc", "k8s-discovery", "tls"] }
+natuleadan-orion-security = { path = "../security", features = ["std"] }
+natuleadan-orion-contracts = { path = "../contracts", features = ["std", "test-util"] }
+natuleadan-orion-transport-grpc = { path = ".", features = ["wire-gateway", "compression", "reflection", "outbound-grpc", "k8s-discovery", "tls"] }
 
 [lints]
 workspace = true

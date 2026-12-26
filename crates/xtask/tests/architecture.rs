@@ -16,16 +16,16 @@ fn workspace_root() -> PathBuf {
 }
 fn crate_tier(name: &str) -> Option<u8> {
     match name {
-        "orion-contracts" | "orion-crypto" => Some(0),
-        "orion-codec" | "orion-wire" | "orion-pq" => Some(1),
-        "orion-auth" | "orion-security" | "orion-resilience" => Some(2),
-        "orion-runtime" | "orion-data" | "orion-embedded" => Some(3),
-        "orion-transport-rest"
-        | "orion-transport-wss"
-        | "orion-transport-grpc"
-        | "orion-transport-h3" => Some(4),
-        "orion-facade" => Some(5),
-        "orion-gen" | "orion-xtask" | "xtask" | "orion-cli" => Some(6),
+        "natuleadan-orion-contracts" | "natuleadan-orion-crypto" => Some(0),
+        "natuleadan-orion-codec" | "natuleadan-orion-wire" | "natuleadan-orion-pq" => Some(1),
+        "natuleadan-orion-auth" | "natuleadan-orion-security" | "natuleadan-orion-resilience" => Some(2),
+        "natuleadan-orion-runtime" | "natuleadan-orion-data" | "natuleadan-orion-embedded" => Some(3),
+        "natuleadan-orion-transport-rest"
+        | "natuleadan-orion-transport-wss"
+        | "natuleadan-orion-transport-grpc"
+        | "natuleadan-orion-transport-h3" => Some(4),
+        "natuleadan-orion-facade" => Some(5),
+        "natuleadan-orion-gen" | "natuleadan-orion-xtask" | "xtask" | "natuleadan-orion-cli" => Some(6),
         _ => None,
     }
 }
@@ -64,11 +64,11 @@ fn hexagonal_dag_and_layer_rules_hold() {
         };
         for (dep, _optional, _spec) in parse_dependencies(&manifest) {
             assert!(
-                dep != "xtask" && dep != "orion-xtask" && dep != "orion-lint-fixture",
+                dep != "xtask" && dep != "natuleadan-orion-xtask" && dep != "natuleadan-orion-lint-fixture",
                 "{pkg_name} must never depend on {dep}"
             );
-            if pkg_name == "orion-runtime" {
-                assert_ne!(dep, "orion-wire", "orion-runtime must never depend on orion-wire");
+            if pkg_name == "natuleadan-orion-runtime" {
+                assert_ne!(dep, "natuleadan-orion-wire", "natuleadan-orion-runtime must never depend on orion-wire");
             }
             if let Some(dep_tier) = crate_tier(&dep) {
                 assert!(
@@ -129,12 +129,12 @@ fn whitelist_dependencies_and_anti_olla_rest_profile() {
         let pkg_name = parse_package_name(&manifest).expect("package name");
         for dep in parse_all_dependency_names(&manifest) {
             assert!(
-                pkg_name == "orion-cli" || dep != "orion-cli",
+                pkg_name == "natuleadan-orion-cli" || dep != "natuleadan-orion-cli",
                 "{pkg_name} must never depend on orion-cli (cli is outside the product DAG)"
             );
         }
         for (dep, _optional, spec) in parse_dependencies(&manifest) {
-            if !dep.starts_with("orion-") {
+            if !dep.starts_with("natuleadan-orion-") {
                 assert!(
                     allowed_external.contains(&dep.as_str()),
                     "{pkg_name} depends on non-whitelisted external crate: {dep}"
@@ -150,13 +150,13 @@ fn whitelist_dependencies_and_anti_olla_rest_profile() {
     if rest_manifest.exists() {
         let content = fs::read_to_string(rest_manifest).expect("read transport-rest Cargo.toml");
         let forbidden_rest_deps = [
-            "orion-wire",
-            "orion-embedded",
-            "orion-auth",
-            "orion-transport-wss",
-            "orion-transport-grpc",
-            "orion-transport-h3",
-            "orion-data",
+            "natuleadan-orion-wire",
+            "natuleadan-orion-embedded",
+            "natuleadan-orion-auth",
+            "natuleadan-orion-transport-wss",
+            "natuleadan-orion-transport-grpc",
+            "natuleadan-orion-transport-h3",
+            "natuleadan-orion-data",
         ];
         for (dep, _optional, _spec) in parse_dependencies(&content) {
             assert!(
@@ -170,7 +170,7 @@ fn whitelist_dependencies_and_anti_olla_rest_profile() {
         let content = fs::read_to_string(facade_manifest).expect("read facade Cargo.toml");
         assert!(
             content.contains("default = []"),
-            "orion-facade must keep default = [] minimal feature set"
+            "natuleadan-orion-facade must keep default = [] minimal feature set"
         );
     }
 }

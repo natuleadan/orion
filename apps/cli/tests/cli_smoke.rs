@@ -92,7 +92,7 @@ fn cli_renders_valid_proto_openapi_graph_and_escapes_json() {
     let mut out = Vec::new();
     execute(&cmd, fmt, &snap, &mut out).expect("exec version");
     let ver_json = String::from_utf8(out).expect("utf8");
-    assert!(ver_json.contains("\"package\":\"orion-cli\""));
+    assert!(ver_json.contains("\"package\":\"natuleadan-orion-cli\""));
     assert!(ver_json.contains("\"rustc\":\""));
     assert!(!ver_json.contains("\"rustc\":\"unknown\""));
     assert!(ver_json.contains("\"features\":\"cli,default\""));

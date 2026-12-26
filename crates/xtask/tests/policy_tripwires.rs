@@ -40,7 +40,7 @@ fn facade_gated_dependencies_are_optional() {
         .filter(|line| line.contains("dep:"))
         .flat_map(|line| line.split("dep:").skip(1))
         .map(|rest| rest.trim().split(['"', ',', ']']).next().unwrap_or("").trim())
-        .filter(|name| name.starts_with("orion-"))
+        .filter(|name| name.starts_with("natuleadan-orion-"))
         .collect();
     assert!(!gated.is_empty(), "facade must declare opt-in dependencies");
     for name in gated {
@@ -104,7 +104,7 @@ fn facade_direct_orion_deps(manifest: &str) -> Vec<String> {
             continue;
         }
         if !in_dependencies
-            || !trimmed.starts_with("orion-")
+            || !trimmed.starts_with("natuleadan-orion-")
             || trimmed.contains("optional = true")
         {
             continue;
@@ -122,13 +122,13 @@ fn facade_direct_dependencies_respect_pay_for_what_you_use() {
     let direct = facade_direct_orion_deps(&manifest);
     // Seven of the eight documented facade dependencies; crypto is the documented exception.
     let forbidden = [
-        "orion-wire",
-        "orion-embedded",
-        "orion-transport-wss",
-        "orion-transport-grpc",
-        "orion-transport-h3",
-        "orion-data",
-        "orion-auth",
+        "natuleadan-orion-wire",
+        "natuleadan-orion-embedded",
+        "natuleadan-orion-transport-wss",
+        "natuleadan-orion-transport-grpc",
+        "natuleadan-orion-transport-h3",
+        "natuleadan-orion-data",
+        "natuleadan-orion-auth",
     ];
     for name in forbidden {
         assert!(
@@ -137,7 +137,7 @@ fn facade_direct_dependencies_respect_pay_for_what_you_use() {
         );
     }
     assert!(
-        direct.iter().any(|dep| dep == "orion-crypto"),
+        direct.iter().any(|dep| dep == "natuleadan-orion-crypto"),
         "facade requires the documented orion-crypto exception"
     );
 }
@@ -153,13 +153,13 @@ fn consumer_profiles_respect_anti_olla() {
     let web = expand_features(&features, &web_tokens);
     assert!(web.contains("rest"), "server-rest must enable rest");
     for dep in [
-        "orion-wire",
-        "orion-embedded",
-        "orion-transport-wss",
-        "orion-transport-grpc",
-        "orion-transport-h3",
-        "orion-data",
-        "orion-auth",
+        "natuleadan-orion-wire",
+        "natuleadan-orion-embedded",
+        "natuleadan-orion-transport-wss",
+        "natuleadan-orion-transport-grpc",
+        "natuleadan-orion-transport-h3",
+        "natuleadan-orion-data",
+        "natuleadan-orion-auth",
     ] {
         assert!(
             !web.contains(dep),
@@ -183,12 +183,12 @@ fn consumer_profiles_respect_anti_olla() {
         );
     }
     for dep in [
-        "orion-wire",
-        "orion-embedded",
-        "orion-transport-wss",
-        "orion-transport-grpc",
-        "orion-transport-h3",
-        "orion-data",
+        "natuleadan-orion-wire",
+        "natuleadan-orion-embedded",
+        "natuleadan-orion-transport-wss",
+        "natuleadan-orion-transport-grpc",
+        "natuleadan-orion-transport-h3",
+        "natuleadan-orion-data",
     ] {
         assert!(
             !standalone.contains(dep),
@@ -202,7 +202,7 @@ fn consumer_profiles_respect_anti_olla() {
         "mcu-core-riscv must enable no features (name, package, target only)"
     );
     assert!(
-        embedded_tokens.contains(&String::from("orion-embedded")),
+        embedded_tokens.contains(&String::from("natuleadan-orion-embedded")),
         "mcu-core-riscv must target the orion-embedded package"
     );
 }

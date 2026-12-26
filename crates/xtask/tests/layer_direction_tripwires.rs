@@ -145,7 +145,7 @@ fn orion_dependencies_map_to_a_declared_tier() {
         .split('"')
         .skip(1)
         .step_by(2)
-        .filter(|name| name.starts_with("orion-") || *name == "xtask")
+        .filter(|name| name.starts_with("natuleadan-orion-") || *name == "xtask")
         .map(str::to_owned)
         .collect();
 
@@ -179,7 +179,7 @@ fn orion_dependencies_map_to_a_declared_tier() {
             }
             let key = line.split('=').next().unwrap_or("").trim();
             assert!(
-                !key.starts_with("orion-") || tiers.contains(key),
+                !key.starts_with("natuleadan-orion-") || tiers.contains(key),
                 "{rel}:{}: dependency {key} has no declared tier",
                 index + 1
             );

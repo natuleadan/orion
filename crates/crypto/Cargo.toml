@@ -1,10 +1,13 @@
 [package]
-name = "orion-crypto"
+name = "natuleadan-orion-crypto"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Zero-dependency no_std cryptographic primitives for Orion."
+
+[lib]
+name = "orion_crypto"
 
 [features]
 default = ["alloc"]
@@ -15,4 +18,4 @@ std = ["alloc"]
 workspace = true
 
 [dev-dependencies]
-orion-contracts = { path = "../contracts", features = ["test-util"] }
+natuleadan-orion-contracts = { path = "../contracts", features = ["test-util"] }

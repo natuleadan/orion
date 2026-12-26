@@ -323,10 +323,10 @@ mod tests {
 
     #[test]
     fn parses_members_from_metadata_json() {
-        let sample = r#"{"packages":[{"name":"orion-reference","manifest_path":"/tmp/crates/reference/Cargo.toml"},{"name":"xtask","manifest_path":"/tmp/crates/xtask/Cargo.toml"}]}"#;
+        let sample = r#"{"packages":[{"name":"natuleadan-orion-reference","manifest_path":"/tmp/crates/reference/Cargo.toml"},{"name":"xtask","manifest_path":"/tmp/crates/xtask/Cargo.toml"}]}"#;
         let members = parse_metadata_members(sample);
         assert_eq!(members.len(), 2, "expected two parsed workspace members");
-        assert_eq!(members[0].name, "orion-reference");
+        assert_eq!(members[0].name, "natuleadan-orion-reference");
         assert_eq!(members[0].profile, CrateProfile::StdOnly);
         assert_eq!(members[1].name, "xtask");
     }
@@ -334,13 +334,13 @@ mod tests {
     #[test]
     fn ignores_dependency_entries_that_share_package_names() {
         let sample = concat!(
-            r#"{"packages":[{"name":"orion-data","manifest_path":"/tmp/crates/data/Cargo.toml", "#,
+            r#"{"packages":[{"name":"natuleadan-orion-data","manifest_path":"/tmp/crates/data/Cargo.toml", "#,
             r#""dependencies":[{"name":"spin","req":"=0.9.9"},{"name":"serde","req":"^1"}], "#,
             r#""targets":[{"name":"orion_data","src_path":"/tmp/crates/data/src/lib.rs"}]}]}"#,
         );
         let members = parse_metadata_members(sample);
         assert_eq!(members.len(), 1, "dependency entries must not become members");
-        assert_eq!(members[0].name, "orion-data");
+        assert_eq!(members[0].name, "natuleadan-orion-data");
         assert!(
             !members.iter().any(|member| member.name == "spin"),
             "registry dependency leaked into workspace members"

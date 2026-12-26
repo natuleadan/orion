@@ -1,22 +1,25 @@
 [package]
-name = "orion-security"
+name = "natuleadan-orion-security"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Zero-dependency HTTP security headers, Bidi/host guards, and SSRF policy enforcement."
 
+[lib]
+name = "orion_security"
+
 [features]
 default = ["alloc"]
-alloc = ["orion-contracts/alloc", "orion-crypto/alloc"]
-std = ["alloc", "orion-contracts/std", "orion-crypto/std"]
+alloc = ["natuleadan-orion-contracts/alloc", "natuleadan-orion-crypto/alloc"]
+std = ["alloc", "natuleadan-orion-contracts/std", "natuleadan-orion-crypto/std"]
 
 [dependencies]
-orion-contracts = { path = "../contracts", default-features = false }
-orion-crypto = { path = "../crypto", default-features = false }
+natuleadan-orion-contracts = { path = "../contracts", default-features = false }
+natuleadan-orion-crypto = { path = "../crypto", default-features = false }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-orion-contracts = { path = "../contracts", features = ["test-util"] }
+natuleadan-orion-contracts = { path = "../contracts", features = ["test-util"] }

@@ -214,8 +214,8 @@ rust-version = "1.88"
 publish = false
 
 [dependencies]
-orion-contracts = { version = "0.2" }
-orion-facade = { version = "0.2", features = ["rest", "resilience"] }
+natuleadan-orion-contracts = { version = "0.2" }
+natuleadan-orion-facade = { version = "0.2", features = ["rest", "resilience"] }
 
 [profile.release]
 strip = true

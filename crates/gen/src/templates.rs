@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn template_set_loads_rust_overrides_from_a_directory() {
-        let dir = std::env::temp_dir().join(format!("orion-templates-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("natuleadan-orion-templates-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create template dir");
         std::fs::write(dir.join("service.rs"), "// custom __PASCAL__ service\n").expect("write override");
         std::fs::write(dir.join("README.md"), "ignored\n").expect("write non-template");

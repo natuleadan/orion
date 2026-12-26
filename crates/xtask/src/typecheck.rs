@@ -89,67 +89,67 @@ pub(crate) fn run(root: &Path) -> bool {
 fn check_feature_matrix(root: &Path) -> bool {
     let checks: &[(&str, &str, &[&str])] = &[
         (
-            "orion-data",
+            "natuleadan-orion-data",
             "riscv32imc-unknown-none-elf",
             &["--no-default-features"],
         ),
         (
-            "orion-data",
+            "natuleadan-orion-data",
             "thumbv7em-none-eabihf",
             &["--no-default-features", "--features", "alloc"],
         ),
         (
-            "orion-data",
+            "natuleadan-orion-data",
             "wasm32-unknown-unknown",
             &["--no-default-features", "--features", "alloc"],
         ),
         (
-            "orion-wire",
+            "natuleadan-orion-wire",
             "riscv32imc-unknown-none-elf",
             &["--no-default-features", "--features", "alloc,hmac"],
         ),
         (
-            "orion-codec",
+            "natuleadan-orion-codec",
             "thumbv7em-none-eabihf",
             &["--no-default-features", "--features", "alloc,compression"],
         ),
         (
-            "orion-codec",
+            "natuleadan-orion-codec",
             "wasm32-unknown-unknown",
             &["--no-default-features", "--features", "alloc,sse-decode"],
         ),
         (
-            "orion-transport-wss",
+            "natuleadan-orion-transport-wss",
             "wasm32-unknown-unknown",
             WSS_WASM_FEATURES,
         ),
         (
-            "orion-pq",
+            "natuleadan-orion-pq",
             "wasm32-unknown-unknown",
             &["--no-default-features", "--features", "alloc"],
         ),
         (
-            "orion-pq",
+            "natuleadan-orion-pq",
             "riscv32imc-unknown-none-elf",
             &["--no-default-features"],
         ),
         (
-            "orion-pq",
+            "natuleadan-orion-pq",
             "thumbv7em-none-eabihf",
             &["--no-default-features", "--features", "alloc"],
         ),
         (
-            "orion-wire",
+            "natuleadan-orion-wire",
             "wasm32-unknown-unknown",
             &["--no-default-features", "--features", "pq"],
         ),
         (
-            "orion-wire",
+            "natuleadan-orion-wire",
             "riscv32imc-unknown-none-elf",
             &["--no-default-features", "--features", "pq"],
         ),
         (
-            "orion-wire",
+            "natuleadan-orion-wire",
             "thumbv7em-none-eabihf",
             &["--no-default-features", "--features", "pq"],
         ),
@@ -187,7 +187,7 @@ fn check_pq_off_has_no_cost(root: &Path) -> bool {
                 "-e",
                 "normal",
                 "-p",
-                "orion-wire",
+                "natuleadan-orion-wire",
                 "--no-default-features",
                 "--features",
                 features,
@@ -197,7 +197,7 @@ fn check_pq_off_has_no_cost(root: &Path) -> bool {
     };
     match graph("alloc,hmac") {
         Ok(res) if res.status.success() => {
-            if String::from_utf8_lossy(&res.stdout).contains("orion-pq") {
+            if String::from_utf8_lossy(&res.stdout).contains("natuleadan-orion-pq") {
                 println!("FAIL typecheck: orion-pq present while pq feature is off");
                 return false;
             }
@@ -214,7 +214,7 @@ fn check_pq_off_has_no_cost(root: &Path) -> bool {
     }
     match graph("alloc,hmac,pq") {
         Ok(res) if res.status.success() => {
-            if !String::from_utf8_lossy(&res.stdout).contains("orion-pq") {
+            if !String::from_utf8_lossy(&res.stdout).contains("natuleadan-orion-pq") {
                 println!("FAIL typecheck: orion-pq missing while pq feature is on");
                 return false;
             }
@@ -265,7 +265,7 @@ fn check_facade_wss_minimal(root: &Path) -> bool {
         .args([
             "check",
             "-p",
-            "orion-facade",
+            "natuleadan-orion-facade",
             "--no-default-features",
             "--features",
             "wss",

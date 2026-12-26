@@ -58,7 +58,7 @@ fn orion_dependencies_have_declared_members() {
         declared.insert(name.to_owned());
     }
     declared.insert(String::from("xtask"));
-    declared.insert(String::from("orion-cli"));
+    declared.insert(String::from("natuleadan-orion-cli"));
 
     let mut manifests = vec![root.join("Cargo.toml")];
     for dir in ["crates", "apps"] {
@@ -83,7 +83,7 @@ fn orion_dependencies_have_declared_members() {
             }
             let key = line.split('=').next().unwrap_or("").trim();
             assert!(
-                !key.starts_with("orion-") || declared.contains(key),
+                !key.starts_with("natuleadan-orion-") || declared.contains(key),
                 "{rel}:{}: undeclared member dependency: {key}",
                 index + 1
             );

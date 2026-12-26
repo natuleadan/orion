@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "orion-lint-fixture"
+name = "natuleadan-orion-lint-fixture"
 version = "0.1.0"

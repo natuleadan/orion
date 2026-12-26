@@ -1,10 +1,13 @@
 [package]
-name = "orion-contracts"
+name = "natuleadan-orion-contracts"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Core zero-dependency domain contracts and deterministic test utilities."
+
+[lib]
+name = "orion_contracts"
 
 [features]
 default = []
@@ -14,7 +17,7 @@ test-util = ["alloc"]
 otel = ["alloc"]
 
 [dev-dependencies]
-orion-contracts = { path = ".", features = ["test-util"] }
+natuleadan-orion-contracts = { path = ".", features = ["test-util"] }
 
 [lints]
 workspace = true

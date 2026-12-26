@@ -48,7 +48,7 @@ pub(crate) fn slow(root: &Path) -> bool {
             "slow tests",
             &[Step {
                 cmd: "cargo",
-                args: &["test", "-p", "orion-pq", "--release", "--", "--ignored"],
+                args: &["test", "-p", "natuleadan-orion-pq", "--release", "--", "--ignored"],
                 envs: &[],
             }],
             root,
@@ -57,7 +57,7 @@ pub(crate) fn slow(root: &Path) -> bool {
 
 /// Measures coverage of the whole PQ suite and gates on a measured threshold.
 pub(crate) fn coverage(root: &Path) -> bool {
-    let base = ["llvm-cov", "-p", "orion-pq", "--all-features", "--summary-only"];
+    let base = ["llvm-cov", "-p", "natuleadan-orion-pq", "--all-features", "--summary-only"];
     let measured = match output("cargo", &base, &[], root) {
         Ok(res) => combined(&res),
         Err(err) => {
@@ -85,7 +85,7 @@ pub(crate) fn miri(root: &Path) -> bool {
         "miri",
         &[Step {
             cmd: "cargo",
-            args: &["+nightly", "miri", "test", "-p", "orion-pq", "--lib", "x25519"],
+            args: &["+nightly", "miri", "test", "-p", "natuleadan-orion-pq", "--lib", "x25519"],
             envs: &[("MIRIFLAGS", "-Zmiri-disable-isolation")],
         }],
         root,
@@ -145,7 +145,7 @@ pub(crate) fn mutants(root: &Path) -> bool {
     let mut args = vec![
         "mutants",
         "-p",
-        "orion-pq",
+        "natuleadan-orion-pq",
         "--colors=never",
         &timeout,
         "-o",
@@ -197,7 +197,7 @@ pub(crate) fn bench(root: &Path) -> bool {
     for _ in 0..BENCH_RUNS {
         let text = match output(
             "cargo",
-            &["bench", "-p", "orion-pq", "--bench", "pq_bench"],
+            &["bench", "-p", "natuleadan-orion-pq", "--bench", "pq_bench"],
             &[],
             root,
         ) {

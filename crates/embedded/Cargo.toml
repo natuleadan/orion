@@ -1,21 +1,24 @@
 [package]
-name = "orion-embedded"
+name = "natuleadan-orion-embedded"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Pure core no_std embedded node profile with static 256B-4KiB buffers, watchdog, tx/rx, and cancel."
 
+[lib]
+name = "orion_embedded"
+
 [features]
 default = []
-alloc = ["orion-wire/alloc"]
+alloc = ["natuleadan-orion-wire/alloc"]
 
 [dependencies]
-orion-contracts = { path = "../contracts", default-features = false }
-orion-wire = { path = "../wire", default-features = false, features = ["framing-cobs", "framing-crc"] }
+natuleadan-orion-contracts = { path = "../contracts", default-features = false }
+natuleadan-orion-wire = { path = "../wire", default-features = false, features = ["framing-cobs", "framing-crc"] }
 
 [dev-dependencies]
-orion-contracts = { path = "../contracts", features = ["test-util"] }
+natuleadan-orion-contracts = { path = "../contracts", features = ["test-util"] }
 
 [lints]
 workspace = true

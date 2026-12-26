@@ -59,8 +59,8 @@ fn facade_data_feature_names_optional_dependency() {
         .find(|line| line.trim_start().starts_with("data = ["))
         .expect("data feature");
     assert!(
-        feature.contains("dep:orion-data"),
-        "facade feature 'data' must name dep:orion-data"
+        feature.contains("dep:natuleadan-orion-data"),
+        "facade feature 'data' must name dep:natuleadan-orion-data"
     );
 }
 
@@ -73,7 +73,7 @@ fn transport_crates_have_no_persistence_dependency() {
         let manifest = fs::read_to_string(dir.join("Cargo.toml")).expect("transport manifest");
         for line in manifest.lines() {
             assert!(
-                !line.trim_start().starts_with("orion-data"),
+                !line.trim_start().starts_with("natuleadan-orion-data"),
                 "{} must not depend on the data layer",
                 dir.display()
             );

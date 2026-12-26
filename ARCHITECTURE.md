@@ -18,7 +18,7 @@ flowchart LR
     Repository --> Entity
 ```
 
-## Module Structure (`orion-gen` 6-File Domain Pattern)
+## Module Structure (`natuleadan-orion-gen` 6-File Domain Pattern)
 
 Every generated business domain is organized into six single-purpose files:
 
@@ -33,7 +33,7 @@ Every generated business domain is organized into six single-purpose files:
 
 1. Generate a new 6-file domain scaffold with `orion gen <domain> <out_dir>` (`crates/gen` + `apps/cli`).
 2. Keep Tier 0–1 crates (`contracts`, `crypto`, `codec`, `wire`, `pq`, `auth`, `security`, `resilience`) `#![no_std]`-compatible and dependency-minimal.
-3. Keep transport adapters (`transport-rest`, `transport-wss`, `transport-grpc`, `transport-h3`) behind opt-in features in `orion-facade` (`default = []`).
+3. Keep transport adapters (`transport-rest`, `transport-wss`, `transport-grpc`, `transport-h3`) behind opt-in features in `natuleadan-orion-facade` (`default = []`).
 4. Run `cargo xtask validate` to verify all eight gates pass.
 
 ## Monorepo Variant Architecture
@@ -70,7 +70,7 @@ When scaling into a multi-crate or multi-service workspace, adopt the Cargo work
 
 - **Typed Errors**: Domain failures use a `#[non_exhaustive]` enum implementing `Display` and `std::error::Error`, never string errors.
 - **Common Traits**: Public value types derive `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, and `Hash`; shared collaborators are `Send + Sync`.
-- **Compile-Time Locks**: `crates/xtask/tests/architecture.rs` enforces DAG layers, `default = []` on `orion-facade`, the 12-crate transport dependency whitelist, and lint invariants.
+- **Compile-Time Locks**: `crates/xtask/tests/architecture.rs` enforces DAG layers, `default = []` on `natuleadan-orion-facade`, the 12-crate transport dependency whitelist, and lint invariants.
 
 ## Inter-Constellation Boundary
 

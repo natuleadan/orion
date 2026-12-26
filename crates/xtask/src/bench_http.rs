@@ -12,7 +12,7 @@ use std::process::Command;
 /// returns its combined output when the test succeeds.
 fn run_bench_test(root: &Path, test_name: &str) -> Option<String> {
     let output = Command::new("cargo")
-        .args(["test", "-p", "orion-facade", "--release", "--test", test_name, "--", "--ignored", "--nocapture"])
+        .args(["test", "-p", "natuleadan-orion-facade", "--release", "--test", test_name, "--", "--ignored", "--nocapture"])
         .current_dir(root)
         .output()
         .ok()?;

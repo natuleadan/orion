@@ -4,7 +4,7 @@
 cargo-fuzz = true
 
 [package]
-name = "orion-fuzz"
+name = "natuleadan-orion-fuzz"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
@@ -13,18 +13,18 @@ publish = false
 description = "Standalone fuzzing harness workspace excluded from the main workspace lockfile."
 
 [dependencies]
-orion-auth = { path = "../crates/auth", features = ["std"] }
-orion-codec = { path = "../crates/codec", features = ["std", "json", "toml", "sse-decode", "compression"] }
-orion-crypto = { path = "../crates/crypto", features = ["alloc"] }
-orion-facade = { path = "../crates/facade", features = ["mcp"] }
-orion-runtime = { path = "../crates/runtime" }
-orion-security = { path = "../crates/security", features = ["std"] }
-orion-transport-grpc = { path = "../crates/transport-grpc", features = ["wire-gateway"] }
-orion-transport-h3 = { path = "../crates/transport-h3", features = ["http3"] }
-orion-transport-rest = { path = "../crates/transport-rest", features = ["assets", "crypto", "multipart", "sse"] }
-orion-transport-wss = { path = "../crates/transport-wss" }
-orion-wire = { path = "../crates/wire", features = ["alloc", "hmac", "pq"] }
-orion-pq = { path = "../crates/pq" }
+natuleadan-orion-auth = { path = "../crates/auth", features = ["std"] }
+natuleadan-orion-codec = { path = "../crates/codec", features = ["std", "json", "toml", "sse-decode", "compression"] }
+natuleadan-orion-crypto = { path = "../crates/crypto", features = ["alloc"] }
+natuleadan-orion-facade = { path = "../crates/facade", features = ["mcp"] }
+natuleadan-orion-runtime = { path = "../crates/runtime" }
+natuleadan-orion-security = { path = "../crates/security", features = ["std"] }
+natuleadan-orion-transport-grpc = { path = "../crates/transport-grpc", features = ["wire-gateway"] }
+natuleadan-orion-transport-h3 = { path = "../crates/transport-h3", features = ["http3"] }
+natuleadan-orion-transport-rest = { path = "../crates/transport-rest", features = ["assets", "crypto", "multipart", "sse"] }
+natuleadan-orion-transport-wss = { path = "../crates/transport-wss" }
+natuleadan-orion-wire = { path = "../crates/wire", features = ["alloc", "hmac", "pq"] }
+natuleadan-orion-pq = { path = "../crates/pq" }
 
 [[bin]]
 name = "fuzz_json_parser"

@@ -1,27 +1,30 @@
 [package]
-name = "orion-transport-rest"
+name = "natuleadan-orion-transport-rest"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "HTTP/1.1 and HTTP/2 REST transport adapter with strict extractors, OWASP guards, and opt-in TLS."
 
+[lib]
+name = "orion_transport_rest"
+
 [features]
 default = []
 tls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-pki-types", "dep:p12"]
-compression = ["orion-codec/compression"]
-openapi = ["orion-codec/openapi"]
-sse = ["orion-codec/sse-decode"]
+compression = ["natuleadan-orion-codec/compression"]
+openapi = ["natuleadan-orion-codec/openapi"]
+sse = ["natuleadan-orion-codec/sse-decode"]
 assets = []
 crypto = []
 multipart = []
 
 [dependencies]
-orion-contracts = { path = "../contracts", features = ["std"] }
-orion-codec = { path = "../codec", features = ["std", "json"] }
-orion-resilience = { path = "../resilience", features = ["std"] }
-orion-security = { path = "../security", features = ["std"] }
-orion-crypto = { path = "../crypto", features = ["alloc"] }
+natuleadan-orion-contracts = { path = "../contracts", features = ["std"] }
+natuleadan-orion-codec = { path = "../codec", features = ["std", "json"] }
+natuleadan-orion-resilience = { path = "../resilience", features = ["std"] }
+natuleadan-orion-security = { path = "../security", features = ["std"] }
+natuleadan-orion-crypto = { path = "../crypto", features = ["alloc"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "io-util", "sync"] }
 hyper = { version = "=1.12.0", default-features = false, features = ["http1", "http2", "server"] }
 http = "=1.5.0"
@@ -33,8 +36,8 @@ rustls-pki-types = { version = "=1.16.0", optional = true, features = ["std"] }
 p12 = { version = "=0.6.3", optional = true, default-features = false }
 
 [dev-dependencies]
-orion-crypto = { path = "../crypto", features = ["std"] }
-orion-transport-rest = { path = ".", features = ["assets", "compression", "openapi", "sse", "tls", "crypto", "multipart"] }
+natuleadan-orion-crypto = { path = "../crypto", features = ["std"] }
+natuleadan-orion-transport-rest = { path = ".", features = ["assets", "compression", "openapi", "sse", "tls", "crypto", "multipart"] }
 
 [lints]
 workspace = true

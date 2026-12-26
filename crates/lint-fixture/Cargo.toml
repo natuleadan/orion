@@ -1,12 +1,15 @@
 [workspace]
 
 [package]
-name = "orion-lint-fixture"
+name = "natuleadan-orion-lint-fixture"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
 publish = false
+
+[lib]
+name = "orion_lint_fixture"
 
 [features]
 # demo:negative_feature_names

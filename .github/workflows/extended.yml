@@ -55,4 +55,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run one benchmark iteration without a baseline claim
-        run: cargo bench -p orion-pq --bench pq_bench -- --test
+        run: cargo bench -p natuleadan-orion-pq --bench pq_bench -- --test

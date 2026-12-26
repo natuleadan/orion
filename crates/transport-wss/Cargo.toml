@@ -1,24 +1,27 @@
 [package]
-name = "orion-transport-wss"
+name = "natuleadan-orion-transport-wss"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Pure Rust RFC 6455/8441 WebSocket codec (wasm32-safe), RoomHub, and WssClient."
 
+[lib]
+name = "orion_transport_wss"
+
 [features]
 default = ["std"]
-alloc = ["orion-contracts/alloc", "orion-crypto/alloc"]
-std = ["alloc", "orion-contracts/std", "orion-crypto/std", "dep:orion-resilience"]
+alloc = ["natuleadan-orion-contracts/alloc", "natuleadan-orion-crypto/alloc"]
+std = ["alloc", "natuleadan-orion-contracts/std", "natuleadan-orion-crypto/std", "dep:natuleadan-orion-resilience"]
 outbound-wss = ["std"]
 
 [dependencies]
-orion-contracts = { path = "../contracts", default-features = false }
-orion-crypto = { path = "../crypto", default-features = false }
-orion-resilience = { path = "../resilience", default-features = false, optional = true }
+natuleadan-orion-contracts = { path = "../contracts", default-features = false }
+natuleadan-orion-crypto = { path = "../crypto", default-features = false }
+natuleadan-orion-resilience = { path = "../resilience", default-features = false, optional = true }
 
 [dev-dependencies]
-orion-contracts = { path = "../contracts", features = ["test-util"] }
+natuleadan-orion-contracts = { path = "../contracts", features = ["test-util"] }
 
 [lints]
 workspace = true

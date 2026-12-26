@@ -1,10 +1,13 @@
 [package]
-name = "orion-pq"
+name = "natuleadan-orion-pq"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Sovereign post-quantum and hybrid cryptography for Orion."
+
+[lib]
+name = "orion_pq"
 
 [features]
 default = ["alloc"]
@@ -13,11 +16,11 @@ std = ["alloc"]
 test-util = []
 
 [dependencies]
-orion-crypto = { path = "../crypto", default-features = false }
+natuleadan-orion-crypto = { path = "../crypto", default-features = false }
 
 [dev-dependencies]
-orion-contracts = { path = "../contracts", features = ["test-util"] }
-orion-pq = { path = ".", features = ["std", "test-util"] }
+natuleadan-orion-contracts = { path = "../contracts", features = ["test-util"] }
+natuleadan-orion-pq = { path = ".", features = ["std", "test-util"] }
 
 [[bench]]
 name = "pq_bench"

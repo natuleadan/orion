@@ -68,7 +68,7 @@ fn generate_to_dir_refuses_overwrite_and_compiles_with_rustc() {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let base = std::env::temp_dir().join(format!("orion-gen-test-{stamp}"));
+    let base = std::env::temp_dir().join(format!("natuleadan-orion-gen-test-{stamp}"));
     let _ = fs::remove_dir_all(&base);
 
     let spec = DomainSpec::new("billing_items").with_route_prefix("/v1/billing-items");
@@ -88,7 +88,7 @@ fn generate_to_dir_refuses_overwrite_and_compiles_with_rustc() {
         .arg(&entry_point)
         .status()
         .expect("run rustc for contracts");
-    assert!(contracts_status.success(), "orion-contracts rlib must build");
+    assert!(contracts_status.success(), "natuleadan-orion-contracts rlib must build");
     let rlib = base.join("libbilling_check.rlib");
     let status = Command::new("rustc")
         .args(["--edition", "2024", "--crate-type", "lib", "-o"])
@@ -108,7 +108,7 @@ fn generate_to_dir_rolls_back_partial_writes_on_collision() {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let base = std::env::temp_dir().join(format!("orion-gen-rollback-{stamp}"));
+    let base = std::env::temp_dir().join(format!("natuleadan-orion-gen-rollback-{stamp}"));
     let _ = fs::remove_dir_all(&base);
     let domain_dir = base.join("billing_items");
     fs::create_dir_all(&domain_dir).expect("mkdir domain");
@@ -213,7 +213,7 @@ fn concurrent_generation_has_exactly_one_owner() {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let base = std::env::temp_dir().join(format!("orion-gen-concurrent-{stamp}"));
+    let base = std::env::temp_dir().join(format!("natuleadan-orion-gen-concurrent-{stamp}"));
     let _ = fs::remove_dir_all(&base);
     let spec = DomainSpec::new("concurrent_items");
     let barrier = Arc::new(Barrier::new(4));
@@ -260,7 +260,7 @@ fn regeneration_overwrites_generated_files_and_preserves_custom() {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let base = std::env::temp_dir().join(format!("orion-gen-regen-{stamp}"));
+    let base = std::env::temp_dir().join(format!("natuleadan-orion-gen-regen-{stamp}"));
     let _ = fs::remove_dir_all(&base);
     let spec = DomainSpec::new("invoices");
 

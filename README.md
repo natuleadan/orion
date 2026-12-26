@@ -20,7 +20,7 @@ Orion is a sovereign, protocol-agnostic universal framework and modular runtime 
 
 Orion implements a hexagonal multi-crate microkernel (`contracts`, `crypto`, `codec`, `wire`, `pq`, `auth`, `security`, `resilience`, `runtime`, `data`, `embedded`, `transport-{rest,wss,grpc,h3}`, `facade`, `gen`, `xtask`, `apps/cli`) governed by eight native validation gates, offline corpus replay, and a 3-day dependency cooldown.
 
-> **Current scope:** core contracts, `#![no_std]` crypto/wire/embedded, Sans-IO auth/security/resilience/codec, runtime lifecycle, REST/WSS/gRPC/`http3` (QUIC) transports, `wire-gateway`, `ProtocolMux`, `orion-gen`, `apps/cli`, `orion-data`, and 25 active `fuzz/` targets.
+> **Current scope:** core contracts, `#![no_std]` crypto/wire/embedded, Sans-IO auth/security/resilience/codec, runtime lifecycle, REST/WSS/gRPC/`http3` (QUIC) transports, `wire-gateway`, `ProtocolMux`, `natuleadan-orion-gen`, `apps/cli`, `natuleadan-orion-data`, and 25 active `fuzz/` targets.
 
 ## 2. Why Orion?
 

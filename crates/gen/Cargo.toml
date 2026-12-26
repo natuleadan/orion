@@ -1,10 +1,13 @@
 [package]
-name = "orion-gen"
+name = "natuleadan-orion-gen"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Deterministic hexagonal domain module generator for Orion."
+
+[lib]
+name = "orion_gen"
 
 [dependencies]
 

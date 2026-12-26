@@ -13,7 +13,7 @@ fn temp_dir(label: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let unique = SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir()
-        .join(format!("orion-gen-output-{}-{label}-{unique}", std::process::id()));
+        .join(format!("natuleadan-orion-gen-output-{}-{label}-{unique}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
@@ -127,12 +127,12 @@ fn generated_app_compiles_against_the_workspace_crates() {
     let repo_toml = repo.display().to_string().replace('\\', "/");
     let repo_toml = repo_toml.strip_prefix("//?/").unwrap_or(&repo_toml);
     text = text.replace(
-        "orion-facade = { version = \"0.2\", features = [\"rest\", \"resilience\"] }",
-        &format!("orion-facade = {{ path = \"{repo_toml}/crates/facade\", features = [\"rest\", \"resilience\"] }}"),
+        "natuleadan-orion-facade = { version = \"0.2\", features = [\"rest\", \"resilience\"] }",
+        &format!("natuleadan-orion-facade = {{ path = \"{repo_toml}/crates/facade\", features = [\"rest\", \"resilience\"] }}"),
     );
     text = text.replace(
-        "orion-contracts = { version = \"0.2\" }",
-        &format!("orion-contracts = {{ path = \"{repo_toml}/crates/contracts\" }}"),
+        "natuleadan-orion-contracts = { version = \"0.2\" }",
+        &format!("natuleadan-orion-contracts = {{ path = \"{repo_toml}/crates/contracts\" }}"),
     );
     std::fs::write(&manifest, text).expect("manifest rewritten to path deps");
     let target_dir = repo.join("target/gen-app-check");

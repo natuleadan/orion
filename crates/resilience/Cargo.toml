@@ -1,21 +1,24 @@
 [package]
-name = "orion-resilience"
+name = "natuleadan-orion-resilience"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Zero-dependency resilience primitives: quotas, memory budgets, circuit breakers, rate limiters, idempotency, and reconnect."
 
+[lib]
+name = "orion_resilience"
+
 [features]
 default = ["alloc"]
-alloc = ["orion-contracts/alloc"]
-std = ["alloc", "orion-contracts/std"]
+alloc = ["natuleadan-orion-contracts/alloc"]
+std = ["alloc", "natuleadan-orion-contracts/std"]
 
 [dependencies]
-orion-contracts = { path = "../contracts", default-features = false }
+natuleadan-orion-contracts = { path = "../contracts", default-features = false }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-orion-contracts = { path = "../contracts", features = ["test-util"] }
+natuleadan-orion-contracts = { path = "../contracts", features = ["test-util"] }

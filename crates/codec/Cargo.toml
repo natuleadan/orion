@@ -1,15 +1,18 @@
 [package]
-name = "orion-codec"
+name = "natuleadan-orion-codec"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "No-std codecs for JSON, NDJSON, SSE, TOML, OpenAPI, and bounded compression."
 
+[lib]
+name = "orion_codec"
+
 [features]
 default = ["alloc", "json"]
-alloc = ["orion-contracts/alloc"]
-std = ["alloc", "orion-contracts/std"]
+alloc = ["natuleadan-orion-contracts/alloc"]
+std = ["alloc", "natuleadan-orion-contracts/std"]
 json = ["alloc"]
 json5 = ["json"]
 toml = ["alloc"]
@@ -18,12 +21,12 @@ sse-decode = ["alloc"]
 compression = ["alloc", "dep:miniz_oxide"]
 
 [dependencies]
-orion-contracts = { path = "../contracts", default-features = false }
+natuleadan-orion-contracts = { path = "../contracts", default-features = false }
 miniz_oxide = { version = "=0.9.1", optional = true, default-features = false, features = ["with-alloc"] }
 
 [dev-dependencies]
-orion-codec = { path = ".", features = ["toml", "openapi", "sse-decode", "compression"] }
-orion-contracts = { path = "../contracts", features = ["test-util"] }
+natuleadan-orion-codec = { path = ".", features = ["toml", "openapi", "sse-decode", "compression"] }
+natuleadan-orion-contracts = { path = "../contracts", features = ["test-util"] }
 
 [lints]
 workspace = true
