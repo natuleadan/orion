@@ -2,32 +2,57 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 use orion_contracts::{BoxFuture, CacheStore, Clock, DomainError};
 
 pub use crate::bloom::BloomFilter;
 
-#[derive(Debug, Clone)]
+const CACHE_SHARDS: usize = 16;
+const EVICT_SAMPLE_SIZE: usize = 16;
+
+#[repr(align(128))]
+#[derive(Debug)]
+struct PaddedSeq(AtomicU64);
+
+#[derive(Debug)]
 struct CacheEntry {
     value: Vec<u8>,
     expires_at_ms: u64,
-    last_access: u64,
+    last_access: AtomicU64,
 }
 
-/// Bounded in-memory [`CacheStore`] driven by an injectable [`Clock`], evicting least-recently-used entries.
+#[derive(Debug, Default)]
+struct CacheShard {
+    entries: RwLock<BTreeMap<String, CacheEntry>>,
+    evict_cursor: AtomicU64,
+}
+
+fn shard_hash(key: &str) -> usize {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    usize::try_from(hash & 0xffff_ffff).unwrap_or(0)
+}
+
+/// Bounded in-memory [`CacheStore`] driven by an injectable [`Clock`], with
+/// sharded read-write locks and O(1) bounded sampled-LRU eviction.
 #[derive(Clone)]
 pub struct InMemoryCacheStore {
-    entries: Arc<Mutex<BTreeMap<String, CacheEntry>>>,
+    shards: Arc<[CacheShard]>,
     clock: Arc<dyn Clock + Send + Sync>,
     max_entries: usize,
-    seq: Arc<AtomicU64>,
+    per_shard_cap: usize,
+    seq: Arc<PaddedSeq>,
 }
 
 impl std::fmt::Debug for InMemoryCacheStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InMemoryCacheStore")
             .field("max_entries", &self.max_entries)
+            .field("shards", &self.shards.len())
             .finish_non_exhaustive()
     }
 }
@@ -51,18 +76,31 @@ impl Default for InMemoryCacheStore {
 }
 
 impl InMemoryCacheStore {
- /// Creates an [`InMemoryCacheStore`] backed by the system wall clock and a 10,000-entry cap.
+    /// Creates an [`InMemoryCacheStore`] backed by the system wall clock and a 10,000-entry cap.
     pub fn new() -> Self {
         Self::with_clock(Arc::new(SystemWallClock), 10_000)
     }
 
- /// Creates a deterministic [`InMemoryCacheStore`] with an explicit [`Clock`] and capacity.
+    /// Creates a deterministic [`InMemoryCacheStore`] with an explicit [`Clock`] and capacity.
     pub fn with_clock(clock: Arc<dyn Clock + Send + Sync>, max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        let shard_count = if cap < 64 { 1 } else { CACHE_SHARDS };
+        let per_shard_cap = cap.div_ceil(shard_count).max(1);
+        let shards: Vec<CacheShard> = (0..shard_count).map(|_| CacheShard::default()).collect();
         Self {
-            entries: Arc::new(Mutex::new(BTreeMap::new())),
+            shards: Arc::from(shards),
             clock,
-            max_entries: max_entries.max(1),
-            seq: Arc::new(AtomicU64::new(0)),
+            max_entries: cap,
+            per_shard_cap,
+            seq: Arc::new(PaddedSeq(AtomicU64::new(0))),
+        }
+    }
+
+    fn shard_for(&self, key: &str) -> &CacheShard {
+        if self.shards.len() == 1 {
+            &self.shards[0]
+        } else {
+            &self.shards[shard_hash(key) & (CACHE_SHARDS - 1)]
         }
     }
 
@@ -71,49 +109,56 @@ impl InMemoryCacheStore {
         u64::try_from(ms.max(0)).unwrap_or(0)
     }
 
- /// Synchronous read helper.
- ///
- /// # Errors
- ///
- /// Returns [`DomainError`] if the internal lock is poisoned.
-    pub fn get_sync(&self, key: &str) -> Result<Option<Vec<u8>>, DomainError> {
-        let now = self.now_ms();
-        let mut guard = self
-            .entries
-            .lock()
-            .map_err(|_e| DomainError::new(orion_contracts::ErrorKind::Internal, "CACHE_LOCK", "lock poisoned"))?;
-        let hit = match guard.get_mut(key) {
-            Some(entry) if now < entry.expires_at_ms => {
-                entry.last_access = self.seq.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-                Some(entry.value.clone())
-            }
-            _ => None,
-        };
-        if hit.is_none() {
-            guard.remove(key);
-        }
-        Ok(hit)
+    fn next_seq(&self) -> u64 {
+        self.seq.0.fetch_add(1, Ordering::Relaxed).saturating_add(1)
     }
 
- /// Synchronous write helper.
- ///
- /// # Errors
- ///
- /// Returns [`DomainError`] if the internal lock is poisoned.
+    /// Synchronous read helper taking a shared read lock on live hits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] if the internal lock is poisoned.
+    pub fn get_sync(&self, key: &str) -> Result<Option<Vec<u8>>, DomainError> {
+        let now = self.now_ms();
+        let shard = self.shard_for(key);
+        let expired = {
+            let guard = shard.entries.read().map_err(|_e| {
+                DomainError::new(orion_contracts::ErrorKind::Internal, "CACHE_LOCK", "lock poisoned")
+            })?;
+            match guard.get(key) {
+                Some(entry) if now < entry.expires_at_ms => {
+                    entry.last_access.store(self.next_seq(), Ordering::Relaxed);
+                    return Ok(Some(entry.value.clone()));
+                }
+                Some(_) => true,
+                None => false,
+            }
+        };
+        if expired {
+            let mut guard = shard.entries.write().map_err(|_e| {
+                DomainError::new(orion_contracts::ErrorKind::Internal, "CACHE_LOCK", "lock poisoned")
+            })?;
+            if guard.get(key).is_some_and(|entry| now >= entry.expires_at_ms) {
+                guard.remove(key);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Synchronous write helper with O(1) bounded sampled eviction at capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] if the internal lock is poisoned.
     pub fn set_sync(&self, key: &str, value: &[u8], ttl_ms: u64) -> Result<(), DomainError> {
         let now = self.now_ms();
-        let mut guard = self
-            .entries
-            .lock()
-            .map_err(|_e| DomainError::new(orion_contracts::ErrorKind::Internal, "CACHE_LOCK", "lock poisoned"))?;
-        if !guard.contains_key(key) && guard.len() >= self.max_entries {
-            guard.retain(|_, entry| now < entry.expires_at_ms);
-            if guard.len() >= self.max_entries
-                && let Some(victim) = guard
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.last_access)
-                    .map(|(victim, _)| victim.clone())
-            {
+        let shard = self.shard_for(key);
+        let mut guard = shard.entries.write().map_err(|_e| {
+            DomainError::new(orion_contracts::ErrorKind::Internal, "CACHE_LOCK", "lock poisoned")
+        })?;
+        if !guard.contains_key(key) && guard.len() >= self.per_shard_cap {
+            let victim = select_eviction_victim(&guard, now, &shard.evict_cursor);
+            if let Some(victim) = victim {
                 guard.remove(&victim);
             }
         }
@@ -122,46 +167,72 @@ impl InMemoryCacheStore {
             CacheEntry {
                 value: value.to_vec(),
                 expires_at_ms: now.saturating_add(ttl_ms),
-                last_access: self.seq.fetch_add(1, Ordering::Relaxed).saturating_add(1),
+                last_access: AtomicU64::new(self.next_seq()),
             },
         );
         Ok(())
     }
 
- /// Synchronous single-key removal helper.
- ///
- /// # Errors
- ///
- /// Returns [`DomainError`] if the internal lock is poisoned.
+    /// Synchronous single-key removal helper.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] if the internal lock is poisoned.
     pub(crate) fn remove_key_sync(&self, key: &str) -> Result<bool, DomainError> {
-        let mut guard = self
-            .entries
-            .lock()
-            .map_err(|_e| DomainError::new(orion_contracts::ErrorKind::Internal, "CACHE_LOCK", "lock poisoned"))?;
+        let shard = self.shard_for(key);
+        let mut guard = shard.entries.write().map_err(|_e| {
+            DomainError::new(orion_contracts::ErrorKind::Internal, "CACHE_LOCK", "lock poisoned")
+        })?;
         Ok(guard.remove(key).is_some())
     }
 
- /// Synchronous prefix invalidation helper.
- ///
- /// # Errors
- ///
- /// Returns [`DomainError`] if the internal lock is poisoned.
+    /// Synchronous prefix invalidation helper.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] if the internal lock is poisoned.
     pub fn remove_by_prefix_sync(&self, prefix: &str) -> Result<u64, DomainError> {
-        let mut guard = self
-            .entries
-            .lock()
-            .map_err(|_e| DomainError::new(orion_contracts::ErrorKind::Internal, "CACHE_LOCK", "lock poisoned"))?;
-        let keys: Vec<String> = guard
-            .keys()
-            .filter(|k| k.starts_with(prefix))
-            .cloned()
-            .collect();
-        let count = u64::try_from(keys.len()).unwrap_or(u64::MAX);
-        for key in keys {
-            guard.remove(&key);
+        let mut removed = 0_u64;
+        for shard in self.shards.iter() {
+            let mut guard = shard.entries.write().map_err(|_e| {
+                DomainError::new(orion_contracts::ErrorKind::Internal, "CACHE_LOCK", "lock poisoned")
+            })?;
+            let keys: Vec<String> = guard
+                .keys()
+                .filter(|k| k.starts_with(prefix))
+                .cloned()
+                .collect();
+            removed = removed.saturating_add(u64::try_from(keys.len()).unwrap_or(u64::MAX));
+            for key in keys {
+                guard.remove(&key);
+            }
         }
-        Ok(count)
+        Ok(removed)
     }
+}
+
+fn select_eviction_victim(
+    entries: &BTreeMap<String, CacheEntry>,
+    now_ms: u64,
+    cursor: &AtomicU64,
+) -> Option<String> {
+    let len = entries.len();
+    if len == 0 {
+        return None;
+    }
+    let step = (len / EVICT_SAMPLE_SIZE).max(1);
+    let offset = usize::try_from(cursor.fetch_add(1, Ordering::Relaxed)).unwrap_or(0) % step;
+    let mut best_lru: Option<(&str, u64)> = None;
+    for (key, entry) in entries.iter().skip(offset).step_by(step).take(EVICT_SAMPLE_SIZE) {
+        if now_ms >= entry.expires_at_ms {
+            return Some(key.clone());
+        }
+        let access = entry.last_access.load(Ordering::Relaxed);
+        if best_lru.is_none_or(|(_, prev)| access < prev) {
+            best_lru = Some((key.as_str(), access));
+        }
+    }
+    best_lru.map(|(k, _)| String::from(k))
 }
 
 impl CacheStore for InMemoryCacheStore {

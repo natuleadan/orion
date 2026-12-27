@@ -85,13 +85,114 @@ fn probe_index(h1: u64, h2: u64, i: usize, m: u64) -> usize {
 }
 
 fn dual_hash(data: &[u8]) -> (u64, u64) {
-    let mut fnv: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in data {
-        fnv ^= u64::from(b);
-        fnv = fnv.wrapping_mul(0x0100_0000_01b3);
+    // 4-lane stripe mixing over 32-byte chunks keeps hashing pure-safe and
+    // unlocks instruction-level parallelism on larger keys.
+    const P1: u64 = 0x9e37_79b1_85eb_ca87;
+    const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
+    const P3: u64 = 0x1656_67b1_9e37_79f9;
+    let (stripes, tail) = data.as_chunks::<32>();
+    let mut h1 = if stripes.is_empty() {
+        0xcbf2_9ce4_8422_2325_u64
+    } else {
+        let mut s0 = P1.wrapping_add(P2);
+        let mut s1 = P2;
+        let mut s2 = 0_u64;
+        let mut s3 = 0_u64.wrapping_sub(P1);
+        for block in stripes {
+            let l0 = u64::from_le_bytes([block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7]]);
+            let l1 = u64::from_le_bytes([block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15]]);
+            let l2 = u64::from_le_bytes([block[16], block[17], block[18], block[19], block[20], block[21], block[22], block[23]]);
+            let l3 = u64::from_le_bytes([block[24], block[25], block[26], block[27], block[28], block[29], block[30], block[31]]);
+            s0 = s0.wrapping_add(l0.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+            s1 = s1.wrapping_add(l1.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+            s2 = s2.wrapping_add(l2.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+            s3 = s3.wrapping_add(l3.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+        }
+        s0.rotate_left(1)
+            .wrapping_add(s1.rotate_left(7))
+            .wrapping_add(s2.rotate_left(12))
+            .wrapping_add(s3.rotate_left(18))
+            ^ P3
+    };
+    for &b in tail {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
     }
-    let h2 = splitmix64(fnv ^ 0x9e37_79b9_7f4a_7c15) | 1;
-    (fnv, h2)
+    let h2 = splitmix64(h1 ^ 0x9e37_79b9_7f4a_7c15) | 1;
+    (h1, h2)
+}
+
+/// Lock-free concurrent Bloom filter using test-before-`fetch_or` on atomic
+/// 64-bit words so repeated inserts avoid dirtying shared cache lines.
+#[cfg(target_has_atomic = "64")]
+#[derive(Debug)]
+pub struct AtomicBloomFilter {
+    bits: usize,
+    hashes: usize,
+    words: Vec<core::sync::atomic::AtomicU64>,
+}
+
+#[cfg(target_has_atomic = "64")]
+impl AtomicBloomFilter {
+    /// Creates an atomic Bloom filter sized to at least `bits` bits (minimum 64).
+    #[must_use]
+    pub fn new(bits: usize) -> Self {
+        Self::with_hashes(bits, DEFAULT_HASHES)
+    }
+
+    /// Creates an atomic Bloom filter with an explicit probe count `hashes` (clamped to `>= 1`).
+    #[must_use]
+    pub fn with_hashes(bits: usize, hashes: usize) -> Self {
+        let clamped_bits = bits.max(64);
+        let words_len = clamped_bits.div_ceil(64);
+        let mut words = Vec::with_capacity(words_len);
+        for _ in 0..words_len {
+            words.push(core::sync::atomic::AtomicU64::new(0));
+        }
+        Self {
+            bits: words_len.saturating_mul(64),
+            hashes: hashes.max(1),
+            words,
+        }
+    }
+
+    /// Lock-free insert using test-before-`fetch_or` to avoid unnecessary writes.
+    pub fn insert(&self, item: &[u8]) {
+        use core::sync::atomic::Ordering;
+        let (h1, h2) = dual_hash(item);
+        let m = u64::try_from(self.bits).unwrap_or(u64::MAX);
+        for i in 0..self.hashes {
+            let idx = probe_index(h1, h2, i, m);
+            let word = idx / 64;
+            let mask = 1_u64 << (idx % 64);
+            if let Some(slot) = self.words.get(word)
+                && (slot.load(Ordering::Relaxed) & mask) == 0
+            {
+                slot.fetch_or(mask, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Returns `true` if `item` may be present, or `false` if definitely absent.
+    #[must_use]
+    pub fn contains(&self, item: &[u8]) -> bool {
+        use core::sync::atomic::Ordering;
+        let (h1, h2) = dual_hash(item);
+        let m = u64::try_from(self.bits).unwrap_or(u64::MAX);
+        for i in 0..self.hashes {
+            let idx = probe_index(h1, h2, i, m);
+            let word = idx / 64;
+            let mask = 1_u64 << (idx % 64);
+            if self
+                .words
+                .get(word)
+                .is_none_or(|slot| (slot.load(Ordering::Relaxed) & mask) == 0)
+            {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 const fn splitmix64(mut x: u64) -> u64 {

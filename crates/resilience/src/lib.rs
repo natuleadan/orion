@@ -22,6 +22,8 @@ pub mod policy;
 #[cfg(target_has_atomic = "ptr")]
 pub mod retry_predicate;
 pub mod quota;
+#[cfg(target_has_atomic = "ptr")]
+pub mod quota_lease;
 pub mod quota_token;
 pub mod quota_gcra;
 pub mod bucket_window;
@@ -37,12 +39,14 @@ pub use breaker::{BreakerObserver, CallOutcome, ProbeLease, TripGate, TripPhase,
 pub use breaker::TransitionCounter;
 pub use pair_choice::{EndpointOutcome, PairChoiceBalancer, PairPolicy};
 pub use bloom::BloomFilter;
+#[cfg(target_has_atomic = "64")]
+pub use bloom::AtomicBloomFilter;
 pub use batching::{ByteBatcher, IntervalGate};
 pub use consistent_hash::ConsistentHash;
 pub use ring::Ring;
 pub use bucket_window::BucketWindow;
 #[cfg(feature = "std")]
-pub use single_flight::{FlightOutcome, SingleFlight};
+pub use single_flight::{FlightOutcome, ShardedSingleFlight, SingleFlight};
 pub use policy::{FailurePolicy, decide};
 #[cfg(target_has_atomic = "ptr")]
 pub use concurrency::{Bulkhead, BulkheadPermit};
@@ -62,6 +66,8 @@ pub use quota::{
     StreamMemoryBudget, UNLIMITED_BANDWIDTH,
 };
 pub use quota_token::{BurstTokens, TokenBucketLimiter, TokensPerSecond};
+#[cfg(target_has_atomic = "ptr")]
+pub use quota_lease::{ConcurrentQuota, QuotaLease};
 pub use quota::SlidingWindowLimiter;
 pub use quota_gcra::{EmissionIntervalMs, GcraBurst, GcraDecision, GcraLimiter, GcraPolicy, GcraRejection};
 pub use timer::DeadlineWheel;

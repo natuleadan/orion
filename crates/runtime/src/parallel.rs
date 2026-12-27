@@ -1,6 +1,7 @@
 //! Bounded-concurrency scoped parallel executor for `orion-runtime` (`feature = "parallel"`).
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -8,6 +9,65 @@ use std::time::Duration;
 
 use orion_contracts::{CancellationToken, DomainError, ErrorKind};
 use orion_resilience::TimeoutClass;
+
+struct BoundedWork<T> {
+    capacity: usize,
+    state: Mutex<(VecDeque<T>, bool)>,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
+impl<T> BoundedWork<T> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            state: Mutex::new((VecDeque::new(), false)),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+        }
+    }
+
+    fn push(&self, item: T, cancel: &CancellationToken) -> bool {
+        let mut pending = Some(item);
+        let mut guard = self.state.lock().expect("work queue lock poisoned");
+        loop {
+            if cancel.is_cancelled() || guard.1 {
+                return false;
+            }
+            if guard.0.len() < self.capacity {
+                guard.0.push_back(pending.take().expect("pending work item"));
+                self.not_empty.notify_one();
+                return true;
+            }
+            let (next, _timeout) = self
+                .not_full
+                .wait_timeout(guard, Duration::from_millis(1))
+                .expect("work queue lock poisoned");
+            guard = next;
+        }
+    }
+
+    fn pop(&self) -> Option<T> {
+        let mut guard = self.state.lock().expect("work queue lock poisoned");
+        loop {
+            if let Some(item) = guard.0.pop_front() {
+                self.not_full.notify_one();
+                return Some(item);
+            }
+            if guard.1 {
+                return None;
+            }
+            guard = self.not_empty.wait(guard).expect("work queue lock poisoned");
+        }
+    }
+
+    fn close(&self) {
+        let mut guard = self.state.lock().expect("work queue lock poisoned");
+        guard.1 = true;
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+}
 
 /// Executes bounded-concurrency synchronous work waves using [`std::thread::scope`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +96,8 @@ impl ParallelExecutor {
         self.max_concurrency
     }
 
-    /// Executes `f` across `items` in bounded chunks of `max_concurrency`, preserving input order.
+    /// Executes `f` across `items` using at most `max_concurrency` persistent
+    /// scoped workers (with the calling thread participating), preserving input order.
     ///
     /// # Panics
     /// Propagates a panic from any worker task with its original payload.
@@ -46,37 +107,69 @@ impl ParallelExecutor {
         R: Send,
         F: Fn(T) -> R + Sync,
     {
-        if items.is_empty() {
+        let total = items.len();
+        if total == 0 {
             return Vec::new();
         }
-        let mut results = Vec::with_capacity(items.len());
-        let mut iter = items.into_iter();
-        loop {
-            let mut batch = Vec::with_capacity(self.max_concurrency);
-            for item in iter.by_ref().take(self.max_concurrency) {
-                batch.push(item);
+        let worker_count = self.max_concurrency.min(total);
+        if worker_count == 1 {
+            return items.into_iter().map(f).collect();
+        }
+        let queue = std::sync::Mutex::new(items.into_iter().enumerate());
+        let next_item = || -> Option<(usize, T)> {
+            let mut guard = match queue.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.next()
+        };
+        let mut slots: Vec<Option<R>> = (0..total).map(|_| None).collect();
+        let first_panic = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count - 1);
+            for _ in 1..worker_count {
+                let func = &f;
+                let pull = &next_item;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    while let Some((idx, item)) = pull() {
+                        local.push((idx, func(item)));
+                    }
+                    local
+                }));
             }
-            if batch.is_empty() {
-                break;
-            }
-            let chunk_results = thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(batch.len());
-                for item in batch {
-                    let func = &f;
-                    handles.push(scope.spawn(move || func(item)));
+            let mut caller_local = Vec::new();
+            let mut panic_payload: Option<Box<dyn std::any::Any + Send>> = None;
+            let caller_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                while let Some((idx, item)) = next_item() {
+                    caller_local.push((idx, f(item)));
                 }
-                let mut out = Vec::with_capacity(handles.len());
-                for handle in handles {
-                    match handle.join() {
-                        Ok(val) => out.push(val),
-                        Err(payload) => std::panic::resume_unwind(payload),
+            }));
+            if let Err(payload) = caller_res {
+                panic_payload = Some(payload);
+            }
+            for (idx, val) in caller_local {
+                slots[idx] = Some(val);
+            }
+            for handle in handles {
+                match handle.join() {
+                    Ok(local) => {
+                        for (idx, val) in local {
+                            slots[idx] = Some(val);
+                        }
+                    }
+                    Err(payload) => {
+                        if panic_payload.is_none() {
+                            panic_payload = Some(payload);
+                        }
                     }
                 }
-                out
-            });
-            results.extend(chunk_results);
+            }
+            panic_payload
+        });
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
         }
-        results
+        slots.into_iter().flatten().collect()
     }
 
     /// Executes ordered DAG `waves` sequentially, running each wave's items with bounded concurrency.
@@ -185,33 +278,22 @@ impl ParallelExecutor {
         F: Fn(T) -> R + Sync,
     {
         let bound = self.max_concurrency.saturating_mul(2).max(1);
-        let (work_tx, work_rx) = mpsc::sync_channel::<T>(bound);
+        let work = Arc::new(BoundedWork::<T>::new(bound));
         let (res_tx, res_rx) = mpsc::sync_channel::<Option<R>>(bound);
         let failures = AtomicUsize::new(0);
-        let work_rx = Arc::new(std::sync::Mutex::new(work_rx));
         let scoped = thread::scope(|scope| {
             let producer_cancel = cancel.clone();
+            let producer_work = Arc::clone(&work);
             scope.spawn(move || {
-                let mut iter = items.into_iter();
-                'send: for item in iter.by_ref() {
-                    let mut pending = Some(item);
-                    while let Some(current) = pending.take() {
-                        if producer_cancel.is_cancelled() {
-                            break 'send;
-                        }
-                        match work_tx.try_send(current) {
-                            Ok(()) => {}
-                            Err(mpsc::TrySendError::Full(item)) => {
-                                std::thread::sleep(Duration::from_millis(1));
-                                pending = Some(item);
-                            }
-                            Err(mpsc::TrySendError::Disconnected(_)) => break 'send,
-                        }
+                for item in items {
+                    if !producer_work.push(item, &producer_cancel) {
+                        break;
                     }
                 }
+                producer_work.close();
             });
             for _ in 0..self.max_concurrency {
-                let work_rx = Arc::clone(&work_rx);
+                let work = Arc::clone(&work);
                 let res_tx = res_tx.clone();
                 let failures = &failures;
                 let worker_cancel = cancel.clone();
@@ -219,11 +301,7 @@ impl ParallelExecutor {
                     if worker_cancel.is_cancelled() {
                         break;
                     }
-                    let next = {
-                        let guard = work_rx.lock().expect("work channel lock poisoned");
-                        guard.recv()
-                    };
-                    let Ok(item) = next else { break };
+                    let Some(item) = work.pop() else { break };
                     if worker_cancel.is_cancelled() {
                         break;
                     }

@@ -85,6 +85,59 @@ pub struct SingleFlight<K: Ord, V, E> {
     calls: Mutex<BTreeMap<K, Arc<InFlight<V, E>>>>,
 }
 
+/// Multi-shard [`SingleFlight`] reducing lock contention across distinct keys.
+pub struct ShardedSingleFlight<K: Ord + core::hash::Hash, V, E> {
+    shards: [SingleFlight<K, V, E>; 16],
+}
+
+impl<K: Ord + core::hash::Hash, V, E> Default for ShardedSingleFlight<K, V, E> {
+    fn default() -> Self {
+        Self {
+            shards: core::array::from_fn(|_| SingleFlight::default()),
+        }
+    }
+}
+
+impl<K: Ord + core::hash::Hash, V, E> fmt::Debug for ShardedSingleFlight<K, V, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShardedSingleFlight")
+            .field("shards", &self.shards.len())
+            .finish()
+    }
+}
+
+impl<K: Ord + core::hash::Hash + Clone, V: Clone + Send + Sync + 'static, E: Clone + Send + Sync + 'static>
+    ShardedSingleFlight<K, V, E>
+{
+    /// Creates an empty 16-shard [`ShardedSingleFlight`] coordinator.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn shard_for(&self, key: &K) -> &SingleFlight<K, V, E> {
+        use core::hash::Hasher as _;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hasher);
+        let idx = usize::try_from(hasher.finish() & 15).unwrap_or(0);
+        &self.shards[idx]
+    }
+
+    /// Runs `f` on the shard owning `key`, sharing one execution per key.
+    ///
+    /// # Errors
+    ///
+    /// Returns the leader's error `E` if `f` fails.
+    pub fn do_call(&self, key: K, f: impl FnOnce() -> Result<V, E>) -> Result<V, E> {
+        self.shard_for(&key).do_call(key, f)
+    }
+
+    /// Runs `f` on the shard owning `key` and reports whether this caller led.
+    pub fn run_shared(&self, key: K, f: impl FnOnce() -> Result<V, E>) -> FlightOutcome<V, E> {
+        self.shard_for(&key).run_shared(key, f)
+    }
+}
+
 impl<K: Ord, V, E> Default for SingleFlight<K, V, E> {
     fn default() -> Self {
         Self {
@@ -188,23 +241,57 @@ mod tests {
 
     use super::SingleFlight;
 
+    fn wait_until(mut condition: impl FnMut() -> bool, label: &str) {
+        for _ in 0..2000 {
+            if condition() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        panic!("deadline exceeded waiting for {label}");
+    }
+
     #[test]
     fn single_flight_coalesces_concurrent_callers_for_same_key() {
+        use core::sync::atomic::AtomicBool;
+
         let sf = Arc::new(SingleFlight::<&'static str, usize, &'static str>::new());
         let executions = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicBool::new(false));
 
         let mut handles = Vec::new();
         for _ in 0..8 {
             let sf_c = Arc::clone(&sf);
             let exec_c = Arc::clone(&executions);
+            let started_c = Arc::clone(&started);
+            let release_c = Arc::clone(&release);
             handles.push(thread::spawn(move || {
+                started_c.fetch_add(1, Ordering::SeqCst);
                 sf_c.run_shared("user:42", || {
                     exec_c.fetch_add(1, Ordering::SeqCst);
-                    thread::sleep(Duration::from_millis(25));
+                    for _ in 0..5000 {
+                        if release_c.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
                     Ok(42)
                 })
             }));
         }
+
+        wait_until(
+            || started.load(Ordering::SeqCst) == 8 && executions.load(Ordering::SeqCst) >= 1,
+            "all callers started and leader entered",
+        );
+        // Bounded settle while the leader stays blocked on the release flag,
+        // so every started caller registers on the same generation.
+        for _ in 0..20 {
+            assert!(!release.load(Ordering::SeqCst), "leader must stay blocked until released");
+            thread::sleep(Duration::from_millis(1));
+        }
+        release.store(true, Ordering::SeqCst);
 
         let mut leaders = 0_usize;
         for h in handles {
@@ -225,20 +312,37 @@ mod tests {
 
         let sf = StdArc::new(SingleFlight::<&'static str, usize, &'static str>::new());
         let entered = StdArc::new(AtomicBool::new(false));
+        let release = StdArc::new(AtomicBool::new(false));
         let leader_sf = StdArc::clone(&sf);
         let leader_entered = StdArc::clone(&entered);
+        let leader_release = StdArc::clone(&release);
         let leader = thread::spawn(move || {
             leader_sf.do_call("k", move || {
                 leader_entered.store(true, AtomicOrdering::SeqCst);
-                thread::sleep(Duration::from_millis(100));
+                for _ in 0..5000 {
+                    if leader_release.load(AtomicOrdering::SeqCst) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
                 panic!("leader boom");
             })
         });
-        while !entered.load(AtomicOrdering::SeqCst) {
+        wait_until(|| entered.load(AtomicOrdering::SeqCst), "leader entered");
+        let follower_started = StdArc::new(AtomicBool::new(false));
+        let follower_sf = StdArc::clone(&sf);
+        let follower_signal = StdArc::clone(&follower_started);
+        let follower = thread::spawn(move || {
+            follower_signal.store(true, AtomicOrdering::SeqCst);
+            follower_sf.do_call("k", || Ok(1_usize))
+        });
+        wait_until(|| follower_started.load(AtomicOrdering::SeqCst), "follower started");
+        // Bounded settle while the leader stays blocked on the release flag,
+        // so the follower registers on the panicking generation.
+        for _ in 0..20 {
             thread::sleep(Duration::from_millis(1));
         }
-        let follower_sf = StdArc::clone(&sf);
-        let follower = thread::spawn(move || follower_sf.do_call("k", || Ok(1_usize)));
+        release.store(true, AtomicOrdering::SeqCst);
         assert!(leader.join().is_err(), "leader thread must unwind with its panic");
         assert!(follower.join().is_err(), "follower must panic with the stable leader-panic message");
         assert_eq!(sf.do_call("k", || Ok(7_usize)), Ok(7), "key is freed after a panicking generation");

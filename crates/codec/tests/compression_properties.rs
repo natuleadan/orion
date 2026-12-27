@@ -39,6 +39,28 @@ fn gzip_roundtrip_and_absolute_cap_hold_for_one_thousand_cases() {
 }
 
 #[test]
+fn inserted_garbage_before_trailer_is_rejected_for_random_payloads() {
+    let mut source = Xoshiro256StarStar::from_seed(0x5eed_9211);
+    for case in 0..200_u64 {
+        let size = usize::try_from(next_u64(&mut source) % 512).unwrap_or(0);
+        let mut plain = vec![0_u8; size];
+        source.fill_bytes_le(&mut plain);
+        let valid = gzip_compress(&plain);
+        let junk_len = usize::try_from(next_u64(&mut source) % 8).unwrap_or(0) + 1;
+        let mut junk = vec![0_u8; junk_len];
+        source.fill_bytes_le(&mut junk);
+        let mut mutated = valid[..valid.len() - 8].to_vec();
+        mutated.extend_from_slice(&junk);
+        mutated.extend_from_slice(&valid[valid.len() - 8..]);
+        assert_eq!(
+            gzip_decompress_bounded(&mutated, size.saturating_add(64)),
+            Err(CodecError::DecompressionBomb),
+            "case {case} with {junk_len} junk bytes must be rejected"
+        );
+    }
+}
+
+#[test]
 fn stream_decoder_enforces_expansion_ratio() {
     let plain = vec![b'a'; 8_192];
     let compressed = gzip_compress(&plain);

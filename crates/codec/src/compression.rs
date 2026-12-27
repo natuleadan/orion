@@ -40,19 +40,53 @@ impl CompressionLevel {
     }
 }
 
-/// Compresses `input` into a minimal RFC 1952 `gzip` container at `level`.
-#[must_use]
-pub fn gzip_compress_with_level(input: &[u8], level: CompressionLevel) -> Vec<u8> {
-    let compressed = miniz_oxide::deflate::compress_to_vec(input, level.to_level());
+#[cold]
+#[inline(never)]
+const fn decompression_bomb() -> CodecError {
+    CodecError::DecompressionBomb
+}
+
+/// Compresses `input` into a minimal RFC 1952 `gzip` container at `level`,
+/// appending directly into `out` without an intermediate compressed `Vec`.
+pub fn gzip_compress_into(input: &[u8], level: CompressionLevel, out: &mut Vec<u8>) {
+    use miniz_oxide::deflate::core::{TDEFLFlush, TDEFLStatus, compress_to_output};
+    use miniz_oxide::deflate::core::{CompressorOxide, create_comp_flags_from_zip_params};
+
     let crc = crc32_ieee(input);
     let isize_le =
         u32::try_from(u64::try_from(input.len()).unwrap_or(0) % 0x1_0000_0000).unwrap_or(u32::MAX);
 
-    let mut out = Vec::with_capacity(10 + compressed.len() + 8);
+    out.reserve(10 + input.len().min(65_536) / 2 + 16);
     out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
-    out.extend_from_slice(&compressed);
+
+    let flags = create_comp_flags_from_zip_params(i32::from(level.to_level()), -15, 0);
+    let mut compressor = CompressorOxide::new(flags);
+    let mut offset = 0_usize;
+    loop {
+        let (status, consumed) = compress_to_output(
+            &mut compressor,
+            &input[offset..],
+            TDEFLFlush::Finish,
+            |chunk: &[u8]| {
+                out.extend_from_slice(chunk);
+                true
+            },
+        );
+        offset += consumed;
+        if matches!(status, TDEFLStatus::Done | TDEFLStatus::PutBufFailed) {
+            break;
+        }
+    }
+
     out.extend_from_slice(&crc.to_le_bytes());
     out.extend_from_slice(&isize_le.to_le_bytes());
+}
+
+/// Compresses `input` into a minimal RFC 1952 `gzip` container at `level`.
+#[must_use]
+pub fn gzip_compress_with_level(input: &[u8], level: CompressionLevel) -> Vec<u8> {
+    let mut out = Vec::new();
+    gzip_compress_into(input, level, &mut out);
     out
 }
 
@@ -75,7 +109,7 @@ pub fn gzip_compress(input: &[u8]) -> Vec<u8> {
 /// Returns [`CodecError::DecompressionBomb`] if headers, CRC32, length, or size cap fail.
 pub fn gzip_decompress_bounded(input: &[u8], max_output_bytes: usize) -> Result<Vec<u8>, CodecError> {
     if input.len() < 18 || input[0] != 0x1f || input[1] != 0x8b || input[2] != 0x08 {
-        return Err(CodecError::DecompressionBomb);
+        return Err(decompression_bomb());
     }
     let flags = input[3];
     let mut pos = 10_usize;
@@ -110,8 +144,7 @@ pub fn gzip_decompress_bounded(input: &[u8], max_output_bytes: usize) -> Result<
     let expected_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
     let expected_len = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
 
-    let plain = miniz_oxide::inflate::decompress_to_vec_with_limit(deflate_slice, max_output_bytes)
-        .map_err(|_err| CodecError::DecompressionBomb)?;
+    let plain = inflate_exact(deflate_slice, max_output_bytes)?;
 
     if crc32_ieee(&plain) != expected_crc {
         return Err(CodecError::DecompressionBomb);
@@ -124,14 +157,83 @@ pub fn gzip_decompress_bounded(input: &[u8], max_output_bytes: usize) -> Result<
     Ok(plain)
 }
 
+/// Inflates `input`, requiring the stream to consume every input byte.
+fn inflate_exact(input: &[u8], max_output_bytes: usize) -> Result<Vec<u8>, CodecError> {
+    use miniz_oxide::inflate::stream::{InflateState, inflate};
+
+    let mut state = InflateState::new_boxed(miniz_oxide::DataFormat::Raw);
+    let mut out = Vec::new();
+    let mut consumed = 0_usize;
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let result = inflate(&mut state, &input[consumed..], &mut chunk, miniz_oxide::MZFlush::None);
+        consumed += result.bytes_consumed;
+        if result.bytes_written > 0 {
+            if out.len().saturating_add(result.bytes_written) > max_output_bytes {
+                return Err(CodecError::DecompressionBomb);
+            }
+            out.extend_from_slice(&chunk[..result.bytes_written]);
+        }
+        match result.status {
+            Ok(miniz_oxide::MZStatus::StreamEnd) => break,
+            Ok(_) if result.bytes_consumed == 0 && result.bytes_written == 0 => {
+                return Err(CodecError::DecompressionBomb);
+            }
+            Ok(_) => {}
+            Err(_) => return Err(CodecError::DecompressionBomb),
+        }
+    }
+    if consumed != input.len() {
+        return Err(CodecError::DecompressionBomb);
+    }
+    Ok(out)
+}
+
+const CRC32_TABLES: [[u32; 256]; 4] = build_crc32_tables();
+
+#[expect(clippy::as_conversions, reason = "masked byte index in const lookup-table builder")]
+const fn build_crc32_tables() -> [[u32; 256]; 4] {
+    let mut tables = [[0_u32; 256]; 4];
+    let mut i = 0_usize;
+    let mut val = 0_u32;
+    while i < 256 {
+        let mut c = val;
+        let mut bit = 0;
+        while bit < 8 {
+            c = if (c & 1) == 1 { (c >> 1) ^ 0xedb8_8320_u32 } else { c >> 1 };
+            bit += 1;
+        }
+        tables[0][i] = c;
+        i += 1;
+        val += 1;
+    }
+    let mut t = 1_usize;
+    while t < 4 {
+        let mut j = 0_usize;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = tables[0][(prev & 0xff) as usize] ^ (prev >> 8);
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
+}
+
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffff_u32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = if (crc & 1) == 1 { 0xedb8_8320_u32 } else { 0 };
-            crc = (crc >> 1) ^ mask;
-        }
+    let (chunks, remainder) = data.as_chunks::<4>();
+    for chunk in chunks {
+        crc ^= u32::from_le_bytes(*chunk);
+        let [b0, b1, b2, b3] = crc.to_le_bytes();
+        crc = CRC32_TABLES[3][usize::from(b0)]
+            ^ CRC32_TABLES[2][usize::from(b1)]
+            ^ CRC32_TABLES[1][usize::from(b2)]
+            ^ CRC32_TABLES[0][usize::from(b3)];
+    }
+    for &byte in remainder {
+        let low = crc.to_le_bytes()[0] ^ byte;
+        crc = CRC32_TABLES[0][usize::from(low)] ^ (crc >> 8);
     }
     !crc
 }
@@ -228,5 +330,27 @@ mod tests {
         assert!(best.len() <= fast.len());
         assert_eq!(gzip_decompress_bounded(&fast, 4096).expect("fast"), sample);
         assert_eq!(gzip_decompress_bounded(&best, 4096).expect("best"), sample);
+
+        assert_eq!(super::crc32_ieee(b"123456789"), 0xcbf4_3926_u32);
+        let mut reused = alloc::vec::Vec::with_capacity(256);
+        super::gzip_compress_into(&sample, CompressionLevel::Fast, &mut reused);
+        assert_eq!(gzip_decompress_bounded(&reused, 4096).expect("into"), sample);
+        reused.clear();
+        super::gzip_compress_into(b"second-frame", CompressionLevel::Default, &mut reused);
+        assert_eq!(gzip_decompress_bounded(&reused, 64).expect("into second"), b"second-frame");
+        assert_eq!(gzip_decompress_bounded(&best, 4096).expect("best"), sample);
+    }
+
+    #[test]
+    fn garbage_between_deflate_end_and_trailer_is_rejected() {
+        let sample = b"payload-must-consume-every-deflate-byte";
+        let valid = super::gzip_compress(sample);
+        let mut mutated = valid[..valid.len() - 8].to_vec();
+        mutated.extend_from_slice(&[0xff, 0x00, 0xff]);
+        mutated.extend_from_slice(&valid[valid.len() - 8..]);
+        assert!(
+            gzip_decompress_bounded(&mutated, 4096).is_err(),
+            "bytes past the deflate stream end must be rejected"
+        );
     }
 }
