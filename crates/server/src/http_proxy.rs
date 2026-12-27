@@ -10,13 +10,14 @@ use orion_contracts::{DomainError, ErrorKind};
 #[cfg(all(feature = "grpc", feature = "resilience"))]
 use orion_transport_grpc::EndpointResolver;
 
-use orion_client::dns_guard::{ProxyUpstreamPolicy, validate_resolved_policy};
+use orion_runtime::dns_guard::{ProxyUpstreamPolicy, validate_resolved_policy};
 use orion_mux::mux::{HttpAdapterResponse, HttpProtocolAdapter, MatchPriority};
 
 #[path = "http_proxy_parse.rs"]
 mod parse_impl;
 use parse_impl::parse_response;
 
+#[cfg(all(feature = "rest", feature = "tls"))]
 #[path = "http_proxy_tls.rs"]
 mod tls_impl;
 
@@ -396,7 +397,7 @@ impl HttpProxyAdapter {
         // SSRF guard: validate the whole resolved set, then dial the
         // validated addresses in order (rebinding-safe pinning). The
         // `Host:` header below keeps the original authority.
-        let audit = orion_client::audit_bridge::AuditBridge::new();
+        let audit = orion_runtime::audit_bridge::AuditBridge::new();
         if validate_resolved_policy(&addresses, &self.upstream_policy, &audit).is_err() {
             return Err(DomainError::new(
                 ErrorKind::Forbidden,
@@ -405,7 +406,10 @@ impl HttpProxyAdapter {
             ));
         }
         if self.tls_ca.is_some() {
+            #[cfg(all(feature = "rest", feature = "tls"))]
             return self.forward_tls(upstream, &addresses, method, target_path, body, headers);
+            #[cfg(not(all(feature = "rest", feature = "tls")))]
+            return Err(upstream_unavailable());
         }
         let timeout = Duration::from_millis(self.timeout_ms);
         let mut stream = None;

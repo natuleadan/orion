@@ -21,7 +21,7 @@ argon2 = ["dep:argon2"]
 
 [dependencies]
 natuleadan-orion-contracts = { path = "../contracts", default-features = false }
-natuleadan-orion-crypto = { path = "../crypto", default-features = false }
+natuleadan-orion-crypto = { path = "../crypto", default-features = false, features = ["alloc"] }
 natuleadan-orion-codec = { path = "../codec", default-features = false, features = ["json"] }
 natuleadan-orion-pq = { path = "../pq", default-features = false, optional = true }
 argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "password-hash"], optional = true }

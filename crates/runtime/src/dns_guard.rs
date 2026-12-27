@@ -21,7 +21,7 @@ use crate::audit_bridge::AuditBridge;
 /// ```
 /// use std::net::SocketAddr;
 ///
-/// use orion_client::{AuditBridge, dns_guard::validate_resolved};
+/// use orion_runtime::{AuditBridge, dns_guard::validate_resolved};
 /// use orion_security::SsrfPolicy;
 ///
 /// let policy = SsrfPolicy {

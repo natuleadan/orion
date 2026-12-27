@@ -2,7 +2,7 @@
 
 use orion_contracts::SecurityAuditKind;
 
-use orion_client::audit_bridge::AuditBridge;
+use orion_runtime::audit_bridge::AuditBridge;
 
 /// Records a hashed subject and a static reason code for an auth failure.
 ///

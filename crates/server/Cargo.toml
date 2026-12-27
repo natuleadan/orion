@@ -14,7 +14,7 @@ name = "orion_server"
 
 [features]
 default = []
-resilience = ["natuleadan-orion-client/resilience"]
+resilience = ["dep:natuleadan-orion-client", "natuleadan-orion-client/resilience", "natuleadan-orion-runtime/cache"]
 rest = ["dep:natuleadan-orion-transport-rest", "natuleadan-orion-transport-rest?/assets", "natuleadan-orion-transport-rest?/multipart", "natuleadan-orion-client/rest"]
 rest-formats = ["resilience", "rest", "natuleadan-orion-transport-rest?/sse", "natuleadan-orion-transport-rest?/multipart", "natuleadan-orion-transport-rest?/crypto"]
 tls = ["natuleadan-orion-transport-rest?/tls", "natuleadan-orion-transport-grpc?/tls", "natuleadan-orion-adapters?/tls", "natuleadan-orion-client/tls"]
@@ -34,7 +34,7 @@ data = ["dep:natuleadan-orion-data", "natuleadan-orion-data/crypto", "natuleadan
 toml-config = ["natuleadan-orion-codec/toml", "natuleadan-orion-runtime/toml-config"]
 openapi = ["natuleadan-orion-codec/openapi"]
 crypto = []
-auth = ["dep:natuleadan-orion-auth", "natuleadan-orion-auth/std"]
+auth = ["dep:natuleadan-orion-auth", "natuleadan-orion-auth/std", "dep:natuleadan-orion-client"]
 pq = ["dep:natuleadan-orion-pq", "dep:natuleadan-orion-wire", "natuleadan-orion-wire/alloc", "natuleadan-orion-wire/pq", "natuleadan-orion-auth?/pq"]
 serverless = ["resilience"]
 test-util = ["natuleadan-orion-contracts/test-util"]
@@ -44,13 +44,13 @@ profiling = []
 
 [dependencies]
 natuleadan-orion-contracts = { path = "../contracts", features = ["std"] }
-natuleadan-orion-runtime = { path = "../runtime", features = ["work", "events", "cache"] }
+natuleadan-orion-runtime = { path = "../runtime", features = ["work", "events"] }
 natuleadan-orion-crypto = { path = "../crypto", features = ["std"] }
 natuleadan-orion-codec = { path = "../codec", features = ["std", "json", "compression"] }
 natuleadan-orion-security = { path = "../security", features = ["std"] }
 natuleadan-orion-resilience = { path = "../resilience" }
 natuleadan-orion-mux = { path = "../mux" }
-natuleadan-orion-client = { path = "../client" }
+natuleadan-orion-client = { path = "../client", optional = true }
 natuleadan-orion-adapters = { path = "../adapters", optional = true }
 natuleadan-orion-pq = { path = "../pq", default-features = false, optional = true }
 natuleadan-orion-wire = { path = "../wire", default-features = false, optional = true }
@@ -78,7 +78,7 @@ http-body = "=1.1.0"
 natuleadan-orion-contracts = { path = "../contracts", features = ["std", "test-util"] }
 natuleadan-orion-embedded = { path = "../embedded" }
 natuleadan-orion-codec = { path = "../codec", features = ["std", "json", "compression", "openapi"] }
-natuleadan-orion-runtime = { path = "../runtime", features = ["work", "events", "cache"] }
+natuleadan-orion-runtime = { path = "../runtime", features = ["work", "events"] }
 natuleadan-orion-transport-rest = { path = "../transport-rest", features = ["assets"] }
 natuleadan-orion-wire = { path = "../wire" }
 natuleadan-orion-client = { path = "../client" }

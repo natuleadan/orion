@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use orion_contracts::{CorrelationId, SecurityAuditEvent, SecurityAuditKind, Timestamp};
 use orion_crypto::sha256;
-use orion_runtime::{TopicBus, SecurityAuditLog};
+use crate::{SecurityAuditLog, TopicBus};
 
 /// Owns the event bus and digest chain used by outbound security rejections.
 #[derive(Debug, Clone)]

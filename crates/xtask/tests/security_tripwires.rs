@@ -1,6 +1,6 @@
 //! Structural check pairing facade ingress helpers with their behavioral tests.
 
-const DNS_GUARD: &str = include_str!("../../client/src/dns_guard.rs");
+const DNS_GUARD: &str = include_str!("../../runtime/src/dns_guard.rs");
 const HEADER_SANITIZE: &str = include_str!("../../server/src/header_sanitize.rs");
 const AUTH_AUDIT: &str = include_str!("../../server/src/auth_audit.rs");
 const WEBHOOK_INGRESS: &str = include_str!("../../server/src/webhook_ingress.rs");

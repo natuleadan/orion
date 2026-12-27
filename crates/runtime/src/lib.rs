@@ -13,6 +13,10 @@ pub mod semaphore;
 pub mod single_flight;
 #[cfg(all(feature = "work", feature = "events"))]
 pub mod audit;
+#[cfg(all(feature = "work", feature = "events"))]
+pub mod audit_bridge;
+#[cfg(all(feature = "work", feature = "events"))]
+pub mod dns_guard;
 pub mod channels;
 pub mod live_config;
 pub mod watch_port;
@@ -74,6 +78,10 @@ pub use semaphore::{BoundedSemaphore, SemaphorePermit};
 pub use single_flight::SingleFlight;
 #[cfg(all(feature = "work", feature = "events"))]
 pub use audit::SecurityAuditLog;
+#[cfg(all(feature = "work", feature = "events"))]
+pub use audit_bridge::AuditBridge;
+#[cfg(all(feature = "work", feature = "events"))]
+pub use dns_guard::{ProxyUpstreamPolicy, validate_resolved, validate_resolved_policy};
 pub use channels::{
     CronExpr, LatestValueChannel, QueuePolicy, SeqReconciler, TwoLaneQueue, fuzz_parse_cron,
 };

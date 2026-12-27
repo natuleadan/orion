@@ -1,13 +1,13 @@
 #![doc = include_str!("../README.md")]
 
-pub mod audit_bridge;
+pub use orion_runtime::audit_bridge;
 pub mod client;
 pub mod client_interceptors;
 pub(crate) mod client_fetch;
 pub mod client_fetch_io;
 pub mod outbound_cookies;
 pub mod request_descriptor;
-pub mod dns_guard;
+pub use orion_runtime::dns_guard;
 #[cfg(feature = "resilience")]
 pub mod resilient_client;
 pub mod outbound;

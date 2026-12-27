@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::HttpProxyAdapter;
-use orion_client::dns_guard::ProxyUpstreamPolicy;
+use orion_runtime::dns_guard::ProxyUpstreamPolicy;
 use orion_mux::mux::HttpProtocolAdapter;
 
 #[test]

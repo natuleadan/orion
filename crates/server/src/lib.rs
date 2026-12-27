@@ -370,3 +370,4 @@ pub use orion_mux::mux_guard::{GoAwayFrame, RapidResetGuard};
 #[cfg(feature = "udp")]
 pub use orion_mux::mux_udp::{UdpEchoAdapter, UdpGuardedAdapter};
 pub use orion_mux::net_consts::{NET_TCP, NET_TCP4, NET_TCP6, NET_UDP, NET_UDP4, NET_UDP6, NET_UNIX};
+pub use orion_runtime::audit_bridge::AuditBridge;
