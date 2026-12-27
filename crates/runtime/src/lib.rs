@@ -10,6 +10,7 @@ pub mod cache_cluster;
 pub mod load_flights;
 pub mod cgroup;
 pub mod cgroup_monitor;
+pub mod in_flight;
 pub mod semaphore;
 pub mod single_flight;
 #[cfg(all(feature = "work", feature = "events"))]
@@ -148,3 +149,4 @@ pub use scheduler_interval::{IntervalJob, MissedTickPolicy};
 #[cfg(feature = "cache")]
 pub use load_flights::LoadFlights;
 pub use cgroup_monitor::CgroupMemoryMonitor;
+pub use in_flight::{ActiveOperation, InFlightGuard, InFlightTracker};

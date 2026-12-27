@@ -12,7 +12,7 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-pub(crate) const ENVELOPE_VERSION: u8 = 2;
+pub(crate) const ENVELOPE_VERSION: u8 = 3;
 
 /// Milliseconds since the Unix epoch at envelope creation.
 fn now_ms() -> u64 {
@@ -21,10 +21,18 @@ fn now_ms() -> u64 {
         .map_or(0, |dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX))
 }
 
+fn integrity_tag(body: &[u8]) -> [u8; 8] {
+    let digest = orion_crypto::sha256(body);
+    [
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]
+}
+
 pub(crate) fn encode_output(output: &OperationOutput) -> Option<Vec<u8>> {
     let count = u16::try_from(output.metadata.len()).ok()?;
-    let mut bytes = Vec::with_capacity(13usize.saturating_add(output.payload.len()));
+    let mut bytes = Vec::with_capacity(21usize.saturating_add(output.payload.len()));
     bytes.push(ENVELOPE_VERSION);
+    bytes.extend_from_slice(&[0_u8; 8]);
     bytes.extend_from_slice(&now_ms().to_be_bytes());
     bytes.extend_from_slice(&output.status.to_be_bytes());
     bytes.extend_from_slice(&count.to_be_bytes());
@@ -37,6 +45,8 @@ pub(crate) fn encode_output(output: &OperationOutput) -> Option<Vec<u8>> {
         bytes.extend_from_slice(value.as_bytes());
     }
     bytes.extend_from_slice(&output.payload);
+    let tag = integrity_tag(&bytes[9..]);
+    bytes[1..9].copy_from_slice(&tag);
     Some(bytes)
 }
 
@@ -52,10 +62,23 @@ pub(crate) fn decode_output(bytes: &[u8]) -> Option<OperationOutput> {
 }
 
 /// Decodes an envelope plus its age in whole seconds (`None` age
-/// for legacy version-1 entries without a store timestamp).
+/// for legacy version-1 entries without a store timestamp). Version-3
+/// envelopes verify an 8-byte SHA-256 integrity tag so corrupted cache
+/// entries fall through cleanly to the handler instead of serving bad data.
 pub(crate) fn decode_output_with_age(bytes: &[u8]) -> Option<(OperationOutput, Option<u64>)> {
     let (version, rest) = bytes.split_first()?;
     let (stored_ms, used) = match *version {
+        3 => {
+            let tag_slice = rest.get(..8)?;
+            let body = rest.get(8..)?;
+            let expected = integrity_tag(body);
+            if !orion_crypto::ct_eq(tag_slice, &expected) {
+                return None;
+            }
+            let head = body.get(..8)?;
+            let (raw, _) = head.split_first_chunk::<8>()?;
+            (u64::from_be_bytes(*raw), 16usize)
+        }
         2 => {
             let head = rest.get(..8)?;
             let (raw, _) = head.split_first_chunk::<8>()?;
@@ -89,5 +112,34 @@ pub(crate) fn decode_output_with_age(bytes: &[u8]) -> Option<(OperationOutput, O
         payload: rest.get(offset..)?.to_vec(),
         metadata,
     }, age_secs))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use orion_contracts::OperationOutput;
+
+    use super::{decode_output, decode_output_with_age, encode_output};
+
+    #[test]
+    fn v3_envelope_roundtrips_and_rejects_bit_flip_corruption() {
+        let mut metadata = BTreeMap::new();
+        metadata.insert(String::from("content-type"), String::from("application/json"));
+        let output = OperationOutput {
+            status: 200,
+            payload: b"{\"ok\":true}".to_vec(),
+            metadata,
+        };
+        let mut encoded = encode_output(&output).expect("encode v3");
+        assert_eq!(encoded[0], 3);
+        let (decoded, age) = decode_output_with_age(&encoded).expect("decode v3");
+        assert_eq!(decoded.payload, output.payload);
+        assert!(age.is_some());
+
+        let last = encoded.len() - 1;
+        encoded[last] ^= 0x01;
+        assert!(decode_output(&encoded).is_none(), "corrupted v3 entry must fall through");
+    }
 }
 

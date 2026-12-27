@@ -183,7 +183,8 @@ pub fn contains_bidi_control(value: &str) -> bool {
     value.chars().any(|c| {
         matches!(
             c,
-            '\u{200E}'
+            '\u{061C}'
+                | '\u{200E}'
                 | '\u{200F}'
                 | '\u{202A}'..='\u{202E}'
                 | '\u{2066}'..='\u{2069}'

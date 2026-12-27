@@ -182,6 +182,7 @@ pub async fn serve_http_with_drain_ms(
     if let Some(hooks) = &hooks {
         let _ready_emitted = hooks.emit_listener_ready_once_with_addr(&addr.to_string());
     }
+    let in_flight = orion_runtime::InFlightTracker::new();
     loop {
         tokio::select! {
             accepted = crate::tcp_accept::accept_tcp_with_options(&listener, policies.tcp_accept_options, policies.accept_control.as_deref()) => {
@@ -207,8 +208,10 @@ pub async fn serve_http_with_drain_ms(
                     transport_security: TransportSecurity::Plain,
                     peer_credentials: None,
                 };
+                let flight_guard = in_flight.enter(format!("http:{peer}"));
                 #[cfg(feature = "h2c")]
                 tokio::spawn(async move {
+                    let _flight_guard = flight_guard;
                     if h2c::is_http2_preface(&stream).await {
                         h2_conn::serve_h2_stream(stream, peer, targets, conn_guard).await;
                     } else {
@@ -216,17 +219,22 @@ pub async fn serve_http_with_drain_ms(
                     }
                 });
                 #[cfg(not(feature = "h2c"))]
-                tokio::spawn(Box::pin(handle_connection_guarded(stream, peer, targets, HttpTransportVersion::Http1, conn_guard)));
+                tokio::spawn(async move {
+                    let _flight_guard = flight_guard;
+                    Box::pin(handle_connection_guarded(stream, peer, targets, HttpTransportVersion::Http1, conn_guard)).await;
+                });
             }
             () = wait_cancelled(&cancellation) => {
                 if let Some(hooks) = &hooks {
                     let _before_emitted = hooks.emit_pre_shutdown_once_with_signal("cancellation");
                 }
-                http_drain::drain(
+                http_drain::drain_with_diagnostics(
                     &mux,
                     #[cfg(feature = "wss")]
                     policies.wss.as_deref(),
                     shutdown_drain_ms,
+                    Some(&in_flight),
+                    policies.access_log.as_ref().map(|log| log.sink.as_ref()),
                 ).await;
                 return Ok(());
             }

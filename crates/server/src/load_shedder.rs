@@ -63,6 +63,20 @@ impl PressureShedderGate {
         self
     }
 
+    /// Wires an opt-in [`orion_runtime::CgroupMemoryMonitor`] directly into
+    /// this shedder (fail-open `0` on transient read failure).
+    #[must_use]
+    pub fn with_cgroup_memory_pressure(
+        self,
+        memory_threshold_milli: u32,
+        monitor: Arc<orion_runtime::CgroupMemoryMonitor>,
+    ) -> Self {
+        self.with_memory_pressure(
+            memory_threshold_milli,
+            Arc::new(move || monitor.try_pressure_milli().unwrap_or(0)),
+        )
+    }
+
     /// Admits one request at `now_ms`, or fails with `503` (`LOAD_SHEDDED`).
     ///
     /// # Errors

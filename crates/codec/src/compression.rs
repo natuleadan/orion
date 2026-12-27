@@ -220,8 +220,54 @@ const fn build_crc32_tables() -> [[u32; 256]; 4] {
     tables
 }
 
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffff_u32;
+pub use crate::compression_stream::{GzipStreamDecoder, GzipStreamEncoder};
+
+/// Returns the RFC 1952 header byte length once a complete header is present,
+/// or [`None`] if more bytes are needed.
+pub(crate) fn parse_gzip_header_len(input: &[u8]) -> Option<usize> {
+    if input.len() < 10 {
+        return None;
+    }
+    let flags = input[3];
+    let mut pos = 10_usize;
+    if (flags & 0x04) != 0 {
+        if pos + 2 > input.len() {
+            return None;
+        }
+        let xlen = usize::from(u16::from_le_bytes([input[pos], input[pos + 1]]));
+        pos = pos.checked_add(2)?.checked_add(xlen)?;
+        if pos > input.len() {
+            return None;
+        }
+    }
+    if (flags & 0x08) != 0 {
+        while pos < input.len() && input[pos] != 0 {
+            pos += 1;
+        }
+        if pos >= input.len() {
+            return None;
+        }
+        pos += 1;
+    }
+    if (flags & 0x10) != 0 {
+        while pos < input.len() && input[pos] != 0 {
+            pos += 1;
+        }
+        if pos >= input.len() {
+            return None;
+        }
+        pos += 1;
+    }
+    if (flags & 0x02) != 0 {
+        pos = pos.checked_add(2)?;
+        if pos > input.len() {
+            return None;
+        }
+    }
+    Some(pos)
+}
+
+pub(crate) fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     let (chunks, remainder) = data.as_chunks::<4>();
     for chunk in chunks {
         crc ^= u32::from_le_bytes(*chunk);
@@ -235,81 +281,16 @@ fn crc32_ieee(data: &[u8]) -> u32 {
         let low = crc.to_le_bytes()[0] ^ byte;
         crc = CRC32_TABLES[0][usize::from(low)] ^ (crc >> 8);
     }
-    !crc
+    crc
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    !crc32_update(0xffff_ffff_u32, data)
 }
 
 /// Fuzz-target entry helper for `fuzz_gzip_inflate`.
 pub fn fuzz_parse_gzip(data: &[u8]) {
     let _ = gzip_decompress_bounded(data, 65_536);
-}
-
-/// Incremental `gzip` encoder buffering chunks and emitting an RFC 1952 container.
-#[derive(Debug, Default, Clone)]
-pub struct GzipStreamEncoder {
-    buffer: Vec<u8>,
-}
-
-impl GzipStreamEncoder {
- /// Creates an empty `gzip` stream encoder.
-    pub const fn new() -> Self {
-        Self { buffer: Vec::new() }
-    }
-
- /// Appends uncompressed bytes to the stream.
-    pub fn write(&mut self, chunk: &[u8]) {
-        self.buffer.extend_from_slice(chunk);
-    }
-
- /// Finalizes and returns the compressed RFC 1952 `gzip` payload.
-    pub fn finish(self) -> Vec<u8> {
-        gzip_compress(&self.buffer)
-    }
-}
-
-/// Incremental `gzip` decoder enforcing both absolute byte and expansion-ratio caps.
-#[derive(Debug, Clone)]
-pub struct GzipStreamDecoder {
-    buffer: Vec<u8>,
-    max_output_bytes: usize,
-    max_expansion_ratio: usize,
-}
-
-impl GzipStreamDecoder {
- /// Creates a bounded `gzip` stream decoder.
-    pub const fn new(max_output_bytes: usize, max_expansion_ratio: usize) -> Self {
-        Self {
-            buffer: Vec::new(),
-            max_output_bytes,
-            max_expansion_ratio,
-        }
-    }
-
- /// Appends compressed input bytes without exceeding `max_output_bytes`.
- ///
- /// # Errors
- ///
- /// Returns [`CodecError::SizeLimitExceeded`] if compressed input exceeds `max_output_bytes`.
-    pub fn push(&mut self, chunk: &[u8]) -> Result<(), CodecError> {
-        if self.buffer.len().saturating_add(chunk.len()) > self.max_output_bytes {
-            return Err(CodecError::SizeLimitExceeded);
-        }
-        self.buffer.extend_from_slice(chunk);
-        Ok(())
-    }
-
- /// Decompresses the buffered stream while enforcing `max_output_bytes` and `max_expansion_ratio`.
- ///
- /// # Errors
- ///
- /// Returns [`CodecError::DecompressionBomb`] if corrupt or exceeding output or ratio limits.
-    pub fn finish(self) -> Result<Vec<u8>, CodecError> {
-        let ratio_cap = self
-            .buffer
-            .len()
-            .saturating_mul(self.max_expansion_ratio.max(1));
-        let cap = self.max_output_bytes.min(ratio_cap);
-        gzip_decompress_bounded(&self.buffer, cap)
-    }
 }
 
 #[cfg(test)]

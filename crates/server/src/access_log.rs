@@ -32,7 +32,7 @@ pub type AccessLogCompletionHook = Arc<dyn Fn(&LogCapture, u16) + Send + Sync>;
 /// Runtime access-log configuration shared across connections.
 #[derive(Clone)]
 pub(crate) struct AccessLogRuntime {
-    sink: Arc<dyn LogSink>,
+    pub(crate) sink: Arc<dyn LogSink>,
     mode: AccessLogMode,
     sample_permille: u32,
     subject_mode: AccessLogSubjectMode,

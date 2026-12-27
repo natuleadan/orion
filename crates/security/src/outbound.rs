@@ -66,7 +66,8 @@ impl HeaderSanitize {
 fn is_bidi(character: char) -> bool {
     matches!(
         character,
-        '\u{200E}'
+        '\u{061C}'
+            | '\u{200E}'
             | '\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2066}'..='\u{2069}'
@@ -83,6 +84,7 @@ mod tests {
         assert!(HeaderSanitize::validate_location("https://ok.example/%0d%0aX:1").is_err());
         assert!(HeaderSanitize::validate_location("//evil.example").is_err());
         assert!(HeaderSanitize::validate_location("https://ok.example/\u{202e}").is_err());
+        assert!(HeaderSanitize::validate_location("https://ok.example/\u{061c}").is_err());
         let clean = HeaderSanitize::sanitize_component("ok\r\nexample%0d%0a\u{202e}");
         assert_eq!(clean, "okexample");
     }

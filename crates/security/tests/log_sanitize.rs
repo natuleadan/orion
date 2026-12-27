@@ -45,6 +45,13 @@ fn c0_c1_bidi_and_separator_controls_are_escaped() {
         "a\\u{0007}b\\u{0008}c\\u{007F}d\\u{009B}e\\u{061C}f\\u{200E}g\\u{200F}h\\u{202E}i\\u{2066}j\\u{2028}k\\u{2029}l",
         "printable text survives between escapes"
     );
+
+    let invisibles = "x\u{00ad}\u{034f}\u{200b}\u{2060}\u{feff}\u{fe0f}\u{3164}y";
+    let safe_inv = escape_log_value(invisibles);
+    assert_eq!(
+        safe_inv,
+        "x\\u{00AD}\\u{034F}\\u{200B}\\u{2060}\\u{FEFF}\\u{FE0F}\\u{3164}y"
+    );
 }
 
 #[test]

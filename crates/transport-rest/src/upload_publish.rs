@@ -1,17 +1,20 @@
 //! Atomic durable publication: write to a sibling temporary, sync, rename.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::server::upload::SpoolError;
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-static LAST_PRUNE_SECS: AtomicU64 = AtomicU64::new(0);
+static LAST_PRUNE_BY_DIR: OnceLock<Mutex<BTreeMap<PathBuf, u64>>> = OnceLock::new();
 
 const PRUNE_INTERVAL_SECS: u64 = 600;
+const MAX_TRACKED_PRUNE_DIRS: usize = 64;
 
 fn parent_dir(destination: &Path) -> &Path {
     match destination.parent() {
@@ -62,15 +65,27 @@ pub(crate) fn prune_abandoned_staging_files(parent: &Path) {
 fn maybe_prune_abandoned_staging_files(parent: &Path) {
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    let prev = LAST_PRUNE_SECS.load(Ordering::Relaxed);
-    if prev != 0 && now_secs.saturating_sub(prev) < PRUNE_INTERVAL_SECS {
-        return;
-    }
-    if LAST_PRUNE_SECS
-        .compare_exchange(prev, now_secs.max(1), Ordering::AcqRel, Ordering::Relaxed)
-        .is_ok()
-    {
+        .map_or(0, |elapsed| elapsed.as_secs())
+        .max(1);
+    let table = LAST_PRUNE_BY_DIR.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let should_prune = {
+        let mut guard = match table.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(&prev) = guard.get(parent)
+            && now_secs.saturating_sub(prev) < PRUNE_INTERVAL_SECS
+        {
+            false
+        } else {
+            if guard.len() >= MAX_TRACKED_PRUNE_DIRS && !guard.contains_key(parent) {
+                guard.clear();
+            }
+            guard.insert(parent.to_path_buf(), now_secs);
+            true
+        }
+    };
+    if should_prune {
         prune_abandoned_staging_files(parent);
     }
 }
@@ -124,6 +139,11 @@ where
         return Err(SpoolError::Publish);
     };
     fill(&mut output)?;
+    if let Ok(existing) = std::fs::symlink_metadata(destination)
+        && existing.is_file()
+    {
+        let _ = output.set_permissions(existing.permissions());
+    }
     output.sync_all().map_err(|_error| SpoolError::Publish)?;
     drop(output);
     std::fs::rename(&guard.path, destination).map_err(|_error| SpoolError::Publish)?;
@@ -189,6 +209,24 @@ mod tests {
         });
         assert!(failed.is_err());
         assert_eq!(std::fs::read(&dest).expect("read dest"), b"previous");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_preserves_existing_destination_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch_dir("perms");
+        std::fs::create_dir_all(&dir).expect("seed dir");
+        let dest = dir.join("secret.bin");
+        std::fs::write(&dest, b"old").expect("seed dest");
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        publish_atomic(&dest, |output| {
+            output.write_all(b"new").map_err(|_error| SpoolError::Publish)
+        })
+        .expect("publish succeeds");
+        let mode = std::fs::metadata(&dest).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "replacement must preserve existing file mode");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

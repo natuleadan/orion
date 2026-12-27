@@ -82,6 +82,10 @@ impl InMemoryCacheStore {
     }
 
     /// Creates a deterministic [`InMemoryCacheStore`] with an explicit [`Clock`] and capacity.
+    ///
+    /// Capacities below `64` use a single shard for exact bounds; larger
+    /// capacities partition across 16 shards (`per_shard_cap = ceil(cap / 16)`,
+    /// up to `cap + 15` entries total) with O(1) sampled approximate-LRU eviction.
     pub fn with_clock(clock: Arc<dyn Clock + Send + Sync>, max_entries: usize) -> Self {
         let cap = max_entries.max(1);
         let shard_count = if cap < 64 { 1 } else { CACHE_SHARDS };

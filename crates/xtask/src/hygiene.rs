@@ -82,6 +82,9 @@ fn walk(root: &Path, dir: &Path, errors: &mut Vec<String>, sources: &mut Vec<(st
         if has_cjk(&content) {
             errors.push(format!("{rel} contains non-ASCII CJK characters"));
         }
+        if has_invisible_or_bidi(&content) {
+            errors.push(format!("{rel} contains hidden bidirectional or zero-width control characters"));
+        }
         if ext == "md" {
             check_md_hyphens(&rel.to_string(), &content, errors);
         }
@@ -183,6 +186,18 @@ fn check_md_hyphens(rel: &str, content: &str, errors: &mut Vec<String>) {
     }
 }
 
+fn has_invisible_or_bidi(text: &str) -> bool {
+    text.char_indices().any(|(idx, ch)| {
+        matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        ) || (idx > 0 && ch == '\u{FEFF}')
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::check;
@@ -238,6 +253,20 @@ mod tests {
         assert!(!check(&root), "expected hygiene to fail on an undeclared module file");
         let _ = fs::write(src.join("lib.rs"), "pub mod orphan;\npub fn root() {}\n");
         assert!(check(&root), "expected hygiene to pass once the module is declared");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_trojan_source_bidi_and_invisible_characters() {
+        let root = temp_dir("bidi");
+        let src = root.join("crates").join("sample").join("src");
+        let _ = fs::create_dir_all(&src);
+        let _ = fs::write(src.join("lib.rs"), "pub fn ok() { /* \u{202E} */ }\n");
+        assert!(!check(&root), "raw bidi override must fail hygiene");
+        let _ = fs::write(src.join("lib.rs"), "pub fn ok() { /* \u{061C} */ }\n");
+        assert!(!check(&root), "raw arabic letter mark must fail hygiene");
+        let _ = fs::write(src.join("lib.rs"), "pub fn ok() {}\n");
+        assert!(check(&root), "clean ASCII source passes hygiene");
         let _ = fs::remove_dir_all(&root);
     }
 }

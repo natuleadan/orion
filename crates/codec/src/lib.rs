@@ -49,6 +49,8 @@ pub mod toml;
 pub mod toml_config;
 #[cfg(feature = "compression")]
 pub mod compression;
+#[cfg(feature = "compression")]
+mod compression_stream;
 
 #[cfg(feature = "alloc")]
 pub use content_codec::{CodecEntry, CodecValue, sanitize_csv_cell, select as select_content_codec};

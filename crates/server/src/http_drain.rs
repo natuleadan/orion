@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
+use orion_contracts::LogSink;
 use orion_mux::mux::ProtocolMux;
+use orion_runtime::InFlightTracker;
 
 /// Drains all adapters once, bounded by `timeout_ms`, then drains the WSS gateway.
 pub(crate) async fn drain(
@@ -10,11 +12,59 @@ pub(crate) async fn drain(
     #[cfg(feature = "wss")] wss: Option<&crate::wss_gateway::WssGateway>,
     timeout_ms: u64,
 ) {
-    let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), mux.drain_all(timeout_ms)).await;
+    drain_with_diagnostics(
+        mux,
+        #[cfg(feature = "wss")]
+        wss,
+        timeout_ms,
+        None,
+        None,
+    )
+    .await;
+}
+
+/// Drains all adapters bounded by `timeout_ms`, emitting sanitized diagnostics
+/// for any operations still active in `tracker` if the deadline elapses.
+pub(crate) async fn drain_with_diagnostics(
+    mux: &ProtocolMux,
+    #[cfg(feature = "wss")] wss: Option<&crate::wss_gateway::WssGateway>,
+    timeout_ms: u64,
+    tracker: Option<&InFlightTracker>,
+    sink: Option<&dyn LogSink>,
+) {
+    let timed_out = tokio::time::timeout(Duration::from_millis(timeout_ms), mux.drain_all(timeout_ms))
+        .await
+        .is_err();
+    if let Some(tracker) = tracker
+        && (timed_out || tracker.active_count() > 0)
+    {
+        let _ = report_stuck_operations(tracker, sink);
+    }
     #[cfg(feature = "wss")]
     if let Some(gateway) = wss {
         gateway.shutdown_drain();
     }
+}
+
+/// Logs every operation currently active in `tracker` through `sink` with
+/// escaped fields and returns the number of active entries observed.
+pub(crate) fn report_stuck_operations(
+    tracker: &InFlightTracker,
+    sink: Option<&dyn LogSink>,
+) -> usize {
+    let stuck = tracker.snapshot();
+    if let Some(sink) = sink {
+        for op in &stuck {
+            let elapsed_ms = op.elapsed.as_millis().to_string();
+            let line = orion_security::format_structured_log(&[
+                ("event", "drain_in_flight"),
+                ("operation", &op.label),
+                ("elapsed_ms", &elapsed_ms),
+            ]);
+            sink.emit(&line);
+        }
+    }
+    stuck.len()
 }
 
 #[cfg(test)]
@@ -69,5 +119,30 @@ mod tests {
             .block_on(drain(&mux, #[cfg(feature = "wss")] None, 20_u64));
         assert!(started.elapsed() < Duration::from_millis(150));
         let _ = Arc::new(1_u8);
+    }
+
+    #[test]
+    fn drain_with_diagnostics_reports_stuck_in_flight_operations() {
+        use std::sync::Mutex;
+
+        #[derive(Debug, Default)]
+        struct CaptureSink(Mutex<Vec<String>>);
+        impl LogSink for CaptureSink {
+            fn emit(&self, line: &str) {
+                self.0.lock().expect("sink lock").push(String::from(line));
+            }
+            fn flush(&self) {}
+            fn close(&self) {}
+        }
+
+        let tracker = InFlightTracker::new();
+        let _held = tracker.enter("http:127.0.0.1:4242\r\ninjected");
+        let sink = CaptureSink::default();
+        let count = report_stuck_operations(&tracker, Some(&sink));
+        assert_eq!(count, 1);
+        let lines = sink.0.lock().expect("sink lock");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("event=drain_in_flight"));
+        assert!(lines[0].contains("http:127.0.0.1:4242\\r\\ninjected"));
     }
 }
