@@ -21,7 +21,7 @@ Library import path stays `orion_transport_rest` regardless of the package name.
 
 - `tls` — TLS configuration for REST transports.
 - `compression` — Bounded text compression helpers.
-- `openapi` — enables `codec/openapi` transitively (no transport-rest surfaces; `OpenAPI` serving is in facade/`codec`).
+- `openapi` — enables `codec/openapi` transitively (no transport-rest surfaces; `OpenAPI` serving is in `orion-server`/`codec`).
 - `sse` — Server-Sent Events streaming.
 - `assets` — Static asset serving.
 - `crypto` — HMAC presigned asset URLs + `EncryptedBody` extractor.
@@ -29,7 +29,7 @@ Library import path stays `orion_transport_rest` regardless of the package name.
 
 ## When to use it
 
-Use it directly when you build your own HTTP/1.1 or HTTP/2-cleartext serving loop and need the REST primitives underneath: routing, request extraction, assets, multipart and SSE types. Tier 4 transport adapter. Composed services should use the facade `rest` feature, which wires this transport into the pipeline for you.
+Use it directly when you build your own HTTP/1.1 or HTTP/2-cleartext serving loop and need the REST primitives underneath: routing, request extraction, assets, multipart and SSE types. Tier 4 transport adapter. Composed services should use the `orion-server` `rest` feature, which wires this transport into the pipeline for you.
 
 ## Documentation
 

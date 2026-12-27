@@ -24,7 +24,7 @@ Library import path stays `orion_security` regardless of the package name.
 
 ## When to use it
 
-Use it directly for standalone security policies — CSRF cookie modes, CORS, security headers and rate-limit primitives — in transports or applications that do not use the facade pipeline. Tier 2, above `contracts`. The facade serving path applies its own defaults; override them per route there instead of re-implementing checks here.
+Use it directly for standalone security policies — CSRF cookie modes, CORS, security headers and rate-limit primitives — in transports or applications that do not use the `orion-server` pipeline. Tier 2, above `contracts`. The `orion-server` serving path applies its own defaults; override them per route there instead of re-implementing checks here.
 
 ## Documentation
 

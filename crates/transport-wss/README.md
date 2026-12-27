@@ -25,7 +25,7 @@ Library import path stays `orion_transport_wss` regardless of the package name.
 
 ## When to use it
 
-Use it directly for WebSocket Secure sessions — framing, message handling and the outbound WSS client path — below the facade. Tier 4 transport adapter. In a composed service enable the facade `wss` (serving) or `outbound-wss` (client) feature instead.
+Use it directly for WebSocket Secure sessions — framing, message handling and the outbound WSS client path — below the `orion-server`. Tier 4 transport adapter. In a composed service enable the `orion-server` `wss` (serving) or `outbound-wss` (client) feature instead.
 
 ## Documentation
 

@@ -49,7 +49,7 @@ Library import path stays `orion_pq` regardless of the package name.
 
 ## When to use it
 
-Use it directly to build hybrid post-quantum key exchange or signatures (X25519 foundation plus ML-KEM/ML-DSA/SLH-DSA trait surface), including on `no_std` targets with the `alloc` feature. Tier 1. Servers normally enable the facade `pq` feature instead; depend on this crate when you need the parameter sets or the traits themselves.
+Use it directly to build hybrid post-quantum key exchange or signatures (X25519 foundation plus ML-KEM/ML-DSA/SLH-DSA trait surface), including on `no_std` targets with the `alloc` feature. Tier 1. Servers normally enable the `orion-server` `pq` feature instead; depend on this crate when you need the parameter sets or the traits themselves.
 
 ## Documentation
 

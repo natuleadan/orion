@@ -30,7 +30,7 @@ Library import path stays `orion_codec` regardless of the package name.
 
 ## When to use it
 
-Use it directly for the wire-adjacent utilities services need alongside a transport: JSON and TOML (de)serialisation, compression levels, `OpenAPI` schema types, and SSE decoding. Tier 1: above `contracts`/`crypto`, below transports. If you only need those formats inside a facade pipeline, enable the matching facade feature instead of depending on the codec yourself.
+Use it directly for the wire-adjacent utilities services need alongside a transport: JSON and TOML (de)serialisation, compression levels, `OpenAPI` schema types, and SSE decoding. Tier 1: above `contracts`/`crypto`, below transports. If you only need those formats inside an `orion-server` pipeline, enable the matching `orion-server` feature instead of depending on the codec yourself.
 
 ## Documentation
 

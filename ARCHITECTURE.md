@@ -1,6 +1,6 @@
 # Architecture Guide
 
-This repository is a Cargo workspace monorepo of a **hexagonal multi-crate microkernel**. Crate dependencies follow tier rules (tier 0 `natuleadan-orion-contracts`/`natuleadan-orion-crypto`, tier 1 `natuleadan-orion-codec`/`natuleadan-orion-wire`/`natuleadan-orion-pq`, tier 2 `natuleadan-orion-auth`/`natuleadan-orion-security`/`natuleadan-orion-resilience`, tier 3 `natuleadan-orion-runtime`/`natuleadan-orion-data`/`natuleadan-orion-embedded`, tier 4 `natuleadan-orion-transport-*`, tier 5 `natuleadan-orion-facade`, tier 6 `natuleadan-orion-gen`/`xtask`/`natuleadan-orion-cli`) checked by `crates/xtask/tests/architecture.rs`, which permits same-tier dependencies (`dep_tier <= pkg_tier`).
+This repository is a Cargo workspace monorepo of a **hexagonal multi-crate microkernel**. Crate dependencies follow tier rules (tier 0 `natuleadan-orion-contracts`/`natuleadan-orion-crypto`, tier 1 `natuleadan-orion-codec`/`natuleadan-orion-wire`/`natuleadan-orion-pq`, tier 2 `natuleadan-orion-auth`/`natuleadan-orion-security`/`natuleadan-orion-resilience`, tier 3 `natuleadan-orion-runtime`/`natuleadan-orion-data`/`natuleadan-orion-embedded`, tier 4 `natuleadan-orion-transport-*`, tier 5 `natuleadan-orion-mux`/`natuleadan-orion-client`/`natuleadan-orion-adapters`/`natuleadan-orion-server`/`natuleadan-orion-harness`, tier 6 `natuleadan-orion-gen`/`xtask`/`natuleadan-orion-cli`) checked by `crates/xtask/tests/architecture.rs`, which permits same-tier dependencies (`dep_tier <= pkg_tier`).
 
 ## Dependency Direction
 
@@ -18,7 +18,7 @@ flowchart LR
     Repository --> Entity
 ```
 
-Generated-scaffold intent (`natuleadan-orion-gen` output only): the diagram describes the file roles the generator emits. Workspace crates do not follow this file layout yet — live requests enter through the facade `ProtocolMux` pipeline.
+Generated-scaffold intent (`natuleadan-orion-gen` output only): the diagram describes the file roles the generator emits. Workspace crates do not follow this file layout yet — live requests enter through the `orion-server` `ProtocolMux` pipeline.
 
 ## Module Structure (`natuleadan-orion-gen` 8-File Domain Pattern: mod.rs + 6 layer files + custom.rs)
 
@@ -37,7 +37,7 @@ Every generated business domain is organized into eight single-purpose files:
 
 1. Generate a new domain scaffold with `cargo run -p natuleadan-orion-cli -- gen <domain> [<out_dir>]` (or install the `orion` binary from `apps/cli` first; `<out_dir>` defaults to `src/modules`; use `regen` to regenerate preserving `custom.rs`) (`crates/gen` + `apps/cli`).
 2. Keep Tier 0–2 crates (`natuleadan-orion-contracts`, `natuleadan-orion-crypto`, `natuleadan-orion-codec`, `natuleadan-orion-wire`, `natuleadan-orion-pq`, `natuleadan-orion-auth`, `natuleadan-orion-security`, `natuleadan-orion-resilience`) `#![no_std]`-compatible and dependency-minimal; tiers are defined in `crate_tier` in `crates/xtask/tests/architecture.rs`.
-3. Keep transport adapters (`natuleadan-orion-transport-rest`, `natuleadan-orion-transport-wss`, `natuleadan-orion-transport-grpc`, `natuleadan-orion-transport-h3`) behind opt-in features in `natuleadan-orion-facade` (`default = []`).
+3. Keep transport adapters (`natuleadan-orion-transport-rest`, `natuleadan-orion-transport-wss`, `natuleadan-orion-transport-grpc`, `natuleadan-orion-transport-h3`) behind opt-in features in `natuleadan-orion-server` (`default = []`).
 4. Run `cargo xtask validate` to verify all eight gates pass. `cargo xtask profiles` (17 compile cells) is a separate CI job and is not part of that total.
 
 ## Workspace Layout (abridged)
@@ -64,7 +64,11 @@ This repository is a Cargo workspace monorepo:
 │   ├── transport-wss/
 │   ├── transport-grpc/
 │   ├── transport-h3/
-│   ├── facade/
+│   ├── adapters/
+│   ├── client/
+│   ├── harness/
+│   ├── mux/
+│   ├── server/
 │   ├── gen/
 │   ├── lint-fixture/             # Workspace-excluded lint-check fixture crate
 │   └── xtask/                    # Sovereign automation and 8-gate validation engine
@@ -89,7 +93,7 @@ Preferred conventions (not enforced by `architecture.rs`):
 
 - **Typed Errors**: Domain failures use a `#[non_exhaustive]` enum implementing `Display` and `std::error::Error`, never string errors.
 - **Common Traits**: Public value types derive `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, and `Hash`; shared collaborators are `Send + Sync`.
-- **Compile-Time Locks**: `crates/xtask/tests/architecture.rs` enforces DAG layers, `default = []` on `natuleadan-orion-facade`, the 15-crate external `[dependencies]` whitelist and exact-pin rule, and lint invariants.
+- **Compile-Time Locks**: `crates/xtask/tests/architecture.rs` enforces DAG layers, `default = []` on `natuleadan-orion-server`, the 15-crate external `[dependencies]` whitelist and exact-pin rule, and lint invariants.
 
 ## Inter-Constellation Boundary
 

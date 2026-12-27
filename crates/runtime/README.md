@@ -28,7 +28,7 @@ Library import path stays `orion_runtime` regardless of the package name.
 
 ## When to use it
 
-Use it directly for application lifecycle machinery — component registry, lifecycle hooks and scopes, background work queues, events and cache — when you are building your own runtime or embedding Orion pieces in a host. Tier 3. Facade applications get this machinery through the facade itself and rarely depend on it directly.
+Use it directly for application lifecycle machinery — component registry, lifecycle hooks and scopes, background work queues, events and cache — when you are building your own runtime or embedding Orion pieces in a host. Tier 3. Facade applications get this machinery through the `orion-server` itself and rarely depend on it directly.
 
 ## Documentation
 

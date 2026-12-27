@@ -28,7 +28,7 @@ Library import path stays `orion_wire` regardless of the package name.
 
 ## When to use it
 
-Use it directly for the binary protocol layer — TLV records, framing (COBS/CRC), cursors over caller buffers and bounded reassembly — when you speak to constrained nodes or implement a gateway. Tier 1 and `no_std` with `alloc`/`pq` features. Server applications usually meet it through the facade `pq` or `wire-gateway` features.
+Use it directly for the binary protocol layer — TLV records, framing (COBS/CRC), cursors over caller buffers and bounded reassembly — when you speak to constrained nodes or implement a gateway. Tier 1 and `no_std` with `alloc`/`pq` features. Server applications usually meet it through the `orion-server` `pq` or `wire-gateway` features.
 
 ## Documentation
 

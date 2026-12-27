@@ -5,8 +5,8 @@ Technical operating rules for this Rust repository.
 ## 1. Repository Scope
 
 - Protocol-agnostic universal Rust service framework and factored domain schemas.
-- Pure-Cargo hexagonal multi-crate workspace (`crates/contracts`, `crypto`, `codec`, `wire`, `pq`, `auth`, `security`, `resilience`, `runtime`, `data`, `embedded`, `transport-rest`, `transport-wss`, `transport-grpc`, `transport-h3`, `facade`, `gen`, `xtask`, `apps/cli`); no Node.js or Python runtime tooling (`package.json`, `pnpm-lock.yaml`, `husky`, `.prettierrc` are forbidden).
-- Per-crate documentation index — each workspace crate's `README.md` is its landing page and its crate-level rustdoc source (`#![doc = include_str!("../README.md")]` in `src/lib.rs`); start there for purpose, usage and the feature table: `crates/contracts/README.md`, `crates/crypto/README.md`, `crates/codec/README.md`, `crates/wire/README.md`, `crates/pq/README.md`, `crates/auth/README.md`, `crates/security/README.md`, `crates/resilience/README.md`, `crates/runtime/README.md`, `crates/data/README.md`, `crates/embedded/README.md`, `crates/transport-rest/README.md`, `crates/transport-wss/README.md`, `crates/transport-grpc/README.md`, `crates/transport-h3/README.md`, `crates/facade/README.md`, `crates/gen/README.md`, `apps/cli/README.md`. Internal `crates/xtask` and workspace-excluded `crates/lint-fixture` have no README.
+- Pure-Cargo hexagonal multi-crate workspace (`crates/contracts`, `crypto`, `codec`, `wire`, `pq`, `auth`, `security`, `resilience`, `runtime`, `data`, `embedded`, `transport-rest`, `transport-wss`, `transport-grpc`, `transport-h3`, `mux`, `client`, `adapters`, `server`, `harness`, `gen`, `xtask`, `apps/cli`); no Node.js or Python runtime tooling (`package.json`, `pnpm-lock.yaml`, `husky`, `.prettierrc` are forbidden).
+- Per-crate documentation index — each workspace crate's `README.md` is its landing page and its crate-level rustdoc source (`#![doc = include_str!("../README.md")]` in `src/lib.rs`); start there for purpose, usage and the feature table: `crates/contracts/README.md`, `crates/crypto/README.md`, `crates/codec/README.md`, `crates/wire/README.md`, `crates/pq/README.md`, `crates/auth/README.md`, `crates/security/README.md`, `crates/resilience/README.md`, `crates/runtime/README.md`, `crates/data/README.md`, `crates/embedded/README.md`, `crates/transport-rest/README.md`, `crates/transport-wss/README.md`, `crates/transport-grpc/README.md`, `crates/transport-h3/README.md`, `crates/mux/README.md`, `crates/client/README.md`, `crates/adapters/README.md`, `crates/server/README.md`, `crates/harness/README.md`, `crates/gen/README.md`, `apps/cli/README.md`. Internal `crates/xtask` and workspace-excluded `crates/lint-fixture` have no README.
 
 ## 2. Toolchain & Validation
 
@@ -17,7 +17,7 @@ Technical operating rules for this Rust repository.
 
 ## 3. Code Layout & Architecture
 
-- Organize each crate as a focused single-purpose unit with unidirectional dependencies (`contracts`/`crypto` tier 0, `codec`/`wire`/`pq` tier 1, `auth`/`security`/`resilience` tier 2, `runtime`/`data`/`embedded` tier 3, `transport-*` tier 4, `facade` tier 5, `gen`/`xtask`/`cli` tier 6).
+- Organize each crate as a focused single-purpose unit with unidirectional dependencies (`contracts`/`crypto` tier 0, `codec`/`wire`/`pq` tier 1, `auth`/`security`/`resilience` tier 2, `runtime`/`data`/`embedded` tier 3, `transport-*` tier 4, `mux`/`client`/`adapters`/`server`/`harness` tier 5, `gen`/`xtask`/`cli` tier 6).
 - Enforce unidirectional imports in `natuleadan-orion-gen` output only (workspace crates are not organized this way; see `ARCHITECTURE.md`): `controller` calls `service` and `dto` (never `repository`); `entity` and `dto` must not import `service`, `repository`, or `controller`.
 - Keep sibling constellations completely decoupled: never add another constellation crate to `Cargo.toml`; communicate strictly over wire protocols (REST, WebSocket/WSS, gRPC, HTTP/3).
 

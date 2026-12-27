@@ -23,7 +23,7 @@ Library import path stays `orion_transport_h3` regardless of the package name.
 
 ## When to use it
 
-Use it directly for HTTP/3 over QUIC — streams, settings and the server primitives — when you run your own QUIC loop. Tier 4 transport adapter. In a composed service enable the facade `http3` feature; classic ESP32-class targets are not compiled in CI (the RISC-V profile stands in).
+Use it directly for HTTP/3 over QUIC — streams, settings and the server primitives — when you run your own QUIC loop. Tier 4 transport adapter. In a composed service enable the `orion-server` `http3` feature; classic ESP32-class targets are not compiled in CI (the RISC-V profile stands in).
 
 ## Documentation
 

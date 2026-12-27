@@ -26,7 +26,7 @@ Library import path stays `orion_auth` regardless of the package name.
 
 ## When to use it
 
-Use it directly for identities, sessions and cookies — session ids and builders, cookie transport policies, principals and token handling — when authentication is a module of your own application rather than part of the serving pipeline. Tier 2. For pipeline-integrated auth (guards, JWKS/OAuth wiring) enable the facade `auth` feature.
+Use it directly for identities, sessions and cookies — session ids and builders, cookie transport policies, principals and token handling — when authentication is a module of your own application rather than part of the serving pipeline. Tier 2. For pipeline-integrated auth (guards, JWKS/OAuth wiring) enable the `orion-server` `auth` feature.
 
 ## Documentation
 

@@ -24,7 +24,7 @@ Library import path stays `orion_resilience` regardless of the package name.
 
 ## When to use it
 
-Use it directly for the resilience primitives — retry policies, circuit breakers, bulkheads and rate limiters — around calls you make yourself, including outbound clients. Tier 2. Inside a facade service the same primitives are wired by the `resilience` feature; enabling both is only useful for separate call paths.
+Use it directly for the resilience primitives — retry policies, circuit breakers, bulkheads and rate limiters — around calls you make yourself, including outbound clients. Tier 2. Inside an `orion-server` service the same primitives are wired by the `resilience` feature; enabling both is only useful for separate call paths.
 
 ## Documentation
 

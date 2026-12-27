@@ -18,7 +18,7 @@ Orion is a sovereign, protocol-agnostic universal framework and modular runtime 
 
 ### What is inside
 
-Orion implements a hexagonal multi-crate microkernel (`natuleadan-orion-{contracts,crypto,codec,wire,pq,auth,security,resilience,runtime,data,embedded,transport-rest,transport-wss,transport-grpc,transport-h3,facade,gen}`, `xtask`, `natuleadan-orion-cli` — directory names under `crates/` are the short forms; library import names remain `orion_*`) governed by eight native validation gates and a 3-day dependency cooldown (applied ad hoc by `cargo xtask validate`; plain `cargo` builds are not gated; offline corpus replay runs separately in scheduled jobs, see §8).
+Orion implements a hexagonal multi-crate microkernel (`natuleadan-orion-{contracts,crypto,codec,wire,pq,auth,security,resilience,runtime,data,embedded,transport-rest,transport-wss,transport-grpc,transport-h3,mux,client,adapters,server,harness,gen}`, `xtask`, `natuleadan-orion-cli` — directory names under `crates/` are the short forms; library import names remain `orion_*`) governed by eight native validation gates and a 3-day dependency cooldown (applied ad hoc by `cargo xtask validate`; plain `cargo` builds are not gated; offline corpus replay runs separately in scheduled jobs, see §8).
 
 > **Current scope:** core contracts, `#![no_std]` cores (11 crates — contracts, crypto, codec, wire, pq, auth, security, resilience, data, embedded, transport-wss — counted in `typecheck.rs`; see §8), runtime lifecycle, REST/WSS/gRPC/`http3` (QUIC) transports, `wire-gateway`, `ProtocolMux`, `natuleadan-orion-gen`, `apps/cli`, `natuleadan-orion-data`, and 25 active `fuzz/` targets.
 
@@ -60,14 +60,14 @@ git config core.hooksPath .githooks
 cargo xtask validate
 ```
 
-Depend by `path` or `git` (branch `dev` for current development, or `main` once a release is promoted there; pin `rev` for reproducibility). Package names are `natuleadan-orion-*`; library import names stay `orion_*` (e.g. package `natuleadan-orion-facade`, lib `orion_facade`). Crates are not published to crates.io and there is no `version =` form; use `git` with `branch`/`rev`, or `path = "<checkout>/crates/facade"` when vendoring. Current consumption from the `dev` branch:
+Depend by `path` or `git` (branch `dev` for current development, or `main` once a release is promoted there; pin `rev` for reproducibility). Package names are `natuleadan-orion-*`; library import names stay `orion_*` (e.g. package `natuleadan-orion-server`, lib `orion_server`). Crates are not published to crates.io and there is no `version =` form; use `git` with `branch`/`rev`, or `path = "<checkout>/crates/server"` when vendoring. Current consumption from the `dev` branch:
 
 ```toml
 [dependencies]
-natuleadan-orion-facade = { git = "https://github.com/natuleadan/orion", branch = "dev", features = ["rest", "pq"] }
+natuleadan-orion-server = { git = "https://github.com/natuleadan/orion", branch = "dev", features = ["rest", "pq"] }
 ```
 
-Pin `rev = "<commit-sha>"` instead of `branch = "dev"` for reproducible builds. The 17 consumer profiles (runtime class × capability × target, §8 note) document which feature sets compile on each device class; workspace-crate READMEs under `crates/*/README.md` (internal `xtask` and workspace-excluded `lint-fixture` have none) carry each package's own feature table — see [`crates/facade/README.md`](crates/facade/README.md) for the facade feature definitions used above.
+Pin `rev = "<commit-sha>"` instead of `branch = "dev"` for reproducible builds. The 17 consumer profiles (runtime class × capability × target, §8 note) document which feature sets compile on each device class; workspace-crate READMEs under `crates/*/README.md` (internal `xtask` and workspace-excluded `lint-fixture` have none) carry each package's own feature table — see [`crates/server/README.md`](crates/server/README.md) for the server feature definitions used above.
 
 Other native `xtask` operations:
 
@@ -106,7 +106,7 @@ sequenceDiagram
     Ctrl-->>Target: responsePayload
 ```
 
-This is the intended shape for hand-written domain modules. No workspace crate is organized this way yet (there are no `controller.rs`/`service.rs`/`repository.rs` files outside the generator templates); live requests enter through the facade `ProtocolMux` pipeline.
+This is the intended shape for hand-written domain modules. No workspace crate is organized this way yet (there are no `controller.rs`/`service.rs`/`repository.rs` files outside the generator templates); live requests enter through the `orion-server` `ProtocolMux` pipeline.
 
 ## 7. Status
 
@@ -129,7 +129,11 @@ This is the intended shape for hand-written domain modules. No workspace crate i
 `transport-wss` — WebSocket Secure serving and outbound WSS.
 `transport-grpc` — native gRPC services and clients.
 `transport-h3` — HTTP/3 over QUIC.
-`facade` — composed service surface: `App`, mux pipeline, serving, outbound client, `TestHarness`.
+`mux` — protocol sniffing and dispatch core, adapter traits.
+`client` — SSRF-guarded outbound clients.
+`adapters` — HTTP/3, gRPC wire gateway/sessions, MCP adapters.
+`server` — composed service surface: `App`, pipeline serving, WSS/OpenAPI adapters.
+`harness` — isolated test harness and test client.
 `gen` — eight-file scaffold generator.
 `apps/cli` — the `orion` inspection, diagnostics and generation CLI.
 Internal (no per-crate README): `xtask` — the validation engine behind the gates above; `lint-fixture` — workspace-excluded lint-check fixture.
@@ -166,7 +170,7 @@ The `orion` CLI (`apps/cli/`) provides `start` (dry-run plan), `routes`, `openap
 | Gate (counted in `TOTAL PASS=8`) | Command (via `cargo xtask validate`) | Purpose |
 | :--- | :--- | :--- |
 | `lint` (incl. `lint-check` sub-check, counted as 1) | `cargo clippy --workspace --all-targets --all-features -- -D warnings` + `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`, then `lint_check::check_inner` over `crates/lint-fixture` | Zero-warning clippy/rustdoc; every `lints/lints.toml` entry must fire (or be a documented exclusion) in the fixture |
-| `typecheck` | `cargo check --workspace --all-targets`; facade `wss`-only check; 11 `no_std` crates on wasm32/riscv32/thumbv7em; 13-cell feature matrix; PQ absent/present in `cargo tree` | Host + cross-target type verification |
+| `typecheck` | `cargo check --workspace --all-targets`; adapters `wss`-only check; 11 `no_std` crates on wasm32/riscv32/thumbv7em; 13-cell feature matrix; PQ absent/present in `cargo tree` | Host + cross-target type verification |
 | `unit tests` | `cargo test --workspace --lib` + `cargo test --workspace --doc` | Library tests and doc examples |
 | `integration and architecture tests` | requires ≥11 `tests/corpus` dirs and a passing lint-check, then `cargo test --workspace --test '*' --all-features` | Integration flows and `crates/xtask/tests/architecture.rs` tripwires |
 | `cooldown` | `.github/dependabot.yml` contains `default-days: 3`, then `cargo --config 'resolver.min-publish-age="3 days"' check --workspace` | 3-day publish-age cooldown (ad hoc `--config`, see §3) |
@@ -176,7 +180,7 @@ The `orion` CLI (`apps/cli/`) provides `start` (dry-run plan), `routes`, `openap
 
 > **Not counted in `TOTAL PASS=8`:** `cargo xtask profiles` (CI job `consumer-profiles`, `.github/workflows/validate.yml`) compile-checks 17 cells from `crates/xtask/src/policy/mod.rs` — runtime class (server/wasm/mcu) × features × target — across 8 installed triples (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `i686-unknown-linux-gnu`, `armv7-unknown-linux-gnueabihf`, `x86_64-pc-windows-msvc`, `wasm32-unknown-unknown`, `riscv32imc-unknown-none-elf`, `thumbv7em-none-eabihf`). It runs `cargo check -p <pkg> --no-default-features --target <triple> [--features …]` only; nothing is executed on wasm/MCU targets.
 >
-> Per-profile package/feature/target cells are defined in `crates/xtask/src/policy/mod.rs` (`CONSUMER_PROFILES`). Per-transport selection on a server target (host default, e.g. `x86_64-unknown-linux-gnu`): package `natuleadan-orion-facade`; REST+TLS = `features = ["rest", "tls"]`; add `"grpc"` for gRPC over TLS (`tls` is weak and needs `rest` and/or `grpc`); WSS = `["wss"]`; HTTP/3 = `["http3"]`; no transport features compiles the core only. See `crates/facade/README.md` for the full feature table.
+> Per-profile package/feature/target cells are defined in `crates/xtask/src/policy/mod.rs` (`CONSUMER_PROFILES`). Per-transport selection on a server target (host default, e.g. `x86_64-unknown-linux-gnu`): package `natuleadan-orion-server`; REST+TLS = `features = ["rest", "tls"]`; add `"grpc"` for gRPC over TLS (`tls` is weak and needs `rest` and/or `grpc`); WSS = `["wss"]`; HTTP/3 = `["http3"]`; no transport features compiles the core only. See `crates/server/README.md` for the full feature table.
 
 ## 9. Documentation
 
@@ -184,7 +188,7 @@ The `orion` CLI (`apps/cli/`) provides `start` (dry-run plan), `routes`, `openap
 - [CONTRIBUTING.md](CONTRIBUTING.md): Issue-first contribution policy, PR workflow, and commit grammar.
 - [SECURITY.md](SECURITY.md): Disclosure procedures, supply-chain controls, and post-quantum SDK scope and evidence.
 - [AGENTS.md](AGENTS.md): Machine-facing instructions for autonomous engineering (operating rules).
-- Per-crate READMEs: [`crates/facade/README.md`](crates/facade/README.md) (pattern for all workspace crates under `crates/*/README.md`) and [`apps/cli/README.md`](apps/cli/README.md) — each package's landing page (purpose, when to use it, install snippet, feature table); their text is also the crate-level rustdoc source via `include_str!`.
+- Per-crate READMEs: [`crates/server/README.md`](crates/server/README.md) (pattern for all workspace crates under `crates/*/README.md`) and [`apps/cli/README.md`](apps/cli/README.md) — each package's landing page (purpose, when to use it, install snippet, feature table); their text is also the crate-level rustdoc source via `include_str!`.
 
 ## 10. Ecosystem & Community
 

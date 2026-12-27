@@ -25,7 +25,7 @@ Library import path stays `orion_data` regardless of the package name.
 
 ## When to use it
 
-Use it directly for the data-layer contracts — driver ports, query specs, cursor pagination signing, unit-of-work, ledger and outbox records — with the shipped in-memory drivers for tests. Tier 3. Real drivers live in your application behind these ports; the facade `data` feature re-exports this surface for composed services.
+Use it directly for the data-layer contracts — driver ports, query specs, cursor pagination signing, unit-of-work, ledger and outbox records — with the shipped in-memory drivers for tests. Tier 3. Real drivers live in your application behind these ports; the `orion-server` `data` feature re-exports this surface for composed services.
 
 ## Documentation
 

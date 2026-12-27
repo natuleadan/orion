@@ -28,7 +28,7 @@ Library import path stays `orion_transport_grpc` regardless of the package name.
 
 ## When to use it
 
-Use it directly for native gRPC services and clients over the shared wire schema, including the local transport and outbound paths. Tier 4 transport adapter. In a composed service enable the facade `grpc` or `wire-gateway` feature rather than wiring this transport by hand.
+Use it directly for native gRPC services and clients over the shared wire schema, including the local transport and outbound paths. Tier 4 transport adapter. In a composed service enable the `orion-server` `grpc` or `wire-gateway` feature rather than wiring this transport by hand.
 
 ## Documentation
 
