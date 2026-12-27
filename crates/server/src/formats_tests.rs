@@ -183,3 +183,33 @@ fn plain_request_is_ignored() {
     let req = request("GET", "/health", &[], b"");
     assert!(dispatch_formats(&req).is_none());
 }
+
+#[test]
+fn version_negotiation_covers_media_type_and_path() {
+    let med_v1 = request("GET", "/orders", &[("accept", "application/json; version=v1")], b"");
+    assert_eq!(dispatch_formats(&med_v1).expect("owned").expect("response").status, 410);
+    let med_v4 = request("GET", "/orders", &[("accept", "application/json; version=v4")], b"");
+    assert_eq!(dispatch_formats(&med_v4).expect("owned").expect("response").status, 406);
+    let path_v2 = request("GET", "/v2/orders", &[], b"");
+    let VersionOutcome::Accepted(headers) = evaluate_version(&path_v2) else {
+        panic!("path version accepted");
+    };
+    assert_eq!(headers.get("x-api-version").map(String::as_str), Some("v2"));
+}
+
+#[test]
+fn format_rejection_adds_vary_accept_and_merges_existing_tokens() {
+    let req = request("GET", "/health", &[("accept", "application/xml")], b"");
+    let response = dispatch_formats(&req).expect("negotiated").expect("response");
+    assert_eq!(response.status, 406);
+    assert_eq!(
+        response.headers.get("vary").map(String::as_str),
+        Some("Accept"),
+        "format rejection advertises Vary: Accept"
+    );
+    let mut headers = BTreeMap::from([(String::from("Vary"), String::from("Origin"))]);
+    append_vary_accept(&mut headers);
+    assert_eq!(headers.get("Vary").map(String::as_str), Some("Origin, Accept"), "merges without duplicate key");
+    append_vary_accept(&mut headers);
+    assert_eq!(headers.get("Vary").map(String::as_str), Some("Origin, Accept"), "idempotent token merge");
+}

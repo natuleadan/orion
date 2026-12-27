@@ -451,4 +451,17 @@ mod tests {
             .expect("interrupted reads retry");
         assert_eq!(retried.raw_bytes(), b"abc");
     }
+
+    #[test]
+    fn malformed_and_duplicate_cookie_pairs_are_deterministic() {
+        let headers = [
+            (String::from("cookie"), String::from("; ; =x; sid=first; sid=second")),
+            (String::from("Cookie"), String::from("sid=third; theme=deep")),
+        ];
+        assert_eq!(super::cookie_value(&headers, "sid"), Some("first"), "first header and first pair win");
+        assert_eq!(super::cookie_value(&headers, "theme"), Some("deep"), "later header still contributes");
+        assert_eq!(super::cookie_pair_value("sid=first; sid=second", "sid"), Some("first"), "duplicate name uses first pair");
+        assert_eq!(super::cookie_pair_value("broken; a=b", "broken"), Some(""), "bare name is present-empty");
+        assert_eq!(super::cookie_value(&headers, "missing"), None, "absent cookie stays none");
+    }
 }

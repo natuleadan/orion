@@ -153,6 +153,19 @@ pub(crate) fn auth_challenge_headers(
     out
 }
 
+#[derive(Clone, Copy)]
+enum BacktraceMode {
+    Debug,
+    Release,
+}
+
+fn backtrace_json_field(err: &DomainError, mode: BacktraceMode) -> String {
+    match mode {
+        BacktraceMode::Debug => err.backtrace().map_or_else(String::new, |trace| format!(",\"backtrace\":\"{}\"", orion_security::escape_json_string(trace))),
+        BacktraceMode::Release => String::new(),
+    }
+}
+
 fn format_error_json(err: &DomainError, correlation: Option<(&str, u64)>) -> Vec<u8> {
     let status = err.kind().http_status();
     let (title, detail, code) = if status >= 500 {
@@ -170,9 +183,7 @@ fn format_error_json(err: &DomainError, correlation: Option<(&str, u64)>) -> Vec
         }
         None => String::new(),
     };
-    let backtrace_part = if cfg!(debug_assertions) {
-        err.backtrace().map_or_else(String::new, |trace| format!(",\"backtrace\":\"{}\"", orion_security::escape_json_string(trace)))
-    } else { String::new() };
+    let backtrace_part = backtrace_json_field(err, if cfg!(debug_assertions) { BacktraceMode::Debug } else { BacktraceMode::Release });
     format!("{{\"type\":\"about:blank\",\"title\":\"{title}\",\"status\":{status},\"detail\":\"{detail}\",\"code\":\"{code}\"{corr_part}{backtrace_part}}}").into_bytes()
 }
 pub(crate) fn error_body_correlated(err: &DomainError, request_id: &str, timestamp_ms: u64) -> Vec<u8> {
@@ -446,5 +457,17 @@ mod append_tests {
         let out = super::auth_challenge_headers(AuthChallengeMode::BearerRealm, Some("api"), &headers, 401, &extras);
         let challenge = out.get("www-authenticate").expect("challenge present");
         assert_eq!(challenge, "Bearer realm=\"api\", Basic realm=\"api\", charset=\"UTF-8\", ApiKey realm=\"api\"", "primary plus distinct additional schemes, duplicate bearer skipped: {challenge}");
+    }
+
+    #[test]
+    fn backtrace_serialization_is_debug_gated_and_escaped() {
+        use orion_contracts::{DomainError, ErrorKind};
+        let traced = DomainError::new(ErrorKind::Internal, "TRACED", "boom").with_backtrace_text(String::from("line-1\nline-2"));
+        let debug_field = super::backtrace_json_field(&traced, super::BacktraceMode::Debug);
+        assert!(debug_field.contains("\"backtrace\""), "debug includes trace: {debug_field}");
+        assert!(!debug_field.contains('\n'), "trace newlines escaped: {debug_field}");
+        assert_eq!(super::backtrace_json_field(&traced, super::BacktraceMode::Release), "", "release omits trace");
+        let plain = DomainError::new(ErrorKind::Internal, "PLAIN", "boom");
+        assert_eq!(super::backtrace_json_field(&plain, super::BacktraceMode::Debug), "", "no trace without capture");
     }
 }

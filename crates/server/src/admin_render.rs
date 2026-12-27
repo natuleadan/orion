@@ -76,30 +76,21 @@ pub(super) async fn render_admin_response(
         }
     }
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
-    if request.path == "/_config" {
-        let source = runtime
-            .operational_gate
-            .as_ref()
-            .map(|gate| gate.config())
-            .or_else(|| runtime.operational_config.clone());
-        if let Some(cfg) = source {
-            if !request.method.eq_ignore_ascii_case("GET") {
-                return (405, Vec::new(), b"{\"error\":\"method not allowed\"}".to_vec());
-            }
-            return (
-                200,
-                vec![
-                    (String::from("content-type"), String::from("application/json")),
-                    (String::from("cache-control"), String::from("no-store")),
-                ],
-                cfg.render_effective_json().into_bytes(),
-            );
-        }
+    if let Some(resp) = render_operational_config(request, runtime) {
+        return resp;
     }
-    if let Some((status, text)) =
-        evaluate_registered_probe(&request.path, cancellation, &runtime.health_probes).await
+    if let Some((status, text)) = evaluate_registered_probe(
+        &request.path,
+        cancellation,
+        &runtime.health_probes,
+        runtime.health_probe_timeout_ms,
+    )
+    .await
     {
         return (status, Vec::new(), text.into_bytes());
+    }
+    if let Some(resp) = render_build_info_version(&request.path, config) {
+        return resp;
     }
     match runtime.metrics.as_ref() {
         Some(health) if request.path == "/_metrics" => {
@@ -117,6 +108,51 @@ pub(super) async fn render_admin_response(
             |(status, text)| (status, Vec::new(), text.as_bytes().to_vec()),
         ),
     }
+}
+
+#[cfg(all(feature = "resilience", feature = "toml-config"))]
+fn render_operational_config(
+    request: &crate::http_server::HttpRequest,
+    runtime: &AdminRuntimeConfig,
+) -> Option<AdminResponse> {
+    if request.path != "/_config" {
+        return None;
+    }
+    let cfg = runtime
+        .operational_gate
+        .as_ref()
+        .map(|gate| gate.config())
+        .or_else(|| runtime.operational_config.clone())?;
+    if !request.method.eq_ignore_ascii_case("GET") {
+        return Some((405, Vec::new(), b"{\"error\":\"method not allowed\"}".to_vec()));
+    }
+    Some((
+        200,
+        vec![
+            (String::from("content-type"), String::from("application/json")),
+            (String::from("cache-control"), String::from("no-store")),
+        ],
+        cfg.render_effective_json().into_bytes(),
+    ))
+}
+
+fn render_build_info_version(
+    path: &str,
+    config: Option<&orion_mux::mux::ProbeConfig>,
+) -> Option<AdminResponse> {
+    if path != "/_version" {
+        return None;
+    }
+    let cfg = config?;
+    if cfg.version_json().is_some() {
+        return None;
+    }
+    let json = cfg.build_info_json()?;
+    Some((
+        200,
+        vec![(String::from("content-type"), String::from("application/json"))],
+        json.into_bytes(),
+    ))
 }
 
 fn render_pprof_route(

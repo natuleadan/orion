@@ -194,3 +194,37 @@
         assert!(!text.contains("chunked"), "HTTP/1.0 failure never chunks: {text}");
         assert!(text.contains("\"status\":503"), "error body present raw (close-delimited): {text}");
     }
+
+    #[tokio::test]
+    async fn peer_close_mid_stream_stops_chunk_writes() {
+        use orion_contracts::{ResponseChunkSink, StreamedOperationHead};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (client, mut server) = tokio::io::duplex(1_024);
+        let head_sent = Arc::new(AtomicBool::new(false));
+        let mut sink = super::ChunkedSocketSink::new(
+            &mut server,
+            crate::http_version::TransportSecurity::Plain,
+            crate::server_config::ServerTimeouts::default(),
+            crate::http_io::ConnectionDisposition::Close,
+            "req-cancel",
+            0,
+            Arc::clone(&head_sent),
+            crate::http_io::ResponseBodyMode::Normal,
+            crate::http_io::ResponseVersion::Http11,
+            crate::server_config::HeaderCasePolicy::Title,
+            std::time::Instant::now(),
+            crate::observability::ResponseTimeHeaderMode::Off,
+            Arc::from(Vec::<(String, String)>::new()),
+            crate::route_policies::WriterPolicy::default(),
+        );
+        sink.begin(StreamedOperationHead { status: 200, metadata: std::collections::BTreeMap::new() })
+            .await
+            .expect("begin");
+        sink.write_chunk(b"first").await.expect("first chunk buffered");
+        assert!(head_sent.load(Ordering::Acquire), "head emitted with first chunk");
+        drop(client);
+        let error = sink.write_chunk(b"second").await.expect_err("closed peer stops chunk writes");
+        assert!(matches!(error.code(), "HTTP_WRITE_FAILED" | "HTTP_WRITE_TIMEOUT"), "write failure code: {}", error.code());
+    }

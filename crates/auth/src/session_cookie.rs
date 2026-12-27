@@ -4,6 +4,7 @@ use alloc::string::String;
 use core::fmt::{self, Write as _};
 
 use crate::error::AccessFailure;
+use orion_contracts::EntropySource;
 use crate::session::{CookieFlags, validate_cookie_policy};
 
 const MAX_SESSION_ID_BYTES: usize = 256;
@@ -12,7 +13,7 @@ const MAX_SESSION_ID_BYTES: usize = 256;
 ///
 /// Guarantees a [`SessionId`] never injects whitespace, `;`, control characters
 /// or CRLF sequences into headers, logs or cookie attributes.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SessionId(String);
 
 impl SessionId {
@@ -46,10 +47,27 @@ impl SessionId {
         Ok(Self(value))
     }
 
+    /// Generates a validated identifier from `entropy` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccessFailure::InvalidInput`] if the encoded identifier fails validation.
+    pub fn from_entropy(entropy: &mut impl EntropySource) -> Result<Self, AccessFailure> {
+        let mut bytes = [0_u8; 24];
+        entropy.fill_bytes(&mut bytes);
+        Self::new(crate::b64url_encode(&bytes))
+    }
+
     /// Returns the validated session identifier slice.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl fmt::Debug for SessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SessionId(<redacted>)")
     }
 }
 

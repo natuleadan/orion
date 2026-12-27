@@ -154,7 +154,7 @@ pub struct RoutePolicies {
     /// Per-socket options applied to every accepted TCP connection (opt-in).
     pub(crate) tcp_accept_options: crate::tcp_accept::TcpAcceptOptions,
     /// Compression effort, health indicators, live proxy override, timeouts and wire limits.
-    pub(crate) compression_level: orion_codec::CompressionLevel, #[cfg(feature = "resilience")] pub(crate) health_probes: RegisteredHealthProbes, pub(crate) live_trusted_proxies: Option<crate::proxy_trust::LiveTrustedProxies>, pub(crate) timeouts: crate::server_config::ServerTimeouts, pub(crate) http_limits: crate::server_config::HttpLimits,
+    pub(crate) compression_level: orion_codec::CompressionLevel, #[cfg(feature = "resilience")] pub(crate) health_probes: RegisteredHealthProbes, pub(crate) health_probe_timeout_ms: u64, pub(crate) live_trusted_proxies: Option<crate::proxy_trust::LiveTrustedProxies>, pub(crate) timeouts: crate::server_config::ServerTimeouts, pub(crate) http_limits: crate::server_config::HttpLimits,
     /// Writer defaults (`Server` header, suppressed defaults).
     pub(crate) writer: WriterPolicy,
     /// Reject every non-GET/HEAD method at dispatch (opt-in anti-DoS); max parsed `Range` elements (`0` = default); Unix socket file mode (`None` keeps `0o600`).
@@ -245,6 +245,8 @@ pub struct RoutePolicy {
     pub csrf: CsrfEnforcement,
     /// Prebuilt `Content-Security-Policy` value (via `CspBuilder::build`).
     pub csp: Option<String>,
+    /// Render the route CSP with a per-request script nonce when pipeline entropy is configured.
+    pub csp_nonce: bool,
     /// Accepted credential kinds (`bearer`, `api_key`, `cookie`, `internal`); empty = any.
     pub auth_modes: Vec<String>,
     /// Deprecation signal emitted on responses for this route, when set.
@@ -297,6 +299,12 @@ pub struct RoutePolicy {
     pub trailing_slash_redirect: bool,
     /// Per-route `Link` values queued as early hints for this route.
     pub early_hints: Vec<String>,
+    /// Optional route/group error recoverer consulted before global recoverers.
+    #[cfg(feature = "resilience")]
+    pub error_recoverer: Option<crate::route_recovery::RouteRecoverer>,
+    /// Optional API version required for this route/group.
+    #[cfg(feature = "rest")]
+    pub required_version: Option<orion_transport_rest::ApiVersion>,
 }
 
 impl RoutePolicy {
@@ -411,43 +419,6 @@ impl RoutePolicy {
         self
     }
 
-    /// Sets the named guards required by this route, in order.
-    ///
-    /// Guards declared on a group policy are inherited by every route
-    /// bound to that group; there is no separate route-over-group
-    /// composition.
-    #[must_use]
-    pub const fn with_guards(mut self, guards: &'static [&'static str]) -> Self {
-        self.guards = guards;
-        self
-    }
-
-    /// Requires the named feature flag for the route.
-    #[must_use]
-    pub fn with_flag_gate(mut self, gate: &str) -> Self {
-        self.flag_gate = Some(String::from(gate));
-        self
-    }
-
-    /// Requires a fresh MFA step-up token for the route.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use orion_server::route_policies::RoutePolicy;
-    ///
-    /// let policy = RoutePolicy::new().with_mfa_step_up_max_age_secs(300);
-    /// assert_eq!(policy.mfa_step_up_max_age_secs, Some(300));
-    /// ```
-    #[must_use]
-    pub fn with_mfa_step_up_max_age_secs(mut self, max_age_secs: u64) -> Self {
-        self.mfa_step_up_max_age_secs = Some(max_age_secs);
-        self
-    }
-
-    /// Enables the opt-in `307` trailing-slash redirect for this route.
-    #[must_use]
-    pub fn with_trailing_slash_redirect(mut self) -> Self { self.trailing_slash_redirect = true; self }
 }
 
 /// One registered route binding in a [`RouteTable`] inventory.

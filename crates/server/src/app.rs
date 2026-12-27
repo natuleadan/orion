@@ -48,7 +48,7 @@ pub struct App {
     pub(crate) wss: Option<Arc<crate::wss_gateway::WssGateway>>,
     pub(crate) https_policy: HttpsPolicy,
     pub(crate) metrics: Option<Arc<crate::admission::ProviderVitals>>,
-    #[cfg(feature = "rest-formats")] pub(crate) formats_policy: crate::formats_policy::FormatsPolicy, #[cfg(feature = "rest")] pub(crate) redirects: orion_transport_rest::redirect::RedirectTable, #[cfg(feature = "rest")] pub(crate) rewrites: orion_transport_rest::rewrite::RewriteTable, pub(crate) security_headers: Option<orion_security::SecurityHeadersPolicy>, #[cfg(feature = "rest")] pub(crate) ip_filter: Option<crate::ip_filter::SharedIpFilterPolicy>, pub(crate) state_bag: Option<Arc<crate::state::AppState>>, pub(crate) services: Option<Arc<orion_runtime::ComponentRegistry>>, pub(crate) shared_state_store: Option<crate::state::NamespacedStateStore>, pub(crate) proxy_header: Option<String>, pub(crate) proxy_trust: crate::proxy_trust::ProxyTrustConfig, pub(crate) json_codec: Option<crate::state::JsonCodecHandle>, pub(crate) service_lifecycle: tokio::sync::Mutex<()>,
+    #[cfg(feature = "rest-formats")] pub(crate) formats_policy: crate::formats_policy::FormatsPolicy, #[cfg(feature = "rest")] pub(crate) redirects: orion_transport_rest::redirect::RedirectTable, #[cfg(feature = "rest")] pub(crate) rewrites: orion_transport_rest::rewrite::RewriteTable, pub(crate) security_headers: Option<orion_security::SecurityHeadersPolicy>, #[cfg(feature = "rest")] pub(crate) ip_filter: Option<crate::ip_filter::SharedIpFilterPolicy>, pub(crate) state_bag: Option<Arc<crate::state::AppState>>, pub(crate) services: Option<Arc<orion_runtime::ComponentRegistry>>, pub(crate) service_container: Option<Arc<std::sync::Mutex<orion_runtime::ProviderCatalog>>>, pub(crate) shared_state_store: Option<crate::state::NamespacedStateStore>, pub(crate) proxy_header: Option<String>, pub(crate) proxy_trust: crate::proxy_trust::ProxyTrustConfig, pub(crate) json_codec: Option<crate::state::JsonCodecHandle>, pub(crate) service_lifecycle: tokio::sync::Mutex<()>,
     pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>,
     pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>, pub(crate) stats_reporter: Option<std::sync::Arc<crate::stats_reporter::StatsReporter>>, pub(crate) writer: crate::route_policies::WriterPolicy, pub(crate) get_only: bool, pub(crate) max_ranges: usize, #[cfg_attr(not(unix), expect(dead_code, reason = "only unix socket serving reads this"))] pub(crate) unix_socket_mode: Option<u32>, pub(crate) default_layout: Option<String>,
     pub(crate) logger: Option<crate::app_logger::AppLogger>,
@@ -61,7 +61,7 @@ pub struct App {
     pub(crate) streaming_invoker: Option<crate::route_policies::StreamingInvokerSlot>,
     pub(crate) factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
     pub(crate) cancellation: CancellationToken,
-    pub(crate) shutdown_drain_ms: u64,
+    pub(crate) shutdown_drain_ms: u64, pub(crate) health_probe_timeout_ms: u64,
     pub(crate) timeouts: crate::server_config::ServerTimeouts,
     pub(crate) http_limits: crate::server_config::HttpLimits,
     pub(crate) dispatch_profile: crate::server_config::DispatchProfile,
@@ -91,10 +91,7 @@ pub struct App {
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
     pub(crate) operational_config: Option<crate::config_reload::OperationalConfig>,
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
-    pub(crate) config_handle: Option<(
-        Arc<orion_runtime::LiveConfig<crate::config_reload::OperationalConfig>>,
-        Arc<crate::config_reload::FlagGateGuard>,
-    )>,
+    pub(crate) config_handle: Option<(Arc<orion_runtime::LiveConfig<crate::config_reload::OperationalConfig>>, Arc<crate::config_reload::FlagGateGuard>)>, #[cfg(all(feature = "resilience", feature = "toml-config"))] pub(crate) live_gate: Option<Arc<crate::config_reload::FlagGateGuard>>,
 }
 
 impl App {
@@ -112,6 +109,8 @@ impl App {
 
     /// Returns the managed-service registry, when services were registered.
     #[must_use] pub fn services(&self) -> Option<&Arc<orion_runtime::ComponentRegistry>> { self.services.as_ref() }
+    /// Returns the eagerly validated [`orion_runtime::ProviderCatalog`], when configured.
+    #[must_use] pub fn service_container(&self) -> Option<&Arc<std::sync::Mutex<orion_runtime::ProviderCatalog>>> { self.service_container.as_ref() }
 
     fn service_context(token: CancellationToken) -> CallContext {
         let bytes: [u8; 16] = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_nanos()).to_le_bytes();
@@ -142,7 +141,7 @@ impl App {
             access_log: self.access_log.clone(),
             span_exporter: self.span_exporter.clone(),
             metrics_opt_ins: self.metrics_opt_ins, red_metrics: self.metrics_opt_ins.red || self.metrics_opt_ins.status || self.metrics_opt_ins.duration || self.metrics_registry.is_some(), response_compression: self.response_compression, response_encoders: self.response_encoders.clone(), request_decoders: crate::http_gunzip::RequestDecoders::from_vec(self.request_decoders.clone()), compression_level: self.compression_level, accept_control: self.accept_control.clone(), tcp_accept_options: self.tcp_accept_options,
-            health_probes: self.health_probes.clone(),
+            health_probes: self.health_probes.clone(), health_probe_timeout_ms: self.health_probe_timeout_ms,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             trusted_proxies: self.trusted_proxies.clone(),
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
@@ -279,7 +278,7 @@ impl App {
             .unwrap_or_default();
         #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
         let reload_task: crate::app_reload::ReloadTask = Vec::new();
-        crate::app_signal::spawn_shutdown(self.cancellation.clone());
+        let shutdown_task = crate::app_signal::spawn_shutdown(self.cancellation.clone());
         let boot_error = self.boot_services().await.err();
         let result = if let Some(error) = boot_error { Err(error) } else { match self.mode {
             StartMode::Embedded => Ok(()),
@@ -296,9 +295,8 @@ impl App {
         if let Some(probes) = &self.kube_probes {
             probes.begin_drain();
         }
-        if let Some(task) = drain_task {
-            task.abort();
-        }
+        if let Some(task) = drain_task { task.abort(); }
+        shutdown_task.abort();
         #[cfg(all(feature = "resilience", feature = "toml-config"))]
         if let (Some(id), Some((handle, _gate))) = (config_listener_id, &self.config_handle) {
             let _ = handle.remove_listener(id);
@@ -442,14 +440,14 @@ impl App {
                     slo: self.slo_window,
                     span_runtime: self.span_exporter.clone(),
                     stats_reporter: self.stats_reporter.clone(),
-                    health_probes: self.health_probes.clone(),
+                    health_probes: self.health_probes.clone(), health_probe_timeout_ms: self.health_probe_timeout_ms,
                     admission: self.admission.clone(),
                     access_log: self.access_log.clone(),
                     trusted_proxies: self.trusted_proxies.clone(),
                     live_trusted_proxies: self.live_trusted_proxies.clone(),
                     timeouts: Some(self.timeouts),
                     accept_control: self.accept_control.clone(),
-                    tcp_accept_options: self.tcp_accept_options, started_at: Some(self.started_at), #[cfg(all(feature = "resilience", feature = "toml-config"))] operational_config: self.operational_config.clone(), #[cfg(all(feature = "resilience", feature = "toml-config"))] operational_gate: self.config_handle.as_ref().map(|(_, gate)| std::sync::Arc::clone(gate)),
+                    tcp_accept_options: self.tcp_accept_options, started_at: Some(self.started_at), #[cfg(all(feature = "resilience", feature = "toml-config"))] operational_config: self.operational_config.clone(), #[cfg(all(feature = "resilience", feature = "toml-config"))] operational_gate: self.live_gate.clone(),
                     profile_last_capture_secs: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), max_connections: self.admin_max_connections, max_body_bytes: self.admin_max_body_bytes, profile_cooldown_secs: self.profile_cooldown_secs, profiler: self.profiler.clone(),
                 };
                 tokio::select! {

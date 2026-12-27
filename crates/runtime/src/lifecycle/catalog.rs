@@ -51,6 +51,12 @@ pub(crate) struct ProviderRecord {
     pub(crate) eager: bool,
 }
 
+pub(crate) struct ProviderHealthCounters {
+    pub(crate) constructs: u64,
+    pub(crate) errors: u64,
+    pub(crate) latest_failure: Option<String>,
+}
+
 /// Lightweight DI container enforcing scope safety (`Singleton !-> RequestScope`).
 ///
 /// Providers live in one registry per lifetime policy
@@ -76,6 +82,7 @@ pub struct ProviderCatalog {
     pub(crate) request_cache: BTreeMap<(TypeId, u64), (u64, Arc<dyn Any + Send + Sync>)>,
     pub(crate) deferred_slots: BTreeMap<TypeId, DeferredSlot>,
     pub(crate) type_names: BTreeMap<TypeId, &'static str>,
+    pub(crate) health: BTreeMap<TypeId, ProviderHealthCounters>,
     pub(crate) tick: u64, pub(crate) request_cache_cap: usize,
 }
 
@@ -304,6 +311,25 @@ impl ProviderCatalog {
         self.insert_async_provider(scope, TypeId::of::<T>(), record);
     }
 
+    pub(crate) fn record_construct(&mut self, id: TypeId) {
+        let entry = self.health.entry(id).or_insert(ProviderHealthCounters {
+            constructs: 0,
+            errors: 0,
+            latest_failure: None,
+        });
+        entry.constructs = entry.constructs.saturating_add(1);
+    }
+
+    pub(crate) fn record_error(&mut self, id: TypeId, reason: String) {
+        let entry = self.health.entry(id).or_insert(ProviderHealthCounters {
+            constructs: 0,
+            errors: 0,
+            latest_failure: None,
+        });
+        entry.errors = entry.errors.saturating_add(1);
+        entry.latest_failure = Some(reason);
+    }
+
     /// Resolves an async provider, caching only successful singletons (clean retry on error).
     ///
     /// # Errors
@@ -326,14 +352,17 @@ impl ProviderCatalog {
         let built = match factory().await {
             Ok(built) => built,
             Err(error) => {
+                self.record_error(id, error.to_string());
                 self.fail_forward(id, error.to_string());
                 return Err(error);
             }
         };
+        self.record_construct(id);
         if scope == Scope::Singleton
             && let Some(entry) = self.async_singletons.get_mut(&id)
         {
             entry.cached = Some(Arc::clone(&built));
+            self.publish_forward(id, &built);
         }
         Ok(Arc::downcast::<T>(built).ok())
     }
@@ -369,6 +398,7 @@ impl ProviderCatalog {
             self.request_cache.remove(&evict);
         }
         self.request_cache.insert(key, (self.tick, Arc::clone(&built)));
+        self.record_construct(id);
         Arc::downcast::<T>(built).ok()
     }
 
@@ -392,6 +422,7 @@ impl ProviderCatalog {
             return None;
         }
         let (scope, entry) = self.lookup_provider_mut(&id)?;
+        let mut newly_built = false;
         let raw = match scope {
             Scope::Singleton => {
                 if let Some(ref c) = entry.cached {
@@ -399,17 +430,24 @@ impl ProviderCatalog {
                 } else if let ProviderBuild::Sync(factory) = &entry.build {
                     let built = factory();
                     entry.cached = Some(Arc::clone(&built));
+                    newly_built = true;
                     built
                 } else {
                     return None;
                 }
             }
             Scope::Transient => match &entry.build {
-                ProviderBuild::Sync(factory) => factory(),
+                ProviderBuild::Sync(factory) => {
+                    newly_built = true;
+                    factory()
+                }
                 ProviderBuild::Async(_) => return None,
             },
             Scope::RequestScope => return None,
         };
+        if newly_built {
+            self.record_construct(id);
+        }
         if scope == Scope::Singleton {
             self.publish_forward(id, &raw);
         }

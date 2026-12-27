@@ -252,41 +252,6 @@ impl Pipeline {
         }
     }
 
-    /// Offers an error outcome to the registered error recoverers in
-    /// reverse registration order; the first consulted recoverer
-    /// returning output replaces the outcome.
-    pub(super) async fn apply_error_recoverers(
-        &self,
-        req: &PipelineRequest<'_>,
-        outcome: &mut Result<OperationOutput, DomainError>,
-    ) {
-        if let Err(error) = outcome {
-            let mut recovered = None;
-            for recoverer in self.participant_error_recoverers().iter().rev() {
-                if req.ctx().cancellation().is_cancelled() {
-                    break;
-                }
-                match super::panic_guard::catch_future_labeled("error-recoverer", self.panic_sink(), || {
-                    recoverer.try_recover_with_headers(req.ctx(), req.headers(), error)
-                })
-                .await
-                {
-                    Ok(value) => recovered = value,
-                    Err(panic_err) => {
-                        *error = panic_err;
-                        break;
-                    }
-                }
-                if recovered.is_some() {
-                    break;
-                }
-            }
-            if let Some(output) = recovered {
-                *outcome = Ok(output);
-            }
-        }
-    }
-
     /// Runs interceptor befores, the handler core, and interceptor afters.
     ///
     /// Short-circuits and `before` failures skip permit, breaker, and

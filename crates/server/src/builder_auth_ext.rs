@@ -64,6 +64,19 @@ impl AppBuilder {
         self
     }
 
+    /// Shares one CSP nonce entropy source across every per-request pipeline.
+    ///
+    /// Required for routes opting into [`crate::route_policies::RoutePolicy::with_csp_nonce`];
+    /// without it the static route CSP stays unchanged.
+    #[must_use]
+    pub fn with_csp_nonce_entropy(
+        mut self,
+        entropy: Box<dyn orion_contracts::EntropySource + Send>,
+    ) -> Self {
+        self.csp_nonce_entropy = Some(std::sync::Arc::new(std::sync::Mutex::new(entropy)));
+        self
+    }
+
     /// Registers the auth router enforced before format dispatch.
     #[cfg(feature = "auth")]
     #[must_use]

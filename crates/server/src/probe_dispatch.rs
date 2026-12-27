@@ -45,12 +45,22 @@ pub(crate) async fn dispatch_probe_paths(
                 (name.as_str(), &**indicator)
             })
             .collect();
-        let (status, text) = crate::http_probe::readiness_report_indicators(&refs, 2_000).await;
+        let budget_ms = if policies.health_probe_timeout_ms == 0 {
+            crate::http_probe::DEFAULT_HEALTH_PROBE_TIMEOUT_MS
+        } else {
+            policies.health_probe_timeout_ms
+        };
+        let (status, text) = crate::http_probe::readiness_report_indicators(&refs, budget_ms).await;
         return Some(Ok((status, text.into_bytes(), BTreeMap::new())));
     }
     #[cfg(feature = "resilience")]
-    if let Some((status, text)) =
-        crate::http_server::evaluate_registered_probe(path, cancellation, &policies.health_probes).await
+    if let Some((status, text)) = crate::http_server::evaluate_registered_probe(
+        path,
+        cancellation,
+        &policies.health_probes,
+        policies.health_probe_timeout_ms,
+    )
+    .await
     {
         return Some(Ok((status, text.into_bytes(), BTreeMap::new())));
     }

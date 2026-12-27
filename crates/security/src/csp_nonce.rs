@@ -40,17 +40,35 @@ pub fn nonce_from_entropy(source: &mut impl EntropySource) -> String {
 /// ```
 #[must_use]
 pub fn render_with_nonce(base: &str, nonce: &str) -> String {
-    if let Some((prefix, rest)) = base.split_once("script-src") {
-        let (directive, tail) = rest.split_once(';').unwrap_or((rest, ""));
-        let joined = if tail.is_empty() {
-            format!("{directive} 'nonce-{nonce}'")
-        } else {
-            format!("{directive} 'nonce-{nonce}';{tail}")
+    let token = format!("'nonce-{nonce}'");
+    let mut directives: alloc::vec::Vec<String> = base
+        .split(';')
+        .map(str::trim)
+        .filter(|directive| !directive.is_empty())
+        .map(String::from)
+        .collect();
+    let mut found = false;
+    for directive in &mut directives {
+        let Some((name, _)) = directive.split_once(char::is_whitespace) else {
+            if directive.eq_ignore_ascii_case("script-src") {
+                directive.push(' ');
+                directive.push_str(&token);
+                found = true;
+            }
+            continue;
         };
-        format!("{prefix}script-src{joined}")
-    } else {
-        format!("{base}; script-src 'nonce-{nonce}'")
+        if name.eq_ignore_ascii_case("script-src") {
+            if !directive.split_whitespace().any(|part| part == token) {
+                directive.push(' ');
+                directive.push_str(&token);
+            }
+            found = true;
+        }
     }
+    if !found {
+        directives.push(format!("script-src {token}"));
+    }
+    directives.join("; ")
 }
 
 #[cfg(test)]
@@ -75,5 +93,22 @@ mod tests {
     fn nonce_is_inserted_into_script_src() {
         let csp = render_with_nonce("default-src 'self'; script-src 'self'; object-src 'none'", "n");
         assert!(csp.contains("script-src 'self' 'nonce-n'; object-src 'none'"));
+    }
+
+    #[test]
+    fn nonce_respects_exact_directive_boundaries_and_is_not_duplicated() {
+        let csp = render_with_nonce(
+            "default-src 'self'; script-src-elem 'self'; script-src-attr 'none'; script-src 'self'",
+            "abc",
+        );
+        assert!(csp.contains("script-src-elem 'self'"), "suffix directive untouched: {csp}");
+        assert!(csp.contains("script-src-attr 'none'"), "attr directive untouched: {csp}");
+        assert!(csp.contains("script-src 'self' 'nonce-abc'"), "exact directive gets nonce: {csp}");
+        let again = render_with_nonce(&csp, "abc");
+        assert_eq!(again.matches("'nonce-abc'").count(), 1, "nonce not duplicated: {again}");
+        let missing = render_with_nonce("default-src 'self'", "xyz");
+        assert_eq!(missing, "default-src 'self'; script-src 'nonce-xyz'");
+        let empty = render_with_nonce("script-src", "q");
+        assert_eq!(empty, "script-src 'nonce-q'");
     }
 }

@@ -2,7 +2,9 @@
 //!
 //! Handlers can compose built-in or consumer-defined [`CallExtractor`]
 //! extractors directly or via tuple composition without procedural
-//! macros or reflection.
+//! macros or reflection. [`CallExtractor`] is the serving contract over
+//! [`CallContext`], [`OperationCall`], and normalized headers; transport-level
+//! parsers over a buffered wire request are a separate layer.
 
 use std::collections::BTreeMap;
 

@@ -76,6 +76,74 @@ impl RouteTable {
 }
 
 impl super::RoutePolicy {
+    /// Sets the named guards required by this route, in order.
+    ///
+    /// Guards declared on a group policy are inherited by every route
+    /// bound to that group; there is no separate route-over-group
+    /// composition.
+    #[must_use]
+    pub const fn with_guards(mut self, guards: &'static [&'static str]) -> Self {
+        self.guards = guards;
+        self
+    }
+
+    /// Requires the named feature flag for the route.
+    #[must_use]
+    pub fn with_flag_gate(mut self, gate: &str) -> Self {
+        self.flag_gate = Some(String::from(gate));
+        self
+    }
+
+    /// Requires a fresh MFA step-up token for the route.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_server::route_policies::RoutePolicy;
+    ///
+    /// let policy = RoutePolicy::new().with_mfa_step_up_max_age_secs(300);
+    /// assert_eq!(policy.mfa_step_up_max_age_secs, Some(300));
+    /// ```
+    #[must_use]
+    pub fn with_mfa_step_up_max_age_secs(mut self, max_age_secs: u64) -> Self {
+        self.mfa_step_up_max_age_secs = Some(max_age_secs);
+        self
+    }
+
+    /// Enables the opt-in `307` trailing-slash redirect for this route.
+    #[must_use]
+    pub fn with_trailing_slash_redirect(mut self) -> Self { self.trailing_slash_redirect = true; self }
+
+    /// Opts this route's CSP into a per-request script nonce when the pipeline carries entropy.
+    #[must_use]
+    pub const fn with_csp_nonce(mut self) -> Self { self.csp_nonce = true; self }
+
+    /// Attaches a route-scoped error recoverer consulted before global recoverers.
+    #[cfg(feature = "resilience")]
+    #[must_use]
+    pub fn with_error_recoverer(mut self, recoverer: std::sync::Arc<dyn crate::interceptor::ErrorRecoverer>) -> Self {
+        self.error_recoverer = Some(crate::route_recovery::RouteRecoverer::new(recoverer));
+        self
+    }
+
+    /// Requires requests for this route to resolve `version` (header, media type or path).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use orion_server::route_policies::RoutePolicy;
+    /// use orion_transport_rest::ApiVersion;
+    ///
+    /// let policy = RoutePolicy::new().with_required_version(ApiVersion::new(2));
+    /// assert_eq!(policy.required_version, Some(ApiVersion::new(2)));
+    /// ```
+    #[cfg(feature = "rest")]
+    #[must_use]
+    pub const fn with_required_version(mut self, version: orion_transport_rest::ApiVersion) -> Self {
+        self.required_version = Some(version);
+        self
+    }
+
     /// Queues one `Link` value toward this route's `103 Early Hints`.
     #[must_use]
     pub fn with_early_hint(mut self, hint: impl Into<String>) -> Self {

@@ -60,6 +60,7 @@ pub(crate) struct AdminRuntimeConfig {
     pub(crate) span_runtime: Option<crate::server_span::SpanRuntime>,
     pub(crate) stats_reporter: Option<Arc<crate::stats_reporter::StatsReporter>>,
     pub(crate) health_probes: RegisteredHealthProbes,
+    pub(crate) health_probe_timeout_ms: u64,
     pub(crate) admission: Option<ConnectionAdmission>,
     pub(crate) access_log: Option<AccessLogRuntime>,
     pub(crate) trusted_proxies: Vec<String>,
@@ -90,10 +91,16 @@ pub(crate) async fn evaluate_registered_probe(
     path: &str,
     cancellation: &CancellationToken,
     indicators: &RegisteredHealthProbes,
+    timeout_ms: u64,
 ) -> Option<(u16, String)> {
     if indicators.0.is_empty() {
         return None;
     }
+    let budget_ms = if timeout_ms == 0 {
+        crate::http_probe::DEFAULT_HEALTH_PROBE_TIMEOUT_MS
+    } else {
+        timeout_ms
+    };
     let refs: Vec<(&str, &dyn orion_contracts::HealthProbe)> = indicators
         .0
         .iter()
@@ -107,16 +114,16 @@ pub(crate) async fn evaluate_registered_probe(
             if cancellation.is_cancelled() {
                 Some((503, String::from("draining")))
             } else {
-                Some(readiness_report_indicators(&refs, 2_000).await)
+                Some(readiness_report_indicators(&refs, budget_ms).await)
             }
         }
-        "/_live" | "/_liveness" => Some(liveness_report_indicators(&refs, 2_000).await),
+        "/_live" | "/_liveness" => Some(liveness_report_indicators(&refs, budget_ms).await),
         "/_health" => {
             if cancellation.is_cancelled() {
                 Some((503, String::from("draining")))
             } else {
-                let (live_code, live_report) = liveness_report_indicators(&refs, 2_000).await;
-                let (ready_code, ready_report) = readiness_report_indicators(&refs, 2_000).await;
+                let (live_code, live_report) = liveness_report_indicators(&refs, budget_ms).await;
+                let (ready_code, ready_report) = readiness_report_indicators(&refs, budget_ms).await;
                 let status = if live_code == 503 || ready_code == 503 {
                     503
                 } else if live_code == 207 || ready_code == 207 {

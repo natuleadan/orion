@@ -100,7 +100,9 @@ pub mod transport_quotas;
 pub mod pipeline;
 #[cfg(feature = "resilience")] pub mod scoped_providers;
 #[cfg(feature = "resilience")] mod durable_scope;
-#[cfg(feature = "resilience")] pub use scoped_providers::{DurableScopeId, MAX_DURABLE_SCOPES, ScopedProviderRegistry};
+#[cfg(feature = "resilience")] pub use scoped_providers::{
+    DurableScopeId, MAX_DURABLE_SCOPES, RequestScopeGuard, ScopedProviderRegistry,
+};
 #[cfg(feature = "resilience")]
 pub mod pipeline_edge;
 #[cfg(all(test, feature = "resilience"))]
@@ -111,6 +113,8 @@ mod http_server_tests;
 pub mod pipeline_hooks;
 #[cfg(feature = "resilience")]
 pub mod interceptor;
+#[cfg(feature = "resilience")]
+pub mod route_recovery;
 pub mod job_routes;
 #[cfg(feature = "resilience")]
 pub mod body_encryption;
@@ -126,6 +130,8 @@ pub mod pipeline_request;
 pub mod pipeline_auth;
 #[cfg(feature = "auth")]
 pub mod remote_auth;
+#[cfg(feature = "auth")]
+pub mod remote_grant;
 #[cfg(all(feature = "auth", feature = "rest", feature = "tls"))]
 pub mod asymmetric_auth;
 #[cfg(feature = "auth")]
@@ -295,6 +301,8 @@ pub use orion_transport_rest::{ReloadableTlsAcceptor, ServerTlsConfig, TlsMinVer
 pub use pipeline_auth::{RoleRouteGuard, RouterAuthHook};
 #[cfg(feature = "auth")]
 pub use remote_auth::{RemoteJwksProvider, RemoteOAuthIntrospector};
+#[cfg(feature = "auth")]
+pub use remote_grant::RemoteGrantExchanger;
 #[cfg(all(feature = "auth", feature = "rest", feature = "tls"))]
 pub use asymmetric_auth::{CryptoJwksVerifier, SharedAsymmetricVerifier};
 #[cfg(feature = "auth")]
@@ -308,7 +316,7 @@ pub use identity_store::{
 };
 #[cfg(feature = "resilience")]
 pub use pipeline::{
-    AuthHook, AuthIdentity, CredentialTransport, ErrorRendererFn, RouteGuard, PanicReporting, PanicReportingMode, Pipeline,
+    AuthHook, AuthIdentity, CallLayer, CredentialTransport, ErrorRendererFn, RouteGuard, PanicReporting, PanicReportingMode, Pipeline,
     QuotaRefundPolicy, RateLimitHeaderMode,
 };
 #[cfg(feature = "resilience")]

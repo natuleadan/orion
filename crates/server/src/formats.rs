@@ -114,8 +114,46 @@ fn handle_multipart_spooled(request: &HttpRequest, content_type: &str) -> HttpAd
     json_response(200, body, &BTreeMap::new())
 }
 
+/// Appends `Accept` to the response `Vary` header without duplicating tokens.
+pub(crate) fn append_vary_accept(headers: &mut BTreeMap<String, String>) {
+    if let Some((_, existing)) = headers
+        .iter_mut()
+        .find(|(key, _)| key.eq_ignore_ascii_case("vary"))
+    {
+        if !existing
+            .split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("accept"))
+        {
+            existing.push_str(", Accept");
+        }
+        return;
+    }
+    headers.insert(String::from("vary"), String::from("Accept"));
+}
+
 /// Handles version rejections, media-type negotiation, and opt-in built-in formats.
 pub(crate) fn dispatch_formats_with_policy(
+    request: &HttpRequest,
+    #[cfg(feature = "auth")] auth: Option<&orion_auth::AuthRouter>,
+    policy: &FormatsPolicy,
+) -> Option<Result<HttpAdapterResponse, DomainError>> {
+    let vary = !policy.accepted_media_types().is_empty();
+    let result = dispatch_formats_inner(
+        request,
+        #[cfg(feature = "auth")]
+        auth,
+        policy,
+    );
+    match result {
+        Some(Ok(mut response)) if vary => {
+            append_vary_accept(&mut response.headers);
+            Some(Ok(response))
+        }
+        other => other,
+    }
+}
+
+fn dispatch_formats_inner(
     request: &HttpRequest,
     #[cfg(feature = "auth")] auth: Option<&orion_auth::AuthRouter>,
     policy: &FormatsPolicy,

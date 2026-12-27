@@ -23,7 +23,7 @@ pub fn default_workspace_snapshot() -> InspectionSnapshot {
         ],
         modules: vec![
             ModuleNode {
-                name: String::from("facade"),
+                name: String::from("server"),
                 deps: vec![
                     String::from("contracts"),
                     String::from("runtime"),
@@ -39,5 +39,19 @@ pub fn default_workspace_snapshot() -> InspectionSnapshot {
                 deps: vec![],
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_workspace_snapshot;
+
+    #[test]
+    fn default_snapshot_tracks_server_crate_and_builtin_probes() {
+        let snap = default_workspace_snapshot();
+        assert!(snap.modules.iter().any(|m| m.name == "server"), "server crate present");
+        assert!(!snap.modules.iter().any(|m| m.name == "facade"), "legacy crate name absent");
+        assert!(snap.routes.iter().any(|r| r.method == "GET" && r.path == "/_live"));
+        assert!(snap.routes.iter().any(|r| r.method == "GET" && r.path == "/_ready"));
     }
 }

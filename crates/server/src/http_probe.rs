@@ -42,45 +42,49 @@ pub(crate) fn host_is_valid(host: &str) -> bool {
         && HeaderSanitize::sanitize_component(host) == host
 }
 
-/// Polls every future to completion without threads (single-task join).
-async fn join_with_timeout<'a, T>(
+/// Default per-probe evaluation timeout in milliseconds.
+pub const DEFAULT_HEALTH_PROBE_TIMEOUT_MS: u64 = 2_000;
+
+/// Polls every future concurrently using the caller task's real waker until
+/// all finish or `timeout` elapses, preserving already-completed outcomes.
+async fn join_with_timeout<'a, T: Unpin>(
     futures: impl Iterator<Item = orion_contracts::BoxFuture<'a, T>>,
     timeout: std::time::Duration,
 ) -> Vec<Result<T, ()>> {
     use core::future::Future;
     use core::pin::Pin;
-    use core::task::{Context, Poll, Waker};
-    let mut pending: Vec<Pin<Box<dyn Future<Output = T> + Send + 'a>>> = futures.collect();
-    let mut out: Vec<Option<T>> = Vec::new();
-    out.resize_with(pending.len(), || None);
-    let mut done = 0_usize;
-    let sleep = tokio::time::sleep(timeout);
-    tokio::pin!(sleep);
-    let mut elapsed = false;
-    while done < pending.len() && !elapsed {
-        let mut progressed = false;
-        {
-            let mut context = Context::from_waker(Waker::noop());
-            for (slot, fut) in pending.iter_mut().enumerate() {
-                if out[slot].is_none() && let Poll::Ready(value) = fut.as_mut().poll(&mut context) {
-                    out[slot] = Some(value);
-                    done += 1;
-                    progressed = true;
-                    }
+    use core::task::{Context, Poll};
+
+    struct JoinUntil<'a, T> {
+        pending: Vec<Pin<Box<dyn Future<Output = T> + Send + 'a>>>,
+        out: Vec<Option<T>>,
+        done: usize,
+        deadline: Pin<Box<tokio::time::Sleep>>,
+    }
+
+    impl<T: Unpin> Future for JoinUntil<'_, T> {
+        type Output = Vec<Option<T>>;
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let this = self.get_mut();
+            for (slot, fut) in this.pending.iter_mut().enumerate() {
+                if this.out[slot].is_none() && let Poll::Ready(value) = fut.as_mut().poll(cx) {
+                    this.out[slot] = Some(value);
+                    this.done += 1;
                 }
             }
-        if done < pending.len() {
-            if progressed {
-                tokio::task::yield_now().await;
-            } else {
-                tokio::select! {
-                    () = &mut sleep => { elapsed = true; }
-                    () = tokio::task::yield_now() => {}
-                }
+            if this.done == this.pending.len() || this.deadline.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(core::mem::take(&mut this.out));
             }
+            Poll::Pending
         }
     }
-    out.into_iter().map(|v| v.ok_or(())).collect()
+
+    let pending: Vec<Pin<Box<dyn Future<Output = T> + Send + 'a>>> = futures.collect();
+    if pending.is_empty() { return Vec::new(); }
+    let mut out: Vec<Option<T>> = Vec::new();
+    out.resize_with(pending.len(), || None);
+    let results = JoinUntil { pending, out, done: 0, deadline: Box::pin(tokio::time::sleep(timeout)) }.await;
+    results.into_iter().map(|v| v.ok_or(())).collect()
 }
 
 /// Polls `indicators` concurrently with an individual timeout and aggregates

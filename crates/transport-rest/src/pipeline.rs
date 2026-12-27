@@ -88,7 +88,8 @@ mod errors_impl;
 #[path = "pipeline_tests.rs"]
 mod tests;
 
-/// Deterministic REST pipeline: guards, rate limit, dispatch, preconditions, and egress policy.
+/// Deterministic transport-layer REST pipeline: guards, rate limit, dispatch, preconditions, and egress policy.
+/// It is a reusable library pipeline and is independent from the application server dispatch pipeline.
 #[derive(Debug, Clone)]
 pub struct HttpPipeline {
     router: Router<Vec<u8>>,

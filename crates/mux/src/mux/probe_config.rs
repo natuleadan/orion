@@ -139,6 +139,12 @@ impl ProbeConfig {
         self.build_info
     }
 
+    /// Returns the explicit JSON version override, when configured.
+    #[must_use]
+    pub const fn version_json(&self) -> Option<&'static str> {
+        self.version_json
+    }
+
     /// Renders the injected build metadata as a JSON document.
     #[must_use]
     pub fn build_info_json(&self) -> Option<String> {

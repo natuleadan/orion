@@ -8,6 +8,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::error::ResilienceError;
 
@@ -65,8 +66,12 @@ impl BurstTokens {
 pub struct TokenBucketLimiter {
     rate_per_sec: TokensPerSecond,
     burst: BurstTokens,
+    max_entries: usize,
     buckets: BTreeMap<String, (u64, u64)>,
 }
+
+/// Default maximum number of tracked token-bucket keys.
+pub const DEFAULT_MAX_TRACKED_BUCKETS: usize = 4_096;
 
 impl TokenBucketLimiter {
     /// Creates a limiter refilling at `rate_per_sec` tokens per second
@@ -76,7 +81,50 @@ impl TokenBucketLimiter {
     /// only the initial burst can be spent.
     #[must_use]
     pub fn new(rate_per_sec: TokensPerSecond, burst: BurstTokens) -> Self {
-        Self { rate_per_sec, burst, buckets: BTreeMap::new() }
+        Self { rate_per_sec, burst, max_entries: DEFAULT_MAX_TRACKED_BUCKETS, buckets: BTreeMap::new() }
+    }
+
+    /// Caps tracked buckets (`0` clamps to `1`).
+    ///
+    /// At the cap, full buckets are dropped first because they carry no state;
+    /// otherwise the least-recently-refilled key is evicted deterministically.
+    #[must_use]
+    pub fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries.max(1);
+        self
+    }
+
+    /// Returns how many key buckets are tracked.
+    #[must_use]
+    pub fn tracked(&self) -> usize {
+        self.buckets.len()
+    }
+
+    fn make_room(&mut self, now_ms: u64) {
+        if self.buckets.len() < self.max_entries {
+            return;
+        }
+        let cap_milli = u64::from(self.burst.get()) * MILLI_PER_TOKEN;
+        let full: Vec<String> = self
+            .buckets
+            .iter()
+            .filter(|(_, state)| self.refilled(**state, now_ms).0 >= cap_milli)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in full {
+            self.buckets.remove(&key);
+        }
+        while self.buckets.len() >= self.max_entries {
+            let victim = self
+                .buckets
+                .iter()
+                .min_by_key(|(key, (_, last_refill_ms))| (*last_refill_ms, key.as_str()))
+                .map(|(key, _)| key.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            self.buckets.remove(&victim);
+        }
     }
 
     fn refilled(&self, state: (u64, u64), now_ms: u64) -> (u64, u64) {
@@ -129,6 +177,9 @@ impl TokenBucketLimiter {
         cost: u32,
     ) -> Result<u32, ResilienceError> {
         let cap_milli = u64::from(self.burst.get()) * MILLI_PER_TOKEN;
+        if !self.buckets.contains_key(key) {
+            self.make_room(now_ms);
+        }
         let state = self.buckets.get(key).copied().unwrap_or((cap_milli, now_ms));
         let (balance_milli, _) = self.refilled(state, now_ms);
         let cost_milli = u64::from(cost) * MILLI_PER_TOKEN;
@@ -281,5 +332,21 @@ mod tests {
         assert_eq!(limiter.check_and_consume("api", 0), Ok(1));
         limiter.reset("api");
         assert_eq!(limiter.remaining("api", 0), 2);
+    }
+
+    #[test]
+    fn bounded_buckets_never_exceed_cap() {
+        let mut limiter = token_limiter(1, 2).with_max_entries(4);
+        for index in 0..50 {
+            let key = alloc::format!("api-{index}");
+            let _ = limiter.check_and_consume(&key, 0);
+        }
+        assert_eq!(limiter.tracked(), 4, "arbitrary keys stay bounded");
+        let mut full = token_limiter(1, 2).with_max_entries(2);
+        assert_eq!(full.check_and_consume("a", 0), Ok(1));
+        assert_eq!(full.check_and_consume("b", 0), Ok(1));
+        assert_eq!(full.tracked(), 2);
+        assert_eq!(full.check_and_consume("c", 0), Ok(1), "new key fits after deterministic eviction");
+        assert_eq!(full.tracked(), 2);
     }
 }

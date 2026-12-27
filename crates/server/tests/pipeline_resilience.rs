@@ -77,10 +77,10 @@ fn serve_queue(
 #[test]
 fn jwks_provider_rotates_kid_on_miss_and_expires() {
     let jwks_v1 = http_response(
-        r#"{"keys":[{"kid":"k1","kty":"oct","k":"a2V5MQ"}]}"#,
+        r#"{"keys":[{"kid":"k1","kty":"RSA","n":"a2V5MQ"}]}"#,
     );
     let jwks_v2 = http_response(
-        r#"{"keys":[{"kid":"k2","kty":"oct","k":"a2V5Mg"}]}"#,
+        r#"{"keys":[{"kid":"k2","kty":"RSA","n":"a2V5Mg"}]}"#,
     );
     let (port, captured, server) = serve_queue(vec![jwks_v1, jwks_v2], 4);
     let provider = RemoteJwksProvider::new(
@@ -110,7 +110,7 @@ fn jwks_provider_rotates_kid_on_miss_and_expires() {
 
 #[test]
 fn jwks_provider_unknown_kid_and_down_remote_never_leak() {
-    let jwks = http_response(r#"{"keys":[{"kid":"k1","kty":"oct","k":"a2V5MQ"}]}"#);
+    let jwks = http_response(r#"{"keys":[{"kid":"k1","kty":"RSA","n":"a2V5MQ"}]}"#);
     let (port, _captured, server) = serve_queue(vec![jwks], 1);
     let provider = RemoteJwksProvider::new(
         loopback_client(),
@@ -230,7 +230,7 @@ fn fetch_method_rejects_crlf_headers_before_connect() {
 
 #[test]
 fn concurrent_misses_coalesce_to_one_refresh() {
-    let jwks = http_response(r#"{"keys":[{"kid":"k1","kty":"oct","k":"a2V5MQ"}]}"#);
+    let jwks = http_response(r#"{"keys":[{"kid":"k1","kty":"RSA","n":"a2V5MQ"}]}"#);
     let (port, captured, server) = serve_queue(vec![jwks], 1);
     let provider = Arc::new(RemoteJwksProvider::new(
         loopback_client(),
@@ -263,14 +263,14 @@ fn hostile_jwks_entries_are_skipped_and_duplicates_first_win() {
     let mixed = http_response(
         r#"{"keys":[
             {"kid":"rsa1","kty":"RSA","n":"a2V5MQ"},
-            {"kid":"k2","kty":"oct","k":"a2V5Mg"},
-            {"kid":"k2","kty":"oct","k":"ZHVwbGljYXRl"},
+            {"kid":"k2","kty":"RSA","n":"a2V5Mg"},
+            {"kid":"k2","kty":"RSA","n":"ZHVwbGljYXRl"},
             {"kid":"bad1","kty":"RSA"},
-            {"kid":"bad2","kty":"oct","k":123},
-            {"kid":"bad3","kty":"oct","k":"!!!"},
+            {"kid":"bad2","kty":"RSA","n":123},
+            {"kid":"bad3","kty":"RSA","n":"!!!"},
             {"kid":"bad4","kty":"EC","x":"a2V5MQ"},
-            {"kid":"","kty":"oct","k":"a2V5MQ"},
-            {"kid":"bad5","kty":"oct","k":""}
+            {"kid":"","kty":"RSA","n":"a2V5MQ"},
+            {"kid":"bad5","kty":"RSA","n":""}
         ]}"#,
     );
     let (port, _captured, server) = serve_queue(vec![mixed], 7);
@@ -285,7 +285,7 @@ fn hostile_jwks_entries_are_skipped_and_duplicates_first_win() {
         "RSA modulus bytes returned"
     );
     assert_eq!(
-        provider.key_for("k2", 0).expect("oct entry resolves"),
+        provider.key_for("k2", 0).expect("RSA entry resolves"),
         b"key2",
         "first duplicate kid wins"
     );

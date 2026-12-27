@@ -244,6 +244,10 @@ pub(crate) async fn dispatch_with_peer(
     for (name, value) in version_headers {
         reply.2.entry(name).or_insert(value);
     }
+    #[cfg(feature = "rest-formats")]
+    if !policies.formats_policy.accepted_media_types().is_empty() {
+        crate::formats::append_vary_accept(&mut reply.2);
+    }
     Ok(reply)
 }
 

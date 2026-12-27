@@ -16,6 +16,7 @@ pub mod jwt_claims;
 pub mod jwt_replay;
 pub mod lockout;
 pub mod mfa;
+pub mod oauth_grant;
 pub mod pkce;
 #[cfg(feature = "argon2")]
 pub mod password;
@@ -31,6 +32,7 @@ pub mod session;
 pub mod session_cookie;
 pub mod session_store;
 pub mod totp_store;
+pub(crate) mod token_shape;
 
 pub use asymmetric_jwt::{
     AsymmetricAlg, AsymmetricBearerVerifier, AsymmetricJwtVerifier, JwksSignatureVerifier,
@@ -48,12 +50,16 @@ pub use introspection::{
 pub use jwt::{TokenClaims, TokenIssuer, b64url_decode, b64url_encode, fuzz_parse_jwt, require_mfa_verified, require_recent_auth};
 #[cfg(feature = "argon2")]
 pub use password::Argon2idPasswordHasher;
+pub use oauth_grant::{
+    GrantExchange, GrantTokenSet, OAuthGrantConfig, PendingGrantStore,
+};
 pub use pkce::{PkceChallenge, pkce_s256_challenge, validate_oauth_state, validate_pkce_s256};
 #[cfg(feature = "pq")]
 pub use pq::{HANDSHAKE_LABEL, sign_handshake, verify_handshake};
 pub use jwt_replay::{JwtReplay, replay_jwt};
 pub use lockout::{
-    DEFAULT_LOCK_MS, DEFAULT_MAX_ATTEMPTS, DEFAULT_WINDOW_MS, LoginLockout, LoginAttemptPort, MfaLockout,
+    DEFAULT_LOCK_MS, DEFAULT_MAX_ATTEMPTS, DEFAULT_MAX_ENTRIES, DEFAULT_WINDOW_MS, LoginLockout,
+    LoginAttemptPort, MfaLockout,
 };
 pub use rebac::InMemoryRelationAuthz;
 pub use revocation::{InMemoryRevocationList, TokenRevocationPort};
@@ -64,7 +70,7 @@ pub use router::{
 };
 pub use totp_store::{InMemoryTotpReplayStore, TotpReplayStore};
 pub use session_cookie::{
-    CookieScriptAccess, CookieTransport, SameSitePolicy, SessionCookieBuilder, SessionId,
+    CookieScriptAccess, CookieTransport, SessionId, SameSitePolicy, SessionCookieBuilder,
 };
 pub use session_store::{
     VolatileSessionStore, RefreshFamilyStore, SessionRecord, SessionVaultPort,

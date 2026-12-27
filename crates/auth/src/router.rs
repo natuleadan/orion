@@ -13,7 +13,7 @@ use orion_crypto::sha256;
 
 use crate::api_keys::KeyRecord;
 use crate::error::AccessFailure;
-use crate::jwt::{TokenClaims, TokenIssuer, b64url_decode, b64url_encode};
+use crate::jwt::{TokenClaims, TokenIssuer, b64url_decode};
 use crate::revocation::{InMemoryRevocationList, TokenRevocationPort};
 
 /// Maximum ticket lifetime in seconds: query tickets above it are rejected.
@@ -80,10 +80,19 @@ pub struct AuthRouter {
     tenant_guard: TenantGuard,
     #[cfg(target_has_atomic = "ptr")]
     pub(crate) asymmetric: Option<alloc::sync::Arc<dyn crate::asymmetric_jwt::AsymmetricBearerVerifier>>,
+    #[cfg(target_has_atomic = "ptr")]
+    pub(crate) introspector: Option<alloc::sync::Arc<dyn crate::introspection::OAuthIntrospector>>,
 }
 
 #[path = "router_debug.rs"]
 mod debug_impl;
+
+#[path = "router_cookie.rs"]
+mod cookie_impl;
+
+#[cfg(target_has_atomic = "ptr")]
+#[path = "router_introspection.rs"]
+mod introspection_impl;
 
 impl AuthRouter {
  /// Creates an [`AuthRouter`] with an explicit scheme priority list.
@@ -103,6 +112,8 @@ impl AuthRouter {
             tenant_guard: TenantGuard::default(),
             #[cfg(target_has_atomic = "ptr")]
             asymmetric: None,
+            #[cfg(target_has_atomic = "ptr")]
+            introspector: None,
         }
     }
 
@@ -212,50 +223,6 @@ impl AuthRouter {
         self
     }
 
- /// Seals `jwt` for `name` into a `v1.` transport envelope (for issuers/tests).
- ///
- /// Returns `None` without an envelope config or on seal failure.
- #[must_use]
-    pub fn seal_cookie(&self, name: &str, jwt: &str, nonce: &[u8; 24]) -> Option<String> {
-        let aead = self.cookie_aead.as_ref()?;
-        let envelope = aead.cipher().seal_v1(nonce, name.as_bytes(), jwt.as_bytes()).ok()?;
-        let mut out = String::from("v1.");
-        out.push_str(&b64url_encode(&envelope));
-        Some(out)
-    }
-
-    /// Seals `jwt` for `name` with a fresh nonce drawn from `entropy`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use orion_auth::{AuthRouter, CredentialSource};
-    /// use orion_contracts::EntropySource;
-    ///
-    /// struct Fixed;
-    /// impl EntropySource for Fixed {
-    ///     fn fill_bytes(&mut self, dest: &mut [u8]) {
-    ///         dest.fill(7);
-    ///     }
-    /// }
-    ///
-    /// let router = AuthRouter::new(vec![CredentialSource::Cookie])
-    ///     .with_encrypted_cookies(1, [9u8; 32], &[]);
-    /// let sealed = router.seal_cookie_with_entropy("session", "token", &mut Fixed);
-    /// assert!(sealed.is_some_and(|value| value.starts_with("v1.")));
-    /// ```
-    #[must_use]
-    pub fn seal_cookie_with_entropy(
-        &self,
-        name: &str,
-        jwt: &str,
-        entropy: &mut dyn orion_contracts::EntropySource,
-    ) -> Option<String> {
-        let mut nonce = [0u8; 24];
-        entropy.fill_bytes(&mut nonce);
-        self.seal_cookie(name, jwt, &nonce)
-    }
-
     /// Installs a pre-built [`CookieAead`] envelope config (rotation-aware).
     #[must_use]
     pub fn with_cookie_aead(mut self, aead: CookieAead) -> Self {
@@ -315,6 +282,7 @@ impl AuthRouter {
     ///
     /// Returns [`AccessFailure`] if no scheme succeeds or a presented token is invalid.
     #[expect(clippy::too_many_arguments, reason = "one slot per credential kind keeps extraction explicit")]
+    #[expect(clippy::too_many_lines, reason = "credential-priority loop stays explicit per scheme")]
     pub fn authenticate_with_basic(
         &self,
         bearer: Option<&str>,
@@ -371,16 +339,24 @@ impl AuthRouter {
                 CredentialSource::Bearer => {
                     if let Some(jwt) = bearer
                         && !jwt.is_empty()
-                        && let Some(ref issuer) = self.issuer
                     {
-                        let claims = self.verify_non_revoked(issuer, jwt, now_unix)?;
-                        return Ok(AuthPrincipal {
-                            subject_id: claims.sub,
-                            tenant_id: claims.tenant_id,
-                            roles: claims.roles,
-                            source: CredentialSource::Bearer,
-                            requires_csrf: false,
-                        });
+                        #[cfg(target_has_atomic = "ptr")]
+                        if let Some(found) = self.authenticate_opaque_bearer(jwt, now_unix) {
+                            return found;
+                        }
+                        if !crate::token_shape::looks_like_jwt(jwt) {
+                            continue;
+                        }
+                        if let Some(ref issuer) = self.issuer {
+                            let claims = self.verify_non_revoked(issuer, jwt, now_unix)?;
+                            return Ok(AuthPrincipal {
+                                subject_id: claims.sub,
+                                tenant_id: claims.tenant_id,
+                                roles: claims.roles,
+                                source: CredentialSource::Bearer,
+                                requires_csrf: false,
+                            });
+                        }
                     }
                 }
                 CredentialSource::Cookie => {

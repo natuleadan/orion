@@ -114,6 +114,15 @@ impl RestRequest<'_> {
             && media_type[..media_type.len() - 5].contains('/')
     }
 
+    /// Returns the per-request CSP nonce when the route opted into nonce rendering.
+    #[cfg(feature = "resilience")]
+    #[must_use]
+    pub fn csp_nonce(&self) -> Option<std::sync::Arc<str>> {
+        self.ctx
+            .extension::<crate::pipeline::csp_nonce::CspNonce>()
+            .map(|nonce| std::sync::Arc::clone(&nonce.0))
+    }
+
     /// Runs a [`CallExtractor`] extractor over this request's context, call, and headers.
     ///
     /// # Errors

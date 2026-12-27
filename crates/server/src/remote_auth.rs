@@ -3,17 +3,22 @@
 //! [`RemoteJwksProvider`] fetches a JWKS document through the
 //! SSRF-guarded blocking client, caches keys per `kid` for a TTL, and
 //! refreshes once on a cache miss - so a rotated `kid` resolves
-//! without restarting. Endpoints are plain `http://` (or sit behind
+//! without restarting. The fetch is blocking and bounded by
+//! `fetch_timeout_ms`: callers on async workers must offload key
+//! resolution to a blocking thread so a slow JWKS endpoint cannot
+//! stall executor threads. The [`JwksProvider`] trait itself stays
+//! sans-io and runtime-agnostic. Endpoints are plain `http://` (or sit behind
 //! a TLS-terminating proxy of your own); an `https://` JWKS or
 //! introspection URL fails closed as `Unauthorized` unless the client
 //! carries a CA bundle (`ClientTlsConfig::ca_pem`) and the `tls` and
 //! `rest` features are enabled, in which case the exchange is verified
 //! TLS against that bundle. Duplicate `kid` entries in one document
 //! resolve first-wins; empty `kid`s and empty key material are
-//! skipped. Supported key types: `oct` (decoded `k` bytes), `RSA`
-//! (PKCS#1 DER from `n` and `e`; a bare modulus when `e` is absent),
-//! `EC` `P-256` (SEC1 uncompressed point from `x` and `y`) and `OKP`
-//! `Ed25519` (raw `x`).
+//! skipped. Only public-key types are accepted: `RSA` (PKCS#1 DER from
+//! `n` and `e`; a bare modulus when `e` is absent), `EC` `P-256` (SEC1
+//! uncompressed point from `x` and `y`) and `OKP` `Ed25519` (raw 32-byte
+//! `x`). Symmetric `oct` entries are rejected so a remote JWKS document
+//! can never embed a shared secret.
 //! [`RemoteOAuthIntrospector`] posts RFC 7662 form requests and
 //! parses the JSON answer; wrap it in
 //! [`CachingIntrospector`](orion_auth::CachingIntrospector) for
@@ -192,12 +197,12 @@ fn rsa_public_key_der(modulus: &[u8], exponent: &[u8]) -> Option<Vec<u8>> {
 
 /// Resolves the verification key bytes of one JWK entry.
 ///
-/// `oct` yields the secret, `RSA` the PKCS#1 DER (or the bare modulus when
-/// no exponent is published), `EC` (`P-256`) the SEC1 uncompressed point and
-/// `OKP` (`Ed25519`) the raw 32-byte key. Anything else is skipped.
+/// `RSA` yields the PKCS#1 DER (or the bare modulus when no exponent is
+/// published), `EC` (`P-256`) the SEC1 uncompressed point and `OKP`
+/// (`Ed25519`) the raw 32-byte key. Symmetric `oct` and anything else are
+/// skipped.
 fn jwk_material(entry: &BTreeMap<String, JsonValue>) -> Option<Vec<u8>> {
     match jwks_string(entry, "kty")? {
-        "oct" => jwk_bytes(entry, "k"),
         "RSA" => {
             let modulus = jwk_bytes(entry, "n")?;
             if entry.contains_key("e") {

@@ -75,6 +75,7 @@ async fn multi_version_policy_accepts_arbitrary_versions_and_rejects_q0() {
     .await;
     assert!(v5.contains("HTTP/1.1 200 OK"), "{v5}");
     assert!(!v5.to_ascii_lowercase().contains("deprecation:"), "{v5}");
+    assert!(v5.to_ascii_lowercase().contains("vary: accept"), "negotiated response carries Vary: Accept: {v5}");
 
     let v1 = send_raw(
         addr,
@@ -89,6 +90,7 @@ async fn multi_version_policy_accepts_arbitrary_versions_and_rejects_q0() {
     )
     .await;
     assert!(q0.contains("HTTP/1.1 406"), "{q0}");
+    assert!(q0.to_ascii_lowercase().contains("vary: accept"), "format rejection carries Vary: Accept: {q0}");
 
     cancel.cancel();
     let _ = server.await;

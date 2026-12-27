@@ -146,9 +146,16 @@ impl Pipeline {
                 }
             }
             if let Some(ref csp) = policy.csp {
+                let rendered = if policy.csp_nonce {
+                    req.ctx()
+                        .extension::<super::csp_nonce::CspNonce>()
+                        .map_or_else(|| csp.clone(), |nonce| orion_security::render_with_nonce(csp, &nonce.0))
+                } else {
+                    csp.clone()
+                };
                 output.metadata.insert(
                     String::from("content-security-policy"),
-                    csp.clone(),
+                    rendered,
                 );
             }
             #[cfg(feature = "rest")]
@@ -186,7 +193,7 @@ impl Pipeline {
             let now_secs = crate::access_log::unix_ms_u64() / 1000;
             let valid_existing = existing
                 .is_some_and(|tok| orion_security::verify_signed_csrf_token(&key, tok, now_secs));
-            if valid_existing {
+            if valid_existing && is_safe_http_method(req.method()) {
                 return;
             }
             let seq = CSRF_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -206,7 +213,7 @@ impl Pipeline {
                     Some((_, existing)) => { existing.push('\n'); existing.push_str(&cookie); }
                     None => { output.metadata.insert(String::from("set-cookie"), cookie); }
                 }
-                output.metadata.entry(String::from("x-csrf-token")).or_insert(token);
+                output.metadata.insert(String::from("x-csrf-token"), token);
             }
             return;
         }

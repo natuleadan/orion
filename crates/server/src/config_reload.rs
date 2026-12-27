@@ -180,25 +180,76 @@ pub fn parse_operational_config(input: &str) -> Result<OperationalConfig, Domain
 }
 
 /// Reads and validates operational TOML from disk on each reload.
+///
+/// Optionally layers a profile TOML file (tolerated when missing on disk)
+/// and custom environment-variable prefixes over the base file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileConfigSource {
     path: std::path::PathBuf,
+    profile_path: Option<std::path::PathBuf>,
+    env_prefixes: Option<Vec<String>>,
 }
 
 impl FileConfigSource {
-    /// Creates a source for `path`.
+    /// Creates a source for `path` using the default `ORION_` env prefix.
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
             path: path.as_ref().to_owned(),
+            profile_path: None,
+            env_prefixes: None,
         }
+    }
+
+    /// Layers an optional profile TOML file over the base file.
+    ///
+    /// When the profile file does not exist on disk (`NotFound`), loading
+    /// proceeds cleanly with the base file alone.
+    #[must_use]
+    pub fn with_profile_path(mut self, path: impl AsRef<Path>) -> Self {
+        self.profile_path = Some(path.as_ref().to_owned());
+        self
+    }
+
+    /// Overrides the environment-variable prefix list (empty disables env overrides).
+    #[must_use]
+    pub fn with_env_prefixes(mut self, prefixes: Vec<String>) -> Self {
+        self.env_prefixes = Some(prefixes);
+        self
     }
 }
 
 impl ReloadSource<OperationalConfig> for FileConfigSource {
     fn load(&mut self) -> Result<OperationalConfig, DomainError> {
-        let bytes = std::fs::read_to_string(&self.path)
+        let base = std::fs::read_to_string(&self.path)
             .map_err(|_err| config_failure("CONFIG_READ"))?;
-        parse_operational_config(&bytes)
+        let overlay = match &self.profile_path {
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(text) => Some(text),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return Err(config_failure("CONFIG_READ")),
+            },
+            None => None,
+        };
+        let prefix_refs: Vec<&str> = match &self.env_prefixes {
+            Some(list) => list.iter().map(String::as_str).collect(),
+            None => vec!["ORION_"],
+        };
+        let cli = BTreeMap::new();
+        match overlay {
+            Some(profile_doc) => crate::config_resolve::parse_operational_config_with_documents_and_prefixes(
+                &base,
+                &profile_doc,
+                &OsEnvSource,
+                &cli,
+                &prefix_refs,
+            ),
+            None => crate::config_resolve::parse_operational_config_with_prefixes(
+                &base,
+                &OsEnvSource,
+                &cli,
+                &prefix_refs,
+            ),
+        }
     }
 }
 
@@ -366,117 +417,5 @@ impl crate::pipeline::RouteGuard for FlagGateGuard {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const VALID: &str = "max_connections = 32\nmax_concurrent_requests = 8\nrate_limit_per_minute = 120\ndisabled_features = [\"beta\", \"legacy\"]\ncors_origins = [\"https://app.example.com\"]\n";
-
-    #[test]
-    fn parses_valid_operational_toml() {
-        let config = parse_operational_config(VALID).expect("valid");
-        assert_eq!(config.max_connections(), 32);
-        assert_eq!(config.max_concurrent_requests(), 8);
-        assert_eq!(config.rate_limit_per_minute(), 120);
-        assert_eq!(config.disabled_features(), ["beta", "legacy"]);
-    }
-
-    #[test]
-    fn defaults_are_applied_when_keys_are_absent() {
-        let config = parse_operational_config("max_connections = 4\n").expect("valid");
-        assert_eq!(config.max_connections(), 4);
-        assert_eq!(config.rate_limit_per_minute(), 600);
-    }
-
-    #[test]
-    fn try_new_rejects_non_positive_limits() {
-        let config = OperationalConfig::try_new(0, 1, 1, Vec::new(), Vec::new(), Vec::new(), String::from("info"));
-        assert!(config.is_err());
-        assert!(OperationalConfig::try_new(4, 4, 4, Vec::new(), Vec::new(), Vec::new(), String::from("info")).is_ok());
-    }
-
-    #[test]
-    fn rejects_zero_and_negative_limits() {
-        assert!(parse_operational_config("max_connections = 0\n").is_err());
-        assert!(parse_operational_config("max_concurrent_requests = -1\n").is_err());
-    }
-
-    #[test]
-    fn rejects_plaintext_secrets() {
-        assert!(parse_operational_config("api_token = \"literal\"\n").is_err());
-    }
-
-    #[test]
-    fn flag_gate_switches_live() {
-        let gate = FlagGateGuard::new(parse_operational_config(VALID).expect("valid"));
-        assert!(!gate.is_enabled("beta"));
-        assert!(gate.is_enabled("stable"));
-        let replacement = gate
-            .config()
-            .with_disabled_features(Vec::new());
-        gate.reload(replacement).expect("applied");
-        assert!(gate.is_enabled("beta"));
-    }
-
-    #[test]
-    fn signal_loop_composes_file_source_and_gate() {
-        let path = std::env::temp_dir().join("orion-operational-config-test.toml");
-        std::fs::write(&path, VALID).expect("write config");
-        let gate = FlagGateGuard::new(parse_operational_config(VALID).expect("valid"));
-        let cancellation = orion_contracts::CancellationToken::new();
-        cancellation.cancel();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        runtime
-            .block_on(run_config_reload_loop(FileConfigSource::new(&path), &gate, cancellation))
-            .expect("exits");
-        assert!(!gate.is_enabled("beta"));
-
-        let changed = "max_connections = 32\nmax_concurrent_requests = 8\nrate_limit_per_minute = 120\ncors_origins = []\n";
-        std::fs::write(&path, changed).expect("write changed config");
-        let mut source = FileConfigSource::new(&path);
-        let outcome = apply_config_candidate(&mut source, &gate).expect("applied");
-        assert_eq!(outcome, ReloadOutcome::Applied);
-        assert!(gate.is_enabled("beta"));
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[cfg(feature = "resilience")]
-    #[test]
-    fn guard_hook_denies_disabled_feature() {
-        use crate::pipeline::RouteGuard;
-        let gate = FlagGateGuard::new(parse_operational_config(VALID).expect("valid"));
-        let denied = gate.authorize(None, "beta").expect_err("denied");
-        assert_eq!(denied.kind(), ErrorKind::Forbidden);
-        assert_eq!(denied.kind().http_status(), 403);
-        assert_eq!(denied.code(), "FEATURE_DISABLED");
-        assert!(gate.authorize(None, "stable").is_ok());
-    }
-
-    #[test]
-    fn allowlist_gate_fails_closed_on_unknown_feature_names() {
-        let gate = FlagGateGuard::allowlist(parse_operational_config(VALID).expect("valid"), ["stable"]);
-        assert!(gate.is_enabled("stable"));
-        assert!(!gate.is_enabled("stabble"), "typo in feature name stays disabled");
-        assert!(!gate.is_enabled("beta"));
-    }
-
-    #[test]
-    fn invalid_candidate_leaves_live_gate_intact_and_counts_rejection() {
-        let path = std::env::temp_dir().join(format!("orion-bad-reload-{}.toml", std::process::id()));
-        std::fs::write(&path, VALID).expect("write initial");
-        let gate = FlagGateGuard::new(parse_operational_config(VALID).expect("valid"));
-        std::fs::write(&path, "max_connections = 0\n").expect("write invalid");
-        let mut source = FileConfigSource::new(&path);
-        assert!(apply_config_candidate(&mut source, &gate).is_err());
-        gate.record_rejection();
-        assert_eq!(gate.rejected_reloads(), 1);
-        assert!(gate.is_enabled("stable"));
-        assert!(!gate.is_enabled("beta"));
-        std::fs::write(&path, "max_connections = 16\ndisabled_features = []\n").expect("write recovery");
-        assert_eq!(apply_config_candidate(&mut source, &gate).expect("recover"), ReloadOutcome::Applied);
-        assert!(gate.is_enabled("beta"));
-        let _ = std::fs::remove_file(&path);
-    }
-}
+#[path = "config_reload_tests.rs"]
+mod tests;

@@ -31,4 +31,4 @@ workspace = true
 
 [dev-dependencies]
 natuleadan-orion-contracts = { path = "../contracts", features = ["test-util"] }
-natuleadan-orion-auth = { path = ".", features = ["std", "pq"] }
+natuleadan-orion-auth = { path = ".", features = ["std", "pq", "argon2"] }

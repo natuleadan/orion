@@ -39,6 +39,10 @@ pub struct IdentityConfig {
     pub registration_claims: RegistrationClaimsPolicy,
     /// Default roles granted under [`RegistrationClaimsPolicy::ServerDefaults`].
     pub default_roles: Vec<String>,
+    /// Maximum concurrent identity sessions (`0` restores the 4 096 default).
+    pub max_sessions: usize,
+    /// Maximum concurrent sessions per subject (`0` restores the 64 default).
+    pub max_sessions_per_subject: usize,
 }
 
 impl Default for IdentityConfig {
@@ -52,6 +56,8 @@ impl Default for IdentityConfig {
             lockout_duration_ms: 900_000,
             registration_claims: RegistrationClaimsPolicy::ServerDefaults,
             default_roles: Vec::new(),
+            max_sessions: 4_096,
+            max_sessions_per_subject: 64,
         }
     }
 }
@@ -96,6 +102,18 @@ impl IdentityConfig {
     #[must_use]
     pub fn with_default_roles(mut self, roles: Vec<String>) -> Self {
         self.default_roles = roles;
+        self
+    }
+
+    /// Overrides the identity session caps (`0` restores the defaults).
+    #[must_use]
+    pub const fn with_session_caps(
+        mut self,
+        max_sessions: usize,
+        max_sessions_per_subject: usize,
+    ) -> Self {
+        self.max_sessions = max_sessions;
+        self.max_sessions_per_subject = max_sessions_per_subject;
         self
     }
 }

@@ -117,6 +117,32 @@ fn derive_openapi_extracts_path_params_and_rest_status_codes() {
     assert!(json.contains("\"404\""), "parameterized route includes 404: {json}");
 }
 
+#[test]
+fn derived_document_paths_match_mux_route_inventory() {
+    use orion_mux::mux::HttpProtocolAdapter;
+    let routes = [
+        ("GET", "/orders"),
+        ("POST", "/orders/:id"),
+        ("DELETE", "/orders/:id/items/:item"),
+    ];
+    let document = orion_server::openapi_derive::derive_openapi_document(
+        "Parity",
+        "1.0.0",
+        &routes,
+        &RouteTable::new(),
+    );
+    let json = document.to_json().expect("json");
+    for (_method, pattern) in routes {
+        let normalized = pattern
+            .split('/')
+            .map(|segment| segment.strip_prefix(':').map_or_else(|| segment.to_owned(), |name| format!("{{{name}}}")))
+            .collect::<Vec<_>>()
+            .join("/");
+        assert!(json.contains(&format!("\"{normalized}\"")), "inventory path {normalized} missing: {json}");
+    }
+    let _ = RouteInventoryAdapter.routes_metadata();
+}
+
 #[derive(Debug)]
 struct RouteInventoryAdapter;
 

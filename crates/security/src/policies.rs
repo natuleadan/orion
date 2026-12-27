@@ -7,6 +7,9 @@ use orion_crypto::ct_eq;
 use crate::error::SecurityError;
 use crate::headers::{contains_bidi_control, has_crlf_or_nul};
 
+#[path = "origin_match.rs"]
+mod origin_match;
+
 /// Whether a CORS policy permits credentials (`Access-Control-Allow-Credentials`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -65,11 +68,7 @@ impl CorsPolicy {
     ) -> Result<Self, SecurityError> {
         let origins: Vec<String> = allowed_origins.into_iter().map(Into::into).collect();
         if matches!(credentials, CredentialsMode::Include)
-            && origins.iter().any(|o| {
-                let trimmed = o.trim();
-                let normalized = Self::host_of(trimmed).to_ascii_lowercase();
-                normalized == "*" || normalized.starts_with("*.")
-            })
+            && origins.iter().any(|o| origin_match::pattern_is_wildcard(o))
         {
             return Err(SecurityError::InvalidUrl);
         }
@@ -177,11 +176,7 @@ impl CorsPolicy {
         if has_crlf_or_nul(origin) {
             return Err(SecurityError::CrlfInjection);
         }
-        if self
-            .allowed_origins
-            .iter()
-            .any(|o| o == "*" || o.eq_ignore_ascii_case(origin))
-        {
+        if self.origin_permitted(origin) {
             Ok(origin)
         } else {
             Err(SecurityError::UntrustedHost)
@@ -198,17 +193,19 @@ impl CorsPolicy {
         if !matches!(request_header, Some("true")) {
             return None;
         }
-        if self
-            .allowed_origins
-            .iter()
-            .any(|o| o == "*" || o.eq_ignore_ascii_case(validated_origin))
-        {
+        if self.origin_permitted(validated_origin) {
             return Some((
                 "access-control-allow-private-network",
                 String::from("true"),
             ));
         }
         None
+    }
+
+    fn origin_permitted(&self, origin: &str) -> bool {
+        self.allowed_origins
+            .iter()
+            .any(|pattern| origin_match::matches(pattern, origin, self.credentials))
     }
 
  /// Emits CORS response headers for a validated origin.
@@ -300,21 +297,7 @@ impl CorsPolicy {
         if has_crlf_or_nul(origin) || contains_bidi_control(origin) {
             return CorsOutcome::Denied;
         }
-        let host = Self::host_of(origin);
-        let permitted = self.allowed_origins.iter().any(|pattern| {
-            let pattern = Self::host_of(pattern.trim());
-            if pattern == "*" {
-                return !matches!(self.credentials, CredentialsMode::Include);
-            }
-            let lower = pattern.to_ascii_lowercase();
-            if let Some(suffix) = lower.strip_prefix("*.") {
-                return host.len() > suffix.len()
-                    && host.ends_with(suffix)
-                    && host.as_bytes().get(host.len() - suffix.len() - 1) == Some(&b'.');
-            }
-            lower == host
-        });
-        if !permitted {
+        if !self.origin_permitted(origin) {
             return CorsOutcome::Denied;
         }
         let headers = requested_headers
@@ -332,18 +315,6 @@ impl CorsPolicy {
         }
     }
 
-    fn host_of(origin: &str) -> &str {
-        let without_scheme = origin
-            .strip_prefix("https://")
-            .or_else(|| origin.strip_prefix("http://"))
-            .unwrap_or(origin);
-        match without_scheme.rsplit_once(':') {
-            Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
-                host
-            }
-            _ => without_scheme,
-        }
-    }
 }
 
 /// Transport mechanism carrying the primary authentication credential.

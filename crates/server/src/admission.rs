@@ -190,9 +190,16 @@ impl HealthProbe for ProviderVitals {
             let constructs = self.constructs.load(Ordering::Acquire);
             let errors = self.errors.load(Ordering::Acquire);
             if constructs == 0 {
-                return Ok(PoolHealth {
-                    state: PoolHealthState::Healthy,
-                    utilization_pct: 0,
+                return Ok(if errors == 0 {
+                    PoolHealth {
+                        state: PoolHealthState::Healthy,
+                        utilization_pct: 0,
+                    }
+                } else {
+                    PoolHealth {
+                        state: PoolHealthState::Saturated,
+                        utilization_pct: 100,
+                    }
                 });
             }
             let pct = u8::try_from(errors.saturating_mul(100) / constructs).unwrap_or(100);

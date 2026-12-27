@@ -311,6 +311,8 @@ pub struct SecurityHeadersPolicy {
     pub csp_report_only: bool,
  /// Optional `Strict-Transport-Security` max-age seconds.
     pub hsts_max_age_secs: Option<u64>,
+ /// Emit HSTS on plain HTTP when explicitly opted in (default `false`).
+    pub hsts_on_plain: bool,
  /// Append `; preload` to HSTS (requires careful domain opt-in).
     pub hsts_preload: bool,
  /// Emit `; includeSubDomains` in HSTS (default `true`, the historical
@@ -339,6 +341,7 @@ impl Default for SecurityHeadersPolicy {
             csp: None,
             csp_report_only: false,
             hsts_max_age_secs: Some(31_536_000),
+            hsts_on_plain: false,
             hsts_preload: false,
             hsts_include_subdomains: true,
             origin_agent_cluster: false,
@@ -350,126 +353,8 @@ impl Default for SecurityHeadersPolicy {
     }
 }
 
-impl SecurityHeadersPolicy {
- /// Renders configured security headers as `(name, value)` pairs.
-    pub fn render_headers(&self) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        if self.nosniff {
-            out.push((String::from("X-Content-Type-Options"), String::from("nosniff")));
-        }
-        if !self.frame_options.is_empty() {
-            out.push((String::from("X-Frame-Options"), self.frame_options.clone()));
-        }
-        if !self.coop.is_empty() {
-            out.push((String::from("Cross-Origin-Opener-Policy"), self.coop.clone()));
-        }
-        if !self.coep.is_empty() {
-            out.push((String::from("Cross-Origin-Embedder-Policy"), self.coep.clone()));
-        }
-        if !self.corp.is_empty() {
-            out.push((String::from("Cross-Origin-Resource-Policy"), self.corp.clone()));
-        }
-        if let Some(ref csp) = self.csp {
-            let name = if self.csp_report_only {
-                "Content-Security-Policy-Report-Only"
-            } else {
-                "Content-Security-Policy"
-            };
-            out.push((String::from(name), csp.clone()));
-        }
-        if let Some(max_age) = self.hsts_max_age_secs {
-            let mut val = alloc::format!("max-age={max_age}");
-            if self.hsts_include_subdomains {
-                val.push_str("; includeSubDomains");
-            }
-            if self.hsts_preload {
-                val.push_str("; preload");
-            }
-            out.push((String::from("Strict-Transport-Security"), val));
-        }
-        if self.origin_agent_cluster {
-            out.push((String::from("Origin-Agent-Cluster"), String::from("?1")));
-        }
-        if !self.expose_headers.is_empty() {
-            out.push((
-                String::from("Access-Control-Expose-Headers"),
-                self.expose_headers.join(", "),
-            ));
-        }
-        if !self.reporting_endpoints.is_empty() {
-            let joined = self
-                .reporting_endpoints
-                .iter()
-                .map(|(name, url)| alloc::format!("{name}=\"{url}\""))
-                .collect::<alloc::vec::Vec<_>>()
-                .join(", ");
-            out.push((String::from("Reporting-Endpoints"), joined));
-        }
-        if let Some(ref referrer) = self.referrer_policy {
-            out.push((String::from("Referrer-Policy"), String::from(referrer.as_header_value())));
-        }
-        if let Some(ref permissions) = self.permissions_policy {
-            let value = permissions.build();
-            if !value.is_empty() {
-                out.push((String::from("Permissions-Policy"), value));
-            }
-        }
-        out
-    }
-
-    /// Renders headers for a transport posture: on TLS, a policy with
-    /// no HSTS max-age gains the one-year default; an explicitly
-    /// configured `Some(age)` is always preserved as-is.
-    #[must_use]
-    pub fn render_headers_for_transport(&self, posture: TransportPosture) -> alloc::vec::Vec<(String, String)> {
-        if posture == TransportPosture::Tls && self.hsts_max_age_secs.is_none() {
-            let mut supplemented = self.clone();
-            supplemented.hsts_max_age_secs = Some(31_536_000);
-            supplemented.render_headers()
-        } else {
-            self.render_headers()
-        }
-    }
-
-  /// Validates the policy and returns boot-time warnings.
-  ///
-  /// `no_std` crates cannot log: the composition root must surface these at
-  /// startup (e.g. fail-closed banner or startup checklist).
-  ///
-  /// # Examples
-  ///
-  /// ```
-  /// use orion_security::SecurityHeadersPolicy;
-  ///
-  /// let policy = SecurityHeadersPolicy {
-  ///     hsts_preload: true,
-  ///     ..SecurityHeadersPolicy::default()
-  /// };
-  /// assert!(policy.validate().iter().any(|w| w.contains("preload")));
-  /// ```
-    #[must_use]
-    pub fn validate(&self) -> alloc::vec::Vec<&'static str> {
-        let mut warnings = alloc::vec::Vec::new();
-        if self.hsts_preload {
-            warnings.push(
-                "hsts_preload is irreversible once browsers pin the domain: \
-                 confirm full-HTTPS coverage and includeSubDomains before enabling",
-            );
-            if !self.hsts_include_subdomains {
-                warnings.push("hsts_preload without includeSubDomains is ineligible for preload lists");
-            }
-            if self
-                .hsts_max_age_secs
-                .is_none_or(|max_age| max_age < 31_536_000)
-            {
-                warnings.push(
-                    "hsts_preload with max-age under one year is ineligible for preload lists",
-                );
-            }
-        }
-        warnings
-    }
-}
+#[path = "headers_render.rs"]
+mod render_impl;
 
 /// Returns boot-time warnings when the optional docs UI lacks CORS or CSP.
 ///

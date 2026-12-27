@@ -15,10 +15,13 @@ impl AppBuilder {
 }
 
 /// Spawns a task that drains once on `SIGTERM` or `Ctrl-C`, ignoring duplicates.
-pub(crate) fn spawn_shutdown(token: CancellationToken) {
+///
+/// The returned handle should be aborted when the application exits so
+/// repeated in-process runs do not leak background signal tasks.
+pub(crate) fn spawn_shutdown(token: CancellationToken) -> tokio::task::JoinHandle<()> {
     let coordinator = ShutdownCoordinator::new(token);
     let mut source = SignalReceiver::new();
     tokio::spawn(async move {
         drive_shutdown_idempotent(&mut source, &coordinator).await;
-    });
+    })
 }

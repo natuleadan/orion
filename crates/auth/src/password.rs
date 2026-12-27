@@ -243,6 +243,17 @@ mod tests {
     }
 
     #[test]
+    fn published_argon2id_phc_vector_verifies_and_requests_rehash() {
+        let verifier = Argon2idPasswordHasher::new(CounterEntropy(1));
+        let known = "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+        assert_eq!(verifier.verify("password", known), (true, true), "known PHC vector verifies and differs from default params");
+        assert_eq!(verifier.verify("wrong", known), (false, false), "wrong password never verifies");
+        let mut fresh = Argon2idPasswordHasher::new(CounterEntropy(2));
+        let own = fresh.hash_password("password").expect("fresh hash");
+        assert_eq!(verifier.verify("password", &own), (true, false), "own default hash needs no rehash");
+    }
+
+    #[test]
     fn malformed_hash_never_verifies_and_dummy_runs() {
         let hasher = hasher();
         assert_eq!(hasher.verify("anything", "not-a-phc-string"), (false, false));

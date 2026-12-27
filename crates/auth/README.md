@@ -28,6 +28,10 @@ Library import path stays `orion_auth` regardless of the package name.
 
 Use it directly for identities, sessions and cookies — session ids and builders, cookie transport policies, principals and token handling — when authentication is a module of your own application rather than part of the serving pipeline. Tier 2. For pipeline-integrated auth (guards, JWKS/OAuth wiring) enable the `orion-server` `auth` feature.
 
+## Token purpose contract
+
+Verified external tokens must carry an explicit `purpose` claim equal to the expected value (`access`, `refresh`, `mfa`, `ticket`, or `magic_link` according to the verification entry point). Tokens missing `purpose`, or issued for a different purpose, are rejected by both the HMAC issuer and the asymmetric verifier paths; consumers must not accept un-purposed tokens on an API route.
+
 ## Documentation
 
 - [Repository and architecture](https://github.com/natuleadan/orion/blob/dev/ARCHITECTURE.md)

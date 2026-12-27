@@ -137,6 +137,24 @@ impl ComponentRegistry {
         registry
     }
 
+    /// Appends `service` in place without panicking on duplicate names.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] (`Conflict`) when a service with the same name
+    /// is already registered.
+    pub fn try_register(&mut self, service: Arc<dyn ManagedComponent>) -> Result<(), DomainError> {
+        if self.entries.iter().any(|existing| existing.service.name() == service.name()) {
+            return Err(DomainError::new(
+                ErrorKind::Conflict,
+                "SVC_DUPLICATE",
+                "managed service name already registered",
+            ));
+        }
+        self.entries.push(ComponentEntry::new(service));
+        Ok(())
+    }
+
     /// Appends `service` (builder style).
     ///
     /// # Panics
@@ -144,26 +162,21 @@ impl ComponentRegistry {
     /// Panics when a service with the same name is already registered.
     #[must_use]
     pub fn with_service(mut self, service: Arc<dyn ManagedComponent>) -> Self {
-        assert!(
-            !self.entries.iter().any(|existing| existing.service.name() == service.name()),
-            "duplicate managed service name: {}",
-            service.name()
-        );
-        self.entries.push(ComponentEntry::new(service));
+        self.register(service);
         self
     }
 
     /// Appends `service` in place.
+    ///
     /// # Panics
     ///
     /// Panics when a service with the same name is already registered.
     pub fn register(&mut self, service: Arc<dyn ManagedComponent>) {
+        let name = String::from(service.name());
         assert!(
-            !self.entries.iter().any(|existing| existing.service.name() == service.name()),
-            "duplicate managed service name: {}",
-            service.name()
+            self.try_register(service).is_ok(),
+            "duplicate managed service name: {name}"
         );
-        self.entries.push(ComponentEntry::new(service));
     }
 
     /// Returns the registered services in registration order.

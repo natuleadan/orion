@@ -7,7 +7,6 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 use orion_contracts::MonotonicClockPort;
-use orion_crypto::ct_eq;
 
 use crate::error::AccessFailure;
 
@@ -360,6 +359,21 @@ impl VolatileSessionStore {
             self.unregister(session_id, &rec.subject);
         }
     }
+    /// Removes expired sessions and returns their identifiers.
+    pub fn prune_expired(&mut self, now_secs: u64) -> Vec<String> {
+        let expired: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, record)| {
+                now_secs >= record.abs_expires_at || now_secs >= record.idle_expires_at
+            })
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
+        for session_id in &expired {
+            self.revoke(session_id);
+        }
+        expired
+    }
   /// Serializes a live session under the byte budget and exact clock deadline.
   ///
   /// Only `session_id` is encoded: an identifier rotated away by [`Self::rotate`]
@@ -445,51 +459,6 @@ impl VolatileSessionStore {
     }
 }
 
-/// Refresh token family tracker revoking the entire family on reuse detection.
-#[derive(Debug, Default, Clone)]
-pub struct RefreshFamilyStore {
-    families: BTreeMap<String, RefreshFamilyState>,
-}
-
-#[derive(Debug, Clone)]
-struct RefreshFamilyState {
-    subject_id: String,
-    active_jti: String,
-    revoked: bool,
-}
-
-impl RefreshFamilyStore {
- /// Creates a new refresh token family.
-    pub fn create_family(&mut self, family_id: impl Into<String>, subject_id: impl Into<String>, jti: impl Into<String>) {
-        self.families.insert(
-            family_id.into(),
-            RefreshFamilyState {
-                subject_id: subject_id.into(),
-                active_jti: jti.into(),
-                revoked: false,
-            },
-        );
-    }
-
- /// Rotates `presented_jti` to `next_jti`, revoking the whole family if reuse is detected.
- ///
- /// # Errors
- ///
- /// Returns [`AccessFailure::ReplayDetected`] if the token was already rotated or the family is revoked.
-    pub fn rotate(
-        &mut self,
-        family_id: &str,
-        presented_jti: &str,
-        next_jti: impl Into<String>,
-    ) -> Result<String, AccessFailure> {
-        let Some(state) = self.families.get_mut(family_id) else {
-            return Err(AccessFailure::Unauthorized);
-        };
-        if state.revoked || !ct_eq(state.active_jti.as_bytes(), presented_jti.as_bytes()) {
-            state.revoked = true;
-            return Err(AccessFailure::ReplayDetected);
-        }
-        state.active_jti = next_jti.into();
-        Ok(state.subject_id.clone())
-    }
-}
+#[path = "refresh_family.rs"]
+mod refresh_family;
+pub use refresh_family::RefreshFamilyStore;

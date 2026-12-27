@@ -5,7 +5,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use orion_auth::{VolatileSessionStore, LoginAttemptPort, RefreshFamilyStore, TokenClaims, TokenIssuer};
+use orion_auth::{LoginAttemptPort, RefreshFamilyStore, SessionVaultPort, TokenClaims, TokenIssuer, VolatileSessionStore};
 use orion_codec::{JsonValue, parse_json, to_json_string};
 use orion_crypto::{encode_base64url, hmac_sha256, sha256};
 
@@ -28,6 +28,7 @@ pub(crate) struct IdentityState {
     pub(crate) token_sessions: BTreeMap<[u8; 32], (String, u64)>,
     seed_key: [u8; 32],
     pub(crate) seq: u64,
+    pub(crate) entropy: Option<Box<dyn orion_contracts::EntropySource + Send>>,
 }
 
 impl IdentityState {
@@ -41,8 +42,13 @@ impl IdentityState {
             init.extend_from_slice(&RandomState::new().hash_one(lane).to_le_bytes());
         }
         let seed_key = sha256(&init);
+        let max_sessions = if config.max_sessions == 0 { 4_096 } else { config.max_sessions };
+        let max_per_subject = if config.max_sessions_per_subject == 0 { 64 } else { config.max_sessions_per_subject };
+        let sessions = VolatileSessionStore::new(config.refresh_ttl_secs, config.refresh_ttl_secs)
+            .with_max_entries(max_sessions)
+            .with_max_sessions_per_subject(max_per_subject);
         Self {
-            sessions: VolatileSessionStore::new(config.refresh_ttl_secs, config.refresh_ttl_secs),
+            sessions,
             families: RefreshFamilyStore::default(),
             lockout,
             family_sessions: BTreeMap::new(),
@@ -51,10 +57,16 @@ impl IdentityState {
             token_sessions: BTreeMap::new(),
             seed_key,
             seq: 0,
+            entropy: None,
         }
     }
 
     pub(crate) fn next_id(&mut self, prefix: &str) -> String {
+        if let Some(entropy) = self.entropy.as_mut() {
+            let mut bytes = [0_u8; 24];
+            entropy.fill_bytes(&mut bytes);
+            return format!("{prefix}_{}", encode_base64url(&bytes));
+        }
         self.seq = self.seq.saturating_add(1);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -71,6 +83,37 @@ impl IdentityState {
 
     pub(crate) fn prune_expired_tokens(&mut self, now_secs: u64) {
         self.token_sessions.retain(|_, (_, exp)| *exp > now_secs);
+        let expired_sessions = self.sessions.prune_expired(now_secs);
+        for session_id in expired_sessions {
+            if let Some(family_id) = self.session_families.remove(&session_id) {
+                let _ = self.families.rotate(&family_id, "", "");
+                self.family_sessions.remove(&family_id);
+                self.family_active_jti.remove(&family_id);
+            }
+        }
+        self.families.prune_revoked();
+        let stale_sessions: Vec<String> = self
+            .session_families
+            .keys()
+            .filter(|session_id| {
+                SessionVaultPort::get(&mut self.sessions, session_id, now_secs).is_none()
+            })
+            .cloned()
+            .collect();
+        for session_id in stale_sessions {
+            if let Some(family_id) = self.session_families.remove(&session_id) {
+                let _ = self.families.rotate(&family_id, "", "");
+                self.family_sessions.remove(&family_id);
+                self.family_active_jti.remove(&family_id);
+            }
+        }
+        self.families.prune_revoked();
+        self.family_sessions
+            .retain(|family_id, _| self.families.contains_family(family_id));
+        self.family_active_jti
+            .retain(|family_id, _| self.families.contains_family(family_id));
+        self.session_families
+            .retain(|_, family_id| self.families.contains_family(family_id));
     }
 
     pub(crate) fn revoke_session_and_family(&mut self, session_id: &str) {
@@ -179,7 +222,7 @@ pub(crate) fn extract_bearer(headers: &BTreeMap<String, String>) -> Option<&str>
     headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-        .and_then(|(_, v)| crate::pipeline_auth::bearer_scheme_token(v))
+        .and_then(|(_, v)| orion_auth::parse_bearer_token(v))
         .filter(|t| !t.is_empty())
 }
 

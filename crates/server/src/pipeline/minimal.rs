@@ -171,6 +171,7 @@ impl Pipeline {
             && self.feature_checker.is_none()
             && self.chain.is_none()
             && self.hooks.is_empty()
+            && self.call_layers.is_empty()
             && !self.has_interceptor_participants()
             && self.csrf_cookie_mode.is_none()
             && self.csrf_signing_key.is_none()

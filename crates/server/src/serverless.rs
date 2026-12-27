@@ -67,7 +67,7 @@ pub struct ServerlessApp {
     policies: RoutePolicies,
     hooks: Option<Arc<orion_runtime::HookRegistry>>,
     admission: Option<ConnectionAdmission>,
-    services: Option<Arc<orion_runtime::ComponentRegistry>>, services_boot: tokio::sync::Mutex<Option<Result<(), String>>>,
+    services: Option<Arc<orion_runtime::ComponentRegistry>>, services_boot: tokio::sync::Mutex<Option<Result<(), String>>>, startup_hooks_emitted: std::sync::atomic::AtomicBool, shutdown_hooks_emitted: std::sync::atomic::AtomicBool,
 }
 
 #[path = "serverless_boot.rs"]
@@ -92,7 +92,7 @@ impl ServerlessApp {
             hooks: None,
             admission: None,
             services: None,
-            services_boot: tokio::sync::Mutex::new(None),
+            services_boot: tokio::sync::Mutex::new(None), startup_hooks_emitted: std::sync::atomic::AtomicBool::new(false), shutdown_hooks_emitted: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -111,7 +111,7 @@ impl ServerlessApp {
             hooks,
             admission,
             services,
-            services_boot: tokio::sync::Mutex::new(None),
+            services_boot: tokio::sync::Mutex::new(None), startup_hooks_emitted: std::sync::atomic::AtomicBool::new(false), shutdown_hooks_emitted: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -263,7 +263,7 @@ impl ServerlessApp {
         let policies = &self.policies;
         let peer: SocketAddr = "127.0.0.1:0".parse().expect("loopback peer parses");
         let request_id = crate::request_hooks::normalize_request_id(&mut http_request, self.policies.request_id_mode);
-        if self.services.is_some() && self.boot_services_once().await.is_err() {
+        if (self.services.is_some() || self.hooks.is_some()) && self.boot_services_once().await.is_err() {
             let error = DomainError::new(ErrorKind::Unavailable, "SVC_BOOT_FAILED", "managed service boot failed");
             let log_capture = policies.access_log.as_ref().map(|_| capture_log_fields(&http_request));
             return self.reject_early(&error, &request_id, ts_ms, started, log_capture.as_ref(), None);

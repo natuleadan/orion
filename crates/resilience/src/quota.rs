@@ -390,64 +390,9 @@ impl RateLimitDimension {
     }
 }
 
-/// Canonical brute-force bucket key: endpoint without query or fragment,
-/// length-prefixed so endpoint/actor boundaries cannot collide.
-fn brute_key(endpoint: &str, actor: &str) -> String {
-    let ep = endpoint.split(['?', '#']).next().unwrap_or(endpoint);
-    alloc::format!("{}:{}|{}:{}", ep.len(), ep, actor.len(), actor)
-}
-
-/// Progressive brute-force protector keyed by `(endpoint, actor)`.
-#[derive(Debug, Clone)]
-pub struct BruteForceProtector {
-    max_failures: u32,
-    base_lock_ms: u64,
-    entries: BTreeMap<String, (u32, u64)>,
-}
-
-impl BruteForceProtector {
- /// Creates a [`BruteForceProtector`].
-    pub const fn new(max_failures: u32, base_lock_ms: u64) -> Self {
-        Self {
-            max_failures,
-            base_lock_ms,
-            entries: BTreeMap::new(),
-        }
-    }
-
- /// Checks whether `(endpoint, actor)` is currently locked out at `now_ms`.
- ///
- /// # Errors
- ///
- /// Returns [`ResilienceError::BruteForceLocked`] while locked.
-    pub fn check(&self, endpoint: &str, actor: &str, now_ms: u64) -> Result<(), ResilienceError> {
-        let key = brute_key(endpoint, actor);
-        if let Some(&(_, until_ms)) = self.entries.get(&key)
-            && now_ms < until_ms
-        {
-            return Err(ResilienceError::BruteForceLocked);
-        }
-        Ok(())
-    }
-
- /// Records a failed authentication attempt.
-    pub fn record_failure(&mut self, endpoint: &str, actor: &str, now_ms: u64) {
-        let key = brute_key(endpoint, actor);
-        let entry = self.entries.entry(key).or_insert((0, 0));
-        entry.0 = entry.0.saturating_add(1);
-        if entry.0 >= self.max_failures {
-            let exp = entry.0.saturating_sub(self.max_failures).min(6);
-            let lock = self.base_lock_ms.saturating_mul(1_u64 << exp);
-            entry.1 = now_ms.saturating_add(lock);
-        }
-    }
-
- /// Clears failure history upon successful authentication.
-    pub fn record_success(&mut self, endpoint: &str, actor: &str) {
-        let key = brute_key(endpoint, actor);
-        self.entries.remove(&key);
-    }
-}
+#[path = "brute_force.rs"]
+mod brute_force;
+pub use brute_force::BruteForceProtector;
 
 #[cfg(test)]
 mod tests {

@@ -121,7 +121,7 @@ pub use stores::{InMemoryIdempotencyStore, InMemoryRateLimitStore, SingleNodeLoc
 pub use startup_metrics::{StartupCostReport, measure_startup_costs};
 pub use lifecycle::{
     GuardRef, LifecycleEvent, ModuleCondition, ModuleGraph, OrionPlugin, PipelineStage, ExtensionFault,
-    ProviderInventoryEntry, RequestId, ProviderCatalog, MAX_REQUEST_CACHE, Scope,
+    ProviderInventoryEntry, ProviderVitalEntry, RequestId, ProviderCatalog, MAX_REQUEST_CACHE, Scope,
 };
 pub use pipeline_chain::{
     CANONICAL_STAGES, ChainDecision, SkipRule, SkipStage, StageChain, skip_prefix_matches,

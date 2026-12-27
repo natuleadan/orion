@@ -4,12 +4,15 @@ use crate::error::RestError;
 
 fn parse_q_milli(raw: &str) -> Option<u16> {
     let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
+    if fraction.len() > 3 {
+        return None;
+    }
     let mut millis = match whole {
         "0" => 0_u16,
         "1" => 1_000_u16,
         _ => return None,
     };
-    for (index, byte) in fraction.bytes().take(3).enumerate() {
+    for (index, byte) in fraction.bytes().enumerate() {
         if !byte.is_ascii_digit() {
             return None;
         }
@@ -21,18 +24,37 @@ fn parse_q_milli(raw: &str) -> Option<u16> {
 
 fn quality<'a>(params: impl Iterator<Item = &'a str>) -> u16 {
     for param in params {
-        if let Some(raw) = param.trim().strip_prefix("q=")
-            && let Some(milli) = parse_q_milli(raw.trim())
-        {
-            return milli;
+        let Some((raw_key, raw_value)) = param.trim().split_once('=') else {
+            continue;
+        };
+        if raw_key.trim().eq_ignore_ascii_case("q") {
+            return parse_q_milli(raw_value.trim()).unwrap_or(0);
         }
     }
     1_000
 }
 
+fn match_specificity(media: &str, candidate: &str) -> Option<u8> {
+    let (candidate_type, _) = candidate.split_once('/').unwrap_or((candidate, ""));
+    if media.eq_ignore_ascii_case(candidate) {
+        Some(2)
+    } else if let Some(prefix) = media.strip_suffix("/*")
+        && prefix.eq_ignore_ascii_case(candidate_type)
+    {
+        Some(1)
+    } else if media == "*/*" {
+        Some(0)
+    } else {
+        None
+    }
+}
+
 /// Negotiates `Accept` with `q=` weights, preferring specificity over wildcards.
 ///
-/// An explicit `q=0` excludes a media type; no acceptable offer yields `406`.
+/// For each offered media type the most specific matching range decides; an
+/// explicit `q=0` there excludes the offer even when a broader wildcard has a
+/// positive weight. A present but malformed weight counts as `q=0`; an absent
+/// weight counts as `1.0`. No acceptable offer yields `406`.
 ///
 /// # Errors
 ///
@@ -48,36 +70,40 @@ pub fn negotiate_accept<'a>(accept: Option<&str>, offered: &[&'a str]) -> Result
         .collect();
     let mut best: Option<(u16, u8, usize, &'a str)> = None;
     for (order, &candidate) in offered.iter().enumerate() {
-        let (candidate_type, _) = candidate.split_once('/').unwrap_or((candidate, ""));
-        for preference in &preferences {
+        let mut matched: Option<(u8, u16, usize)> = None;
+        for (preference_order, preference) in preferences.iter().enumerate() {
             let mut pieces = preference.split(';');
             let media = pieces.next().unwrap_or("").trim();
-            let q_milli = quality(pieces);
-            if q_milli == 0 {
-                continue;
-            }
-            let specificity = if media.eq_ignore_ascii_case(candidate) {
-                2_u8
-            } else if let Some(prefix) = media.strip_suffix("/*")
-                && prefix.eq_ignore_ascii_case(candidate_type)
-            {
-                1_u8
-            } else if media == "*/*" {
-                0_u8
-            } else {
+            let Some(specificity) = match_specificity(media, candidate) else {
                 continue;
             };
-            let rank = (q_milli, specificity);
-            let replace = match best {
+            let q_milli = quality(pieces);
+            let replace = match matched {
                 None => true,
-                Some((best_q, best_specificity, best_order, _)) => {
-                    rank > (best_q, best_specificity)
-                        || (rank == (best_q, best_specificity) && order < best_order)
+                Some((current_specificity, current_q, current_order)) => {
+                    (specificity, q_milli, preference_order)
+                        > (current_specificity, current_q, current_order)
                 }
             };
             if replace {
-                best = Some((q_milli, specificity, order, candidate));
+                matched = Some((specificity, q_milli, preference_order));
             }
+        }
+        let Some((specificity, q_milli, _)) = matched else {
+            continue;
+        };
+        if q_milli == 0 {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some((best_q, best_specificity, best_order, _)) => {
+                (q_milli, specificity) > (best_q, best_specificity)
+                    || ((q_milli, specificity) == (best_q, best_specificity) && order < best_order)
+            }
+        };
+        if replace {
+            best = Some((q_milli, specificity, order, candidate));
         }
     }
     best.map(|(_, _, _, media)| media)
@@ -168,6 +194,53 @@ mod tests {
         assert_eq!(parse_q_milli("0.8"), Some(800));
         assert_eq!(parse_q_milli("1"), Some(1_000));
         assert_eq!(parse_q_milli("0"), Some(0));
+        assert_eq!(parse_q_milli("0.1234"), None);
+        assert_eq!(parse_q_milli("1.5"), None);
+        assert_eq!(parse_q_milli("abc"), None);
+    }
+
+    #[test]
+    fn explicit_zero_excludes_even_when_wildcard_accepts() {
+        assert_eq!(
+            negotiate_accept(Some("application/json;q=0, */*"), &["application/json"]),
+            Err(RestError::NotAcceptable),
+            "exact q=0 overrides wildcard"
+        );
+        assert_eq!(
+            negotiate_accept(Some("application/json;q=0, */*"), &["application/json", "text/plain"]),
+            Ok("text/plain"),
+            "wildcard still serves other offers"
+        );
+        assert_eq!(
+            negotiate_accept(Some("text/*;q=0.1, */*"), &["text/plain", "application/json"]),
+            Ok("application/json"),
+            "type wildcard weight ranks offers"
+        );
+        assert_eq!(
+            negotiate_accept(Some("text/*;q=0, */*"), &["text/plain", "application/json"]),
+            Ok("application/json"),
+            "type wildcard q=0 excludes that type"
+        );
+        assert_eq!(
+            negotiate_accept(Some("application/json;q=abc"), &["application/json"]),
+            Err(RestError::NotAcceptable),
+            "malformed weight fails closed"
+        );
+        assert_eq!(
+            negotiate_accept(Some("application/json;q="), &["application/json"]),
+            Err(RestError::NotAcceptable),
+            "empty weight fails closed"
+        );
+        assert_eq!(
+            negotiate_accept(Some("application/json;q=0.1234"), &["application/json"]),
+            Err(RestError::NotAcceptable),
+            "too many decimals fails closed"
+        );
+        assert_eq!(
+            negotiate_accept(Some("application/json;q=0, application/json;q=0.5"), &["application/json"]),
+            Ok("application/json"),
+            "highest weight wins among equal specificity"
+        );
     }
 
     #[test]

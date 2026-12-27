@@ -67,13 +67,27 @@ fn helmet_toggles_preserve_default_bytes_and_supplement_tls() {
         "opt-in cluster header emitted"
     );
 
+    assert!(
+        !default.render_headers_for_transport(TransportPosture::Plain).iter().any(|(name, _)| name == "Strict-Transport-Security"),
+        "plain omits STS unless explicitly opted in"
+    );
+    let opted_in = SecurityHeadersPolicy {
+        hsts_on_plain: true,
+        hsts_include_subdomains: false,
+        ..SecurityHeadersPolicy::default()
+    };
+    assert!(
+        opted_in.render_headers_for_transport(TransportPosture::Plain).iter().any(|(name, value)| name == "Strict-Transport-Security" && value == "max-age=31536000"),
+        "explicit plain opt-in emits configured HSTS"
+    );
     let no_hsts = SecurityHeadersPolicy {
         hsts_max_age_secs: None,
+        hsts_on_plain: true,
         ..SecurityHeadersPolicy::default()
     };
     assert!(
         !no_hsts.render_headers_for_transport(TransportPosture::Plain).iter().any(|(name, _)| name == "Strict-Transport-Security"),
-        "plain keeps no STS"
+        "plain never invents a max-age when none is configured"
     );
     assert!(
         no_hsts

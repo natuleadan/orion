@@ -193,11 +193,13 @@ impl Pipeline {
         now_ms: u64,
         error: DomainError,
     ) -> Result<OperationOutput, DomainError> {
-        if !self.has_error_recoverer_participants() || req.ctx().cancellation().is_cancelled() {
+        let has_route_recoverer = route.is_some_and(|(_, policy)| policy.error_recoverer.is_some());
+        if !self.has_error_recoverer_participants() && !has_route_recoverer && self.call_layers.is_empty() {
             return Err(error);
         }
         let mut outcome = self.translate(Err(error));
-        self.apply_error_recoverers(req, &mut outcome).await;
+        self.apply_error_recoverers(req, route.map(|(_, policy)| policy), &mut outcome).await;
+        self.run_layers_after(req.ctx(), &mut outcome).await;
         match outcome {
             Ok(output) => self.finish_early(req, route, output, now_ms),
             Err(filtered) => Err(filtered),

@@ -12,6 +12,19 @@ impl core::fmt::Debug for AuthRouter {
             .field("issuer_configured", &self.issuer.is_some())
             .field("encrypted_cookies", &self.cookie_aead.is_some())
             .field("peer_bound", &self.expected_peer.is_some())
+            .field(
+                "introspector_configured",
+                &{
+                    #[cfg(target_has_atomic = "ptr")]
+                    {
+                        self.introspector.is_some()
+                    }
+                    #[cfg(not(target_has_atomic = "ptr"))]
+                    {
+                        false
+                    }
+                },
+            )
             .finish_non_exhaustive()
     }
 }

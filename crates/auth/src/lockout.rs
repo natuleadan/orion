@@ -22,6 +22,9 @@ pub const DEFAULT_WINDOW_MS: u64 = 300_000;
 /// Lock duration once the attempt budget is exhausted (ms).
 pub const DEFAULT_LOCK_MS: u64 = 900_000;
 
+/// Default maximum number of tracked subjects in one in-memory lockout table.
+pub const DEFAULT_MAX_ENTRIES: usize = 10_000;
+
 #[derive(Debug, Clone)]
 struct AttemptRecord {
     count: u32,
@@ -42,12 +45,19 @@ struct AttemptRecord {
 /// lockout.record_failure("amy", 2);
 /// assert_eq!(lockout.check("amy", 3), Err(orion_auth::AccessFailure::AccountLocked));
 /// ```
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct MfaLockout {
     attempts: BTreeMap<String, AttemptRecord>,
     max_attempts: u32,
     window_ms: u64,
     lock_ms: u64,
+    max_entries: usize,
+}
+
+impl Default for MfaLockout {
+    fn default() -> Self {
+        Self::with_defaults()
+    }
 }
 
 impl MfaLockout {
@@ -58,11 +68,56 @@ impl MfaLockout {
             max_attempts,
             window_ms,
             lock_ms,
+            max_entries: DEFAULT_MAX_ENTRIES,
         }
     }
     /// Creates a lockout with conservative defaults (5 attempts, 5 min window, 15 min lock).
     pub fn with_defaults() -> Self {
         Self::new(DEFAULT_MAX_ATTEMPTS, DEFAULT_WINDOW_MS, DEFAULT_LOCK_MS)
+    }
+    /// Caps tracked subjects (`0` clamps to `1`).
+    ///
+    /// Expired records are swept only when a new subject arrives at the cap; if
+    /// every record is still live, the record with the smallest
+    /// `(locked_until_ms, window_start_ms, subject)` is evicted deterministically
+    /// and the trade-off is documented: bounded memory can forget one failure
+    /// streak when attacker-controlled subjects exceed the configured cap.
+    #[must_use]
+    pub fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries.max(1);
+        self
+    }
+
+    /// Returns how many subjects currently carry a failure record.
+    #[must_use]
+    pub fn tracked(&self) -> usize {
+        self.attempts.len()
+    }
+
+    fn make_room(&mut self, now_ms: u64) {
+        if self.attempts.len() < self.max_entries {
+            return;
+        }
+        let window_ms = self.window_ms;
+        self.attempts.retain(|_, record| {
+            let expiry = record
+                .locked_until_ms
+                .max(record.window_start_ms.saturating_add(window_ms));
+            now_ms <= expiry
+        });
+        while self.attempts.len() >= self.max_entries {
+            let victim = self
+                .attempts
+                .iter()
+                .min_by_key(|(subject, record)| {
+                    (record.locked_until_ms, record.window_start_ms, subject.as_str())
+                })
+                .map(|(subject, _)| subject.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            self.attempts.remove(&victim);
+        }
     }
     /// Rejects locked subjects with [`AccessFailure::AccountLocked`].
     ///
@@ -105,6 +160,9 @@ impl MfaLockout {
         let budget = self.max_attempts.max(1);
         let window = self.window_ms;
         let lock_for = self.lock_ms;
+        if !self.attempts.contains_key(subject) {
+            self.make_room(now_ms);
+        }
         let record = self
             .attempts
             .entry(String::from(subject))
@@ -177,3 +235,7 @@ impl LoginAttemptPort for MfaLockout {
         MfaLockout::record_failure(self, subject, now_ms);
     }
 }
+
+#[cfg(test)]
+#[path = "lockout_tests.rs"]
+mod lockout_tests;

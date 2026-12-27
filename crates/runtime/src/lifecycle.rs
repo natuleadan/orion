@@ -22,7 +22,7 @@ mod isolated;
 mod parallel_boot;
 
 pub use catalog::{MAX_REQUEST_CACHE, ProviderCatalog, RequestId};
-pub use container_ext::ProviderInventoryEntry;
+pub use container_ext::{ProviderInventoryEntry, ProviderVitalEntry};
 pub(crate) use catalog::{ProviderBuild, ProviderRecord};
 pub use deferred_ref::{DeferredRef, DeferredRefState, DeferredWait};
 pub use guard_ref::GuardRef;
@@ -195,6 +195,23 @@ impl ModuleGraph {
         self.nodes.insert(name, deps);
     }
 
+ /// Registers a module and its dependencies, rejecting duplicate module names.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`RuntimeError::ProviderAlreadyRegistered`] when `name` is already present.
+    pub fn try_add_module(
+        &mut self,
+        name: &'static str,
+        deps: Vec<&'static str>,
+    ) -> Result<(), RuntimeError> {
+        if self.nodes.contains_key(name) {
+            return Err(RuntimeError::ProviderAlreadyRegistered);
+        }
+        self.nodes.insert(name, deps);
+        Ok(())
+    }
+
  /// Conditionally registers a module (`declare_conditional`).
     pub fn declare_conditional(
         &mut self,
@@ -233,11 +250,12 @@ impl ModuleGraph {
         }
     }
 
- /// Computes topological startup waves and detects dependency cycles.
+ /// Computes topological startup waves and detects dependency cycles or missing modules.
  ///
  /// # Errors
  ///
- /// Returns [`RuntimeError::DiCycleDetected`] if a cycle exists.
+ /// Returns [`RuntimeError::DiCycleDetected`] if a cycle exists, or
+ /// [`RuntimeError::ProviderNotFound`] if a declared dependency was not registered.
     pub fn boot_order(&mut self) -> Result<Vec<&'static str>, RuntimeError> {
         let mut temp = BTreeSet::new();
         let mut perm = BTreeSet::new();
@@ -272,10 +290,11 @@ impl ModuleGraph {
         if !temp.insert(node) {
             return Err(RuntimeError::DiCycleDetected);
         }
-        if let Some(deps) = self.nodes.get(node) {
-            for &dep in deps {
-                self.visit(dep, temp, perm, order)?;
-            }
+        let Some(deps) = self.nodes.get(node) else {
+            return Err(RuntimeError::ProviderNotFound);
+        };
+        for &dep in deps {
+            self.visit(dep, temp, perm, order)?;
         }
         temp.remove(node);
         perm.insert(node);

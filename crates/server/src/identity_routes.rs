@@ -77,6 +77,20 @@ impl IdentityService {
         }
     }
 
+    /// Injects the entropy source used for session, family, and token identifiers.
+    ///
+    /// When installed, every identifier is derived exclusively from this
+    /// source (no system clock or RNG is consulted). Without it, the service
+    /// falls back to its documented process-seeded HMAC chain.
+    #[must_use]
+    pub fn with_entropy(self, entropy: Box<dyn orion_contracts::EntropySource + Send>) -> Self {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entropy = Some(entropy);
+        self
+    }
+
     /// Handles an incoming HTTP request if `(method, path)` matches a mounted identity endpoint.
     pub fn handle_http(
         &self,

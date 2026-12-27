@@ -269,6 +269,7 @@ async fn custom_security_policy_is_injected_on_the_wire() {
     let policy = orion_security::SecurityHeadersPolicy {
         frame_options: String::from("SAMEORIGIN"),
         hsts_include_subdomains: false,
+        hsts_on_plain: true,
         origin_agent_cluster: true,
         ..orion_security::SecurityHeadersPolicy::default()
     };

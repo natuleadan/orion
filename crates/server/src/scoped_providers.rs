@@ -1,32 +1,41 @@
-//! Request-scoped providers resolved once per call.
+//! Request-scoped, transient, and durable providers resolved per call or group.
 //!
-//! A factory registered for a concrete type runs lazily on first
-//! use within a call and the produced `Arc` is cached under the
-//! call's correlation id together with the identity of its
-//! cancellation token. Dispatch builds a fresh token per HTTP
-//! request, so concurrent requests never share a bucket even
-//! under one traceparent or an identical digest. The pipeline
-//! attaches a refcounted guard per invocation: the bucket is
-//! evicted only when the last in-flight invocation holding that
-//! key finishes (including unwind), so a finishing call can
-//! never evict or rebuild a sibling still in flight.
+//! A request-scoped factory runs lazily at most once per `(CorrelationId,
+//! CancellationToken)` via a per-slot `OnceLock`, so concurrent tasks on
+//! the same call never construct duplicates while registry locks remain
+//! unheld during factory execution. The pipeline attaches a refcounted
+//! guard per invocation: the bucket is evicted only when the last
+//! in-flight holder leaves (including unwind).
 
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use orion_contracts::{CallContext, CancellationToken, CorrelationId, DomainError, ErrorKind};
 
 pub use crate::durable_scope::{DurableScopeId, MAX_DURABLE_SCOPES};
 
 type AnyFactoryCell = Arc<dyn Fn(&CallContext) -> Arc<dyn Any + Send + Sync> + Send + Sync>;
+type ValueSlot = Arc<OnceLock<Arc<dyn Any + Send + Sync>>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegistrationKind {
+    Scoped,
+    Transient,
+}
+
+struct RegisteredFactory {
+    kind: RegistrationKind,
+    build: AnyFactoryCell,
+}
+
 struct ScopedEntry {
     token: CancellationToken,
     refs: u32,
-    values: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
+    values: HashMap<TypeId, ValueSlot>,
 }
 type ScopedInstances = HashMap<CorrelationId, Vec<ScopedEntry>>;
-type DurableInstances = BTreeMap<DurableScopeId, HashMap<TypeId, Arc<dyn Any + Send + Sync>>>;
+type DurableInstances = BTreeMap<DurableScopeId, HashMap<TypeId, ValueSlot>>;
 
 fn find_or_create_entry<'a>(
     entries: &'a mut Vec<ScopedEntry>,
@@ -39,12 +48,14 @@ fn find_or_create_entry<'a>(
     entries.last_mut().expect("entry just pushed")
 }
 
-/// Registry of factories for request-scoped provider types.
+/// Registry of factories for request-scoped, transient, and durable provider types.
 #[derive(Default)]
 pub struct ScopedProviderRegistry {
-    factories: Mutex<HashMap<TypeId, AnyFactoryCell>>,
+    factories: Mutex<HashMap<TypeId, RegisteredFactory>>,
     instances: Mutex<ScopedInstances>,
-    durable: Mutex<DurableInstances>, max_durable_scopes: usize,
+    durable: Mutex<DurableInstances>,
+    max_durable_scopes: usize,
+    vitals: Option<Arc<crate::admission::ProviderVitals>>,
 }
 
 impl ScopedProviderRegistry {
@@ -61,13 +72,20 @@ impl ScopedProviderRegistry {
         self
     }
 
+    /// Attaches a [`crate::admission::ProviderVitals`] sink updated on every construction.
+    #[must_use]
+    pub fn with_vitals(mut self, vitals: Arc<crate::admission::ProviderVitals>) -> Self {
+        self.vitals = Some(vitals);
+        self
+    }
+
     /// Creates a provider map with no registered factories.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Registers `factory` for provider type `T`.
+    /// Registers `factory` for request-scoped provider type `T`.
     ///
     /// # Errors
     ///
@@ -80,11 +98,70 @@ impl ScopedProviderRegistry {
     where
         T: Any + Send + Sync + 'static,
     {
-        let erased: AnyFactoryCell =
-            Arc::new(move |ctx| {
-                let created: Arc<dyn Any + Send + Sync> = factory(ctx);
-                created
-            });
+        self.insert_registration::<T>(RegistrationKind::Scoped, factory)
+    }
+
+    /// Registers `factory` for transient provider type `T` (constructed fresh on every `get`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] (`Conflict`) when a factory for `T`
+    /// is already registered, or (`Internal`) when a lock is poisoned.
+    pub fn register_transient<T>(
+        &self,
+        factory: impl Fn(&CallContext) -> Arc<T> + Send + Sync + 'static,
+    ) -> Result<(), DomainError>
+    where
+        T: Any + Send + Sync + 'static,
+    {
+        self.insert_registration::<T>(RegistrationKind::Transient, factory)
+    }
+
+    /// Replaces an already-registered factory for `T`, preserving its kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] (`NotFound`) when `T` is not registered,
+    /// or (`Internal`) when a lock is poisoned.
+    pub fn replace<T>(
+        &self,
+        factory: impl Fn(&CallContext) -> Arc<T> + Send + Sync + 'static,
+    ) -> Result<(), DomainError>
+    where
+        T: Any + Send + Sync + 'static,
+    {
+        let erased: AnyFactoryCell = Arc::new(move |ctx| {
+            let created: Arc<dyn Any + Send + Sync> = factory(ctx);
+            created
+        });
+        let mut factories = self.factories.lock().map_err(|_poisoned| {
+            DomainError::new(ErrorKind::Internal, "REQUEST_SCOPE_LOCK", "request scope lock poisoned")
+        })?;
+        let Some(existing) = factories.get_mut(&TypeId::of::<T>()) else {
+            return Err(Self::missing_provider_error::<T>());
+        };
+        existing.build = erased;
+        drop(factories);
+        if let Ok(mut durable) = self.durable.lock() {
+            for bucket in durable.values_mut() {
+                bucket.remove(&TypeId::of::<T>());
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_registration<T>(
+        &self,
+        kind: RegistrationKind,
+        factory: impl Fn(&CallContext) -> Arc<T> + Send + Sync + 'static,
+    ) -> Result<(), DomainError>
+    where
+        T: Any + Send + Sync + 'static,
+    {
+        let erased: AnyFactoryCell = Arc::new(move |ctx| {
+            let created: Arc<dyn Any + Send + Sync> = factory(ctx);
+            created
+        });
         let mut factories = self.factories.lock().map_err(|_poisoned| {
             DomainError::new(ErrorKind::Internal, "REQUEST_SCOPE_LOCK", "request scope lock poisoned")
         })?;
@@ -95,7 +172,7 @@ impl ScopedProviderRegistry {
                 "request-scoped factory already registered",
             ));
         }
-        factories.insert(TypeId::of::<T>(), erased);
+        factories.insert(TypeId::of::<T>(), RegisteredFactory { kind, build: erased });
         Ok(())
     }
 
@@ -122,7 +199,8 @@ impl ScopedProviderRegistry {
         )
     }
 
-    /// Returns the cached instance for `T` under `ctx`, creating it once.
+    /// Returns the instance for `T` under `ctx`, constructing scoped types
+    /// at most once per invocation even under concurrent access.
     ///
     /// Returns `None` when no factory is registered for `T` or a
     /// lock is poisoned. The factory runs without registry locks
@@ -132,37 +210,37 @@ impl ScopedProviderRegistry {
     where
         T: Any + Send + Sync + 'static,
     {
-        if let Some(cached) = self.cached::<T>(ctx) {
-            return Some(cached);
-        }
-        let factory = {
+        let (kind, factory) = {
             let factories = self.factories.lock().ok()?;
-            Arc::clone(factories.get(&TypeId::of::<T>())?)
+            let entry = factories.get(&TypeId::of::<T>())?;
+            (entry.kind, Arc::clone(&entry.build))
         };
-        let created = factory(ctx);
-        let mut instances = self.instances.lock().ok()?;
-        let entries = instances.entry(ctx.correlation_id()).or_default();
-        let entry = find_or_create_entry(entries, ctx.cancellation());
-        if let Some(existing) = entry.values.get(&TypeId::of::<T>()) {
-            return Arc::clone(existing).downcast::<T>().ok();
+        if kind == RegistrationKind::Transient {
+            let created = factory(ctx);
+            if let Some(vitals) = &self.vitals {
+                vitals.record_construct();
+            }
+            return created.downcast::<T>().ok();
         }
-        let stored = Arc::clone(&created);
-        entry.values.insert(TypeId::of::<T>(), created);
-        stored.downcast::<T>().ok()
-    }
-
-    /// Returns the cached instance for `T` without creating one.
-    fn cached<T>(&self, ctx: &CallContext) -> Option<Arc<T>>
-    where
-        T: Any + Send + Sync + 'static,
-    {
-        let instances = self.instances.lock().ok()?;
-        let entries = instances.get(&ctx.correlation_id())?;
-        let entry = entries.iter().find(|entry| entry.token.same_token(ctx.cancellation()))?;
-        entry
-            .values
-            .get(&TypeId::of::<T>())
-            .and_then(|any| Arc::clone(any).downcast::<T>().ok())
+        let slot = {
+            let mut instances = self.instances.lock().ok()?;
+            let entries = instances.entry(ctx.correlation_id()).or_default();
+            let entry = find_or_create_entry(entries, ctx.cancellation());
+            Arc::clone(
+                entry
+                    .values
+                    .entry(TypeId::of::<T>())
+                    .or_insert_with(|| Arc::new(OnceLock::new())),
+            )
+        };
+        let value = slot.get_or_init(|| {
+            let built = factory(ctx);
+            if let Some(vitals) = &self.vitals {
+                vitals.record_construct();
+            }
+            built
+        });
+        Arc::clone(value).downcast::<T>().ok()
     }
 
     /// Starts a pipeline invocation scope for `ctx`.
@@ -170,7 +248,8 @@ impl ScopedProviderRegistry {
     /// The returned guard releases the scope on drop, including
     /// when the invocation unwinds; the bucket evicts only when
     /// its last holder leaves.
-    pub(crate) fn scope_guard(
+    #[must_use]
+    pub fn scope_guard(
         self: &Arc<Self>,
         ctx: &CallContext,
     ) -> RequestScopeGuard {
@@ -238,43 +317,53 @@ impl ScopedProviderRegistry {
     where
         T: Any + Send + Sync + 'static,
     {
-        {
-            let durable = self.durable.lock().map_err(|_poisoned| {
-                DomainError::new(ErrorKind::Internal, "DURABLE_SCOPE_LOCK", "durable scope lock poisoned")
-            })?;
-            if let Some(bucket) = durable.get(group)
-                && let Some(existing) = bucket.get(&TypeId::of::<T>())
-            {
-                return Ok(Arc::clone(existing).downcast::<T>().ok());
-            }
-        }
-        let factory = {
+        let (kind, factory) = {
             let factories = self.factories.lock().map_err(|_poisoned| {
                 DomainError::new(ErrorKind::Internal, "REQUEST_SCOPE_LOCK", "request scope lock poisoned")
             })?;
-            let Some(factory) = factories.get(&TypeId::of::<T>()) else {
+            let Some(entry) = factories.get(&TypeId::of::<T>()) else {
                 return Ok(None);
             };
-            Arc::clone(factory)
+            (entry.kind, Arc::clone(&entry.build))
         };
-        let created = factory(ctx);
-        let mut durable = self.durable.lock().map_err(|_poisoned| {
-            DomainError::new(ErrorKind::Internal, "DURABLE_SCOPE_LOCK", "durable scope lock poisoned")
-        })?;
-        if !durable.contains_key(group) && durable.len() >= if self.max_durable_scopes == 0 { crate::durable_scope::MAX_DURABLE_SCOPES } else { self.max_durable_scopes } {
-            return Err(DomainError::new(
-                ErrorKind::Unavailable,
-                "DURABLE_SCOPE_CAPACITY",
-                "durable scope group limit reached",
-            ));
+        if kind == RegistrationKind::Transient {
+            let built = factory(ctx);
+            if let Some(vitals) = &self.vitals {
+                vitals.record_construct();
+            }
+            return Ok(built.downcast::<T>().ok());
         }
-        let bucket = durable.entry(group.clone()).or_default();
-        if let Some(existing) = bucket.get(&TypeId::of::<T>()) {
-            return Ok(Arc::clone(existing).downcast::<T>().ok());
-        }
-        let stored = Arc::clone(&created);
-        bucket.insert(TypeId::of::<T>(), created);
-        Ok(stored.downcast::<T>().ok())
+        let slot = {
+            let mut durable = self.durable.lock().map_err(|_poisoned| {
+                DomainError::new(ErrorKind::Internal, "DURABLE_SCOPE_LOCK", "durable scope lock poisoned")
+            })?;
+            let cap = if self.max_durable_scopes == 0 {
+                crate::durable_scope::MAX_DURABLE_SCOPES
+            } else {
+                self.max_durable_scopes
+            };
+            if !durable.contains_key(group) && durable.len() >= cap {
+                return Err(DomainError::new(
+                    ErrorKind::Unavailable,
+                    "DURABLE_SCOPE_CAPACITY",
+                    "durable scope group limit reached",
+                ));
+            }
+            let bucket = durable.entry(group.clone()).or_default();
+            Arc::clone(
+                bucket
+                    .entry(TypeId::of::<T>())
+                    .or_insert_with(|| Arc::new(OnceLock::new())),
+            )
+        };
+        let value = slot.get_or_init(|| {
+            let built = factory(ctx);
+            if let Some(vitals) = &self.vitals {
+                vitals.record_construct();
+            }
+            built
+        });
+        Ok(Arc::clone(value).downcast::<T>().ok())
     }
 
     /// Evicts a durable scope group and all cached instances bound to it.
@@ -301,8 +390,9 @@ impl core::fmt::Debug for ScopedProviderRegistry {
     }
 }
 
-/// Eviction guard held for the duration of one pipeline invocation.
-pub(crate) struct RequestScopeGuard {
+/// Eviction guard held for the duration of one invocation scope.
+#[derive(Debug)]
+pub struct RequestScopeGuard {
     registry: Arc<ScopedProviderRegistry>,
     correlation: CorrelationId,
     token: CancellationToken,
@@ -315,172 +405,5 @@ impl Drop for RequestScopeGuard {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    use orion_contracts::{
-        CancellationToken, CorrelationId, ErrorKind, ProjectionRole, ReadConsistency, TenantScope,
-        Uuid,
-    };
-
-    use super::ScopedProviderRegistry;
-
-    #[derive(Debug)]
-    struct Counter {
-        seq: u64,
-    }
-
-    #[derive(Debug)]
-    struct Unregistered;
-
-    fn context(byte: u8) -> orion_contracts::CallContext {
-        orion_contracts::CallContext::new(
-            TenantScope::Global,
-            CorrelationId::new(Uuid::from_bytes([byte; 16])),
-            CancellationToken::new(),
-            ReadConsistency::Primary,
-            ProjectionRole::Authenticated,
-        )
-    }
-
-    fn registry_with_counter() -> (ScopedProviderRegistry, Arc<AtomicU64>) {
-        let creations = Arc::new(AtomicU64::new(0));
-        let counter = Arc::clone(&creations);
-        let registry = ScopedProviderRegistry::new();
-        registry
-            .register::<Counter>(move |_ctx| {
-                let seq = counter.fetch_add(1, Ordering::Relaxed);
-                Arc::new(Counter { seq })
-            })
-            .expect("factory registers");
-        (registry, creations)
-    }
-
-    #[test]
-    fn same_correlation_reuses_one_instance_until_leave() {
-        let (registry, creations) = registry_with_counter();
-        let ctx = context(3);
-        let first = registry.get::<Counter>(&ctx).expect("scoped instance");
-        let second = registry.get::<Counter>(&ctx).expect("scoped instance again");
-        assert!(Arc::ptr_eq(&first, &second), "same correlation shares one instance");
-        assert_eq!(creations.load(Ordering::Relaxed), 1, "factory ran once per correlation");
-
-        registry.leave_entry(ctx.correlation_id(), ctx.cancellation());
-        let third = registry.get::<Counter>(&ctx).expect("instance after leave");
-        assert!(!Arc::ptr_eq(&first, &third), "leave evicts the cached instance");
-        assert_eq!(third.seq, 1, "factory ran again after eviction");
-    }
-
-    #[test]
-    fn different_correlations_get_different_instances() {
-        let (registry, creations) = registry_with_counter();
-        let first = registry.get::<Counter>(&context(1)).expect("first correlation");
-        let second = registry.get::<Counter>(&context(2)).expect("second correlation");
-        assert!(!Arc::ptr_eq(&first, &second), "distinct correlations are isolated");
-        assert_eq!(creations.load(Ordering::Relaxed), 2, "one creation per correlation");
-        assert_eq!(registry.active_scope_count(), 2, "two buckets cached");
-    }
-
-    #[test]
-    fn same_correlation_with_distinct_tokens_stays_isolated() {
-        let (registry, creations) = registry_with_counter();
-        let first = registry.get::<Counter>(&context(4)).expect("first call");
-        let second = registry.get::<Counter>(&context(4)).expect("second call");
-        assert!(
-            !Arc::ptr_eq(&first, &second),
-            "identical correlation with a fresh token is a distinct invocation"
-        );
-        assert_eq!(creations.load(Ordering::Relaxed), 2, "one creation per token identity");
-    }
-
-    #[test]
-    fn duplicate_registration_and_unregistered_types_are_explicit() {
-        let (registry, _creations) = registry_with_counter();
-        let error = registry
-            .register::<Counter>(|_ctx| Arc::new(Counter { seq: 99 }))
-            .expect_err("duplicate registration rejected");
-        assert_eq!(error.kind(), ErrorKind::Conflict, "duplicate is a conflict");
-        assert_eq!(error.code(), "REQUEST_SCOPE_DUPLICATE", "duplicate code is stable");
-
-        assert!(registry.get::<Unregistered>(&context(5)).is_none(), "unregistered type is absent");
-    }
-
-    #[derive(Debug)]
-    struct ScopeProbe {
-        registry: Arc<ScopedProviderRegistry>,
-        seen: Arc<std::sync::Mutex<Vec<(bool, u64)>>>,
-    }
-
-    impl orion_contracts::OperationInvoker for ScopeProbe {
-        fn invoke<'a>(
-            &'a self,
-            ctx: &'a orion_contracts::CallContext,
-            _call: orion_contracts::OperationCall,
-        ) -> orion_contracts::BoxFuture<'a, Result<orion_contracts::OperationOutput, orion_contracts::DomainError>> {
-            let first = self.registry.get::<Counter>(ctx).expect("scoped instance");
-            let second = self.registry.get::<Counter>(ctx).expect("scoped instance again");
-            self.seen
-                .lock()
-                .expect("seen lock")
-                .push((Arc::ptr_eq(&first, &second), first.seq));
-            Box::pin(async move {
-                Ok(orion_contracts::OperationOutput {
-                    status: 200,
-                    payload: Vec::new(),
-                    metadata: std::collections::BTreeMap::new(),
-                })
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn pipeline_evicts_the_scope_between_invocations() {
-        use orion_contracts::OperationCall;
-
-        use crate::pipeline::{Pipeline, PipelineRequest};
-
-        let (registry, creations) = registry_with_counter();
-        let registry = Arc::new(registry);
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let probe = ScopeProbe { registry: Arc::clone(&registry), seen: Arc::clone(&seen) };
-        let mut pipeline = Pipeline::new().with_request_scope(Arc::clone(&registry));
-        let ctx = context(9);
-        let call = OperationCall {
-            operation: String::from("probe.run"),
-            payload: Vec::new(),
-            metadata: std::collections::BTreeMap::new(),
-        };
-        let headers = std::collections::BTreeMap::new();
-
-        for _ in 0..2 {
-            let request = PipelineRequest::new(&ctx, &call, &probe, &headers, "GET", "/probe");
-            pipeline.invoke(request).await.expect("invoke completes");
-        }
-
-        assert_eq!(
-            *seen.lock().expect("seen lock"),
-            vec![(true, 0), (true, 1)],
-            "one instance per invocation, evicted between invocations"
-        );
-        assert_eq!(creations.load(Ordering::Relaxed), 2, "factory ran once per invocation");
-        assert_eq!(registry.active_scope_count(), 0, "no bucket leaks after invocations");
-    }
-
-    #[tokio::test]
-    async fn raw_scope_guard_evicts_on_unwind() {
-        let (registry, creations) = registry_with_counter();
-        let registry = Arc::new(registry);
-        let raw_registry = Arc::clone(&registry);
-        let raw_joined = tokio::spawn(async move {
-            let ctx = context(10);
-            let _guard = raw_registry.scope_guard(&ctx);
-            let _instance = raw_registry.get::<Counter>(&ctx).expect("scoped instance");
-            panic!("direct task unwind");
-        })
-        .await;
-        assert!(raw_joined.expect_err("raw task panic propagates").is_panic());
-        assert_eq!(creations.load(Ordering::Relaxed), 1);
-        assert_eq!(registry.active_scope_count(), 0);
-    }
-}
+#[path = "scoped_providers_tests.rs"]
+mod tests;

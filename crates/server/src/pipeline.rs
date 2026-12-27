@@ -4,8 +4,7 @@
 //! safe error translation.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use self::stages::{cancelled, now_millis};
-use orion_contracts::{CallContext, DomainError, ErrorKind, OperationOutput};
+use orion_contracts::{CallContext, DomainError, OperationOutput};
 use orion_resilience::{BruteForceProtector, Bulkhead, TripGate, FailurePolicy, GcraLimiter, IdempotencyGuard, LoadShedder, RateLimiter, RetryPolicy, SlidingWindowLimiter, TokenBucketLimiter};
 use orion_runtime::{HookRegistry, PipelineStage, StageChain};
 use orion_security::AllowedHosts;
@@ -17,6 +16,7 @@ use crate::transport_quotas::UniformQuota;
 #[path = "pipeline/builders_impl.rs"]
 mod builders_impl;
 mod csrf_stage;
+pub(crate) mod csp_nonce;
 mod stages;
 #[path = "pipeline/idempotency_claim.rs"]
 mod idempotency_claim;
@@ -25,10 +25,15 @@ pub use quotas::{QuotaRefundPolicy, RateLimitHeaderMode};
 pub(crate) mod quota_headers;
 mod error_chain;
 mod dispatch_budget;
+mod entry;
 mod invoke;
+mod layers;
 mod participants;
 pub(crate) use participants::Participant;
 mod pre_filter;
+mod recovery;
+mod version_gate;
+pub use layers::CallLayer;
 pub(crate) mod panic_guard;
 mod guards;
 pub use guards::RouteGuard;
@@ -122,6 +127,8 @@ pub struct Pipeline {
     lifecycle_hooks: Option<std::sync::Arc<HookRegistry>>,
     access_refused_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     stages: Vec<PipelineStage>,
+    call_layers: Vec<Arc<dyn CallLayer>>,
+    csp_nonce_entropy: Option<csp_nonce::SharedCspEntropy>,
     keepalive: HttpKeepAliveBuffer,
     csrf_cookie_mode: Option<orion_security::CsrfCookieMode>, csrf_signing_key: Option<[u8; 32]>, csrf_unsigned_opt_out: bool, csrf_token_ttl_secs: u64, csrf_same_site: orion_security::CsrfSameSite, subject_slot: Option<Arc<std::sync::Mutex<Option<String>>>>, query_credential_slot: Option<Arc<std::sync::atomic::AtomicBool>>, identity_transport: CredentialTransport, panic_reporting: PanicReporting, auth_challenge_mode: crate::route_policies::AuthChallengeMode,
     dynamic_etag: bool, outcome_metrics: bool, bypass_unmatched_requests: BypassUnmatchedRequests,
@@ -146,7 +153,7 @@ impl Default for Pipeline {
             failure_policy: FailurePolicy::FailClosed,
             timeout_ms: None, request_scope: None, rate_key_resolver: None, rate_key_path_resolver: None, app_state: None,
             route_table: None, features: BTreeSet::new(), feature_checker: None, chain: None, chain_valid: true,
-            hooks: Vec::new(), lifecycle_hooks: None, access_refused_flag: None, stages: Vec::new(),
+            hooks: Vec::new(), lifecycle_hooks: None, access_refused_flag: None, stages: Vec::new(), call_layers: Vec::new(), csp_nonce_entropy: None,
             keepalive: HttpKeepAliveBuffer::new(),
             csrf_cookie_mode: None, csrf_signing_key: None, csrf_unsigned_opt_out: false, csrf_token_ttl_secs: orion_security::CSRF_TOKEN_TTL_SECS, csrf_same_site: orion_security::CsrfSameSite::Strict, subject_slot: None, query_credential_slot: None, identity_transport: CredentialTransport::Header, panic_reporting: PanicReporting::Silent, auth_challenge_mode: crate::route_policies::AuthChallengeMode::PresentedBasicOnly,
             dynamic_etag: false, bypass_unmatched_requests: BypassUnmatchedRequests::Off, outcome_metrics: false,
@@ -393,103 +400,4 @@ impl Pipeline {
     /// Installs a preconfigured keep-alive buffer on the pipeline.
     #[must_use]
     pub fn with_keepalive(mut self, buffer: HttpKeepAliveBuffer) -> Self { self.keepalive = buffer; self }
-    /// Runs all seven stages and returns the operation output.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError`] when any stage short-circuits or the operation
-    /// fails. Server-side messages are reduced to the stable code in stage 7.
-    pub async fn invoke(&mut self, req: PipelineRequest<'_>) -> Result<OperationOutput, DomainError> {
-        let req = match (&req.app_state(), &self.app_state) { (None, Some(state)) => req.with_app_state(Arc::clone(state)), _ => req };
-        let enhanced_ctx_storage;
-        let existing_extensions = req.ctx().extension_state::<crate::state::DispatchExtensions>();
-        let needs_merge = (self.app_state.is_some() && existing_extensions.as_ref().and_then(|e| e.app_state.clone()).is_none()) || (self.json_codec.is_some() && existing_extensions.as_ref().and_then(|e| e.json_codec.clone()).is_none()) || (self.default_layout.is_some() && existing_extensions.as_ref().is_none_or(|e| e.default_layout.is_none()));
-        let req = if needs_merge {
-            let merged = crate::state::DispatchExtensions { app_state: existing_extensions.as_ref().and_then(|e| e.app_state.clone()).or_else(|| self.app_state.clone()), namespaced_state: existing_extensions.as_ref().and_then(|e| e.namespaced_state.clone()).or_else(|| req.namespaced_state()), json_codec: existing_extensions.as_ref().and_then(|e| e.json_codec.clone()).or_else(|| self.json_codec.clone().map(crate::state::JsonCodecHandle)), max_ranges: existing_extensions.as_ref().map_or(0, |e| e.max_ranges), default_layout: existing_extensions.as_ref().and_then(|e| e.default_layout.clone()).or_else(|| self.default_layout.clone()) };
-            let erased: Arc<dyn std::any::Any + Send + Sync> = Arc::new(merged);
-            enhanced_ctx_storage = req.ctx().clone().with_extension_state(erased);
-            req.with_ctx_owned(&enhanced_ctx_storage)
-        } else { req };
-        self.quota_grants = quotas::QuotaGrants::default();
-        let started = std::time::Instant::now();
-        let max_resp = self.effective_max_response_bytes();
-        let call_ctx = req.ctx();
-        let result = match (self.invoke_inner(req).await, max_resp) {
-            (Ok(out), Some(cap)) if u64::try_from(out.payload.len()).unwrap_or(u64::MAX) > cap => {
-                Err(DomainError::new(
-                    ErrorKind::PayloadTooLarge,
-                    "RESPONSE_CEILING_EXCEEDED",
-                    "response exceeded MaxResponseBytes",
-                ))
-            }
-            (res, _) => res,
-        };
-        let result = match result { Err(error) if !call_ctx.cancellation().is_cancelled() => match &self.error_renderer { Some(renderer) => match renderer(call_ctx, &error) { Some(output) if max_resp.is_none_or(|cap| u64::try_from(output.payload.len()).unwrap_or(u64::MAX) <= cap) => Ok(output), Some(_) => Err(DomainError::new(ErrorKind::PayloadTooLarge, "RESPONSE_CEILING_EXCEEDED", "response exceeded MaxResponseBytes")), None => Err(error) }, None => Err(error) }, other => other };
-        let status = result.as_ref().map_or_else(|err| err.kind().http_status(), |out| out.status);
-        self.apply_quota_refund(&result);
-        if self.outcome_metrics {
-            crate::access_log::record_http_outcome(status, started);
-        }
-        result
-    }
-    async fn invoke_inner(&mut self, mut req: PipelineRequest<'_>) -> Result<OperationOutput, DomainError> {
-        let _scope_guard = self.request_scope.as_ref().map(|registry| registry.scope_guard(req.ctx()));
-        self.stages.clear();
-        self.ensure_valid_chain()?;
-        let now_ms = now_millis();
-        if req.ctx().cancellation().is_cancelled() { return Err(cancelled()); }
-        if let Some(minimal) = self.invoke_minimal(&mut req, now_ms).await { return minimal; }
-        let mut executed_hooks = BTreeSet::new();
-        let (_canonical, skip_stages, route, preflight) = match self.resolve_request(&req) {
-            Ok(resolved) => resolved,
-            Err(err) => return self.recover_pre_handler(&req, None, now_ms, err).await,
-        };
-        if let Some(output) = preflight { return Ok(output); }
-        let rv = route.as_ref().map(|(pattern, policy)| (pattern.as_ref(), policy));
-        let (subject_owned, effective_ctx, idem, mut lease_guard) =
-            match self.run_pre_handler(&req, rv, &skip_stages, now_ms, &mut executed_hooks).await {
-                Ok(pre_filter::PreHandlerOutcome::Early(output)) => return Ok(output),
-                Ok(pre_filter::PreHandlerOutcome::PostAuthErr { effective_ctx, error }) => {
-                    let eff_req = req.with_ctx(&effective_ctx);
-                    return self.recover_pre_handler(&eff_req, rv, now_ms, error).await;
-                }
-                Ok(pre_filter::PreHandlerOutcome::Proceed {
-                    subject_owned,
-                    effective_ctx,
-                    idem,
-                    lease_guard,
-                }) => (subject_owned, effective_ctx, idem, lease_guard),
-                Err(err) => return self.recover_pre_handler(&req, rv, now_ms, err).await,
-            };
-        let mut eff_req = req.with_ctx_owned(&effective_ctx);
-        let subject = subject_owned.as_deref();
-        let budget = dispatch_budget::dispatch_budget(rv, self.failure_policy, self.timeout_ms);
-        let outcome = self
-            .run_intercepted_handler(&mut eff_req, subject, now_ms, budget)
-            .await;
-        // Filters see only the translated (redacted) error.
-        let mut outcome = self.translate(outcome);
-        self.apply_error_recoverers(&eff_req, &mut outcome).await;
-        // Resolve the idempotency lease against the post-interceptor
-        // outcome before any egress early return can abandon it.
-        match &outcome {
-            Ok(o) => self.complete_idempotency(&idem.key, &idem.fingerprint, o, now_ms), Err(_) => self.release_idempotency(&idem.key),
-        }
-        if let Some(ref mut lease) = lease_guard { lease.disarm(); }
-        if self.allows("egress") {
-            if let Some(output) = self.run_stage_hooks("egress", eff_req.ctx(), &mut executed_hooks)? {
-                return self.finish_early(&eff_req, rv, output, now_ms);
-            }
-            self.stages.push(PipelineStage::Egress);
-        }
-        if let Some(early) = self.run_remaining(eff_req.ctx(), &mut executed_hooks)? {
-            return self.finish_early(&eff_req, rv, early, now_ms);
-        }
-        // Outcome RED metrics and HTTP error counters are recorded once at the single `invoke` exit.
-        let output = match self.translate(outcome) {
-            Ok(output) => output,
-            Err(error) => return self.finish_chained(rv, error),
-        };
-        self.finish_output(&eff_req, rv, output)
-    }
 }

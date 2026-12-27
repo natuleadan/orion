@@ -7,29 +7,56 @@ use orion_contracts::{CallContext, CancellationToken, CorrelationId, ProjectionR
 use super::ServerlessApp;
 
 impl ServerlessApp {
-    /// Boots managed services exactly once (first modelled request).
+    /// Boots startup hooks and managed services exactly once (first modelled request).
     /// A failed boot is not cached: the next request retries.
     pub(super) async fn boot_services_once(&self) -> Result<(), String> {
-        let Some(registry) = &self.services else {
+        if self.services.is_none() && self.hooks.is_none() {
             return Ok(());
-        };
+        }
         let mut slot = self.services_boot.lock().await;
         if matches!(&*slot, Some(Ok(()))) {
             return Ok(());
         }
         *slot = None;
-        let ctx = CallContext::new(TenantScope::Global, CorrelationId::new(Uuid::from_bytes([5; 16])), CancellationToken::new(), ReadConsistency::Primary, ProjectionRole::Public);
-        let result = match registry.activate_all(&ctx).await {
-            Ok(()) => {
-                if let Some(state) = &self.policies.app_state {
-                    for service in registry.services() { state.set(format!("service:{}", service.name()), Arc::clone(&service)); }
-                }
-                Ok(())
+        if let Some(hooks) = &self.hooks
+            && !self.startup_hooks_emitted.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            let clock = orion_runtime::SystemClock::new();
+            for hook in &orion_runtime::PRE_READY_STARTUP_HOOKS {
+                let _report = hooks.emit_isolated(hook, hooks.shutdown_timeout_ms(), &clock);
             }
-            Err(error) => Err(String::from(error.code())),
+        }
+        let result = if let Some(registry) = &self.services {
+            let ctx = CallContext::new(TenantScope::Global, CorrelationId::new(Uuid::from_bytes([5; 16])), CancellationToken::new(), ReadConsistency::Primary, ProjectionRole::Public);
+            match registry.activate_all(&ctx).await {
+                Ok(()) => {
+                    if let Some(state) = &self.policies.app_state {
+                        for service in registry.services() { state.set(format!("service:{}", service.name()), Arc::clone(&service)); }
+                    }
+                    Ok(())
+                }
+                Err(error) => Err(String::from(error.code())),
+            }
+        } else {
+            Ok(())
         };
         *slot = Some(result.clone());
         result
+    }
+
+    /// Runs orderly shutdown: deactivates managed services and emits the isolated
+    /// lifecycle teardown hooks (`PreShutdown` through `ShutdownComplete`) once.
+    pub async fn shutdown(&self) {
+        self.deactivate_services().await;
+        if let Some(hooks) = &self.hooks
+            && !self.shutdown_hooks_emitted.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            let _report = hooks.shutdown_isolated_with_error(
+                hooks.shutdown_timeout_ms(),
+                &orion_runtime::SystemClock::new(),
+                None,
+            );
+        }
     }
 
     /// Shuts managed services down (once, after a successful boot) and
