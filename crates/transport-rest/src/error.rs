@@ -47,22 +47,35 @@ pub enum RestError {
     Domain(DomainError),
 }
 
-/// Escapes a value for interpolation inside a JSON string literal.
+const MAX_PROBLEM_FIELD_BYTES: usize = 4096;
+
+/// Escapes a value for interpolation inside a JSON string literal, stopping
+/// before exceeding `MAX_PROBLEM_FIELD_BYTES` and appending `"..."` if truncated.
 fn escape_problem_value(value: &str) -> String {
- use core::fmt::Write as _;
- let mut escaped = String::with_capacity(value.len());
- for character in value.chars() {
-  match character {
-   '"' => escaped.push_str("\\\""),
-   '\\' => escaped.push_str("\\\\"),
-   '\n' => escaped.push_str("\\n"),
-   '\r' => escaped.push_str("\\r"),
-   '\t' => escaped.push_str("\\t"),
-   c if c.is_control() => { let _ = write!(escaped, "\\u{:04x}", u32::from(c)); }
-   c => escaped.push(c),
-  }
- }
- escaped
+    use core::fmt::Write as _;
+    const MARKER: &str = "...";
+    let mut escaped = String::with_capacity(value.len().min(MAX_PROBLEM_FIELD_BYTES + MARKER.len()));
+    let mut single = String::with_capacity(8);
+    for character in value.chars() {
+        single.clear();
+        match character {
+            '"' => single.push_str("\\\""),
+            '\\' => single.push_str("\\\\"),
+            '\n' => single.push_str("\\n"),
+            '\r' => single.push_str("\\r"),
+            '\t' => single.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(single, "\\u{:04x}", u32::from(c));
+            }
+            c => single.push(c),
+        }
+        if escaped.len().saturating_add(single.len()) > MAX_PROBLEM_FIELD_BYTES {
+            escaped.push_str(MARKER);
+            return escaped;
+        }
+        escaped.push_str(&single);
+    }
+    escaped
 }
 
 impl RestError {

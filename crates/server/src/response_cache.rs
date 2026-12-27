@@ -62,7 +62,7 @@ pub struct ResponseCache {
     in_flight: Arc<Mutex<BTreeMap<String, InFlightLeader>>>,
     short_circuit_hits: Arc<Mutex<BTreeMap<ShortCircuitKey, usize>>>,
     coalesce_timeout_ms: u64,
-    max_bytes: usize, invalidator: Option<InvalidationFn>,
+    max_bytes: usize, invalidator: Option<InvalidationFn>, integrity: Arc<envelope::CacheIntegrityCounters>,
 }
 
 impl std::fmt::Debug for ResponseCache {
@@ -105,19 +105,17 @@ impl ResponseCache {
             in_flight: Arc::new(Mutex::new(BTreeMap::new())),
             short_circuit_hits: Arc::new(Mutex::new(BTreeMap::new())),
             coalesce_timeout_ms: 5_000,
-            max_bytes: 1_048_576,
-            invalidator: None,
+            max_bytes: 1_048_576, invalidator: None, integrity: Arc::new(envelope::CacheIntegrityCounters::default()),
         }
     }
 
+    /// Count of cached envelopes rejected for corruption and fallen through.
+    #[must_use] pub fn corrupt_reads(&self) -> u64 { self.integrity.corrupt_reads() }
+    /// Count of failed cache store writes observed by this interceptor.
+    #[must_use] pub fn write_failures(&self) -> u64 { self.integrity.write_failures() }
     fn record_short_circuit(&self, cache_key: String, ctx: &CallContext) {
-        let mut hits = self
-            .short_circuit_hits
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let count = hits
-            .entry((cache_key, *ctx.correlation_id().get().as_bytes()))
-            .or_insert(0);
+        let mut hits = self.short_circuit_hits.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = hits.entry((cache_key, *ctx.correlation_id().get().as_bytes())).or_insert(0);
         *count += 1;
     }
 
@@ -322,14 +320,13 @@ impl InvocationInterceptor for ResponseCache {
                 return Ok(InterceptDecision::Continue);
             }
             let key = self.key(ctx, call, headers);
-            if let Ok(Some(bytes)) = self.store.get(&key).await
-                && let Some((mut output, age)) = decode_output_with_age(&bytes)
-            {
-                if let Some(age_secs) = age {
-                    output.metadata.insert(String::from("age"), age_secs.to_string());
+            if let Ok(Some(bytes)) = self.store.get(&key).await {
+                if let Some((mut output, age)) = decode_output_with_age(&bytes) {
+                    if let Some(age_secs) = age { output.metadata.insert(String::from("age"), age_secs.to_string()); }
+                    self.record_short_circuit(key, ctx);
+                    return Ok(InterceptDecision::ShortCircuit(output));
                 }
-                self.record_short_circuit(key, ctx);
-                return Ok(InterceptDecision::ShortCircuit(output));
+                self.integrity.record_corrupt_read();
             }
             let wait_rx = {
                 let mut guard = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
@@ -359,14 +356,13 @@ impl InvocationInterceptor for ResponseCache {
                     rx.changed(),
                 )
                 .await;
-                if let Ok(Some(bytes)) = self.store.get(&key).await
-                    && let Some((mut output, age)) = decode_output_with_age(&bytes)
-                {
-                    if let Some(age_secs) = age {
-                        output.metadata.insert(String::from("age"), age_secs.to_string());
+                if let Ok(Some(bytes)) = self.store.get(&key).await {
+                    if let Some((mut output, age)) = decode_output_with_age(&bytes) {
+                        if let Some(age_secs) = age { output.metadata.insert(String::from("age"), age_secs.to_string()); }
+                        self.record_short_circuit(key, ctx);
+                        return Ok(InterceptDecision::ShortCircuit(output));
                     }
-                    self.record_short_circuit(key, ctx);
-                    return Ok(InterceptDecision::ShortCircuit(output));
+                    self.integrity.record_corrupt_read();
                 }
                 // Previous leader exited without storing (e.g. error/uncacheable/drop):
                 // claim leadership cleanly if the slot is empty or expired.
@@ -436,8 +432,9 @@ impl InvocationInterceptor for ResponseCache {
                         effective_cache_ttl_ms(self.route_ttl_ms(&call.operation), &joined_cache_control)
                     && let Some(encoded) = encode_output(output)
                     && (self.max_bytes == 0 || encoded.len() <= self.max_bytes)
+                    && self.store.set(cache_key, &encoded, ttl_ms).await.is_err()
                 {
-                    let _ = self.store.set(cache_key, &encoded, ttl_ms).await;
+                    self.integrity.record_write_failure();
                 }
             }
             if !from_short_circuit

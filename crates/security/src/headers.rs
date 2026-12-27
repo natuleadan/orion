@@ -178,9 +178,11 @@ pub fn reject_crlf(value: &str) -> Result<&str, SecurityError> {
     }
 }
 
-/// Returns `true` if `value` contains Unicode bidirectional override/isolate controls.
-pub fn contains_bidi_control(value: &str) -> bool {
-    value.chars().any(|c| {
+/// Returns the first Unicode bidirectional override/isolate control in `value`,
+/// if any, so callers can report the exact offending codepoint (`U+XXXX`).
+#[must_use]
+pub fn first_bidi_control(value: &str) -> Option<char> {
+    value.chars().find(|c| {
         matches!(
             c,
             '\u{061C}'
@@ -190,6 +192,11 @@ pub fn contains_bidi_control(value: &str) -> bool {
                 | '\u{2066}'..='\u{2069}'
         )
     })
+}
+
+/// Returns `true` if `value` contains Unicode bidirectional override/isolate controls.
+pub fn contains_bidi_control(value: &str) -> bool {
+    first_bidi_control(value).is_some()
 }
 
 /// Rejects Unicode bidirectional control characters used in spoofing attacks.

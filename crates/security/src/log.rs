@@ -51,6 +51,26 @@ pub fn escape_log_value(input: &str) -> String {
     escaped
 }
 
+/// Like [`escape_log_value`], stopping before exceeding `max_bytes` of escaped
+/// output and appending `"..."` when truncated so adversarial payloads cannot
+/// amplify log volume.
+#[must_use]
+pub fn escape_log_value_bounded(input: &str, max_bytes: usize) -> String {
+    const MARKER: &str = "...";
+    let mut escaped = String::with_capacity(input.len().min(max_bytes.saturating_add(MARKER.len())));
+    let mut single = String::with_capacity(10);
+    for character in input.chars() {
+        single.clear();
+        push_escaped_char(&mut single, character);
+        if escaped.len().saturating_add(single.len()) > max_bytes {
+            escaped.push_str(MARKER);
+            return escaped;
+        }
+        escaped.push_str(&single);
+    }
+    escaped
+}
+
 /// Escapes a value for embedding inside a JSON string literal.
 ///
 /// Quotes, backslashes, and control characters are escaped so the

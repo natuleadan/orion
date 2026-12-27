@@ -94,6 +94,7 @@ pub async fn serve_http_unix_with_drain_ms(
     if let Some(hooks) = &hooks {
         let _ready_emitted = hooks.emit_listener_ready_once_with_addr(&path.display().to_string());
     }
+    let in_flight = orion_runtime::InFlightTracker::new();
     loop {
         tokio::select! {
             accepted = accept_with_retry(&listener, &cancellation) => {
@@ -136,16 +137,23 @@ pub async fn serve_http_unix_with_drain_ms(
                     transport_security: crate::http_version::TransportSecurity::Plain,
                     peer_credentials: Some(creds),
                 };
-                tokio::spawn(handle_connection_guarded(stream, peer, targets, crate::HttpTransportVersion::Http1, conn_guard));
+                let flight_guard = in_flight.enter(format!("uds:{}", path.display()));
+                tokio::spawn(async move {
+                    let _flight_guard = flight_guard;
+                    handle_connection_guarded(stream, peer, targets, crate::HttpTransportVersion::Http1, conn_guard).await;
+                });
             }
             () = wait_cancelled(&cancellation) => {
                 if let Some(hooks) = &hooks {
                     let _before_emitted = hooks.emit_pre_shutdown_once_with_signal("cancellation");
                 }
-                http_drain::drain(&mux,
+                http_drain::drain_with_diagnostics(
+                    &mux,
                     #[cfg(feature = "wss")]
                     policies.wss.as_deref(),
                     shutdown_drain_ms,
+                    Some(&in_flight),
+                    policies.access_log.as_ref().map(|log| log.sink.as_ref()),
                 ).await;
                 if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_socket()) {
                     let _ = std::fs::remove_file(&path);

@@ -1,6 +1,39 @@
 //! Stored response envelope: versioned binary layout for cache entries.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use orion_contracts::OperationOutput;
+
+/// Differentiated integrity and persistence counters for cached envelopes.
+#[derive(Debug, Default)]
+pub(super) struct CacheIntegrityCounters {
+    corrupt_reads: AtomicU64,
+    write_failures: AtomicU64,
+}
+
+impl CacheIntegrityCounters {
+    /// Increments the count of cached envelopes that failed integrity checks.
+    pub(super) fn record_corrupt_read(&self) {
+        self.corrupt_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Increments the count of cache store write failures.
+    pub(super) fn record_write_failure(&self) {
+        self.write_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Total cached envelopes rejected for failing integrity verification.
+    #[must_use]
+    pub(super) fn corrupt_reads(&self) -> u64 {
+        self.corrupt_reads.load(Ordering::Relaxed)
+    }
+
+    /// Total failed writes to the underlying cache store.
+    #[must_use]
+    pub(super) fn write_failures(&self) -> u64 {
+        self.write_failures.load(Ordering::Relaxed)
+    }
+}
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";

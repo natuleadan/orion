@@ -7,6 +7,7 @@ use orion_mux::mux::ProtocolMux;
 use orion_runtime::InFlightTracker;
 
 /// Drains all adapters once, bounded by `timeout_ms`, then drains the WSS gateway.
+#[cfg(any(test, feature = "http3"))]
 pub(crate) async fn drain(
     mux: &ProtocolMux,
     #[cfg(feature = "wss")] wss: Option<&crate::wss_gateway::WssGateway>,

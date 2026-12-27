@@ -82,8 +82,11 @@ fn walk(root: &Path, dir: &Path, errors: &mut Vec<String>, sources: &mut Vec<(st
         if has_cjk(&content) {
             errors.push(format!("{rel} contains non-ASCII CJK characters"));
         }
-        if has_invisible_or_bidi(&content) {
-            errors.push(format!("{rel} contains hidden bidirectional or zero-width control characters"));
+        if let Some((line_no, codepoint)) = find_invisible_or_bidi(&content) {
+            errors.push(format!(
+                "{rel}:{line_no} contains hidden bidirectional or zero-width control U+{:04X}",
+                u32::from(codepoint)
+            ));
         }
         if ext == "md" {
             check_md_hyphens(&rel.to_string(), &content, errors);
@@ -186,16 +189,22 @@ fn check_md_hyphens(rel: &str, content: &str, errors: &mut Vec<String>) {
     }
 }
 
-fn has_invisible_or_bidi(text: &str) -> bool {
-    text.char_indices().any(|(idx, ch)| {
-        matches!(
-            ch,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-        ) || (idx > 0 && ch == '\u{FEFF}')
-    })
+fn find_invisible_or_bidi(text: &str) -> Option<(usize, char)> {
+    for (line_idx, line) in text.lines().enumerate() {
+        for (byte_idx, ch) in line.char_indices() {
+            let forbidden = matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            ) || ((line_idx > 0 || byte_idx > 0) && ch == '\u{FEFF}');
+            if forbidden {
+                return Some((line_idx + 1, ch));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

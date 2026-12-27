@@ -1,5 +1,6 @@
 //! Pressure load-shedding gate consulted before dispatch (opt-in).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use orion_contracts::{DomainError, ErrorKind};
@@ -30,6 +31,8 @@ pub struct PressureShedderGate {
     base_threshold_milli: u32,
     cpu_milli: CpuSampler,
     memory_ceiling: Option<(u32, MemorySampler)>,
+    memory_sheds: AtomicU64,
+    cpu_sheds: AtomicU64,
 }
 
 impl core::fmt::Debug for PressureShedderGate {
@@ -47,7 +50,21 @@ impl PressureShedderGate {
             base_threshold_milli: cpu_threshold_milli.clamp(100, 1_000),
             cpu_milli,
             memory_ceiling: None,
+            memory_sheds: AtomicU64::new(0),
+            cpu_sheds: AtomicU64::new(0),
         }
+    }
+
+    /// Number of requests shed specifically due to memory pressure.
+    #[must_use]
+    pub fn memory_shed_count(&self) -> u64 {
+        self.memory_sheds.load(Ordering::Relaxed)
+    }
+
+    /// Number of requests shed specifically due to CPU/latency pressure.
+    #[must_use]
+    pub fn cpu_shed_count(&self) -> u64 {
+        self.cpu_sheds.load(Ordering::Relaxed)
     }
 
     /// Configures an opt-in memory-pressure ceiling (`100..=1000` thousandths).
@@ -100,6 +117,7 @@ impl PressureShedderGate {
                 _ => *mem_base,
             };
             if sampler() >= mem_threshold {
+                self.memory_sheds.fetch_add(1, Ordering::Relaxed);
                 return Err(DomainError::new(
                     ErrorKind::Unavailable,
                     "LOAD_SHEDDED",
@@ -113,16 +131,18 @@ impl PressureShedderGate {
             _ => self.base_threshold_milli,
         };
         let mut guard = self.inner.lock().map_err(|_poison| locked_error())?;
-        match guard.allow_with_threshold(now_ms, cpu_milli, threshold) {
-            ShedDecision::Allow => Ok(LoadShedPermit {
+        if guard.allow_with_threshold(now_ms, cpu_milli, threshold) == ShedDecision::Allow {
+            Ok(LoadShedPermit {
                 gate: Arc::clone(self),
                 completed: false,
-            }),
-            _ => Err(DomainError::new(
+            })
+        } else {
+            self.cpu_sheds.fetch_add(1, Ordering::Relaxed);
+            Err(DomainError::new(
                 ErrorKind::Unavailable,
                 "LOAD_SHEDDED",
                 "node overloaded: request shed before dispatch",
-            )),
+            ))
         }
     }
 

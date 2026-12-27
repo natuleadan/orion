@@ -52,6 +52,10 @@ fn c0_c1_bidi_and_separator_controls_are_escaped() {
         safe_inv,
         "x\\u{00AD}\\u{034F}\\u{200B}\\u{2060}\\u{FEFF}\\u{FE0F}\\u{3164}y"
     );
+
+    let bounded = orion_security::escape_log_value_bounded("abcdefghij", 5);
+    assert_eq!(bounded, "abcde...");
+    assert_eq!(orion_security::escape_log_value_bounded("abc", 5), "abc");
 }
 
 #[test]

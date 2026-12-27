@@ -26,9 +26,9 @@ pub mod webhook;
 
 pub use error::SecurityError;
 pub use headers::{
-    AllowedHosts, ProxyTrust, SecurityHeadersPolicy, TransportPosture, contains_bidi_control, has_crlf_or_nul,
-    parse_host_authority,
-    reject_bidi, reject_crlf, strip_untrusted_headers, strip_untrusted_headers_map,
+    AllowedHosts, ProxyTrust, SecurityHeadersPolicy, TransportPosture, contains_bidi_control,
+    first_bidi_control, has_crlf_or_nul, parse_host_authority, reject_bidi, reject_crlf,
+    strip_untrusted_headers, strip_untrusted_headers_map,
 };
 pub use canonical::canonicalize_path;
 #[cfg(feature = "alloc")]
@@ -43,8 +43,9 @@ pub use csrf_signing::{
     CSRF_TOKEN_TTL_SECS, CsrfContext, mint_signed_csrf_token, verify_signed_csrf_token,
 };
 pub use log::{
-    LogValue, escape_json_string, escape_log_value, format_structured_log, redact_pii, redact_pii_with_min_digits,
-    format_typed_log, format_typed_log_json,
+    LogValue, escape_json_string, escape_log_value, escape_log_value_bounded,
+    format_structured_log, redact_pii, redact_pii_with_min_digits, format_typed_log,
+    format_typed_log_json,
 };
 pub use outbound::HeaderSanitize;
 pub use policies::{
