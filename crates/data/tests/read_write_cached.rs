@@ -212,6 +212,32 @@ fn corrupt_cache_payload_never_allocates_unbounded_and_falls_back() {
     let second = poll_once(driver.execute_query(&ctx(ReadConsistency::Primary), &table, &spec))
         .expect("corrupt entry falls back to the inner driver");
     assert_eq!(ids(&second), [1, 2], "fresh rows served after bounded decode failure");
+    assert_eq!(driver.corrupt_reads(), 1, "corrupt entry must increment corrupt_reads");
+    assert_eq!(driver.write_failures(), 0, "healthy store has zero write failures");
+}
+
+#[test]
+fn cached_driver_counts_store_write_failures_separately() {
+    #[derive(Debug)]
+    struct FailingWriteCache;
+    impl CacheStore for FailingWriteCache {
+        fn get<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, DomainError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn set<'a>(&'a self, _key: &'a str, _val: &'a [u8], _ttl_ms: u64) -> BoxFuture<'a, Result<(), DomainError>> {
+            Box::pin(async { Err(DomainError::new(orion_contracts::ErrorKind::Unavailable, "STORE_DOWN", "down")) })
+        }
+        fn remove_by_prefix<'a>(&'a self, _prefix: &'a str) -> BoxFuture<'a, Result<u64, DomainError>> {
+            Box::pin(async { Ok(0) })
+        }
+    }
+
+    let driver = CachedDriver::new(seeded(&[7]), Arc::new(FailingWriteCache), 60_000);
+    let rows = poll_once(driver.execute_query(&ctx(ReadConsistency::Primary), &table(), &QuerySpec::new(10, 0)))
+        .expect("write failure must not fail the query");
+    assert_eq!(ids(&rows), [7]);
+    assert_eq!(driver.write_failures(), 1, "store write failure must be counted");
+    assert_eq!(driver.corrupt_reads(), 0, "write failure is distinct from corruption");
 }
 
 #[test]

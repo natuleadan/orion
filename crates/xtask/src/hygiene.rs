@@ -194,10 +194,17 @@ fn find_invisible_or_bidi(text: &str) -> Option<(usize, char)> {
         for (byte_idx, ch) in line.char_indices() {
             let forbidden = matches!(
                 ch,
-                '\u{061C}'
+                '\u{00AD}'
+                    | '\u{034F}'
+                    | '\u{061C}'
+                    | '\u{115F}'..='\u{1160}'
+                    | '\u{180E}'
                     | '\u{200B}'..='\u{200F}'
                     | '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{3164}'
+                    | '\u{FE00}'..='\u{FE0F}'
+                    | '\u{FFA0}'
             ) || ((line_idx > 0 || byte_idx > 0) && ch == '\u{FEFF}');
             if forbidden {
                 return Some((line_idx + 1, ch));

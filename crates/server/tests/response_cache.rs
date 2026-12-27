@@ -232,6 +232,8 @@ fn store_failure_degrades_to_miss_and_invalidate_prefix_works() {
             metadata: BTreeMap::new(),
         });
         cache.after(&ctx, &get, &headers, &mut ok).await.expect("after swallows store failure");
+        assert_eq!(cache.write_failures(), 1, "failed store write must be counted");
+        assert_eq!(cache.corrupt_reads(), 0, "store outage is distinct from payload corruption");
 
         let healthy = std::sync::Arc::new(FakeStore::default());
         let cache2 =
@@ -242,6 +244,17 @@ fn store_failure_degrades_to_miss_and_invalidate_prefix_works() {
             metadata: BTreeMap::new(),
         });
         cache2.after(&ctx, &get, &headers, &mut ok2).await.expect("store");
+        for value in healthy.entries.lock().expect("entries").values_mut() {
+            if let Some(last) = value.last_mut() {
+                *last ^= 0xFF;
+            }
+        }
+        match cache2.before(&ctx, &get, &headers).await.expect("corrupt entry falls through") {
+            InterceptDecision::Continue => {}
+            other => panic!("corrupt entry must miss, got {other:?}"),
+        }
+        assert_eq!(cache2.corrupt_reads(), 1, "tampered envelope must increment corrupt_reads");
+        assert_eq!(cache2.write_failures(), 0, "healthy store has zero write failures");
         assert_eq!(cache2.invalidate_prefix().await.expect("invalidate"), 1);
         match cache2.before(&ctx, &get, &headers).await.expect("before after invalidate") {
             InterceptDecision::Continue => {}

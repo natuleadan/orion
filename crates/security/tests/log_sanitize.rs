@@ -56,6 +56,10 @@ fn c0_c1_bidi_and_separator_controls_are_escaped() {
     let bounded = orion_security::escape_log_value_bounded("abcdefghij", 5);
     assert_eq!(bounded, "abcde...");
     assert_eq!(orion_security::escape_log_value_bounded("abc", 5), "abc");
+
+    assert_eq!(orion_security::first_bidi_control("clean"), None);
+    assert_eq!(orion_security::first_bidi_control("a\u{061c}b"), Some('\u{061c}'));
+    assert_eq!(orion_security::first_bidi_control("a\u{202e}b"), Some('\u{202e}'));
 }
 
 #[test]

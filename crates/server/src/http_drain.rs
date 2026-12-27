@@ -57,9 +57,10 @@ pub(crate) fn report_stuck_operations(
     if let Some(sink) = sink {
         for op in &stuck {
             let elapsed_ms = op.elapsed.as_millis().to_string();
+            let bounded_label = orion_security::escape_log_value_bounded(&op.label, 256);
             let line = orion_security::format_structured_log(&[
                 ("event", "drain_in_flight"),
-                ("operation", &op.label),
+                ("operation", &bounded_label),
                 ("elapsed_ms", &elapsed_ms),
             ]);
             sink.emit(&line);
@@ -138,12 +139,14 @@ mod tests {
 
         let tracker = InFlightTracker::new();
         let _held = tracker.enter("http:127.0.0.1:4242\r\ninjected");
+        let long_label = "x".repeat(400);
+        let _held_long = tracker.enter(long_label);
         let sink = CaptureSink::default();
         let count = report_stuck_operations(&tracker, Some(&sink));
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
         let lines = sink.0.lock().expect("sink lock");
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains("event=drain_in_flight"));
-        assert!(lines[0].contains("http:127.0.0.1:4242\\r\\ninjected"));
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().any(|l| l.contains("event=drain_in_flight") && l.contains("http:127.0.0.1:4242\\r\\ninjected")));
+        assert!(lines.iter().any(|l| l.contains("...") && l.len() < 340), "long label must be bounded");
     }
 }

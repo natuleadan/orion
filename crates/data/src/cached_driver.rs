@@ -6,6 +6,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use orion_contracts::{BoxFuture, CacheStore, CallContext, DomainError, ErrorKind, UnitOfWork};
 
@@ -29,6 +30,8 @@ pub struct CachedDriver<D: DriverPort> {
     inner: D,
     cache: Arc<dyn CacheStore>,
     ttl_ms: u64,
+    corrupt_reads: AtomicUsize,
+    write_failures: AtomicUsize,
 }
 
 impl<D: DriverPort> core::fmt::Debug for CachedDriver<D> {
@@ -48,7 +51,21 @@ impl<D: DriverPort> CachedDriver<D> {
             inner,
             cache,
             ttl_ms: ttl_ms.max(1),
+            corrupt_reads: AtomicUsize::new(0),
+            write_failures: AtomicUsize::new(0),
         }
+    }
+
+    /// Count of cached entries rejected as corrupt and fallen through to `inner`.
+    #[must_use]
+    pub fn corrupt_reads(&self) -> usize {
+        self.corrupt_reads.load(Ordering::Relaxed)
+    }
+
+    /// Count of failed cache store writes observed by this driver.
+    #[must_use]
+    pub fn write_failures(&self) -> usize {
+        self.write_failures.load(Ordering::Relaxed)
     }
 
     fn cache_key(&self, ctx: &CallContext, table: &TableContract, spec: &QuerySpec) -> String {
@@ -104,13 +121,18 @@ impl<D: DriverPort> DriverPort for CachedDriver<D> {
     ) -> BoxFuture<'a, Result<Vec<DriverRow>, DomainError>> {
         Box::pin(async move {
             let key = self.cache_key(ctx, table, spec);
-            if let Ok(Some(bytes)) = self.cache.get(&key).await
-                && let Ok(rows) = decode_rows(&bytes)
-            {
-                return Ok(rows);
+            if let Ok(Some(bytes)) = self.cache.get(&key).await {
+                match decode_rows(&bytes) {
+                    Ok(rows) => return Ok(rows),
+                    Err(_) => {
+                        self.corrupt_reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
             let rows = self.inner.execute_query(ctx, table, spec).await?;
-            let _ = self.cache.set(&key, &encode_rows(&rows), self.ttl_ms).await;
+            if self.cache.set(&key, &encode_rows(&rows), self.ttl_ms).await.is_err() {
+                self.write_failures.fetch_add(1, Ordering::Relaxed);
+            }
             Ok(rows)
         })
     }
