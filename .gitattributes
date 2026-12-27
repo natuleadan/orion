@@ -1,3 +1,3 @@
 * text=auto eol=lf
-crates/facade/tests/corpus/mux/*.bin binary
+crates/mux/tests/corpus/mux/*.bin binary
 crates/transport-rest/tests/corpus/multipart/*.txt binary
