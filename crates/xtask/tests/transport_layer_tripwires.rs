@@ -1,4 +1,4 @@
-//! Transport and facade layers must not contain persistence or business rules.
+//! Transport and server layers must not contain persistence or business rules.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ const PERSISTENCE_TOKENS: &[&str] = &[
     "orion_data::",
     "UnitOfWork",
     "DriverPort",
-    "orion_facade::data",
+    "orion_server::data",
 ];
 
 fn workspace_root() -> PathBuf {
@@ -51,16 +51,16 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn facade_data_feature_names_optional_dependency() {
+fn server_data_feature_names_optional_dependency() {
     let root = workspace_root();
-    let manifest = fs::read_to_string(root.join("crates/facade/Cargo.toml")).expect("facade manifest");
+    let manifest = fs::read_to_string(root.join("crates/server/Cargo.toml")).expect("server manifest");
     let feature = manifest
         .lines()
         .find(|line| line.trim_start().starts_with("data = ["))
         .expect("data feature");
     assert!(
         feature.contains("dep:natuleadan-orion-data"),
-        "facade feature 'data' must name dep:natuleadan-orion-data"
+        "server feature 'data' must name dep:natuleadan-orion-data"
     );
 }
 
@@ -84,7 +84,7 @@ fn transport_crates_have_no_persistence_dependency() {
 #[test]
 fn transport_sources_have_no_persistence_imports() {
     let root = workspace_root();
-    let facade_lib = fs::read_to_string(root.join("crates/facade/src/lib.rs")).expect("facade lib");
+    let facade_lib = fs::read_to_string(root.join("crates/server/src/lib.rs")).expect("server lib");
     let lines: Vec<&str> = facade_lib.lines().collect();
     let start = lines
         .iter()
@@ -114,18 +114,18 @@ fn transport_sources_have_no_persistence_imports() {
         for token in PERSISTENCE_TOKENS {
             assert!(
                 !line.contains(token),
-                "crates/facade/src/lib.rs:{}: transport layer must not contain {token}",
+                "crates/server/src/lib.rs:{}: transport layer must not contain {token}",
                 index + 1
             );
         }
     }
 
-    let mut dirs = vec![root.join("crates/facade/src")];
+    let mut dirs = vec![root.join("crates/server/src")];
     dirs.extend(transport_dirs(&root).into_iter().map(|dir| dir.join("src")));
     for dir in dirs {
         let mut files = Vec::new();
         collect_sources(&dir, &mut files);
-        if dir.ends_with("facade/src") {
+        if dir.ends_with("server/src") {
             files.retain(|path| path.file_name().is_some_and(|name| name != "lib.rs"));
         }
         for path in files {

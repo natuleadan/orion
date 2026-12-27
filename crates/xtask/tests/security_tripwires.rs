@@ -1,11 +1,11 @@
 //! Structural check pairing facade ingress helpers with their behavioral tests.
 
-const DNS_GUARD: &str = include_str!("../../facade/src/dns_guard.rs");
-const HEADER_SANITIZE: &str = include_str!("../../facade/src/header_sanitize.rs");
-const AUTH_AUDIT: &str = include_str!("../../facade/src/auth_audit.rs");
-const WEBHOOK_INGRESS: &str = include_str!("../../facade/src/webhook_ingress.rs");
-const CLIENT: &str = include_str!("../../facade/src/client.rs");
-const CLIENT_FETCH: &str = include_str!("../../facade/src/client_fetch.rs");
+const DNS_GUARD: &str = include_str!("../../client/src/dns_guard.rs");
+const HEADER_SANITIZE: &str = include_str!("../../server/src/header_sanitize.rs");
+const AUTH_AUDIT: &str = include_str!("../../server/src/auth_audit.rs");
+const WEBHOOK_INGRESS: &str = include_str!("../../server/src/webhook_ingress.rs");
+const CLIENT: &str = include_str!("../../client/src/client.rs");
+const CLIENT_FETCH: &str = include_str!("../../client/src/client_fetch.rs");
 
 #[test]
 fn post_dns_guard_is_reached_from_the_outbound_client() {

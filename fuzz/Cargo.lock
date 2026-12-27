@@ -389,117 +389,120 @@ dependencies = [
 ]
 
 [[package]]
-name = "once_cell"
-version = "1.21.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
-
-[[package]]
-name = "orion-auth"
+name = "natuleadan-orion-adapters"
 version = "0.2.0"
 dependencies = [
- "orion-codec",
- "orion-contracts",
- "orion-crypto",
-]
-
-[[package]]
-name = "orion-codec"
-version = "0.2.0"
-dependencies = [
- "miniz_oxide",
- "orion-contracts",
-]
-
-[[package]]
-name = "orion-contracts"
-version = "0.2.0"
-
-[[package]]
-name = "orion-crypto"
-version = "0.2.0"
-
-[[package]]
-name = "orion-facade"
-version = "0.2.0"
-dependencies = [
- "orion-codec",
- "orion-contracts",
- "orion-crypto",
- "orion-runtime",
- "orion-security",
+ "natuleadan-orion-codec",
+ "natuleadan-orion-contracts",
+ "natuleadan-orion-crypto",
+ "natuleadan-orion-mux",
+ "natuleadan-orion-runtime",
+ "natuleadan-orion-security",
  "tokio",
 ]
 
 [[package]]
-name = "orion-fuzz"
+name = "natuleadan-orion-auth"
+version = "0.2.0"
+dependencies = [
+ "natuleadan-orion-codec",
+ "natuleadan-orion-contracts",
+ "natuleadan-orion-crypto",
+]
+
+[[package]]
+name = "natuleadan-orion-codec"
+version = "0.2.0"
+dependencies = [
+ "miniz_oxide",
+ "natuleadan-orion-contracts",
+]
+
+[[package]]
+name = "natuleadan-orion-contracts"
+version = "0.2.0"
+
+[[package]]
+name = "natuleadan-orion-crypto"
+version = "0.2.0"
+
+[[package]]
+name = "natuleadan-orion-fuzz"
 version = "0.1.0"
 dependencies = [
- "orion-auth",
- "orion-codec",
- "orion-crypto",
- "orion-facade",
- "orion-pq",
- "orion-runtime",
- "orion-security",
- "orion-transport-grpc",
- "orion-transport-h3",
- "orion-transport-rest",
- "orion-transport-wss",
- "orion-wire",
+ "natuleadan-orion-adapters",
+ "natuleadan-orion-auth",
+ "natuleadan-orion-codec",
+ "natuleadan-orion-crypto",
+ "natuleadan-orion-mux",
+ "natuleadan-orion-pq",
+ "natuleadan-orion-runtime",
+ "natuleadan-orion-security",
+ "natuleadan-orion-transport-grpc",
+ "natuleadan-orion-transport-h3",
+ "natuleadan-orion-transport-rest",
+ "natuleadan-orion-transport-wss",
+ "natuleadan-orion-wire",
 ]
 
 [[package]]
-name = "orion-pq"
+name = "natuleadan-orion-mux"
 version = "0.2.0"
 dependencies = [
- "orion-crypto",
+ "natuleadan-orion-contracts",
+ "natuleadan-orion-runtime",
 ]
 
 [[package]]
-name = "orion-resilience"
+name = "natuleadan-orion-pq"
 version = "0.2.0"
 dependencies = [
- "orion-contracts",
+ "natuleadan-orion-crypto",
 ]
 
 [[package]]
-name = "orion-runtime"
+name = "natuleadan-orion-resilience"
 version = "0.2.0"
 dependencies = [
- "orion-contracts",
- "orion-crypto",
- "orion-resilience",
- "orion-security",
+ "natuleadan-orion-contracts",
 ]
 
 [[package]]
-name = "orion-security"
+name = "natuleadan-orion-runtime"
 version = "0.2.0"
 dependencies = [
- "orion-contracts",
- "orion-crypto",
+ "natuleadan-orion-contracts",
 ]
 
 [[package]]
-name = "orion-transport-grpc"
+name = "natuleadan-orion-security"
 version = "0.2.0"
 dependencies = [
- "orion-codec",
- "orion-contracts",
- "orion-resilience",
- "orion-wire",
+ "natuleadan-orion-contracts",
+ "natuleadan-orion-crypto",
 ]
 
 [[package]]
-name = "orion-transport-h3"
+name = "natuleadan-orion-transport-grpc"
+version = "0.2.0"
+dependencies = [
+ "natuleadan-orion-codec",
+ "natuleadan-orion-contracts",
+ "natuleadan-orion-resilience",
+ "natuleadan-orion-runtime",
+ "natuleadan-orion-security",
+ "natuleadan-orion-wire",
+]
+
+[[package]]
+name = "natuleadan-orion-transport-h3"
 version = "0.2.0"
 dependencies = [
  "bytes",
  "h3",
  "h3-quinn",
  "http",
- "orion-contracts",
+ "natuleadan-orion-contracts",
  "quinn",
  "rustls",
  "rustls-pki-types",
@@ -507,38 +510,44 @@ dependencies = [
 ]
 
 [[package]]
-name = "orion-transport-rest"
+name = "natuleadan-orion-transport-rest"
 version = "0.2.0"
 dependencies = [
  "bytes",
  "http",
  "http-body",
  "hyper",
- "orion-codec",
- "orion-contracts",
- "orion-crypto",
- "orion-resilience",
- "orion-security",
+ "natuleadan-orion-codec",
+ "natuleadan-orion-contracts",
+ "natuleadan-orion-crypto",
+ "natuleadan-orion-resilience",
+ "natuleadan-orion-security",
  "tokio",
 ]
 
 [[package]]
-name = "orion-transport-wss"
+name = "natuleadan-orion-transport-wss"
 version = "0.2.0"
 dependencies = [
- "orion-contracts",
- "orion-crypto",
- "orion-resilience",
+ "natuleadan-orion-contracts",
+ "natuleadan-orion-crypto",
+ "natuleadan-orion-resilience",
 ]
 
 [[package]]
-name = "orion-wire"
+name = "natuleadan-orion-wire"
 version = "0.2.0"
 dependencies = [
- "orion-contracts",
- "orion-crypto",
- "orion-pq",
+ "natuleadan-orion-contracts",
+ "natuleadan-orion-crypto",
+ "natuleadan-orion-pq",
 ]
+
+[[package]]
+name = "once_cell"
+version = "1.21.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "pin-project-lite"

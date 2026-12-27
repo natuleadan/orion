@@ -1,0 +1,40 @@
+[package]
+name = "natuleadan-orion-adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license-file = "../../LICENSE"
+description = "Protocol adapters for Orion: HTTP/3, gRPC wire gateway and sessions, bidi streams and MCP, over the mux core."
+
+[lib]
+name = "orion_adapters"
+
+[features]
+default = []
+wss = ["dep:natuleadan-orion-transport-wss"]
+grpc = ["dep:natuleadan-orion-transport-grpc"]
+wire-gateway = ["dep:natuleadan-orion-transport-grpc", "natuleadan-orion-transport-grpc/wire-gateway"]
+http3 = ["dep:natuleadan-orion-transport-h3"]
+mcp = []
+resilience = []
+rest = []
+auth = []
+tls = ["natuleadan-orion-transport-grpc?/tls"]
+
+[dependencies]
+natuleadan-orion-contracts = { path = "../contracts", features = ["std"] }
+natuleadan-orion-mux = { path = "../mux" }
+natuleadan-orion-codec = { path = "../codec", features = ["std", "json"] }
+natuleadan-orion-crypto = { path = "../crypto", features = ["std"] }
+natuleadan-orion-runtime = { path = "../runtime" }
+natuleadan-orion-security = { path = "../security", features = ["std"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "io-util", "sync", "macros"] }
+natuleadan-orion-transport-wss = { path = "../transport-wss", optional = true }
+natuleadan-orion-transport-grpc = { path = "../transport-grpc", optional = true }
+natuleadan-orion-transport-h3 = { path = "../transport-h3", optional = true, features = ["http3"] }
+
+[lints]
+workspace = true

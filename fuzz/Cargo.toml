@@ -16,7 +16,8 @@ description = "Standalone fuzzing harness workspace excluded from the main works
 natuleadan-orion-auth = { path = "../crates/auth", features = ["std"] }
 natuleadan-orion-codec = { path = "../crates/codec", features = ["std", "json", "toml", "sse-decode", "compression"] }
 natuleadan-orion-crypto = { path = "../crates/crypto", features = ["alloc"] }
-natuleadan-orion-facade = { path = "../crates/facade", features = ["mcp"] }
+natuleadan-orion-adapters = { path = "../crates/adapters", features = ["mcp"] }
+natuleadan-orion-mux = { path = "../crates/mux" }
 natuleadan-orion-runtime = { path = "../crates/runtime" }
 natuleadan-orion-security = { path = "../crates/security", features = ["std"] }
 natuleadan-orion-transport-grpc = { path = "../crates/transport-grpc", features = ["wire-gateway"] }

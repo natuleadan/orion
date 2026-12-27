@@ -1,0 +1,32 @@
+[package]
+name = "natuleadan-orion-harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license-file = "../../LICENSE"
+description = "Isolated test harness and test client for Orion services: recorded calls, stub invokers, token forging and policy matrices."
+
+[lib]
+name = "orion_harness"
+
+[features]
+default = []
+wss = ["dep:natuleadan-orion-transport-wss"]
+grpc = ["dep:natuleadan-orion-transport-grpc"]
+outbound-sse = ["natuleadan-orion-client/outbound-sse"]
+
+[dependencies]
+natuleadan-orion-contracts = { path = "../contracts", features = ["std"] }
+natuleadan-orion-client = { path = "../client" }
+natuleadan-orion-codec = { path = "../codec", features = ["std", "json"] }
+natuleadan-orion-runtime = { path = "../runtime" }
+natuleadan-orion-security = { path = "../security", features = ["std"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "io-util", "sync", "macros"] }
+natuleadan-orion-transport-wss = { path = "../transport-wss", optional = true }
+natuleadan-orion-transport-grpc = { path = "../transport-grpc", optional = true }
+
+[lints]
+workspace = true

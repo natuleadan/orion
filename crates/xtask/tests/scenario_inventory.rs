@@ -14,7 +14,7 @@ fn nine_adversarial_suites() {
         "crates/resilience/tests/resilience_contract.rs",
         "crates/runtime/tests/runtime_lifecycle.rs",
         "crates/transport-rest/tests/rest_contract.rs",
-        "crates/facade/tests/protocol_mux.rs",
+        "crates/server/tests/protocol_mux.rs",
     ] {
         assert!(root.join(suite).is_file(), "missing adversarial suite {suite}");
     }

@@ -528,6 +528,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "natuleadan-orion-adapters"
+version = "0.2.0"
+dependencies = [
+ "natuleadan-orion-codec",
+ "natuleadan-orion-contracts",
+ "natuleadan-orion-crypto",
+ "natuleadan-orion-mux",
+ "natuleadan-orion-runtime",
+ "natuleadan-orion-security",
+ "natuleadan-orion-transport-grpc",
+ "natuleadan-orion-transport-h3",
+ "natuleadan-orion-transport-wss",
+ "tokio",
+]
+
+[[package]]
 name = "natuleadan-orion-auth"
 version = "0.2.0"
 dependencies = [
@@ -546,6 +562,23 @@ dependencies = [
  "natuleadan-orion-codec",
  "natuleadan-orion-contracts",
  "natuleadan-orion-gen",
+]
+
+[[package]]
+name = "natuleadan-orion-client"
+version = "0.2.0"
+dependencies = [
+ "hyper",
+ "natuleadan-orion-codec",
+ "natuleadan-orion-contracts",
+ "natuleadan-orion-crypto",
+ "natuleadan-orion-resilience",
+ "natuleadan-orion-runtime",
+ "natuleadan-orion-security",
+ "natuleadan-orion-transport-grpc",
+ "natuleadan-orion-transport-rest",
+ "natuleadan-orion-transport-wss",
+ "tokio",
 ]
 
 [[package]]
@@ -591,41 +624,32 @@ dependencies = [
 ]
 
 [[package]]
-name = "natuleadan-orion-facade"
+name = "natuleadan-orion-gen"
+version = "0.2.0"
+
+[[package]]
+name = "natuleadan-orion-harness"
 version = "0.2.0"
 dependencies = [
- "bytes",
- "h3",
- "h3-quinn",
- "http",
- "http-body",
- "hyper",
- "natuleadan-orion-auth",
+ "natuleadan-orion-client",
  "natuleadan-orion-codec",
  "natuleadan-orion-contracts",
- "natuleadan-orion-crypto",
- "natuleadan-orion-data",
- "natuleadan-orion-embedded",
- "natuleadan-orion-facade",
- "natuleadan-orion-pq",
- "natuleadan-orion-resilience",
  "natuleadan-orion-runtime",
  "natuleadan-orion-security",
  "natuleadan-orion-transport-grpc",
- "natuleadan-orion-transport-h3",
- "natuleadan-orion-transport-rest",
  "natuleadan-orion-transport-wss",
- "natuleadan-orion-wire",
- "quinn",
- "rustls",
- "rustls-pki-types",
- "socket2",
  "tokio",
 ]
 
 [[package]]
-name = "natuleadan-orion-gen"
+name = "natuleadan-orion-mux"
 version = "0.2.0"
+dependencies = [
+ "natuleadan-orion-contracts",
+ "natuleadan-orion-runtime",
+ "natuleadan-orion-transport-grpc",
+ "tokio",
+]
 
 [[package]]
 name = "natuleadan-orion-pq"
@@ -662,6 +686,43 @@ version = "0.2.0"
 dependencies = [
  "natuleadan-orion-contracts",
  "natuleadan-orion-crypto",
+]
+
+[[package]]
+name = "natuleadan-orion-server"
+version = "0.2.0"
+dependencies = [
+ "bytes",
+ "h3",
+ "h3-quinn",
+ "http",
+ "http-body",
+ "hyper",
+ "natuleadan-orion-adapters",
+ "natuleadan-orion-auth",
+ "natuleadan-orion-client",
+ "natuleadan-orion-codec",
+ "natuleadan-orion-contracts",
+ "natuleadan-orion-crypto",
+ "natuleadan-orion-data",
+ "natuleadan-orion-embedded",
+ "natuleadan-orion-harness",
+ "natuleadan-orion-mux",
+ "natuleadan-orion-pq",
+ "natuleadan-orion-resilience",
+ "natuleadan-orion-runtime",
+ "natuleadan-orion-security",
+ "natuleadan-orion-server",
+ "natuleadan-orion-transport-grpc",
+ "natuleadan-orion-transport-h3",
+ "natuleadan-orion-transport-rest",
+ "natuleadan-orion-transport-wss",
+ "natuleadan-orion-wire",
+ "quinn",
+ "rustls",
+ "rustls-pki-types",
+ "socket2",
+ "tokio",
 ]
 
 [[package]]

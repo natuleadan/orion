@@ -32,9 +32,9 @@ fn stream_backpressure_lives_only_in_resilience() {
 }
 
 #[test]
-fn facade_gated_dependencies_are_optional() {
-    let manifest = fs::read_to_string(workspace_root().join("crates/facade/Cargo.toml"))
-        .expect("facade Cargo.toml");
+fn server_gated_dependencies_are_optional() {
+    let manifest = fs::read_to_string(workspace_root().join("crates/server/Cargo.toml"))
+        .expect("server Cargo.toml");
     let gated: Vec<&str> = manifest
         .lines()
         .filter(|line| line.contains("dep:"))
@@ -42,7 +42,7 @@ fn facade_gated_dependencies_are_optional() {
         .map(|rest| rest.trim().split(['"', ',', ']']).next().unwrap_or("").trim())
         .filter(|name| name.starts_with("natuleadan-orion-"))
         .collect();
-    assert!(!gated.is_empty(), "facade must declare opt-in dependencies");
+    assert!(!gated.is_empty(), "server must declare opt-in dependencies");
     for name in gated {
         let declaration = manifest
             .lines()
@@ -50,17 +50,17 @@ fn facade_gated_dependencies_are_optional() {
             .unwrap_or_else(|| panic!("missing dependency declaration for {name}"));
         assert!(
             declaration.contains("optional = true"),
-            "facade dependency {name} must stay optional"
+            "server dependency {name} must stay optional"
         );
     }
 }
 
 #[test]
-fn facade_public_api_does_not_leak_transport_types() {
+fn server_public_api_does_not_leak_transport_types() {
     let forbidden = ["tokio::", "hyper::", "rustls::", "miniz_oxide::", "quinn::", "h3::"];
-    let dir = workspace_root().join("crates/facade/src");
+    let dir = workspace_root().join("crates/server/src");
     let mut checked = 0_usize;
-    for entry in fs::read_dir(dir).expect("facade src") {
+    for entry in fs::read_dir(dir).expect("server src") {
         let path = entry.expect("entry").path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
             continue;
@@ -93,8 +93,8 @@ fn facade_public_api_does_not_leak_transport_types() {
     assert!(checked > 0, "public API scan must inspect real signatures");
 }
 
-/// Direct `orion-*` dependencies of `orion-facade`, parsed from the manifest.
-fn facade_direct_orion_deps(manifest: &str) -> Vec<String> {
+/// Direct `orion-*` dependencies of `orion-server`, parsed from the manifest.
+fn server_direct_orion_deps(manifest: &str) -> Vec<String> {
     let mut in_dependencies = false;
     let mut deps = Vec::new();
     for line in manifest.lines() {
@@ -116,11 +116,11 @@ fn facade_direct_orion_deps(manifest: &str) -> Vec<String> {
 }
 
 #[test]
-fn facade_direct_dependencies_respect_pay_for_what_you_use() {
-    let manifest = fs::read_to_string(workspace_root().join("crates/facade/Cargo.toml"))
-        .expect("facade Cargo.toml");
-    let direct = facade_direct_orion_deps(&manifest);
-    // Seven of the eight documented facade dependencies; crypto is the documented exception.
+fn server_direct_dependencies_respect_pay_for_what_you_use() {
+    let manifest = fs::read_to_string(workspace_root().join("crates/server/Cargo.toml"))
+        .expect("server Cargo.toml");
+    let direct = server_direct_orion_deps(&manifest);
+    // Seven of the eight documented server dependencies; crypto is the documented exception.
     let forbidden = [
         "natuleadan-orion-wire",
         "natuleadan-orion-embedded",
@@ -133,22 +133,22 @@ fn facade_direct_dependencies_respect_pay_for_what_you_use() {
     for name in forbidden {
         assert!(
             !direct.iter().any(|dep| dep == name),
-            "facade must not depend directly on {name}"
+            "server must not depend directly on {name}"
         );
     }
     assert!(
         direct.iter().any(|dep| dep == "natuleadan-orion-crypto"),
-        "facade requires the documented orion-crypto exception"
+        "server requires the documented orion-crypto exception"
     );
 }
 
 #[test]
 fn consumer_profiles_respect_anti_olla() {
-    let manifest = fs::read_to_string(workspace_root().join("crates/facade/Cargo.toml"))
-        .expect("facade Cargo.toml");
+    let manifest = fs::read_to_string(workspace_root().join("crates/server/Cargo.toml"))
+        .expect("server Cargo.toml");
     let policy = fs::read_to_string(workspace_root().join("crates/xtask/src/policy/mod.rs"))
         .expect("policy/mod.rs");
-    let features = facade_feature_map(&manifest);
+    let features = server_feature_map(&manifest);
     let web_tokens = profile_tokens(&policy, "server-rest");
     let web = expand_features(&features, &web_tokens);
     assert!(web.contains("rest"), "server-rest must enable rest");
@@ -207,7 +207,7 @@ fn consumer_profiles_respect_anti_olla() {
     );
 }
 
-fn facade_feature_map(manifest: &str) -> BTreeMap<String, Vec<String>> {
+fn server_feature_map(manifest: &str) -> BTreeMap<String, Vec<String>> {
     let mut in_features = false;
     let mut map = BTreeMap::new();
     for line in manifest.lines() {

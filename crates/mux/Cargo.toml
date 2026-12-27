@@ -1,0 +1,31 @@
+[package]
+name = "natuleadan-orion-mux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license-file = "../../LICENSE"
+description = "Protocol sniffing and dispatch core for Orion: ProtocolMux, protocol adapter traits, and neutral request and peer-credential types."
+
+[lib]
+name = "orion_mux"
+
+[features]
+default = []
+udp = []
+uds = ["dep:tokio"]
+grpc = ["dep:natuleadan-orion-transport-grpc"]
+
+[dependencies]
+natuleadan-orion-contracts = { path = "../contracts", features = ["std"] }
+natuleadan-orion-runtime = { path = "../runtime" }
+tokio = { version = "=1.54.1", optional = true, default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+natuleadan-orion-transport-grpc = { path = "../transport-grpc", optional = true }
+
+[dev-dependencies]
+tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+
+[lints]
+workspace = true

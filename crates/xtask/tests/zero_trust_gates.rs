@@ -43,7 +43,7 @@ fn adversarial_suites_carry_tests_and_assertions() {
         "crates/resilience/tests/resilience_contract.rs",
         "crates/runtime/tests/runtime_lifecycle.rs",
         "crates/transport-rest/tests/rest_contract.rs",
-        "crates/facade/tests/protocol_mux.rs",
+        "crates/server/tests/protocol_mux.rs",
     ];
     for suite in suites {
         let source = std::fs::read_to_string(workspace.join(suite))

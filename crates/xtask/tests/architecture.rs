@@ -24,7 +24,7 @@ fn crate_tier(name: &str) -> Option<u8> {
         | "natuleadan-orion-transport-wss"
         | "natuleadan-orion-transport-grpc"
         | "natuleadan-orion-transport-h3" => Some(4),
-        "natuleadan-orion-facade" => Some(5),
+        "natuleadan-orion-mux" | "natuleadan-orion-client" | "natuleadan-orion-adapters" | "natuleadan-orion-server" | "natuleadan-orion-harness" => Some(5),
         "natuleadan-orion-gen" | "natuleadan-orion-xtask" | "xtask" | "natuleadan-orion-cli" => Some(6),
         _ => None,
     }
@@ -165,14 +165,12 @@ fn whitelist_dependencies_and_anti_olla_rest_profile() {
             );
         }
     }
-    let facade_manifest = crates_dir.join("facade/Cargo.toml");
-    if facade_manifest.exists() {
-        let content = fs::read_to_string(facade_manifest).expect("read facade Cargo.toml");
-        assert!(
-            content.contains("default = []"),
-            "natuleadan-orion-facade must keep default = [] minimal feature set"
-        );
-    }
+    let server_manifest = crates_dir.join("server/Cargo.toml");
+    let content = fs::read_to_string(&server_manifest).expect("read server Cargo.toml");
+    assert!(
+        content.contains("default = []"),
+        "natuleadan-orion-server must keep default = [] minimal feature set"
+    );
 }
 #[test]
 fn workspace_locks_immutable_lint_policy() {
@@ -376,10 +374,10 @@ fn fuzz_targets_and_corpora_are_in_sync() {
         ("fuzz_wss_frames", "crates/transport-wss/tests/corpus/frames"),
         ("fuzz_grpc_frames", "crates/transport-grpc/tests/corpus/frames"),
         ("fuzz_grpc_gateway", "crates/transport-grpc/tests/corpus/gateway"),
-        ("fuzz_mux_preface", "crates/facade/tests/corpus/mux"),
+        ("fuzz_mux_preface", "crates/mux/tests/corpus/mux"),
         ("fuzz_cron_expr", "crates/runtime/tests/corpus/cron"),
         ("fuzz_h3_frames", "crates/transport-h3/tests/corpus/h3"),
-        ("fuzz_mcp_jsonrpc", "crates/facade/tests/corpus/mcp"),
+        ("fuzz_mcp_jsonrpc", "crates/adapters/tests/corpus/mcp"),
         ("fuzz_multipart", "crates/transport-rest/tests/corpus/multipart"),
         ("fuzz_post_sse", "crates/transport-rest/tests/corpus/post_sse"),
         ("fuzz_presign_url", "crates/transport-rest/tests/corpus/presign"),

@@ -1,0 +1,41 @@
+[package]
+name = "natuleadan-orion-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license-file = "../../LICENSE"
+description = "SSRF-guarded outbound HTTP clients, outbound SSE decoding and resilient call policies for Orion."
+
+[lib]
+name = "orion_client"
+
+[features]
+default = []
+outbound-http = ["dep:hyper"]
+outbound-sse = ["natuleadan-orion-codec/sse-decode"]
+outbound-wss = ["dep:natuleadan-orion-transport-wss", "natuleadan-orion-transport-wss/outbound-wss"]
+outbound-grpc = ["dep:natuleadan-orion-transport-grpc", "natuleadan-orion-transport-grpc/outbound-grpc"]
+resilience = []
+rest = ["dep:natuleadan-orion-transport-rest"]
+tls = ["natuleadan-orion-transport-rest?/tls"]
+uds = []
+wss = ["dep:natuleadan-orion-transport-wss"]
+
+[dependencies]
+natuleadan-orion-contracts = { path = "../contracts", features = ["std"] }
+natuleadan-orion-codec = { path = "../codec", features = ["std", "json", "compression"] }
+natuleadan-orion-crypto = { path = "../crypto", features = ["std"] }
+natuleadan-orion-resilience = { path = "../resilience" }
+natuleadan-orion-runtime = { path = "../runtime", features = ["events", "work"] }
+natuleadan-orion-security = { path = "../security", features = ["std"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "io-util", "sync", "macros"] }
+hyper = { version = "=1.12.0", optional = true, default-features = false, features = ["http1", "client"] }
+natuleadan-orion-transport-rest = { path = "../transport-rest", optional = true }
+natuleadan-orion-transport-wss = { path = "../transport-wss", optional = true }
+natuleadan-orion-transport-grpc = { path = "../transport-grpc", optional = true }
+
+[lints]
+workspace = true

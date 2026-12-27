@@ -215,14 +215,14 @@ publish = false
 
 [dependencies]
 natuleadan-orion-contracts = { version = "0.2" }
-natuleadan-orion-facade = { version = "0.2", features = ["rest", "resilience"] }
+natuleadan-orion-server = { version = "0.2", features = ["rest", "resilience"] }
 
 [profile.release]
 strip = true
 "#;
 
 const APP_MAIN_RS: &str = r#"fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = orion_facade::RuntimeTuning::default().build_runtime()?;
+    let runtime = orion_server::RuntimeTuning::default().build_runtime()?;
     let addr: std::net::SocketAddr = "127.0.0.1:3000".parse()?;
     runtime.block_on(async move {
         let app = __SNAKE__::app::build_app(addr)?;
@@ -242,9 +242,9 @@ use std::sync::Arc;
 use orion_contracts::{
     BoxFuture, CallContext, DomainError, OperationCall, OperationInvoker, OperationOutput,
 };
-use orion_facade::App;
-use orion_facade::builder::AppBuilder;
-use orion_facade::server_config::BindAddress;
+use orion_server::App;
+use orion_server::builder::AppBuilder;
+use orion_server::server_config::BindAddress;
 
 /// Echo invoker returning the request payload unchanged (starting point).
 #[derive(Debug, Default)]
@@ -340,7 +340,7 @@ impl __PASCAL__AccessGuard {
 
 const ERROR_RECOVERY_TEMPLATE: &str = r"//! Error-recovery artifact for `__SNAKE__`.
 //!
-//! Starting point only: implement `orion_facade::ErrorRecoverer`
+//! Starting point only: implement `orion_server::ErrorRecoverer`
 //! (`try_recover` returning `Option<OperationOutput>`) and register the
 //! recoverer with the pipeline from your composition root.
 
@@ -396,7 +396,7 @@ impl __PASCAL__ValueTransform {
 
 const INTERCEPTOR_TEMPLATE: &str = r"//! Interceptor artifact for `__SNAKE__`.
 //!
-//! Starting point only: implement `orion_facade::InvocationInterceptor`
+//! Starting point only: implement `orion_server::InvocationInterceptor`
 //! (`before`/`after` phases) and register it with the pipeline from
 //! your composition root.
 

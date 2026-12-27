@@ -1,0 +1,91 @@
+[package]
+name = "natuleadan-orion-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license-file = "../../LICENSE"
+description = "Composed service surface for Orion: App builder, ProtocolMux pipeline serving, server configuration and WSS/OpenAPI serving adapters."
+
+[lib]
+name = "orion_server"
+
+[features]
+default = []
+resilience = ["natuleadan-orion-client/resilience"]
+rest = ["dep:natuleadan-orion-transport-rest", "natuleadan-orion-transport-rest?/assets", "natuleadan-orion-transport-rest?/multipart", "natuleadan-orion-client/rest"]
+rest-formats = ["resilience", "rest", "natuleadan-orion-transport-rest?/sse", "natuleadan-orion-transport-rest?/multipart", "natuleadan-orion-transport-rest?/crypto"]
+tls = ["natuleadan-orion-transport-rest?/tls", "natuleadan-orion-transport-grpc?/tls", "natuleadan-orion-adapters?/tls", "natuleadan-orion-client/tls"]
+wss = ["dep:natuleadan-orion-transport-wss", "resilience", "dep:natuleadan-orion-adapters", "natuleadan-orion-adapters/wss", "natuleadan-orion-client/wss"]
+grpc = ["dep:natuleadan-orion-transport-grpc", "dep:natuleadan-orion-adapters", "natuleadan-orion-adapters/grpc"]
+wire-gateway = ["dep:natuleadan-orion-adapters", "natuleadan-orion-adapters/wire-gateway"]
+udp = ["natuleadan-orion-mux/udp"]
+mcp = ["dep:natuleadan-orion-adapters", "natuleadan-orion-adapters/mcp"]
+uds = ["natuleadan-orion-mux/uds"]
+outbound-http = ["natuleadan-orion-client/outbound-http"]
+outbound-sse = ["natuleadan-orion-client/outbound-sse"]
+outbound-wss = ["natuleadan-orion-client/outbound-wss"]
+outbound-grpc = ["natuleadan-orion-client/outbound-grpc"]
+http3 = ["dep:natuleadan-orion-transport-h3", "dep:natuleadan-orion-adapters", "natuleadan-orion-adapters/http3"]
+h2c = ["dep:hyper", "dep:http-body", "resilience"]
+data = ["dep:natuleadan-orion-data", "natuleadan-orion-data/crypto", "natuleadan-orion-data/std"]
+toml-config = ["natuleadan-orion-codec/toml", "natuleadan-orion-runtime/toml-config"]
+openapi = ["natuleadan-orion-codec/openapi"]
+crypto = []
+auth = ["dep:natuleadan-orion-auth", "natuleadan-orion-auth/std"]
+pq = ["dep:natuleadan-orion-pq", "dep:natuleadan-orion-wire", "natuleadan-orion-wire/alloc", "natuleadan-orion-wire/pq", "natuleadan-orion-auth?/pq"]
+serverless = ["resilience"]
+test-util = ["natuleadan-orion-contracts/test-util"]
+socket-keepalive = ["dep:socket2"]
+reuse-port = ["dep:socket2"]
+profiling = []
+
+[dependencies]
+natuleadan-orion-contracts = { path = "../contracts", features = ["std"] }
+natuleadan-orion-runtime = { path = "../runtime", features = ["work", "events", "cache"] }
+natuleadan-orion-crypto = { path = "../crypto", features = ["std"] }
+natuleadan-orion-codec = { path = "../codec", features = ["std", "json", "compression"] }
+natuleadan-orion-security = { path = "../security", features = ["std"] }
+natuleadan-orion-resilience = { path = "../resilience" }
+natuleadan-orion-mux = { path = "../mux" }
+natuleadan-orion-client = { path = "../client" }
+natuleadan-orion-adapters = { path = "../adapters", optional = true }
+natuleadan-orion-pq = { path = "../pq", default-features = false, optional = true }
+natuleadan-orion-wire = { path = "../wire", default-features = false, optional = true }
+natuleadan-orion-auth = { path = "../auth", features = ["std"], optional = true }
+natuleadan-orion-data = { path = "../data", optional = true }
+natuleadan-orion-transport-rest = { path = "../transport-rest", optional = true }
+natuleadan-orion-transport-wss = { path = "../transport-wss", optional = true }
+natuleadan-orion-transport-grpc = { path = "../transport-grpc", optional = true }
+natuleadan-orion-transport-h3 = { path = "../transport-h3", optional = true, features = ["http3"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "io-util", "sync", "macros"] }
+socket2 = { version = "=0.6.5", optional = true, default-features = false }
+hyper = { version = "=1.12.0", optional = true, default-features = false, features = ["http1", "http2", "client"] }
+http-body = { version = "=1.1.0", optional = true }
+
+[dev-dependencies]
+hyper = { version = "=1.12.0", default-features = false, features = ["http1", "http2", "client"] }
+bytes = { version = "=1.12.2", default-features = false, features = ["std"] }
+h3 = "=0.0.8"
+h3-quinn = "=0.0.10"
+http = { version = "=1.5.0", default-features = false, features = ["std"] }
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = { version = "=1.16.0", features = ["std"] }
+http-body = "=1.1.0"
+natuleadan-orion-contracts = { path = "../contracts", features = ["std", "test-util"] }
+natuleadan-orion-embedded = { path = "../embedded" }
+natuleadan-orion-codec = { path = "../codec", features = ["std", "json", "compression", "openapi"] }
+natuleadan-orion-runtime = { path = "../runtime", features = ["work", "events", "cache"] }
+natuleadan-orion-transport-rest = { path = "../transport-rest", features = ["assets"] }
+natuleadan-orion-wire = { path = "../wire" }
+natuleadan-orion-client = { path = "../client" }
+natuleadan-orion-mux = { path = "../mux" }
+natuleadan-orion-adapters = { path = "../adapters" }
+natuleadan-orion-harness = { path = "../harness" }
+natuleadan-orion-server = { path = ".", features = ["rest", "wss", "grpc", "http3", "h2c", "wire-gateway", "udp", "mcp", "uds", "outbound-http", "outbound-sse", "outbound-wss", "outbound-grpc", "data", "crypto", "auth", "resilience", "tls", "toml-config", "openapi", "rest-formats", "test-util", "serverless"] }
+
+[lints]
+workspace = true

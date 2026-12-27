@@ -1,0 +1,27 @@
+#![doc = include_str!("../README.md")]
+
+pub mod audit_bridge;
+pub mod client;
+pub mod client_interceptors;
+pub(crate) mod client_fetch;
+pub mod client_fetch_io;
+pub mod outbound_cookies;
+pub mod request_descriptor;
+pub mod dns_guard;
+#[cfg(feature = "resilience")]
+pub mod resilient_client;
+pub mod outbound;
+
+#[cfg(feature = "resilience")]
+pub use resilient_client::{ResilientClient, ResilientEndpointPool};
+pub use audit_bridge::AuditBridge;
+pub use dns_guard::{ProxyUpstreamPolicy, validate_resolved, validate_resolved_policy};
+#[cfg(feature = "outbound-sse")]
+pub use outbound::SseClient;
+pub use client::{ClientTarget, ClientTlsConfig, OutboundDefaults, OutboundHttpClient, OutboundResponse, RedirectPolicy};
+pub use client_interceptors::{OutboundRequestDraft, OutboundRequestMutator, OutboundResponseDraft, OutboundResponseMutator};
+pub use outbound_cookies::{CookieSetOptions, OutboundCookieStore};
+pub use request_descriptor::{OutboundVerb, RequestDescriptor};
+pub use outbound::PinConfig;
+#[cfg(feature = "outbound-grpc")]
+pub use orion_transport_grpc::LocalGrpcTransport;

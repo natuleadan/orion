@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/cli", "crates/auth", "crates/codec", "crates/contracts", "crates/crypto", "crates/data", "crates/embedded", "crates/facade", "crates/gen", "crates/pq", "crates/resilience", "crates/runtime", "crates/security", "crates/transport-grpc", "crates/transport-h3", "crates/transport-rest", "crates/transport-wss", "crates/wire", "crates/xtask"]
+members = ["apps/cli", "crates/adapters", "crates/auth", "crates/client", "crates/codec", "crates/contracts", "crates/crypto", "crates/data", "crates/embedded", "crates/gen", "crates/harness", "crates/mux", "crates/pq", "crates/resilience", "crates/runtime", "crates/security", "crates/server", "crates/transport-grpc", "crates/transport-h3", "crates/transport-rest", "crates/transport-wss", "crates/wire", "crates/xtask"]
 exclude = ["crates/lint-fixture", "fuzz"]
 
 [workspace.package]

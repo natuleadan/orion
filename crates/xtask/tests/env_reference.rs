@@ -54,7 +54,7 @@ const EXTRA_REGISTERED: &[&str] = &[
 ];
 
 fn operational_keys(root: &Path) -> Vec<String> {
-    let text = fs::read_to_string(root.join("crates/facade/src/config_resolve.rs"))
+    let text = fs::read_to_string(root.join("crates/server/src/config_resolve.rs"))
         .expect("config_resolve.rs reads");
     let start = text.find("const OPERATIONAL_KEYS").expect("operational keys const");
     let rest = &text[start..];

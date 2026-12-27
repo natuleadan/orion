@@ -127,8 +127,8 @@ fn generated_app_compiles_against_the_workspace_crates() {
     let repo_toml = repo.display().to_string().replace('\\', "/");
     let repo_toml = repo_toml.strip_prefix("//?/").unwrap_or(&repo_toml);
     text = text.replace(
-        "natuleadan-orion-facade = { version = \"0.2\", features = [\"rest\", \"resilience\"] }",
-        &format!("natuleadan-orion-facade = {{ path = \"{repo_toml}/crates/facade\", features = [\"rest\", \"resilience\"] }}"),
+        "natuleadan-orion-server = { version = \"0.2\", features = [\"rest\", \"resilience\"] }",
+        &format!("natuleadan-orion-server = {{ path = \"{repo_toml}/crates/server\", features = [\"rest\", \"resilience\"] }}"),
     );
     text = text.replace(
         "natuleadan-orion-contracts = { version = \"0.2\" }",

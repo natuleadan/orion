@@ -17,7 +17,7 @@ pub(crate) fn run(root: &Path) -> bool {
     if !run_host_typecheck(root) {
         return false;
     }
-    if !check_facade_wss_minimal(root) {
+    if !check_adapters_wss_minimal(root) {
         return false;
     }
 
@@ -260,12 +260,12 @@ fn run_host_typecheck(root: &Path) -> bool {
     }
 }
 
-fn check_facade_wss_minimal(root: &Path) -> bool {
+fn check_adapters_wss_minimal(root: &Path) -> bool {
     let out = Command::new("cargo")
         .args([
             "check",
             "-p",
-            "natuleadan-orion-facade",
+            "natuleadan-orion-adapters",
             "--no-default-features",
             "--features",
             "wss",
@@ -275,7 +275,7 @@ fn check_facade_wss_minimal(root: &Path) -> bool {
     match out {
         Ok(res) if res.status.success() => true,
         Ok(res) => {
-            println!("FAIL typecheck (orion-facade --features wss)");
+            println!("FAIL typecheck (orion-adapters --features wss)");
             let stderr = String::from_utf8_lossy(&res.stderr);
             if !stderr.trim().is_empty() {
                 println!("{}", stderr.trim());
@@ -283,7 +283,7 @@ fn check_facade_wss_minimal(root: &Path) -> bool {
             false
         }
         Err(err) => {
-            println!("FAIL typecheck (orion-facade --features wss): {err}");
+            println!("FAIL typecheck (orion-adapters --features wss): {err}");
             false
         }
     }
