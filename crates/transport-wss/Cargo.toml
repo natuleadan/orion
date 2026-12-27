@@ -4,9 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
-license-file = "../../LICENSE"
+license-file.workspace = true
 description = "Pure Rust RFC 6455/8441 WebSocket codec (wasm32-safe), RoomHub, and WssClient."
 
 [lib]
