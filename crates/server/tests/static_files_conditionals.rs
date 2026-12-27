@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use orion_contracts::ErrorKind;
@@ -14,10 +15,12 @@ struct TempDirGuard {
 
 impl TempDirGuard {
     fn create(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+        let serial = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{serial}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp static dir");
         Self { path: dir }
     }
