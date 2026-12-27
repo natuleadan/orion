@@ -271,9 +271,8 @@ impl McpAdapter {
         let supplied_session = headers.get("mcp-session-id").map(String::as_str);
         if self.session.is_none()
             && let Some(sid) = supplied_session
-            && !self.sessions.validate(sid)
+            && !self.sessions.validate(sid, &self.notifications)
         {
-            self.sessions.prune_buckets(&self.notifications);
             return Err(DomainError::new(
                 ErrorKind::Forbidden,
                 "MCP_SESSION_INVALID",
@@ -315,7 +314,7 @@ impl McpAdapter {
                         .unwrap_or_default()
                         .into_bytes()
                 };
-                let session_id = if issued_init { Some(self.sessions.issue()?) } else { None };
+                let session_id = if issued_init { Some(self.sessions.issue(&self.notifications)?) } else { None };
                 Ok(McpResult { body: encoded, session_id })
             }
             message => {
@@ -326,7 +325,7 @@ impl McpAdapter {
                     });
                 };
                 let session_id = if is_initialize(&message) && !mcp_registry::is_error_response(&response) {
-                    Some(self.sessions.issue()?)
+                    Some(self.sessions.issue(&self.notifications)?)
                 } else {
                     None
                 };

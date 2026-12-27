@@ -71,9 +71,9 @@ fn lint_section_pairs(text: &str) -> BTreeSet<String> {
 #[test]
 fn demo_markers_cover_each_canonical_lint_exactly_once() {
     let expected = canonical_lints();
-    assert_eq!(expected.len(), 56, "canonical demo table must have 56 lints");
+    assert_eq!(expected.len(), 59, "canonical demo table must have 59 lints");
     let markers = demo_markers();
-    assert_eq!(markers.len(), 56, "fixture must carry 56 demo markers");
+    assert_eq!(markers.len(), 59, "fixture must carry 59 demo markers");
     let unique: BTreeSet<&str> = markers.iter().map(String::as_str).collect();
     assert_eq!(unique.len(), markers.len(), "demo markers must be unique");
     let expected_refs: BTreeSet<&str> = expected.iter().map(String::as_str).collect();

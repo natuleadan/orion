@@ -47,37 +47,56 @@ impl McpSessionStore {
         self.max_sessions = max_sessions;
     }
 
-    /// Issues a new non-sequential session identifier and stores its expiry.
+    /// Issues a new non-sequential session identifier and stores its expiry,
+    /// pruning any notification buckets that belonged to expired sessions.
     ///
     /// # Errors
     ///
     /// Returns [`ErrorKind::RateLimited`] when the active session table is full.
-    pub(crate) fn issue(&self) -> Result<String, DomainError> {
+    pub(crate) fn issue(
+        &self,
+        notifications: &Mutex<BTreeMap<String, std::collections::VecDeque<String>>>,
+    ) -> Result<String, DomainError> {
         let now = Instant::now();
-        let mut guard = self.sessions.lock().map_err(|_poisoned| {
-            DomainError::new(ErrorKind::Internal, "MCP_SESSION_LOCK", "session lock poisoned")
-        })?;
-        guard.retain(|_, expires_at| now < *expires_at);
-        if guard.len() >= self.max_sessions {
-            return Err(DomainError::new(
-                ErrorKind::RateLimited,
-                "MCP_SESSION_LIMIT",
-                "maximum concurrent MCP sessions reached",
-            ));
-        }
-        let id = self.next_unguessable_id();
-        guard.insert(id.clone(), now + self.ttl);
+        let (id, expired) = {
+            let mut guard = self.sessions.lock().map_err(|_poisoned| {
+                DomainError::new(ErrorKind::Internal, "MCP_SESSION_LOCK", "session lock poisoned")
+            })?;
+            let expired = retain_live(&mut guard, now);
+            if guard.len() >= self.max_sessions {
+                drop(guard);
+                remove_buckets(notifications, &expired);
+                return Err(DomainError::new(
+                    ErrorKind::RateLimited,
+                    "MCP_SESSION_LIMIT",
+                    "maximum concurrent MCP sessions reached",
+                ));
+            }
+            let id = self.next_unguessable_id();
+            guard.insert(id.clone(), now + self.ttl);
+            (id, expired)
+        };
+        remove_buckets(notifications, &expired);
         Ok(id)
     }
 
-    /// Returns `true` if `id` is currently active and unexpired.
-    pub(crate) fn validate(&self, id: &str) -> bool {
+    /// Returns `true` if `id` is currently active and unexpired, pruning
+    /// notification buckets of any sessions that expired.
+    pub(crate) fn validate(
+        &self,
+        id: &str,
+        notifications: &Mutex<BTreeMap<String, std::collections::VecDeque<String>>>,
+    ) -> bool {
         let now = Instant::now();
-        let Ok(mut guard) = self.sessions.lock() else {
-            return false;
+        let (valid, expired) = {
+            let Ok(mut guard) = self.sessions.lock() else {
+                return false;
+            };
+            let expired = retain_live(&mut guard, now);
+            (guard.contains_key(id), expired)
         };
-        guard.retain(|_, expires_at| now < *expires_at);
-        guard.contains_key(id)
+        remove_buckets(notifications, &expired);
+        valid
     }
 
     /// Revokes `id`, returning `true` when an active entry was removed.
@@ -88,20 +107,20 @@ impl McpSessionStore {
         guard.remove(id).is_some()
     }
 
-    /// Evicts expired sessions and removes any matching notification buckets
-    /// while preserving the stateless (`""`) bucket.
+    /// Evicts expired sessions and removes their notification buckets without
+    /// touching pinned or stateless buckets.
     pub(crate) fn prune_buckets(
         &self,
         notifications: &Mutex<BTreeMap<String, std::collections::VecDeque<String>>>,
     ) {
         let now = Instant::now();
-        let Ok(mut guard) = self.sessions.lock() else {
-            return;
+        let expired = {
+            let Ok(mut guard) = self.sessions.lock() else {
+                return;
+            };
+            retain_live(&mut guard, now)
         };
-        guard.retain(|_, expires_at| now < *expires_at);
-        if let Ok(mut buckets) = notifications.lock() {
-            buckets.retain(|sid, _| sid.is_empty() || guard.contains_key(sid));
-        }
+        remove_buckets(notifications, &expired);
     }
 
     fn next_unguessable_id(&self) -> String {
@@ -124,6 +143,32 @@ impl McpSessionStore {
             let _ = write!(out, "{byte:02x}");
         }
         out
+    }
+}
+
+fn retain_live(sessions: &mut BTreeMap<String, Instant>, now: Instant) -> Vec<String> {
+    let mut expired = Vec::new();
+    sessions.retain(|sid, expires_at| {
+        let live = now < *expires_at;
+        if !live {
+            expired.push(sid.clone());
+        }
+        live
+    });
+    expired
+}
+
+fn remove_buckets(
+    notifications: &Mutex<BTreeMap<String, std::collections::VecDeque<String>>>,
+    expired: &[String],
+) {
+    if expired.is_empty() {
+        return;
+    }
+    if let Ok(mut buckets) = notifications.lock() {
+        for sid in expired {
+            buckets.remove(sid);
+        }
     }
 }
 

@@ -54,6 +54,8 @@ const EXPECTED_FIRES: &[&str] = &[
     "fn_params_excessive_bools",
     "get_unwrap",
     "invalid_html_tags",
+    "invalid_upcast_comparisons",
+    "iter_not_returning_iterator",
     "lossy_float_literal",
     "map_err_ignore",
     "mem_forget",
@@ -71,6 +73,7 @@ const EXPECTED_FIRES: &[&str] = &[
     "non_ascii_idents",
     "panic_in_result_fn",
     "partial_pub_fields",
+    "path_buf_push_overwrite",
     "print_stderr",
     "print_stdout",
     "private_doc_tests",
@@ -118,6 +121,7 @@ const TOLERATED_COMPANIONS: &[&str] = &[
 ///   `unescaped_backticks`: silent even with explicit `#![warn]` + canonical
 ///   triggers in a scratch crate; presumed removed/renamed upstream.
 /// - `wildcard_dependencies`: needs an external `*` dependency; unverifiable offline.
+/// - `non_std_lazy_statics`: requires an external `lazy_static`/`once_cell` crate; unverifiable offline.
 /// - groups (`all`, `pedantic`, `rust_2018_idioms`) and `allow`-level entries
 ///   never emit diagnostics of their own.
 const DOCUMENTED_EXCLUSIONS: &[&str] = &[
@@ -130,6 +134,7 @@ const DOCUMENTED_EXCLUSIONS: &[&str] = &[
     "module_name_repetitions",
     "multiple_unsafe_ops_per_block",
     "must_use_candidate",
+    "non_std_lazy_statics",
     "pedantic",
     "rc_buffer",
     "rc_mutex",

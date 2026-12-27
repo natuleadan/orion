@@ -12,7 +12,7 @@ impl McpAdapter {
     /// Returns whether `session_id` names a live issued session.
     #[must_use]
     pub fn has_valid_session(&self, session_id: &str) -> bool {
-        self.sessions.validate(session_id)
+        self.sessions.validate(session_id, &self.notifications)
     }
 
     /// Sets how many server notifications the stream queue retains (minimum 1).
@@ -86,9 +86,8 @@ impl McpAdapter {
         )?;
         if self.session.is_none()
             && let Some(sid) = supplied_session
-            && !self.sessions.validate(sid)
+            && !self.sessions.validate(sid, &self.notifications)
         {
-            self.sessions.prune_buckets(&self.notifications);
             return Err(DomainError::new(
                 ErrorKind::Forbidden,
                 "MCP_SESSION_INVALID",

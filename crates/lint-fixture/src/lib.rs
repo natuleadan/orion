@@ -419,3 +419,26 @@ pub fn takes_vec(values: Vec<u8>) -> usize {
     values.len()
 }
 
+pub fn path_overwrite() -> std::path::PathBuf {
+    let mut path = std::path::PathBuf::from("base");
+// demo:path_buf_push_overwrite
+    path.push("/root");
+    path
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FakeIter;
+
+impl FakeIter {
+// demo:iter_not_returning_iterator
+    pub fn iter(&self) -> u8 {
+        1
+    }
+}
+
+#[expect(clippy::cast_lossless, reason = "fixture isolates invalid_upcast_comparisons")]
+pub fn impossible_upcast(value: u8) -> bool {
+// demo:invalid_upcast_comparisons
+    (value as i32) < 0
+}
+
