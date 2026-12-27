@@ -330,16 +330,15 @@ impl UploadSpool {
     pub fn publish(self, dest: impl AsRef<Path>, expected: u64) -> Result<u64, SpoolError> {
         self.validate_eof(expected)?;
         let destination = dest.as_ref();
-        let mut output = File::create(destination).map_err(|_error| SpoolError::Publish)?;
-        if let Some(sink) = self.disk.as_ref() {
-            let mut source = File::open(&sink.guard.path).map_err(|_error| SpoolError::Io)?;
-            io::copy(&mut source, &mut output).map_err(|_error| SpoolError::Publish)?;
-        } else {
-            output
-                .write_all(&self.memory)
-                .map_err(|_error| SpoolError::Publish)?;
-        }
-        output.flush().map_err(|_error| SpoolError::Publish)?;
+        crate::server::upload_publish::publish_atomic(destination, |output| {
+            if let Some(sink) = self.disk.as_ref() {
+                let mut source = File::open(&sink.guard.path).map_err(|_error| SpoolError::Io)?;
+                io::copy(&mut source, output).map_err(|_error| SpoolError::Publish)?;
+            } else {
+                output.write_all(&self.memory).map_err(|_error| SpoolError::Publish)?;
+            }
+            Ok(())
+        })?;
         Ok(self.len)
     }
 

@@ -75,7 +75,16 @@ fn cmd_slow(root: &Path) -> ExitCode {
             );
         }
     });
-    let ok = extended::slow(root);
+    let ok = extended::slow(root)
+        && run_gate(
+            "release check",
+            &[Step {
+                cmd: "cargo",
+                args: &["check", "--locked", "--workspace", "--all-targets", "--release"],
+                envs: &[],
+            }],
+            root,
+        );
     done.store(true, Ordering::Relaxed);
     let _ = watcher.join();
     let code = i32::from(!ok);
@@ -95,6 +104,7 @@ fn cmd_validate(root: &Path) -> ExitCode {
                 cmd: "cargo",
                 args: &[
                     "clippy",
+                    "--locked",
                     "--workspace",
                     "--all-targets",
                     "--all-features",
@@ -106,7 +116,7 @@ fn cmd_validate(root: &Path) -> ExitCode {
             },
             Step {
                 cmd: "cargo",
-                args: &["doc", "--workspace", "--no-deps", "--all-features"],
+                args: &["doc", "--locked", "--workspace", "--no-deps", "--all-features"],
                 envs: &[("RUSTDOCFLAGS", "-D warnings")],
             },
         ],
@@ -127,12 +137,12 @@ fn cmd_validate(root: &Path) -> ExitCode {
         &[
             Step {
                 cmd: "cargo",
-                args: &["test", "--workspace", "--lib"],
+                args: &["test", "--locked", "--workspace", "--lib"],
                 envs: &[],
             },
             Step {
                 cmd: "cargo",
-                args: &["test", "--workspace", "--doc"],
+                args: &["test", "--locked", "--workspace", "--doc"],
                 envs: &[],
             },
         ],
@@ -177,6 +187,7 @@ fn run_cooldown_gate(root: &Path) -> bool {
                 "--config",
                 "resolver.min-publish-age=\"3 days\"",
                 "check",
+                "--locked",
                 "--workspace",
             ],
             envs: &[],
@@ -204,7 +215,7 @@ fn run_integration_and_corpus_gate(root: &Path) -> bool {
         "integration and architecture tests",
         &[Step {
             cmd: "cargo",
-            args: &["test", "--workspace", "--test", "*", "--all-features"],
+            args: &["test", "--locked", "--workspace", "--test", "*", "--all-features"],
             envs: &[],
         }],
         root,
@@ -227,6 +238,15 @@ fn run_extended(root: &Path, command: &str) -> Option<ExitCode> {
         "fuzz" => extended::fuzz(root),
         "mutants" => extended::mutants(root),
         "bench" => extended::bench(root),
+        "release-check" => run_gate(
+            "release check",
+            &[Step {
+                cmd: "cargo",
+                args: &["check", "--locked", "--workspace", "--all-targets", "--release"],
+                envs: &[],
+            }],
+            root,
+        ),
         "bench-http" => bench_http::bench_http(root),
         _ => return None,
     };
@@ -255,7 +275,7 @@ fn main() -> ExitCode {
         }
         Some("commit-check") => commit::run(&root, &args[1..]),
         Some("slow") => cmd_slow(&root),
-        Some(cmd @ ("coverage" | "miri" | "supply" | "fuzz" | "mutants" | "bench" | "bench-http")) => {
+        Some(cmd @ ("coverage" | "miri" | "supply" | "fuzz" | "mutants" | "bench" | "release-check" | "bench-http")) => {
             match run_extended(&root, cmd) {
                 Some(code) => code,
                 None => ExitCode::FAILURE,
@@ -293,7 +313,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "Usage: cargo xtask <validate|lint-check|hygiene|profiles|slow|coverage|miri|supply|fuzz|mutants|bench|bench-http|commit-check|notices [--check]|release [--check|--apply|--notes <path>]>"
+                "Usage: cargo xtask <validate|lint-check|hygiene|profiles|slow|coverage|miri|supply|fuzz|mutants|bench|release-check|bench-http|commit-check|notices [--check]|release [--check|--apply|--notes <path>]>"
             );
             ExitCode::FAILURE
         }

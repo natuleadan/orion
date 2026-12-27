@@ -9,8 +9,12 @@ extern crate std;
 
 pub mod audit;
 pub mod context;
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub mod context_cancel;
 pub mod decimal;
 pub mod error;
+#[cfg(feature = "alloc")]
+pub mod inline_vec;
 pub mod limits;
 pub mod log_level;
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
@@ -55,6 +59,8 @@ pub mod validation;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 
+#[cfg(feature = "alloc")]
+pub use inline_vec::InlineVec;
 pub use audit::{SecurityAuditEvent, SecurityAuditKind};
 pub use context::{Clock, CorrelationId, EntropySource, MonotonicClockPort, ProjectionRole, ReadConsistency, TenantScope};
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]

@@ -91,6 +91,7 @@ pub struct CgroupMemoryIndicator {
     path: std::path::PathBuf,
     current_path: Option<std::path::PathBuf>,
     degraded_threshold_pct: u8,
+    discover: bool,
 }
 
 impl CgroupMemoryIndicator {
@@ -101,6 +102,7 @@ impl CgroupMemoryIndicator {
             path: path.as_ref().to_path_buf(),
             current_path: None,
             degraded_threshold_pct: 90,
+            discover: false,
         }
     }
 
@@ -110,10 +112,13 @@ impl CgroupMemoryIndicator {
         Self::new("/sys/fs/cgroup/memory.max")
     }
 
-    /// Creates a standard cgroup v2 indicator checking real memory pressure against `memory.current`.
+    /// Creates an indicator discovering the process cgroup (v1 or v2) and
+    /// checking effective pressure (usage minus reclaimable cache).
     #[must_use]
     pub fn system_default_with_pressure() -> Self {
-        Self::system_default().with_current_path("/sys/fs/cgroup/memory.current", 90)
+        let mut indicator = Self::system_default().with_current_path("/sys/fs/cgroup/memory.current", 90);
+        indicator.discover = true;
+        indicator
     }
 
     /// Configures the current-usage file and saturation percentage threshold (`1..=100`).
@@ -129,13 +134,35 @@ impl CgroupMemoryIndicator {
     }
 
     fn sample(&self) -> (orion_contracts::PoolHealthState, u8) {
+        if self.discover
+            && let Some(snapshot) = orion_runtime::discover_memory(
+                std::path::Path::new("/proc/self/cgroup"),
+                std::path::Path::new("/sys/fs/cgroup"),
+            )
+        {
+            let pct_u64 = (u128::from(snapshot.effective_bytes()).saturating_mul(100) / u128::from(snapshot.limit_bytes)).min(100);
+            let utilization_pct = u8::try_from(pct_u64).unwrap_or(100);
+            let state = if utilization_pct >= self.degraded_threshold_pct {
+                orion_contracts::PoolHealthState::Saturated
+            } else {
+                orion_contracts::PoolHealthState::Healthy
+            };
+            return (state, utilization_pct);
+        }
         let Some(limit) = orion_runtime::read_cgroup_limit(&self.path).filter(|&limit| limit > 0) else {
             return (orion_contracts::PoolHealthState::Degraded, 0);
         };
         let Some(current_path) = &self.current_path else {
             return (orion_contracts::PoolHealthState::Healthy, 0);
         };
-        let Some(current) = orion_runtime::read_cgroup_limit(current_path) else {
+        let current = orion_runtime::read_cgroup_limit(current_path).or_else(|| {
+            if self.discover {
+                orion_runtime::vm_rss_bytes(std::path::Path::new("/proc/self/status"))
+            } else {
+                None
+            }
+        });
+        let Some(current) = current else {
             return (orion_contracts::PoolHealthState::Degraded, 0);
         };
         let pct_u64 = (u128::from(current).saturating_mul(100) / u128::from(limit)).min(100);

@@ -114,3 +114,58 @@ fn mcp_tools_list_emits_json_schema_and_sessions_enforce_ttl_batch_and_delete() 
         .expect_err("expired session rejected");
     assert_eq!(expired.code(), "MCP_SESSION_INVALID");
 }
+
+#[test]
+fn empty_batch_is_a_single_invalid_request() {
+    let adapter = McpAdapter::new(McpOriginGuard::new(["https://app.example.com"]));
+    let headers = BTreeMap::from([(String::from("origin"), String::from("https://app.example.com"))]);
+    let result = adapter.handle(b"[]", &headers).expect("empty batch handled");
+    let text = String::from_utf8(result.body).expect("response utf8");
+    assert!(text.contains("-32600"), "empty batch must be invalid request: {text}");
+    assert!(result.session_id.is_none(), "empty batch issues no session");
+}
+
+#[test]
+fn structured_id_is_an_invalid_request_with_null_response_id() {
+    let adapter = McpAdapter::new(McpOriginGuard::new(["https://app.example.com"]));
+    let headers = BTreeMap::from([(String::from("origin"), String::from("https://app.example.com"))]);
+    let result = adapter
+        .handle(br#"{"jsonrpc":"2.0","id":{"x":1},"method":"tools/list"}"#, &headers)
+        .expect("structured id handled");
+    let text = String::from_utf8(result.body).expect("response utf8");
+    assert!(text.contains("-32600"), "object id must be invalid request: {text}");
+    assert!(text.contains("\"id\":null"), "invalid id answers with null id: {text}");
+}
+
+#[test]
+fn failed_initialize_issues_no_session() {
+    let adapter = McpAdapter::new(McpOriginGuard::new(["https://app.example.com"]));
+    let headers = BTreeMap::from([(String::from("origin"), String::from("https://app.example.com"))]);
+    let result = adapter
+        .handle(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{},"bogus":1}"#, &headers)
+        .expect("failed initialize handled");
+    assert!(result.session_id.is_none(), "rejected initialize must not issue a session");
+    let text = String::from_utf8(result.body).expect("response utf8");
+    assert!(text.contains("-32602"), "unknown field is invalid params: {text}");
+}
+
+#[test]
+fn panicking_tool_handler_returns_internal_error() {
+    let adapter = McpAdapter::new(McpOriginGuard::new(["https://app.example.com"]))
+        .with_tool_fn("boom", ToolPolicy::new(None::<String>, ToolAccess::ReadWrite, 4_096), |_args| panic!("boom"));
+    let headers = BTreeMap::from([(String::from("origin"), String::from("https://app.example.com"))]);
+    let result = adapter
+        .handle(br#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"boom","arguments":{}}}"#, &headers)
+        .expect("panic contained");
+    let text = String::from_utf8(result.body).expect("response utf8");
+    assert!(text.contains("-32603"), "panic maps to internal error: {text}");
+}
+
+#[test]
+fn revoke_session_prunes_queued_notifications() {
+    let adapter = McpAdapter::new(McpOriginGuard::new(["https://app.example.com"]));
+    adapter.queue_notification("session-1", "{\"jsonrpc\":\"2.0\"}").expect("queued");
+    assert_eq!(adapter.pending_notifications("session-1"), 1);
+    adapter.revoke_session("session-1");
+    assert_eq!(adapter.pending_notifications("session-1"), 0, "revoke must drop the queue");
+}

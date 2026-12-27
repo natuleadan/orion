@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
 
 use orion_contracts::{CancellationToken, DomainError, ErrorKind};
 use orion_transport_rest::{ReloadableTlsAcceptor, ServerTlsConfig, TlsMinVersion, build_tls_acceptor};
@@ -130,9 +129,7 @@ where
 }
 
 async fn wait_cancelled(token: &CancellationToken) {
-    while !token.is_cancelled() {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    token.wait().await;
 }
 
 fn tls_failure(code: &'static str) -> DomainError {

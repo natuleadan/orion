@@ -97,13 +97,49 @@ fn read_confined(root: &std::path::Path, relative: &std::path::Path) -> Result<(
     if !canon.starts_with(&root_canon) {
         return Err(DomainError::new(ErrorKind::InvalidInput, "SEND_FILE_ESCAPE", "file path escapes the configured root"));
     }
-    let bytes = std::fs::read(&canon).map_err(|_e| {
+    let bytes = read_regular_file(&canon).ok_or_else(|| {
         DomainError::with_owned_message(ErrorKind::Internal, "SEND_FILE_READ", format!("cannot read file: {}", canon.display()))
     })?;
     let basename = canon.file_name().map_or_else(|| String::from("download"), |name| name.to_string_lossy().into_owned());
     Ok((bytes, basename))
 }
 
+
+/// Opens `path` once and reads it only when the open handle is a regular file.
+#[cfg(feature = "rest")]
+fn read_regular_file(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let pre_meta = std::fs::metadata(path).ok()?;
+    if !pre_meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
+        const O_NONBLOCK: i32 = 0x0800;
+        std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path).ok()?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if pre_meta.dev() != meta.dev() || pre_meta.ino() != meta.ino() {
+            return None;
+        }
+    }
+    let hint = usize::try_from(meta.len()).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(hint);
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
 
 /// Reads a regular file at `path` into an attachment response
 /// (status `200`); the file is read fully into memory. Prefer
@@ -115,7 +151,7 @@ fn read_confined(root: &std::path::Path, relative: &std::path::Path) -> Result<(
 /// Returns [`ErrorKind::Internal`] when the file cannot be read.
 #[cfg(feature = "rest")]
 pub fn file_response(path: &std::path::Path) -> Result<OperationOutput, DomainError> {
-    let bytes = std::fs::read(path).map_err(|_e| {
+    let bytes = read_regular_file(path).ok_or_else(|| {
         DomainError::with_owned_message(ErrorKind::Internal, "SEND_FILE_READ", format!("cannot read file: {}", path.display()))
     })?;
     let filename = path.file_name().map_or_else(|| String::from("download"), |name| name.to_string_lossy().into_owned());

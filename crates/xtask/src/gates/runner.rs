@@ -19,6 +19,8 @@ pub(crate) fn run(name: &str, steps: &[Step<'_>], root: &Path) -> bool {
     for step in steps {
         let out = Command::new(step.cmd)
             .args(step.args)
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .envs(step.envs.iter().copied())
             .current_dir(root)
             .output();

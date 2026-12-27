@@ -447,7 +447,7 @@ impl Pipeline {
         if let Some(output) = preflight { return Ok(output); }
         let rv = route.as_ref().map(|(pattern, policy)| (pattern.as_ref(), policy));
         let (subject_owned, effective_ctx, idem, mut lease_guard) =
-            match self.run_pre_handler(&req, rv, &skip_stages, now_ms, &mut executed_hooks) {
+            match self.run_pre_handler(&req, rv, &skip_stages, now_ms, &mut executed_hooks).await {
                 Ok(pre_filter::PreHandlerOutcome::Early(output)) => return Ok(output),
                 Ok(pre_filter::PreHandlerOutcome::PostAuthErr { effective_ctx, error }) => {
                     let eff_req = req.with_ctx(&effective_ctx);

@@ -63,16 +63,6 @@ impl ToolHandler for EchoToolHandler {
     }
 }
 
-impl std::fmt::Debug for McpAdapter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("McpAdapter")
-            .field("tools", &self.tools.len())
-            .field("session", &self.session)
-            .field("handler", &self.handler.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
 /// MCP JSON-RPC adapter bound to origin, host, session and tool policies.
 pub struct McpAdapter {
     guard: McpOriginGuard,
@@ -219,6 +209,9 @@ impl McpAdapter {
 
  /// Revokes an active adapter-issued session identifier.
     pub fn revoke_session(&self, session_id: &str) -> bool {
+        if let Ok(mut buckets) = self.notifications.lock() {
+            buckets.remove(session_id);
+        }
         self.sessions.revoke(session_id)
     }
 
@@ -280,6 +273,7 @@ impl McpAdapter {
             && let Some(sid) = supplied_session
             && !self.sessions.validate(sid)
         {
+            self.sessions.prune_buckets(&self.notifications);
             return Err(DomainError::new(
                 ErrorKind::Forbidden,
                 "MCP_SESSION_INVALID",
@@ -300,11 +294,15 @@ impl McpAdapter {
 
         match value {
             JsonValue::Array(messages) => {
+                if messages.is_empty() {
+                    // An empty batch is a single invalid request, not an empty reply.
+                    return Ok(McpResult { body: error_body(JsonValue::Null, JsonRpcErrorCode::InvalidRequest, "invalid request"), session_id: None });
+                }
                 let mut responses = Vec::new();
                 let mut issued_init = false;
                 for message in &messages {
                     if let Some(response) = self.dispatch(message) {
-                        if is_initialize(message) {
+                        if is_initialize(message) && !mcp_registry::is_error_response(&response) {
                             issued_init = true;
                         }
                         responses.push(response);
@@ -327,7 +325,7 @@ impl McpAdapter {
                         session_id: None,
                     });
                 };
-                let session_id = if is_initialize(&message) {
+                let session_id = if is_initialize(&message) && !mcp_registry::is_error_response(&response) {
                     Some(self.sessions.issue()?)
                 } else {
                     None
@@ -363,6 +361,9 @@ impl McpAdapter {
             ));
         }
         let id = obj.get("id").cloned().unwrap_or(JsonValue::Null);
+        if !matches!(id, JsonValue::Null | JsonValue::String(_) | JsonValue::Integer(_) | JsonValue::Float(_) | JsonValue::RawNumber(_)) {
+            return Some(error_value(JsonValue::Null, JsonRpcErrorCode::InvalidRequest, "invalid id"));
+        }
         let notification = !obj.contains_key("id");
         let method = obj.get("method").and_then(as_str).unwrap_or("");
         let params = obj.get("params").cloned().unwrap_or(JsonValue::Null);
@@ -370,11 +371,11 @@ impl McpAdapter {
         let result = match method {
             "initialize" => Ok(mcp_registry::render_initialize(&self.resources, &self.prompts)),
             "tools/list" => Ok(mcp_registry::render_tools(&self.tools, &self.schemas)),
-            "tools/call" => self.call_tool(&params),
+            "tools/call" => mcp_registry::guarded(|| self.call_tool(&params)),
             "resources/list" => Ok(mcp_registry::render_resources(&self.resources)),
-            "resources/read" => mcp_registry::dispatch_resource_read(&params, &self.resources, &self.resource_readers),
+            "resources/read" => mcp_registry::guarded(|| mcp_registry::dispatch_resource_read(&params, &self.resources, &self.resource_readers)),
             "prompts/list" => Ok(mcp_registry::render_prompts(&self.prompts)),
-            "prompts/get" => mcp_registry::dispatch_prompt_get(&params, &self.prompts, &self.prompt_renderers),
+            "prompts/get" => mcp_registry::guarded(|| mcp_registry::dispatch_prompt_get(&params, &self.prompts, &self.prompt_renderers)),
             _ => Err((JsonRpcErrorCode::MethodNotFound, "method not found")),
         };
         if notification {

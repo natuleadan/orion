@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use orion_contracts::{BoxFuture, CancellationToken, DomainError, ErrorKind};
 
@@ -298,9 +298,7 @@ where
 }
 
 async fn poll_cancellation(token: &CancellationToken) {
-    while !token.is_cancelled() {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    token.wait().await;
 }
 
 fn now_millis() -> u64 {

@@ -6,13 +6,15 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use http_body::{Body, Frame};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
 
 use orion_contracts::ErrorKind;
 use crate::error::RestError;
 
 #[path = "upload.rs"]
 pub mod upload;
+#[path = "upload_publish.rs"]
+pub(crate) mod upload_publish;
 
 pub use upload::{SpoolError, BodyStorageMode, SpoolStorage, UploadSpool};
 
@@ -135,53 +137,10 @@ where
     NextFrame(body).await
 }
 
-/// Sovereign `hyper::rt` IO adapter wrapping `tokio::io:{AsyncRead, AsyncWrite}` without `hyper-util`.
-#[derive(Debug)]
-pub struct TokioIo<T>(pub T);
+#[path = "tokio_io.rs"]
+pub mod tokio_io;
 
-impl<T: AsyncRead + Unpin> hyper::rt::Read for TokioIo<T> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        let mut tmp = [0_u8; 4096];
-        let max = buf.remaining().min(tmp.len());
-        let mut rbuf = ReadBuf::new(&mut tmp[..max]);
-        match Pin::new(&mut self.0).poll_read(cx, &mut rbuf) {
-            Poll::Ready(Ok(())) => {
-                let filled = rbuf.filled();
-                if !filled.is_empty() {
-                    buf.put_slice(filled);
-                }
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-impl<T: AsyncWrite + Unpin> hyper::rt::Write for TokioIo<T> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<Result<usize, std::io::Error>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), std::io::Error>> {
-        Pin::new(&mut self.0).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
-    }
-}
+pub use tokio_io::TokioIo;
 
 /// Sovereign server TLS/mTLS configuration (never leaks `rustls` types).
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -87,8 +87,13 @@ impl core::fmt::Debug for BoundedChunkSink<'_> {
 
 impl ResponseChunkSink for BoundedChunkSink<'_> {
     fn begin(&mut self, head: StreamedOperationHead) -> BoxFuture<'_, Result<(), DomainError>> {
-        self.begun = true;
-        self.inner.begin(head)
+        Box::pin(async move {
+            let result = self.inner.begin(head).await;
+            if result.is_ok() {
+                self.begun = true;
+            }
+            result
+        })
     }
 
     fn write_chunk<'a>(&'a mut self, chunk: &'a [u8]) -> BoxFuture<'a, Result<(), DomainError>> {
@@ -171,5 +176,55 @@ mod tests {
         assert_eq!(err.code(), "RESPONSE_CEILING_EXCEEDED", "expected ceiling code");
         assert_eq!(bounded.bytes_written(), 3, "exceeding chunk must not be counted");
         assert_eq!(inner.bytes, b"abc", "exceeding chunk must not be forwarded");
+    }
+
+    struct PendingBeginSink;
+
+    impl ResponseChunkSink for PendingBeginSink {
+        fn begin(&mut self, _head: StreamedOperationHead) -> BoxFuture<'_, Result<(), DomainError>> {
+            Box::pin(crate::test_util::CancelAtPoll::new(Ok(()), 1))
+        }
+
+        fn write_chunk<'a>(&'a mut self, _chunk: &'a [u8]) -> BoxFuture<'a, Result<(), DomainError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn finish(&mut self) -> BoxFuture<'_, Result<(), DomainError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn bounded_chunk_sink_marks_begun_only_after_inner_begin_completes() {
+        let mut inner = PendingBeginSink;
+        let mut bounded = BoundedChunkSink::new(&mut inner, None);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let head = StreamedOperationHead {
+            status: 200,
+            metadata: BTreeMap::new(),
+        };
+        {
+            let mut dropped = pin!(bounded.begin(head));
+            assert!(
+                dropped.as_mut().poll(&mut cx).is_pending(),
+                "inner begin stays pending on its first poll"
+            );
+        }
+        assert!(!bounded.has_begun(), "dropped pending begin must not mark begun");
+        let completed = {
+            let mut second = pin!(bounded.begin(StreamedOperationHead {
+                status: 200,
+                metadata: BTreeMap::new(),
+            }));
+            loop {
+                match second.as_mut().poll(&mut cx) {
+                    Poll::Ready(result) => break result,
+                    Poll::Pending => {}
+                }
+            }
+        };
+        completed.expect("second begin completes");
+        assert!(bounded.has_begun(), "completed begin marks begun");
     }
 }

@@ -28,7 +28,7 @@ pub(super) enum PreHandlerOutcome {
 }
 
 impl Pipeline {
-    pub(super) fn run_pre_handler(
+    pub(super) async fn run_pre_handler(
         &mut self,
         req: &PipelineRequest<'_>,
         route: Option<(&str, &RoutePolicy)>,
@@ -97,7 +97,7 @@ impl Pipeline {
             now_ms,
             subject_owned.as_deref(),
             executed_hooks,
-        ) {
+        ).await {
             Ok((idem, lease_guard, None)) => Ok(PreHandlerOutcome::Proceed {
                 subject_owned,
                 effective_ctx,
@@ -118,7 +118,7 @@ impl Pipeline {
         }
     }
 
-    fn post_auth_pre_handler(
+    async fn post_auth_pre_handler(
         &mut self,
         eff_req: &PipelineRequest<'_>,
         route: Option<(&str, &RoutePolicy)>,
@@ -171,7 +171,7 @@ impl Pipeline {
         } else {
             IdempotencyContext { fingerprint: [0; 32], key: String::new() }
         };
-        let (replayed, lease_guard) = self.resilience_stage(eff_req, &idem, now_ms, executed_hooks)?;
+        let (replayed, lease_guard) = self.resilience_stage(eff_req, &idem, now_ms, executed_hooks).await?;
         if let Some(replayed) = replayed {
             self.release_uniform_ingress(eff_req.call().payload.len());
             let early = self.finish_early(eff_req, route, replayed, now_ms)?;

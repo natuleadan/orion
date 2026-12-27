@@ -212,3 +212,29 @@ pub(crate) fn dispatch_prompt_get(
         .map_err(|_err| (crate::mcp::JsonRpcErrorCode::InternalError, "prompt render failed"))?;
     Ok(render_prompt_get(&prompt.description, &text))
 }
+
+/// Whether a JSON-RPC response value carries an `error` member.
+pub(crate) fn is_error_response(value: &JsonValue) -> bool {
+    matches!(value, JsonValue::Object(obj) if obj.contains_key("error"))
+}
+
+/// Runs one handler closure, converting a panic into an internal error.
+pub(crate) fn guarded<F>(run: F) -> Result<JsonValue, (crate::mcp::JsonRpcErrorCode, &'static str)>
+where
+    F: FnOnce() -> Result<JsonValue, (crate::mcp::JsonRpcErrorCode, &'static str)>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(result) => result,
+        Err(_) => Err((crate::mcp::JsonRpcErrorCode::InternalError, "handler panicked")),
+    }
+}
+
+impl std::fmt::Debug for super::McpAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpAdapter")
+            .field("tools", &self.tools.len())
+            .field("session", &self.session)
+            .field("handler", &self.handler.is_some())
+            .finish_non_exhaustive()
+    }
+}

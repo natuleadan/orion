@@ -347,9 +347,7 @@ pub fn apply_config_candidate(
 }
 
 async fn wait_cancelled(token: &orion_contracts::CancellationToken) {
-    while !token.is_cancelled() {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    token.wait().await;
 }
 
 #[cfg(feature = "resilience")]

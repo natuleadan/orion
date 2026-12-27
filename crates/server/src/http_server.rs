@@ -254,9 +254,7 @@ pub async fn serve_http(
 }
 
 pub(crate) async fn wait_cancelled(token: &CancellationToken) {
-    while !token.is_cancelled() {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    token.wait().await;
 }
 pub(crate) fn reason_phrase(status: u16) -> &'static str {
     match status {

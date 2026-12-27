@@ -17,8 +17,8 @@ impl AppBuilder {
 /// Spawns a task that drains once on `SIGTERM` or `Ctrl-C`, ignoring duplicates.
 pub(crate) fn spawn_shutdown(token: CancellationToken) {
     let coordinator = ShutdownCoordinator::new(token);
+    let mut source = SignalReceiver::new();
     tokio::spawn(async move {
-        let mut source = SignalReceiver::new();
         drive_shutdown_idempotent(&mut source, &coordinator).await;
     });
 }

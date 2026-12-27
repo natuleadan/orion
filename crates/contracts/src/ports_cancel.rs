@@ -45,6 +45,37 @@ impl<T: CancelSafeUnitOfWork> CancelGuard<T> {
     /// # Errors
     ///
     /// Returns [`DomainError`] when the transaction cannot be committed.
+    ///
+    /// # Examples
+    ///
+    /// Committing consumes the guard, so a second commit cannot compile:
+    ///
+    /// ```compile_fail,E0382
+    /// use orion_contracts::{CancelGuard, CancelSafeUnitOfWork, DomainError, UnitOfWork};
+    /// use orion_contracts::BoxFuture;
+    ///
+    /// struct DemoWork;
+    ///
+    /// impl UnitOfWork for DemoWork {
+    ///     fn commit(self: Box<Self>) -> BoxFuture<'static, Result<(), DomainError>> {
+    ///         Box::pin(async { Ok(()) })
+    ///     }
+    ///     fn rollback(self: Box<Self>) -> BoxFuture<'static, Result<(), DomainError>> {
+    ///         Box::pin(async { Ok(()) })
+    ///     }
+    ///     fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+    ///         self
+    ///     }
+    /// }
+    ///
+    /// impl CancelSafeUnitOfWork for DemoWork {
+    ///     fn revert_on_cancel(&mut self) {}
+    /// }
+    ///
+    /// let guard = CancelGuard::new(Box::new(DemoWork));
+    /// let _first = guard.commit();
+    /// let _second = guard.commit();
+    /// ```
     pub async fn commit(mut self) -> Result<(), DomainError> {
         let Some(work) = self.work.take() else {
             return Err(DomainError::new(

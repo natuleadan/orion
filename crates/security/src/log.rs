@@ -8,11 +8,30 @@ fn push_escaped_char(out: &mut String, character: char) {
         '\n' => out.push_str("\\n"),
         '\0' => out.push_str("\\0"),
         '\u{1b}' => out.push_str("\\e"),
+        c if is_log_injection_control(c) => {
+            use core::fmt::Write as _;
+            let _ = write!(out, "\\u{{{:04X}}}", u32::from(c));
+        }
         _ => out.push(character),
     }
 }
 
-/// Escapes carriage returns, line feeds, NUL and ANSI escape bytes.
+fn is_log_injection_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{01}'..='\u{1f}'
+            | '\u{7f}'..='\u{9f}'
+            | '\u{061c}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Escapes carriage returns, line feeds, NUL, ANSI escapes, other C0/C1
+/// controls, bidi controls, and Unicode line/paragraph separators.
 ///
 /// The returned value is safe to embed in structured or line-oriented logs.
 #[must_use]

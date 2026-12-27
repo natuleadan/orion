@@ -57,10 +57,15 @@ impl Default for StatsReporter {
     }
 }
 
-/// Default memory sampler reading the cgroup v2 current-usage file.
+/// Default memory sampler over the discovered cgroup effective usage.
 #[must_use]
 pub fn cgroup_memory_sampler() -> MemorySampler {
-    Arc::new(|| orion_runtime::read_cgroup_limit(Path::new("/sys/fs/cgroup/memory.current")))
+    Arc::new(|| {
+        orion_runtime::discover_memory(Path::new("/proc/self/cgroup"), Path::new("/sys/fs/cgroup"))
+            .map(|snapshot| snapshot.effective_bytes())
+            .or_else(|| orion_runtime::read_cgroup_limit(Path::new("/sys/fs/cgroup/memory.current")))
+            .or_else(|| orion_runtime::vm_rss_bytes(Path::new("/proc/self/status")))
+    })
 }
 
 impl StatsReporter {

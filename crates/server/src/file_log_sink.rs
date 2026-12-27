@@ -53,8 +53,26 @@ impl FileLogSink {
             }
             let _ = std::fs::create_dir_all(dir);
             let path = dir.join(format!("{today}.log"));
-            match OpenOptions::new().create(true).append(true).open(path) {
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && (meta.file_type().is_symlink() || !meta.is_file())
+            {
+                return None;
+            }
+            match OpenOptions::new().create(true).append(true).open(&path) {
                 Ok(file) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt as _;
+                        let same_file = match (std::fs::symlink_metadata(&path), file.metadata()) {
+                            (Ok(linked), Ok(opened)) => {
+                                linked.dev() == opened.dev() && linked.ino() == opened.ino() && opened.is_file()
+                            }
+                            _ => false,
+                        };
+                        if !same_file {
+                            return None;
+                        }
+                    }
                     state.day = today;
                     state.writer = Some(BufWriter::new(file));
                 }
@@ -155,6 +173,24 @@ mod tests {
         let path = dir.join(format!("{}.log", utc_today_string(SystemTime::now())));
         let content = std::fs::read_to_string(&path).expect("daily file exists");
         assert_eq!(content, "first=1\nsecond=2\nthird=3\n", "close flushes and emit reopens appending");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sink_refuses_to_follow_a_planted_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("orion-filelog-symlink-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let outside = dir.join("outside.txt");
+        let link = dir.join(format!("{}.log", utc_today_string(SystemTime::now())));
+        let _ = std::fs::remove_file(&link);
+        symlink(&outside, &link).expect("plant symlink");
+        let sink = FileLogSink::new(&dir);
+        sink.emit("must-not-land-outside");
+        sink.close();
+        assert!(!outside.exists(), "symlink target must stay untouched");
+        let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

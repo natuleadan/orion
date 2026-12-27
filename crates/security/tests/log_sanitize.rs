@@ -25,6 +25,29 @@ fn log_forging_controls_are_escaped() {
 }
 
 #[test]
+fn c0_c1_bidi_and_separator_controls_are_escaped() {
+    let hostile = "a\u{7}b\u{8}c\u{7f}d\u{9b}e\u{061c}f\u{200e}g\u{200f}h\u{202e}i\u{2066}j\u{2028}k\u{2029}l";
+    let safe = escape_log_value(hostile);
+    for raw in [
+        '\u{7}', '\u{8}', '\u{7f}', '\u{9b}', '\u{061c}', '\u{200e}', '\u{200f}', '\u{202e}', '\u{2066}', '\u{2028}',
+        '\u{2029}',
+    ] {
+        assert!(!safe.contains(raw), "raw control {raw:?} must be escaped: {safe:?}");
+    }
+    assert!(safe.contains("\\u{0007}"), "BEL escaped as unicode: {safe}");
+    assert!(safe.contains("\\u{009B}"), "C1 CSI escaped as unicode: {safe}");
+    assert!(safe.contains("\\u{061C}"), "ALM escaped as unicode: {safe}");
+    assert!(safe.contains("\\u{200E}"), "LRM escaped as unicode: {safe}");
+    assert!(safe.contains("\\u{200F}"), "RLM escaped as unicode: {safe}");
+    assert!(safe.contains("\\u{202E}"), "bidi override escaped as unicode: {safe}");
+    assert_eq!(
+        safe,
+        "a\\u{0007}b\\u{0008}c\\u{007F}d\\u{009B}e\\u{061C}f\\u{200E}g\\u{200F}h\\u{202E}i\\u{2066}j\\u{2028}k\\u{2029}l",
+        "printable text survives between escapes"
+    );
+}
+
+#[test]
 fn closing_the_sink_delivers_every_accepted_line_exactly_once() {
     use std::sync::{Arc, Mutex};
 

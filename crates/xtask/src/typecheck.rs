@@ -156,9 +156,9 @@ fn check_feature_matrix(root: &Path) -> bool {
     ];
 
     for &(pkg, target, extra) in checks {
-        let mut args = vec!["check", "-p", pkg, "--lib", "--target", target];
+        let mut args = vec!["check", "--locked", "-p", pkg, "--lib", "--target", target];
         args.extend_from_slice(extra);
-        let out = Command::new("cargo").args(&args).current_dir(root).output();
+        let out = Command::new("cargo").args(&args).env_remove("RUSTFLAGS").env_remove("CARGO_ENCODED_RUSTFLAGS").current_dir(root).output();
         match out {
             Ok(res) if res.status.success() => {}
             Ok(res) => {
@@ -182,8 +182,10 @@ fn check_feature_matrix(root: &Path) -> bool {
 fn check_pq_off_has_no_cost(root: &Path) -> bool {
     let graph = |features: &str| {
         Command::new("cargo")
+            .env_remove("RUSTFLAGS").env_remove("CARGO_ENCODED_RUSTFLAGS")
             .args([
                 "tree",
+                "--locked",
                 "-e",
                 "normal",
                 "-p",
@@ -235,7 +237,8 @@ fn check_pq_off_has_no_cost(root: &Path) -> bool {
 
 fn run_host_typecheck(root: &Path) -> bool {
     let out = Command::new("cargo")
-        .args(["check", "--workspace", "--all-targets"])
+        .env_remove("RUSTFLAGS").env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .args(["check", "--locked", "--workspace", "--all-targets"])
         .current_dir(root)
         .output();
 
@@ -262,8 +265,10 @@ fn run_host_typecheck(root: &Path) -> bool {
 
 fn check_adapters_wss_minimal(root: &Path) -> bool {
     let out = Command::new("cargo")
+        .env_remove("RUSTFLAGS").env_remove("CARGO_ENCODED_RUSTFLAGS")
         .args([
             "check",
+            "--locked",
             "-p",
             "natuleadan-orion-adapters",
             "--no-default-features",
@@ -290,12 +295,13 @@ fn check_adapters_wss_minimal(root: &Path) -> bool {
 }
 
 fn check_no_std_target(root: &Path, member: &WorkspaceMember, target: &str) -> bool {
-    let mut args = vec!["check", "-p", &member.name, "--lib", "--target", target];
+    let mut args = vec!["check", "--locked", "-p", &member.name, "--lib", "--target", target];
     if member.profile == CrateProfile::NoStdWithDefaultStd {
         args.push("--no-default-features");
     }
 
     let out = Command::new("cargo")
+        .env_remove("RUSTFLAGS").env_remove("CARGO_ENCODED_RUSTFLAGS")
         .args(&args)
         .current_dir(root)
         .output();

@@ -1,6 +1,7 @@
 //! Shared HTTP/2 connection driver (`h2c` and TLS ALPN `h2`) with settings and `GOAWAY` drain.
 
 use std::future::Future;
+use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -65,6 +66,18 @@ where
         buf: &[u8],
     ) -> Poll<Result<usize, std::io::Error>> {
         Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        Pin::new(&self.0).is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<Result<usize, std::io::Error>> {
+        Pin::new(&mut self.0).poll_write_vectored(cx, &bufs[..bufs.len().min(1024)])
     }
 
     fn poll_flush(

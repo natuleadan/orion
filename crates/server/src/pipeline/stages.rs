@@ -63,7 +63,7 @@ impl Pipeline {
     }
     /// Runs the resilience stage, returning a cached response on idempotent replay
     /// or an RAII lease guard when an in-flight claim is acquired.
-    pub(super)fn resilience_stage(
+    pub(super) async fn resilience_stage(
         &mut self,
         req: &PipelineRequest<'_>,
         idem: &IdempotencyContext,
@@ -78,7 +78,7 @@ impl Pipeline {
         }
         self.stages.push(PipelineStage::Resilience);
         let claimable = !idem.key.is_empty();
-        if claimable && let Some(replay) = self.claim_idempotency(&idem.key, &idem.fingerprint, now_ms, req.ctx().cancellation())? {
+        if claimable && let Some(replay) = self.claim_idempotency(&idem.key, &idem.fingerprint, now_ms, req.ctx().cancellation()).await? {
             if self.allows("egress") {
                 if let Some(output) =
                     self.run_stage_hooks("egress", req.ctx(), executed_hooks)?

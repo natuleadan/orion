@@ -33,6 +33,36 @@ impl core::fmt::Debug for RotatingFileLogSink {
     }
 }
 
+fn open_regular_append(path: &Path) -> Result<File, RuntimeError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(RuntimeError::IoError);
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|_e| RuntimeError::IoError)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let same_file = match (fs::symlink_metadata(path), file.metadata()) {
+            (Ok(linked), Ok(opened)) => {
+                !linked.file_type().is_symlink()
+                    && linked.dev() == opened.dev()
+                    && linked.ino() == opened.ino()
+                    && opened.is_file()
+            }
+            _ => false,
+        };
+        if !same_file {
+            return Err(RuntimeError::IoError);
+        }
+    }
+    Ok(file)
+}
+
 impl RotatingFileLogSink {
     /// Opens or creates `base_path`, rotating once the file reaches `max_bytes` (minimum 256 bytes).
     ///
@@ -45,11 +75,7 @@ impl RotatingFileLogSink {
         max_backups: usize,
     ) -> Result<Self, RuntimeError> {
         let path = base_path.as_ref().to_path_buf();
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|_e| RuntimeError::IoError)?;
+        let file = open_regular_append(&path)?;
         let len = file.metadata().map_or(0, |m| m.len());
         Ok(Self {
             base_path: path,
@@ -80,7 +106,7 @@ impl RotatingFileLogSink {
         } else {
             let _ = fs::remove_file(&self.base_path);
         }
-        if let Ok(file) = OpenOptions::new().create(true).append(true).open(&self.base_path) {
+        if let Ok(file) = open_regular_append(&self.base_path) {
             state.writer = Some(BufWriter::new(file));
             state.bytes_written = 0;
         }

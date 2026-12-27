@@ -41,6 +41,7 @@ impl McpAdapter {
         };
         let parsed = parse_json_with_limits(&message_json.into(), self.limits).map_err(|_err| invalid())?;
         let message = to_json_string(&parsed).map_err(|_err| invalid())?;
+        self.sessions.prune_buckets(&self.notifications);
         let mut guard = self.notifications.lock().map_err(|_poison| {
             DomainError::new(ErrorKind::Internal, "MCP_NOTIFICATION_LOCKED", "notification queue is unavailable")
         })?;
@@ -55,6 +56,7 @@ impl McpAdapter {
     /// Returns how many notifications are queued for `session_id`.
     #[must_use]
     pub fn pending_notifications(&self, session_id: &str) -> usize {
+        self.sessions.prune_buckets(&self.notifications);
         self.notifications
             .lock()
             .map_or(0, |guard| guard.get(session_id).map_or(0, VecDeque::len))
@@ -63,6 +65,7 @@ impl McpAdapter {
     /// Drains the queued notifications of `session_id` in publication order.
     #[must_use]
     pub fn drain_notifications_for(&self, session_id: &str) -> Vec<String> {
+        self.sessions.prune_buckets(&self.notifications);
         self.notifications.lock().map_or_else(
             |_poison| Vec::new(),
             |mut guard| guard.remove(session_id).map_or_else(Vec::new, |bucket| bucket.into_iter().collect()),
@@ -85,6 +88,7 @@ impl McpAdapter {
             && let Some(sid) = supplied_session
             && !self.sessions.validate(sid)
         {
+            self.sessions.prune_buckets(&self.notifications);
             return Err(DomainError::new(
                 ErrorKind::Forbidden,
                 "MCP_SESSION_INVALID",

@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 
 fn collect_codes(cmd: &str, args: &[&str], root: &Path) -> Result<collections::BTreeMap<String, usize>, String> {
-    let out = Command::new(cmd).args(args).current_dir(root).output();
+    let out = Command::new(cmd).args(args).env_remove("RUSTFLAGS").env_remove("CARGO_ENCODED_RUSTFLAGS").current_dir(root).output();
     let out = out.map_err(|err| format!("lint-check: failed to run {cmd}: {err}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut codes = collections::BTreeMap::new();
@@ -271,6 +271,7 @@ pub(crate) fn check_inner(root: &Path) -> Result<(), String> {
         "cargo",
         &[
             "clippy",
+            "--locked",
             "--manifest-path",
             "crates/lint-fixture/Cargo.toml",
             "--all-targets",
@@ -286,6 +287,7 @@ pub(crate) fn check_inner(root: &Path) -> Result<(), String> {
         "cargo",
         &[
             "doc",
+            "--locked",
             "--no-deps",
             "--manifest-path",
             "crates/lint-fixture/Cargo.toml",

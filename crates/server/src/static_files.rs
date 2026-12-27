@@ -18,6 +18,8 @@ mod listing;
 mod range_impl;
 #[path = "static_response.rs"]
 mod response;
+#[path = "static_read.rs"]
+mod reader;
 
 use response::FileRepresentation;
 
@@ -229,12 +231,11 @@ impl StaticFilesInvoker {
         mode: RequestMode,
         headers: &BTreeMap<String, String>,
     ) -> Result<OperationOutput, DomainError> {
-        let file_meta = std::fs::metadata(file_path).map_err(|_err| not_found("static file not found"))?;
-        let file_len = usize::try_from(file_meta.len()).unwrap_or(usize::MAX);
-        if file_len > self.config.max_file_bytes {
-            return Err(file_too_large());
-        }
-        let bytes = std::fs::read(file_path).map_err(|_err| not_found("static file not readable"))?;
+        let (bytes, file_meta) = match reader::read_regular_capped(file_path, self.config.max_file_bytes) {
+            reader::CappedRead::Ready(ready) => ready,
+            reader::CappedRead::TooLarge => return Err(file_too_large()),
+            reader::CappedRead::Unavailable => return Err(not_found("static file not found")),
+        };
         let etag = compute_etag(&bytes);
         let content_type = content_type_for(logical_path);
         let content_disposition = self

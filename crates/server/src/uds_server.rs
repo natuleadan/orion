@@ -1,7 +1,7 @@
 //! Unix domain socket HTTP listener reusing the TCP connection pipeline.
 
 use std::net::SocketAddr;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::sync::Arc;
 
 use orion_contracts::{CancellationToken, DomainError, OperationInvoker};
@@ -16,6 +16,40 @@ use orion_mux::peer_auth::UdsPeerPolicy;
 use orion_runtime::HookRegistry;
 use crate::pipeline::Pipeline;
 use crate::route_policies::RoutePolicies;
+
+/// Accepts one connection, retrying transient failures (interrupted,
+/// aborted, or `EMFILE`/`ENFILE` descriptor exhaustion) with bounded
+/// exponential backoff until success, cancellation, or a permanent error.
+#[cfg(all(feature = "uds", unix))]
+async fn accept_with_retry(
+    listener: &tokio::net::UnixListener,
+    cancellation: &CancellationToken,
+) -> Result<Option<tokio::net::UnixStream>, DomainError> {
+    const INITIAL_BACKOFF_MS: u64 = 5;
+    const MAX_BACKOFF_MS: u64 = 250;
+    let mut backoff_ms = INITIAL_BACKOFF_MS;
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => return Ok(Some(stream)),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
+                ) || matches!(err.raw_os_error(), Some(23 | 24)) =>
+            {
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {}
+                    () = wait_cancelled(cancellation) => return Ok(None),
+                }
+                backoff_ms = backoff_ms.saturating_mul(2).min(MAX_BACKOFF_MS);
+            }
+            Err(_) => return Err(internal("unix accept failed")),
+        }
+    }
+}
 
 /// Serves HTTP/1.1 over a Unix domain socket with the same dispatch path as TCP.
 ///
@@ -62,8 +96,10 @@ pub async fn serve_http_unix_with_drain_ms(
     }
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
-                let (mut stream, _) = accepted.map_err(|_err| internal("unix accept failed"))?;
+            accepted = accept_with_retry(&listener, &cancellation) => {
+                let Some(mut stream) = accepted? else {
+                    continue;
+                };
                 let creds = match extract_unix_peer_credentials(&stream)
                     .and_then(|creds| policy.authorize(&creds).map(|()| creds))
                 {
@@ -111,7 +147,9 @@ pub async fn serve_http_unix_with_drain_ms(
                     policies.wss.as_deref(),
                     shutdown_drain_ms,
                 ).await;
-                let _ = std::fs::remove_file(&path);
+                if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_socket()) {
+                    let _ = std::fs::remove_file(&path);
+                }
                 return Ok(());
             }
         }

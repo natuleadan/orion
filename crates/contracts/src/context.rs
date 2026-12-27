@@ -2,11 +2,6 @@
 
 use crate::types::{Timestamp, Uuid};
 
-#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-use alloc::sync::Arc;
-#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-use core::sync::atomic::{AtomicBool, Ordering};
-
 /// Tenant isolation scope carried in [`CallContext`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
@@ -243,64 +238,8 @@ impl PortableAtomicU64 {
     }
 }
 
-/// Cooperative cancellation signal safe to share across async tasks.
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-#[derive(Debug, Clone)]
-pub struct CancellationToken {
-    cancelled: Arc<AtomicBool>,
-    parent: Option<Arc<Self>>,
-}
-
-#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-impl CancellationToken {
- /// Creates a new uncancelled token.
-    pub fn new() -> Self {
-        Self {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            parent: None,
-        }
-    }
-
- /// Creates an isolated child token that observes cancellation from `self`
- /// without propagating child cancellations back up to the parent or siblings.
-    #[must_use]
-    pub fn child(&self) -> Self {
-        Self {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            parent: Some(Arc::new(self.clone())),
-        }
-    }
-
- /// Triggers cancellation for all clones of this token.
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-    }
-
- /// Returns `true` when both tokens share the same underlying signal.
-    #[must_use]
-    pub fn same_token(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.cancelled, &other.cancelled)
-    }
-
- /// Returns `true` if cancellation has been requested on this token or an ancestor.
-    pub fn is_cancelled(&self) -> bool {
-        let mut current = Some(self);
-        while let Some(token) = current {
-            if token.cancelled.load(Ordering::Acquire) {
-                return true;
-            }
-            current = token.parent.as_deref();
-        }
-        false
-    }
-}
-
-#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-impl Default for CancellationToken {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+pub use crate::context_cancel::CancellationToken;
 
 /// Immutable per-request execution context.
 ///

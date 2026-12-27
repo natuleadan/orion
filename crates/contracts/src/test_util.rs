@@ -1,6 +1,9 @@
 //! Deterministic zero-dependency property-testing PRNG, shrinker, and synthetic clock.
 
 use core::cell::Cell;
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll};
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -290,5 +293,58 @@ impl AtomicClock {
 impl MonotonicClockPort for AtomicClock {
     fn now_ms(&self) -> u64 {
         self.millis.load()
+    }
+}
+
+/// Future that stays pending for a fixed number of polls, then yields its value.
+///
+/// Lets tests drop a future at an exact suspension point and observe the
+/// state left behind, for example whether a sink marked itself begun before
+/// its inner `begin` completed.
+///
+/// # Examples
+///
+/// ```
+/// use core::pin::pin;
+/// use core::task::{Context, Poll, Waker};
+/// use orion_contracts::test_util::CancelAtPoll;
+///
+/// let mut fut = pin!(CancelAtPoll::new(7_u8, 1));
+/// let waker = Waker::noop();
+/// let mut cx = Context::from_waker(waker);
+/// assert!(fut.as_mut().poll(&mut cx).is_pending());
+/// assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(7)));
+/// ```
+#[derive(Debug)]
+pub struct CancelAtPoll<T> {
+    value: Option<T>,
+    pending_polls: u32,
+}
+
+impl<T> CancelAtPoll<T> {
+    /// Creates a future pending for `pending_polls` polls, then ready with `value`.
+    #[must_use]
+    pub const fn new(value: T, pending_polls: u32) -> Self {
+        Self {
+            value: Some(value),
+            pending_polls,
+        }
+    }
+}
+
+impl<T: Unpin> Future for CancelAtPoll<T> {
+    type Output = T;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        if self.pending_polls > 0 {
+            self.pending_polls -= 1;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        Poll::Ready(
+            self.value
+                .take()
+                .expect("CancelAtPoll polled after completion"),
+        )
     }
 }

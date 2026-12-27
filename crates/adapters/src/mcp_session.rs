@@ -88,6 +88,22 @@ impl McpSessionStore {
         guard.remove(id).is_some()
     }
 
+    /// Evicts expired sessions and removes any matching notification buckets
+    /// while preserving the stateless (`""`) bucket.
+    pub(crate) fn prune_buckets(
+        &self,
+        notifications: &Mutex<BTreeMap<String, std::collections::VecDeque<String>>>,
+    ) {
+        let now = Instant::now();
+        let Ok(mut guard) = self.sessions.lock() else {
+            return;
+        };
+        guard.retain(|_, expires_at| now < *expires_at);
+        if let Ok(mut buckets) = notifications.lock() {
+            buckets.retain(|sid, _| sid.is_empty() || guard.contains_key(sid));
+        }
+    }
+
     fn next_unguessable_id(&self) -> String {
         let entropy_a = RandomState::new().build_hasher().finish();
         let entropy_b = RandomState::new().build_hasher().finish();
