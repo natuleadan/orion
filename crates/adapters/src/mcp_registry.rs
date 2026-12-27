@@ -81,6 +81,9 @@ pub(crate) fn render_tools(
         .map(|(name, policy)| {
             let mut obj = BTreeMap::new();
             obj.insert(String::from("name"), JsonValue::String(name.clone()));
+            if let Some(description) = &policy.description {
+                obj.insert(String::from("description"), JsonValue::String(description.clone()));
+            }
             obj.insert(
                 String::from("access"),
                 JsonValue::String(match policy.access {

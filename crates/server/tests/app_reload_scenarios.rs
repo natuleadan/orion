@@ -132,6 +132,11 @@ fn sighup_rotates_pem_material_through_tls_bridge() {
         "openssl identity generation failed: {}",
         String::from_utf8_lossy(&eph_output.stderr)
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&eph_key, std::fs::Permissions::from_mode(0o600)).expect("key permissions");
+    }
     let mut initial = ServerTlsConfig {
         cert_chain_pem: std::fs::read(&eph_cert).expect("cert"),
         private_key_pem: std::fs::read(&eph_key).expect("key"),
@@ -139,7 +144,7 @@ fn sighup_rotates_pem_material_through_tls_bridge() {
         min_tls_version: TlsMinVersion::default(), enable_early_data: false,
     };
     let bridge = Arc::new(TlsReloadBridge::new(&initial).expect("bridge"));
-    let source = PemReloadSource::new(eph_cert, eph_key);
+    let source = PemReloadSource::new(eph_cert.clone(), eph_key.clone());
     let config_path = std::env::temp_dir().join(format!("orion-tls-reload-{}.toml", std::process::id()));
     std::fs::write(&config_path, "max_connections = 32\nmax_concurrent_requests = 8\nrate_limit_per_minute = 120\ndisabled_features = []\ncors_origins = []\n").expect("config");
     let gate = Arc::new(FlagGateGuard::new(parse_operational_config(&std::fs::read_to_string(&config_path).expect("read")).expect("parse")));
@@ -158,6 +163,21 @@ fn sighup_rotates_pem_material_through_tls_bridge() {
     runtime.block_on(async {
         let server = tokio::spawn(async move { app.run().await });
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let rotated_output = std::process::Command::new("openssl")
+            .args([
+                "req", "-x509", "-newkey", "rsa:2048",
+                "-keyout", eph_key.to_str().expect("key path utf8"),
+                "-out", eph_cert.to_str().expect("cert path utf8"),
+                "-days", "1", "-nodes", "-config", eph_config.to_str().expect("config path utf8"),
+            ])
+            .output()
+            .expect("openssl rotation");
+        assert!(rotated_output.status.success(), "rotation identity: {}", String::from_utf8_lossy(&rotated_output.stderr));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&eph_key, std::fs::Permissions::from_mode(0o600)).expect("key permissions");
+        }
         let sent = std::process::Command::new("kill").arg("-HUP").arg(std::process::id().to_string())
             .status().expect("kill").success();
         assert!(sent);

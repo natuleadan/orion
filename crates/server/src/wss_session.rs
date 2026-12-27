@@ -87,10 +87,20 @@ pub(crate) fn unix_now_ms() -> u64 {
         .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// Upgrade authentication mode derived from gateway policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpgradeAuth {
+    /// Credentials are required whenever an auth router is configured.
+    Required,
+    /// Anonymous upgrades are explicitly allowed by gateway policy.
+    AnonymousAllowed,
+}
+
 #[cfg(feature = "auth")]
 pub(crate) fn resolve_upgrade_subject(
     request: &HttpRequest,
     auth: Option<&orion_auth::AuthRouter>,
+    mode: UpgradeAuth,
 ) -> Result<String, DomainError> {
     let Some(router) = auth else {
         return Ok(String::new());
@@ -102,7 +112,10 @@ pub(crate) fn resolve_upgrade_subject(
     let api_key = request.headers.get("x-api-key").map(String::as_str);
     let internal = request.headers.get("x-internal-token").map(String::as_str);
     if bearer.is_none() && api_key.is_none() && internal.is_none() {
-        return Ok(String::new());
+        if mode == UpgradeAuth::AnonymousAllowed {
+            return Ok(String::new());
+        }
+        return Err(DomainError::new(orion_contracts::ErrorKind::Unauthorized, "WSS_AUTH_REQUIRED", "websocket authentication required"));
     }
     let principal = router
         .authenticate(bearer, None, api_key, internal, None, 0)
@@ -113,6 +126,7 @@ pub(crate) fn resolve_upgrade_subject(
 #[cfg(not(feature = "auth"))]
 pub(crate) fn resolve_upgrade_subject(
     _request: &HttpRequest,
+    _mode: UpgradeAuth,
 ) -> Result<String, DomainError> {
     Ok(String::new())
 }

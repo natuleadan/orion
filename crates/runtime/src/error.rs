@@ -16,6 +16,10 @@ pub enum RuntimeError {
     ProviderNotFound,
  /// Fatal plugin failure aborting startup.
     PluginFatal,
+    /// Duplicate plugin name detected during boot validation.
+    PluginDuplicate,
+    /// Scheduler was explicitly aborted.
+    Aborted,
  /// Invalid cron expression or impossible calendar date.
     InvalidCronExpr,
  /// Bounded queue capacity reached.
@@ -49,6 +53,8 @@ impl fmt::Display for RuntimeError {
             Self::SingletonRequestCapture => f.write_str("singleton cannot capture request-scoped provider"),
             Self::ProviderNotFound => f.write_str("provider not registered"),
             Self::PluginFatal => f.write_str("fatal plugin initialization failure"),
+            Self::PluginDuplicate => f.write_str("duplicate plugin name"),
+            Self::Aborted => f.write_str("scheduler aborted"),
             Self::InvalidCronExpr => f.write_str("invalid cron expression"),
             Self::QueueFull => f.write_str("bounded runtime queue is full"),
             Self::ShutdownTriggered => f.write_str("runtime shutdown already triggered"),
@@ -83,6 +89,12 @@ impl From<RuntimeError> for DomainError {
             }
             RuntimeError::PluginFatal => {
                 (ErrorKind::Internal, "RT_PLUGIN_FATAL", "fatal plugin initialization error")
+            }
+            RuntimeError::PluginDuplicate => {
+                (ErrorKind::Conflict, "RT_PLUGIN_DUPLICATE", "duplicate plugin name")
+            }
+            RuntimeError::Aborted => {
+                (ErrorKind::Unavailable, "RT_ABORTED", "scheduler aborted")
             }
             RuntimeError::InvalidCronExpr => {
                 (ErrorKind::InvalidInput, "RT_INVALID_CRON", "invalid cron expression")

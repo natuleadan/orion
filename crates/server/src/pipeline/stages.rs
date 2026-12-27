@@ -8,7 +8,7 @@ use std::vec::Vec;
 
 use orion_contracts::{DomainError, ErrorKind, OperationOutput, TenantScope};
 use orion_crypto::sha256;
-use orion_resilience::{BulkheadPermit, FailurePolicy, RateLimitDimension, decide};
+use orion_resilience::{FailurePolicy, RateLimitDimension, decide};
 use orion_runtime::PipelineStage;
 use orion_security::{HeaderSanitize, canonicalize_path};
 
@@ -383,16 +383,6 @@ impl Pipeline {
         let subject = subject.unwrap_or("public");
         let supplied = req.headers().get("idempotency-key").map_or("public", String::as_str);
         format!("{}:{}|{}:{}|{}:{}|{}:{}|{}:{}", req.method().len(), req.method(), path.len(), path, tenant.len(), tenant, subject.len(), subject, supplied.len(), supplied)
-    }
-    pub(super)fn acquire_concurrency(&mut self) -> Result<Option<BulkheadPermit>, DomainError> {
-        if let Some(ref shedder) = self.shedder {
-            let in_flight = self.bulkhead.as_mut().map_or(0, |shared| shared.lock().active());
-            shedder.admit(in_flight).map_err(DomainError::from)?;
-        }
-        match self.bulkhead.as_mut() {
-            Some(shared) => shared.lock().try_acquire().map(Some).map_err(DomainError::from),
-            None => Ok(None),
-        }
     }
     /// Admits through exactly one breaker: the route breaker when the template
     /// has one, otherwise the global breaker (never both, so a half-open probe

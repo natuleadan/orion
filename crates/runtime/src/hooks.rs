@@ -395,9 +395,13 @@ impl ExtensionCatalog {
 
  /// Configures and registers every plugin, rolling back on fatal failure.
  ///
+ /// Duplicate names registered through [`Self::add`] are rejected before any
+ /// `configure` call, leaving the catalog in the terminal failed state.
+ ///
  /// # Errors
  ///
- /// Returns [`RuntimeError::PluginFatal`] on fatal failure or
+ /// Returns [`RuntimeError::PluginDuplicate`] on duplicate names,
+ /// [`RuntimeError::PluginFatal`] on fatal failure or
  /// [`RuntimeError::ShutdownTriggered`] when the registry is already shut down.
     pub fn boot(&mut self) -> Result<(), RuntimeError> {
         match self.state {
@@ -405,6 +409,11 @@ impl ExtensionCatalog {
             PluginState::Failed => return Err(RuntimeError::PluginFatal),
             PluginState::Shutdown => return Err(RuntimeError::ShutdownTriggered),
             PluginState::Ready => {}
+        }
+        let mut names = std::collections::BTreeSet::new();
+        if self.plugins.iter().any(|plugin| !names.insert(plugin.name())) {
+            self.state = PluginState::Failed;
+            return Err(RuntimeError::PluginDuplicate);
         }
         self.initialized.clear();
         for (index, plugin) in self.plugins.iter().enumerate() {

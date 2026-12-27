@@ -245,6 +245,8 @@ pub struct RoutePolicy {
     pub csrf: CsrfEnforcement,
     /// Prebuilt `Content-Security-Policy` value (via `CspBuilder::build`).
     pub csp: Option<String>,
+    /// Per-route concurrency bulkhead shared across policy clones.
+    pub bulkhead: Option<std::sync::Arc<orion_resilience::Bulkhead>>,
     /// Render the route CSP with a per-request script nonce when pipeline entropy is configured.
     pub csp_nonce: bool,
     /// Accepted credential kinds (`bearer`, `api_key`, `cookie`, `internal`); empty = any.
@@ -317,6 +319,12 @@ impl RoutePolicy {
     /// Sets the CORS policy for the route.
     #[must_use]
     pub fn with_cors(mut self, cors: CorsPolicy) -> Self { self.cors = Some(cors); self }
+    /// Caps concurrent handler executions for this route (`0` clamps to `1`).
+    #[must_use]
+    pub fn with_bulkhead_limit(mut self, max_concurrent: usize) -> Self {
+        self.bulkhead = Some(std::sync::Arc::new(orion_resilience::Bulkhead::new(max_concurrent.max(1))));
+        self
+    }
     /// Sets CSRF enforcement for the route.
     #[must_use]
     pub fn with_csrf(mut self, csrf: CsrfEnforcement) -> Self { self.csrf = csrf; self }

@@ -33,6 +33,9 @@ impl std::fmt::Debug for AppBuilder {
 #[path = "builder_auth_ext.rs"]
 mod auth_ext_impl;
 
+#[path = "builder_resilience_ext.rs"]
+mod resilience_ext;
+
 /// Explicit composition root for an Orion application.
 #[expect(clippy::struct_excessive_bools, reason = "independent builder toggles on a wide composition struct")]
 pub struct AppBuilder {
@@ -71,7 +74,7 @@ pub struct AppBuilder {
     shared_guards: crate::shared::SharedGuards,
     cancellation: CancellationToken, pub(crate) shutdown_drain_ms: u64, pub(crate) health_probe_timeout_ms: u64,
     pub(crate) transport_family: Option<crate::transport_profile::TransportFamily>, pub(crate) transport_profile: Option<crate::transport_profile::TransportProfile>,
-    hooks: Option<Arc<orion_runtime::HookRegistry>>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, pub(crate) response_compression: bool, pub(crate) compression_level: orion_codec::CompressionLevel, pub(crate) accept_control: Option<std::sync::Arc<crate::tcp_accept::AcceptControl>>, pub(crate) tcp_accept_options: crate::tcp_accept::TcpAcceptOptions,
+    hooks: Option<Arc<orion_runtime::HookRegistry>>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, breaker_observer: Option<Arc<dyn orion_resilience::BreakerObserver>>, pub(crate) response_compression: bool, pub(crate) compression_level: orion_codec::CompressionLevel, pub(crate) accept_control: Option<std::sync::Arc<crate::tcp_accept::AcceptControl>>, pub(crate) tcp_accept_options: crate::tcp_accept::TcpAcceptOptions,
     uds_peer_policy: Option<orion_mux::peer_auth::UdsPeerPolicy>,
     timeouts: crate::server_config::ServerTimeouts, pub(crate) timeout_exempt_paths: Vec<String>, pub(crate) h2_settings: crate::h2_settings::H2Settings, pub(crate) reuse_port: bool,
     pub(crate) http_limits: crate::server_config::HttpLimits, pub(crate) dispatch_profile: crate::server_config::DispatchProfile, pub(crate) header_case: crate::server_config::HeaderCasePolicy,
@@ -132,7 +135,7 @@ impl Default for AppBuilder {
             tls: None,
             #[cfg(feature = "rest-formats")]
             sse_hub: None,
-            hooks: None, uds_peer_policy: None, request_scope: None, response_compression: false, compression_level: orion_codec::CompressionLevel::Default,
+            hooks: None, uds_peer_policy: None, request_scope: None, breaker_observer: None, response_compression: false, compression_level: orion_codec::CompressionLevel::Default,
             container: None, transport_family: None, transport_profile: None,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             reload: None,
@@ -233,17 +236,6 @@ impl AppBuilder {
         self
     }
 
-    /// Shares one policy-guard set across every pipeline the factory builds.
-    ///
-    /// The bundle is installed per listener: all connections served from this
-    /// composition observe the same rate-limit, breaker, idempotency and
-    /// brute-force state instead of resetting it on every request.
-    #[must_use]
-    pub fn with_shared_guards(mut self, guards: crate::shared::SharedGuards) -> Self {
-        self.shared_guards = guards;
-        self
-    }
-
     /// Attaches request-scoped providers to every pipeline the factory builds.
     #[must_use]
     pub fn with_request_scope(mut self, registry: Arc<crate::scoped_providers::ScopedProviderRegistry>) -> Self { self.request_scope = Some(registry); self }
@@ -323,17 +315,18 @@ impl AppBuilder {
         let (unshared_factory, admission, trusted_proxies, live_trusted_proxies, mut shared_guards) =
             self.compose_guards_and_config(base_factory); #[cfg(all(feature = "resilience", feature = "toml-config"))] let live_gate_snapshot = self.live_config.clone().or_else(|| self.reload.as_ref().and_then(|cfg| cfg.config.as_ref().map(|(_, gate)| Arc::clone(gate)))).or_else(|| self.config_handle.as_ref().map(|(_, gate)| Arc::clone(gate))); #[cfg(all(feature = "resilience", feature = "toml-config"))] let operational_snapshot = self.operational.clone().or_else(|| live_gate_snapshot.as_ref().map(|gate| gate.config()));
         let profile = self.transport_profile.take().or_else(|| self.transport_family.map(crate::transport_profile::TransportProfile::for_family));
-        if let Some(profile) = profile { if self.transport_family.is_none() { self.transport_family = Some(profile.family()); } shared_guards.fill_missing(profile.shared_guards()); }
+        if let Some(ref profile) = profile { if self.transport_family.is_none() { self.transport_family = Some(profile.family()); } shared_guards.fill_missing(profile.shared_guards()); }
         let shared = Arc::new(shared_guards);
         let outcome_metrics = self.metrics_opt_ins.red || self.metrics_opt_ins.status || self.metrics_opt_ins.duration || self.metrics_registry.is_some();
-        let family_factory = crate::transport_quotas::apply_family(unshared_factory, self.transport_family);
-        let request_scope = self.request_scope.clone();
+        let family_factory = crate::transport_quotas::apply_family_and_profile(unshared_factory, self.transport_family, profile);
+        let request_scope = self.request_scope.clone(); let factory_breaker_observer = self.breaker_observer.clone();
         let bypass_unmatched_requests = self.bypass_unmatched_requests; let csrf_signing_key = self.csrf_signing_key; let auth_challenge_mode = self.auth_challenge_mode; let factory_app_state = self.app_state.clone(); let factory_json_codec = self.json_codec.clone(); let factory_error_renderer = self.error_renderer.clone(); let factory_max_body = self.default_max_body_bytes; let factory_default_layout = self.default_layout.clone(); let csrf_cookie_mode = self.csrf_cookie_mode; let csrf_token_ttl_secs = self.csrf_token_ttl_secs; let csrf_same_site = self.csrf_same_site; let csrf_unsigned_opt_out = self.csrf_unsigned_opt_out; let csp_nonce_entropy = self.csp_nonce_entropy.clone();
         let panic_sink = match self.panic_reporting_mode { crate::pipeline::PanicReportingMode::LogToSink => self.logger.as_ref().map(crate::app_logger::AppLogger::sink), crate::pipeline::PanicReportingMode::Silent => None };
         let factory: Arc<dyn Fn() -> Pipeline + Send + Sync> = Arc::new(move || {
             let pipeline = family_factory().with_shared_bundle(&shared).with_request_scope_opt(request_scope.clone());
             let pipeline = match csrf_signing_key { Some(key) => pipeline.with_csrf_signing_key(key), None => pipeline }; let pipeline = match csrf_cookie_mode { Some(mode) => pipeline.with_csrf_cookie_issuance(mode), None => pipeline }; let pipeline = if csrf_unsigned_opt_out { pipeline.with_unsigned_csrf_tokens() } else { pipeline }; let pipeline = match csrf_token_ttl_secs { Some(ttl) => pipeline.with_csrf_token_ttl(ttl), None => pipeline }; let pipeline = match csrf_same_site { Some(site) => pipeline.with_csrf_cookie_same_site(site), None => pipeline };
             let pipeline = match &csp_nonce_entropy { Some(entropy) => pipeline.with_csp_nonce_entropy(Arc::clone(entropy)), None => pipeline };
+            let pipeline = match &factory_breaker_observer { Some(observer) => pipeline.with_breaker_observer(Arc::clone(observer)), None => pipeline };
             let pipeline = pipeline.with_auth_challenge_mode(auth_challenge_mode);
             let pipeline = if bypass_unmatched_requests == crate::pipeline::BypassUnmatchedRequests::On { pipeline.with_bypass_unmatched_requests() } else { pipeline };
             let pipeline = match &factory_app_state { Some(state) => pipeline.with_app_state(Arc::clone(state)), None => pipeline };

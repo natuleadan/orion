@@ -215,7 +215,8 @@ fn call() -> OperationCall {
             format!("http://127.0.0.1:{port}/orders"),
         )
         .json_body("{}")
-        .with_retry(orion_resilience::RetryPolicy::new(2, 1, 10));
+        .with_retry(orion_resilience::RetryPolicy::new(2, 1, 10))
+        .with_retry_predicate(orion_resilience::any_failure_predicate());
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

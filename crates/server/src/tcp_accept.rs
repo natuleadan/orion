@@ -70,7 +70,17 @@ impl AcceptControl {
 /// linger requests an abortive close. TCP keep-alive idle/interval are
 /// applied best-effort only with the `socket-keepalive` feature; without it
 /// they are recorded but not applied, so no socket option is forced.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TcpNodelay {
+    /// Enable `TCP_NODELAY` (default).
+    Enabled,
+    /// Leave Nagle enabled.
+    Disabled,
+}
+
+/// Optional per-socket options applied to every accepted connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TcpAcceptOptions {
     /// Idle time before TCP keep-alive probes start, or zero to disable.
     pub keepalive_idle: Duration,
@@ -80,11 +90,32 @@ pub struct TcpAcceptOptions {
     pub keepalive_retries: u32,
     /// Linger duration on close, or `None` to leave the default.
     pub linger: Option<Duration>,
+    /// `TCP_NODELAY` policy applied on accept (enabled by default).
+    pub nodelay: TcpNodelay,
+}
+
+impl Default for TcpAcceptOptions {
+    fn default() -> Self {
+        Self {
+            keepalive_idle: Duration::ZERO,
+            keepalive_interval: Duration::ZERO,
+            keepalive_retries: 0,
+            linger: None,
+            nodelay: TcpNodelay::Enabled,
+        }
+    }
 }
 
 impl TcpAcceptOptions {
+    /// Sets the `TCP_NODELAY` policy for accepted sockets.
+    #[must_use]
+    pub const fn with_nodelay(mut self, nodelay: TcpNodelay) -> Self {
+        self.nodelay = nodelay;
+        self
+    }
+
     fn apply(&self, stream: &TcpStream) {
-        let _ = stream.set_nodelay(true);
+        let _ = stream.set_nodelay(matches!(self.nodelay, TcpNodelay::Enabled));
         #[expect(deprecated, reason = "linger is an explicit opt-in to abortive or bounded close")]
         {
             let _ = stream.set_linger(self.linger);
@@ -300,7 +331,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral");
         let addr = listener.local_addr().expect("local addr");
         let client = tokio::spawn(async move { TcpStream::connect(addr).await.expect("connect") });
-        let options = TcpAcceptOptions { keepalive_idle: Duration::ZERO, keepalive_interval: Duration::ZERO, keepalive_retries: 0, linger: Some(Duration::ZERO) };
+        let options = TcpAcceptOptions { keepalive_idle: Duration::ZERO, keepalive_interval: Duration::ZERO, keepalive_retries: 0, linger: Some(Duration::ZERO), ..TcpAcceptOptions::default() };
         let (server, _peer) = accept_tcp_with_options(&listener, options, None).await;
         assert!(server.nodelay().expect("nodelay query"), "nodelay stays enabled");
         assert_eq!(server.linger().expect("linger query"), Some(Duration::ZERO), "zero linger is applied");
@@ -310,6 +341,17 @@ mod tests {
         assert_eq!(default_socket.linger().expect("default linger query"), None, "default options leave linger unset");
         let _second = second.await.expect("second client task");
     }
+    #[tokio::test]
+    async fn accept_tcp_with_options_honors_nodelay_disabled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = tokio::spawn(async move { TcpStream::connect(addr).await.expect("connect") });
+        let options = TcpAcceptOptions::default().with_nodelay(TcpNodelay::Disabled);
+        let (server, _peer) = accept_tcp_with_options(&listener, options, None).await;
+        assert!(!server.nodelay().expect("nodelay query"), "disabled nodelay is applied");
+        let _client = client.await.expect("client task");
+    }
+
     #[cfg(all(feature = "socket-keepalive", unix))]
     #[tokio::test]
     async fn accept_tcp_with_options_applies_keepalive_when_configured() {
@@ -321,6 +363,7 @@ mod tests {
             keepalive_interval: Duration::from_secs(3),
             keepalive_retries: 4,
             linger: None,
+            ..TcpAcceptOptions::default()
         };
         let (server, _peer) = accept_tcp_with_options(&listener, options, None).await;
         let (time, interval, enabled) = keepalive_status(&server).expect("keepalive status readable");

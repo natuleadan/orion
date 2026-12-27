@@ -79,12 +79,12 @@ pub fn transport_kinds_predicate() -> RetryPredicateFn {
     })
 }
 
-/// Predicate for status-driven loops: retries `429` and `5xx`
-/// responses, never transport failures.
+/// Predicate for status-driven loops: retries `408`, `429` and
+/// `5xx` responses, never transport failures.
 #[must_use]
 pub fn server_status_predicate() -> RetryPredicateFn {
     Arc::new(|context: &RetryContext| {
-        matches!(context.signal, RetrySignal::Status(status) if status == 429 || status >= 500)
+        matches!(context.signal, RetrySignal::Status(status) if status == 408 || status == 429 || status >= 500)
     })
 }
 

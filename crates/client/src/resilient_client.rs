@@ -228,7 +228,7 @@ impl ResilientClient {
                 method_class: orion_resilience::method_class_for(&draft.verb),
             };
             let Some(delay) = policy.delay_for_attempt_with_entropy(attempt, now_ms() ^ u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                .filter(|_| orion_resilience::transport_kinds_predicate().should_retry(&context))
+                .filter(|_| orion_resilience::idempotent_only(orion_resilience::transport_kinds_predicate()).should_retry(&context))
             else {
                 return result;
             };

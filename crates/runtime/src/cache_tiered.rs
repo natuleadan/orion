@@ -1,6 +1,7 @@
 //! Two-tier cache with guarded reads and read-through loading.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use orion_contracts::{BoxFuture, CacheStore, DomainError, EntropySource, PubSubPort};
@@ -23,6 +24,11 @@ pub enum CacheRead {
 }
 
 /// Two-tier cache (`L1` + optional `L2`) with all 6 cache defenses.
+///
+/// Clones share the in-flight load registry and a conservative global
+/// invalidation epoch: an invalidation on one clone discards any in-flight
+/// publication on every clone rather than publishing stale data.
+#[derive(Clone)]
 pub struct TieredCache<L1: CacheStore, L2: CacheStore = InMemoryCacheStore> {
     l1: L1,
     l2: Option<L2>,
@@ -32,6 +38,7 @@ pub struct TieredCache<L1: CacheStore, L2: CacheStore = InMemoryCacheStore> {
     pending_del_prefixes: VecDeque<String>,
     bloom: Option<BloomFilter>,
     load_flights: Arc<LoadFlights>,
+    generation: Arc<AtomicU64>,
 }
 
 impl<L1: CacheStore, L2: CacheStore> std::fmt::Debug for TieredCache<L1, L2> {
@@ -66,6 +73,7 @@ impl<L1: CacheStore> TieredCache<L1, InMemoryCacheStore> {
             pending_del_prefixes: VecDeque::new(),
             bloom: None,
             load_flights: Arc::new(LoadFlights::new()),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -82,6 +90,7 @@ impl<L1: CacheStore, L2: CacheStore> TieredCache<L1, L2> {
             pending_del_prefixes: VecDeque::new(),
             bloom: None,
             load_flights: Arc::new(LoadFlights::new()),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -126,12 +135,20 @@ impl<L1: CacheStore, L2: CacheStore> TieredCache<L1, L2> {
         if self.l2_breaker.allow(now_ms, None).is_err() {
             return Ok(CacheRead::Miss);
         }
+        let epoch = self.generation.load(Ordering::Acquire);
         match l2.get(key).await {
             Ok(Some(raw)) => {
                 self.l2_breaker.record_outcome(CallOutcome::Success, now_ms, None);
                 let decoded = self.decode_envelope(key, &raw, CacheSource::L2).await;
+                if self.generation.load(Ordering::Acquire) != epoch {
+                    return Ok(CacheRead::Miss);
+                }
                 if matches!(decoded, CacheRead::Hit(_)) {
                     let _ = self.l1.set(key, &raw, 30_000).await;
+                    if self.generation.load(Ordering::Acquire) != epoch {
+                        let _ = self.l1.remove_by_prefix(key).await;
+                        return Ok(CacheRead::Miss);
+                    }
                 }
                 Ok(decoded)
             }
@@ -202,6 +219,11 @@ impl<L1: CacheStore, L2: CacheStore> TieredCache<L1, L2> {
  /// leader that dies without publishing closes the flight and followers
  /// observe a closed-flight error instead of hanging.
  ///
+ /// If the shared invalidation epoch changes while the loader runs, the
+ /// leader discards the write (evicting any raced entry), returns its value
+ /// only to its own caller, and publishes `CACHE_LOAD_INVALIDATED` to
+ /// followers instead of stale data; the next read recomputes.
+ ///
  /// # Errors
  ///
  /// Returns the leader's loader error (shared with followers), an L1 store
@@ -224,11 +246,26 @@ impl<L1: CacheStore, L2: CacheStore> TieredCache<L1, L2> {
             CacheRead::Miss => match self.load_flights.begin(key) {
                 LoadBegin::Follower(cell) => await_flight(&cell).await,
                 LoadBegin::Leader(guard) => {
+                    let epoch = self.generation.load(Ordering::Acquire);
                     let result = match loader().await {
-                        Ok(value) => match self.set_with_jitter(key, &value, ttl_ms, entropy).await {
-                            Ok(()) => Ok(value),
-                            Err(err) => Err(err),
-                        },
+                        Ok(value) => {
+                            if self.generation.load(Ordering::Acquire) != epoch {
+                                self.discard_stale_write(key).await;
+                                guard.publish(Err(load_invalidated_error()));
+                                return Ok(value);
+                            }
+                            match self.set_with_jitter(key, &value, ttl_ms, entropy).await {
+                                Ok(()) => {
+                                    if self.generation.load(Ordering::Acquire) != epoch {
+                                        self.discard_stale_write(key).await;
+                                        guard.publish(Err(load_invalidated_error()));
+                                        return Ok(value);
+                                    }
+                                    Ok(value)
+                                }
+                                Err(err) => Err(err),
+                            }
+                        }
                         Err(err) => Err(err),
                     };
                     guard.publish(result.clone());
@@ -248,6 +285,7 @@ impl<L1: CacheStore, L2: CacheStore> TieredCache<L1, L2> {
         prefix: &str,
         pubsub: Option<&dyn PubSubPort>,
     ) -> Result<u64, DomainError> {
+        self.generation.fetch_add(1, Ordering::AcqRel);
         let removed = self.l1.remove_by_prefix(prefix).await?;
         if let Some(ref l2) = self.l2
             && l2.remove_by_prefix(prefix).await.is_err()
@@ -302,6 +340,15 @@ impl<L1: CacheStore, L2: CacheStore> TieredCache<L1, L2> {
         self.l1.set(key, value, ttl_ms).await
     }
 
+    async fn discard_stale_write(&self, key: &str) {
+        // Bloom filters only admit false positives, never false negatives, so
+        // a raced insert stays safe without removal on the conservative epoch.
+        let _ = self.l1.remove_by_prefix(key).await;
+        if let Some(ref l2) = self.l2 {
+            let _ = l2.remove_by_prefix(key).await;
+        }
+    }
+
     /// Decodes a raw envelope from the given tier, evicting corrupt entries.
     ///
     /// Returns [`CacheRead::Miss`] for short envelopes, schema mismatch or a
@@ -334,6 +381,14 @@ impl<L1: CacheStore, L2: CacheStore> TieredCache<L1, L2> {
             let _ = l2.remove_by_prefix(key).await;
         }
     }
+}
+
+fn load_invalidated_error() -> DomainError {
+    DomainError::new(
+        orion_contracts::ErrorKind::Unavailable,
+        "CACHE_LOAD_INVALIDATED",
+        "cache load invalidated before publication",
+    )
 }
 
 /// Applies deterministic `±5%` TTL jitter using [`EntropySource`].

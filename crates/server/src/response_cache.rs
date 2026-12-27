@@ -61,8 +61,10 @@ pub struct ResponseCache {
     route_ttls: Vec<(String, u64)>,
     in_flight: Arc<Mutex<BTreeMap<String, InFlightLeader>>>,
     short_circuit_hits: Arc<Mutex<BTreeMap<ShortCircuitKey, usize>>>,
+    request_generations: Arc<RequestGenerations>,
     coalesce_timeout_ms: u64,
     max_bytes: usize, invalidator: Option<InvalidationFn>, integrity: Arc<envelope::CacheIntegrityCounters>,
+    generation: CacheGeneration,
 }
 
 impl std::fmt::Debug for ResponseCache {
@@ -104,8 +106,10 @@ impl ResponseCache {
             route_ttls: Vec::new(),
             in_flight: Arc::new(Mutex::new(BTreeMap::new())),
             short_circuit_hits: Arc::new(Mutex::new(BTreeMap::new())),
+            request_generations: Arc::new(RequestGenerations::new()),
             coalesce_timeout_ms: 5_000,
             max_bytes: 1_048_576, invalidator: None, integrity: Arc::new(envelope::CacheIntegrityCounters::default()),
+            generation: CacheGeneration::new(),
         }
     }
 
@@ -214,7 +218,7 @@ impl ResponseCache {
     ///
     /// Propagates a panic from the store's `remove_by_prefix`.
     pub async fn invalidate_prefix(&self) -> Result<u64, DomainError> {
-        self.store.remove_by_prefix(&format!("{}|", self.prefix)).await
+        invalidate_route_prefix(self.store.as_ref(), &self.generation, &self.prefix).await
     }
 
     fn key(
@@ -252,6 +256,11 @@ impl ResponseCache {
 
 #[path = "response_cache_envelope.rs"]
 mod envelope;
+#[path = "response_cache_generation.rs"]
+mod generation_impl;
+use generation_impl::{
+    CacheGeneration, RequestGenerations, evict_corrupt_key, invalidate_route_prefix,
+};
 
 use envelope::{decode_output_with_age, encode_output, hex_encode};
 
@@ -309,6 +318,8 @@ impl InvocationInterceptor for ResponseCache {
             if has_credential(headers, &call.metadata) {
                 return Ok(InterceptDecision::Continue);
             }
+            let key = self.key(ctx, call, headers);
+            self.request_generations.remember(&key, *ctx.correlation_id().get().as_bytes(), self.generation.current());
             // A client forbidding reuse (`no-cache`, `no-store`, or
             // `max-age=0`) skips the read and goes straight downstream.
             let request_cc = format!(
@@ -319,7 +330,6 @@ impl InvocationInterceptor for ResponseCache {
             if cache_read_bypassed(&request_cc) {
                 return Ok(InterceptDecision::Continue);
             }
-            let key = self.key(ctx, call, headers);
             if let Ok(Some(bytes)) = self.store.get(&key).await {
                 if let Some((mut output, age)) = decode_output_with_age(&bytes) {
                     if let Some(age_secs) = age { output.metadata.insert(String::from("age"), age_secs.to_string()); }
@@ -327,6 +337,7 @@ impl InvocationInterceptor for ResponseCache {
                     return Ok(InterceptDecision::ShortCircuit(output));
                 }
                 self.integrity.record_corrupt_read();
+                evict_corrupt_key(self.store.as_ref(), &key).await;
             }
             let wait_rx = {
                 let mut guard = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
@@ -363,6 +374,7 @@ impl InvocationInterceptor for ResponseCache {
                         return Ok(InterceptDecision::ShortCircuit(output));
                     }
                     self.integrity.record_corrupt_read();
+                    evict_corrupt_key(self.store.as_ref(), &key).await;
                 }
                 // Previous leader exited without storing (e.g. error/uncacheable/drop):
                 // claim leadership cleanly if the slot is empty or expired.
@@ -405,8 +417,14 @@ impl InvocationInterceptor for ResponseCache {
             if invalidated {
                 let _ = self.invalidate_prefix().await;
             }
+            let current_generation = self.generation.current();
+            let request_generation =
+                key.as_deref().and_then(|cache_key| {
+                    self.request_generations.take(cache_key, *ctx.correlation_id().get().as_bytes())
+                });
             if !invalidated
                 && !from_short_circuit
+                && request_generation.is_some_and(|started| started == current_generation)
                 && let Ok(output) = outcome
                 && let Some(cache_key) = key.as_deref()
             {
@@ -432,9 +450,12 @@ impl InvocationInterceptor for ResponseCache {
                         effective_cache_ttl_ms(self.route_ttl_ms(&call.operation), &joined_cache_control)
                     && let Some(encoded) = encode_output(output)
                     && (self.max_bytes == 0 || encoded.len() <= self.max_bytes)
-                    && self.store.set(cache_key, &encoded, ttl_ms).await.is_err()
                 {
-                    self.integrity.record_write_failure();
+                    if self.store.set(cache_key, &encoded, ttl_ms).await.is_err() {
+                        self.integrity.record_write_failure();
+                    } else if self.generation.current() != current_generation {
+                        evict_corrupt_key(self.store.as_ref(), cache_key).await;
+                    }
                 }
             }
             if !from_short_circuit
@@ -453,44 +474,5 @@ impl InvocationInterceptor for ResponseCache {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use orion_contracts::OperationOutput;
-
-    use super::envelope::{decode_output, encode_output};
-
-    fn output() -> OperationOutput {
-        OperationOutput {
-            status: 200,
-            payload: b"rows".to_vec(),
-            metadata: BTreeMap::from([
-                (String::from("content-type"), String::from("application/json")),
-                (String::from("location"), String::from("/orders/1")),
-            ]),
-        }
-    }
-
-    #[test]
-    fn envelope_roundtrips_status_metadata_and_payload() {
-        let encoded = encode_output(&output()).expect("encodable");
-        let decoded = decode_output(&encoded).expect("decodable");
-        assert_eq!(decoded, output());
-    }
-
-    #[test]
-    fn corrupt_or_foreign_envelopes_miss() {
-        assert_eq!(decode_output(&[1]), None, "truncated header");
-        assert_eq!(decode_output(&[9, 0, 200, 0, 0]), None, "unknown version");
-        assert_eq!(decode_output(&[1, 0]), None, "truncated status");
-        let legacy = [0_u8, 200, b'r', b'o'];
-        assert_eq!(decode_output(&legacy), None, "pre-version envelope rejected");
-        let mut error_status = Vec::from([2_u8]);
-        error_status.extend_from_slice(&0_u64.to_be_bytes());
-        error_status.extend_from_slice(&500_u16.to_be_bytes());
-        error_status.extend_from_slice(&0_u16.to_be_bytes());
-        assert_eq!(decode_output(&error_status), None, "status >= 400 never served");
-        let truncated_meta = [1_u8, 0, 200, 0, 1, 0, 5, b'a'];
-        assert_eq!(decode_output(&truncated_meta), None, "truncated metadata");
-    }
-}
+#[path = "response_cache_tests.rs"]
+mod tests;

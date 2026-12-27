@@ -200,4 +200,38 @@ mod tests {
         assert!(!config().enable_early_data, "default config keeps 0-RTT off");
         assert!(config().with_early_data().enable_early_data, "explicit opt-in enables it");
     }
+    #[test]
+    fn tls13_only_acceptor_rejects_tls12_client_handshake() {
+        use rustls::pki_types::pem::PemObject;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        runtime.block_on(async {
+        let base = config();
+        let mut strict = base.clone();
+        strict.min_tls_version = TlsMinVersion::Tls13;
+        let live = ReloadableTlsAcceptor::new(&strict).expect("strict acceptor");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let _ = live.acceptor().accept(stream).await;
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in rustls::pki_types::CertificateDer::pem_slice_iter(&base.cert_chain_pem) {
+            roots.add(cert.expect("cert der")).expect("root add");
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .expect("tls12 client config")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+        let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let name = rustls::pki_types::ServerName::try_from(String::from("localhost")).expect("name");
+        assert!(connector.connect(name, stream).await.is_err(), "TLS 1.2 handshake rejected");
+        let _ = server.await;
+        });
+    }
+
 }

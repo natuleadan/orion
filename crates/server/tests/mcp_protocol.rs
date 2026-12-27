@@ -28,12 +28,12 @@ const ID_SCHEMA: SchemaDescriptor = SchemaDescriptor { name: "thing", unknown_fi
  assert_eq!(orion_adapters::JsonRpcErrorCode::ParseError as i32, -32_700, "parse error code");
  assert_eq!(orion_adapters::JsonRpcErrorCode::InvalidParams as i32, -32_602, "invalid params code"); let guard = orion_adapters::McpOriginGuard::new(["https://app.example"]);
  assert!(guard.validate_origin(Some("https://app.example")).is_ok(), "allowed origin"); assert!(guard.validate_origin(None).is_err(), "missing origin fails closed");
- let policy = orion_adapters::ToolPolicy::new(None::<String>, orion_adapters::ToolAccess::ReadOnly, 4); assert!(policy.check(None, orion_adapters::ToolCallKind::Write, 1).is_err(), "read-only tool blocks write");
+ let policy = orion_adapters::ToolPolicy::new(None::<String>, orion_adapters::ToolAccess::ReadOnly, 4).with_readonly_tool(); assert!(policy.check(None, orion_adapters::ToolCallKind::Write, 1).is_err(), "read-only tool blocks write");
 }
 
 #[test] fn mcp_origin_tool_policy_and_notifications() {
  let guard = orion_adapters::McpOriginGuard::new(["https://app.example"]).with_max_batch_size(2); assert!(guard.validate_request(Some("app.example"), Some("https://app.example"), None, None, 2).is_ok(), "request accepted");
- assert!(guard.validate_request(None, Some("https://app.example"), None, None, 3).is_err(), "batch size capped"); let ro = orion_adapters::ToolPolicy::new(Some("admin"), orion_adapters::ToolAccess::ReadOnly, 10);
+ assert!(guard.validate_request(None, Some("https://app.example"), None, None, 3).is_err(), "batch size capped"); let ro = orion_adapters::ToolPolicy::new(Some("admin"), orion_adapters::ToolAccess::ReadOnly, 10).with_readonly_tool();
  assert!(ro.check(Some("viewer"), orion_adapters::ToolCallKind::Read, 1).is_err(), "role enforced"); assert!(ro.check(Some("admin"), orion_adapters::ToolCallKind::Write, 11).is_err(), "payload cap enforced");
  assert!(orion_adapters::is_jsonrpc_notification(None), "absent id is notification");
 }

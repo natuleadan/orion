@@ -43,3 +43,45 @@ fn plugin_try_add_rejects_duplicate_names_and_inventories() {
     assert_eq!(descriptors[0].version, "0.0.0");
     assert_eq!(descriptors[1].version, "0.0.0");
 }
+
+#[test]
+fn boot_rejects_add_duplicates_before_configuring_any_plugin() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingPlugin {
+        name: &'static str,
+        configured: Arc<AtomicUsize>,
+    }
+
+    impl OrionPlugin for CountingPlugin {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn configure(&self) -> Result<(), ExtensionFault> {
+            self.configured.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn register(&self) -> Result<(), ExtensionFault> {
+            Ok(())
+        }
+
+        fn shutdown(&self) {}
+    }
+
+    let configured = Arc::new(AtomicUsize::new(0));
+    let mut catalog = ExtensionCatalog::new();
+    catalog.add(Arc::new(CountingPlugin {
+        name: "alpha",
+        configured: Arc::clone(&configured),
+    }));
+    catalog.add(Arc::new(CountingPlugin {
+        name: "alpha",
+        configured: Arc::clone(&configured),
+    }));
+    assert_eq!(catalog.boot(), Err(orion_runtime::RuntimeError::PluginDuplicate));
+    assert_eq!(configured.load(Ordering::SeqCst), 0, "no plugin configured on duplicate");
+    assert_eq!(catalog.boot(), Err(orion_runtime::RuntimeError::PluginFatal), "failed state is terminal");
+    assert_eq!(configured.load(Ordering::SeqCst), 0);
+}

@@ -297,6 +297,16 @@ impl ServerlessApp {
             );
         }
         if let Some((status, body, headers)) = crate::http_dispatch::get_only_rejection(&http_request, policies) { return ServerlessResponse { status, headers, body }; }
+        let max_body = (self.factory)().effective_max_body_bytes(&http_request.path);
+        if http_request.body.len() > max_body {
+            let error = DomainError::new(ErrorKind::PayloadTooLarge, "HTTP_BODY_TOO_LARGE", "request body too large");
+            return self.reject_early(&error, &request_id, ts_ms, started, log_capture.as_ref(), span_capture.as_ref());
+        }
+        let body = std::mem::take(&mut http_request.body);
+        match crate::http_gunzip::decode_gzip_if_needed(&mut http_request.headers, body, max_body, &policies.request_decoders) {
+            Ok(decoded) => http_request.body = decoded,
+            Err(error) => return self.reject_early(&error, &request_id, ts_ms, started, log_capture.as_ref(), span_capture.as_ref()),
+        }
         let query_credential_slot: Option<Arc<std::sync::atomic::AtomicBool>> = Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let outcome = crate::request_hooks::dispatch_with_hooks_tracked(
             &self.mux, self.invoker.as_ref(), self.factory.as_ref(), &mut http_request, peer, policies, &cancellation,
@@ -431,68 +441,5 @@ impl core::fmt::Debug for ServerlessApp {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-
-    use orion_contracts::{
-        BoxFuture, CallContext, DomainError, OperationCall, OperationInvoker, OperationOutput,
-    };
-
-    use super::{ServerlessApp, ServerlessRequest};
-    use orion_mux::mux::{HttpProtocolAdapter, MatchPriority, ProtocolMux};
-    use crate::pipeline::Pipeline;
-    use crate::route_policies::RoutePolicies;
-
-    #[derive(Debug)]
-    struct Echo;
-
-    impl OperationInvoker for Echo {
-        fn invoke<'a>(
-            &'a self,
-            _ctx: &'a CallContext,
-            call: OperationCall,
-        ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
-            Box::pin(async move {
-                Ok(OperationOutput { status: 200, payload: call.payload, metadata: BTreeMap::new() })
-            })
-        }
-    }
-
-    #[derive(Debug)]
-    struct SrvMeta;
-
-    impl HttpProtocolAdapter for SrvMeta {
-        fn name(&self) -> &'static str {
-            "srv-meta"
-        }
-        fn matches_http(&self, _method: &str, _path: &str, _upgrade: Option<&str>) -> MatchPriority {
-            MatchPriority::NoMatch
-        }
-        fn routes_metadata(&self) -> &'static [(&'static str, &'static str)] {
-            &[("GET", "/srv/{id}")]
-        }
-    }
-
-    #[tokio::test]
-    async fn configured_policies_reach_modelled_dispatch() {
-        let mut mux = ProtocolMux::new();
-        mux.register_http(Box::new(SrvMeta));
-        let policies = RoutePolicies { metrics_opt_ins: crate::route_policies::MetricsOptIns { status: true, ..Default::default() }, ..RoutePolicies::default() };
-        let app = ServerlessApp::new(mux, Arc::new(Echo), Arc::new(Pipeline::new))
-            .with_policies(policies);
-        let response = app
-            .handle(ServerlessRequest::new("GET", "/srv/widget"))
-            .await;
-        assert_eq!(
-            response.status, 200,
-            "modelled dispatch succeeds, body: {}",
-            String::from_utf8_lossy(&response.body)
-        );
-        let rendered = crate::http_metrics::render_route_status();
-        assert!(
-            rendered.contains("route=\"/srv/{id}\""),
-            "caller policies were applied: {rendered}"
-        );
-    }
-}
+#[path = "serverless_tests.rs"]
+mod tests;

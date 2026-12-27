@@ -69,7 +69,7 @@ impl OutboundHttpClient {
     /// runs one pinned exchange, returning the raw (still encoded)
     /// body for the caller's status policy to finalize.
     #[expect(clippy::too_many_arguments, reason = "pinned exchange mirrors the fetch parameter style plus the mutator policy")]
-    pub(super) fn pinned_exchange(
+    pub(crate) fn pinned_exchange(
         &self,
         url: &str,
         verb: &str,
@@ -272,11 +272,24 @@ fn redirect_next(
         .iter()
         .filter(|(name, _)| {
             !(strip_entity_headers && (name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("content-type")))
-                && !(cross_host && (name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie")))
+                && !(cross_host && is_sensitive_redirect_header(name))
         })
         .cloned()
         .collect();
     Ok(RedirectStep::Follow(RedirectNext { url: next_url, verb: next_verb, body: next_body, headers }))
+}
+
+fn is_sensitive_redirect_header(name: &str) -> bool {
+    [
+        "authorization",
+        "cookie",
+        "proxy-authorization",
+        "x-api-key",
+        "x-auth-token",
+        "x-access-token",
+    ]
+    .iter()
+    .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
 }
 
 fn next_authority(url: &str) -> String {

@@ -116,10 +116,10 @@ fn test_mesh_a_to_b_to_c_covers_all_16_dimensions() {
 
         let invoker = Arc::new(FlakyC { attempts: Mutex::new(0) });
         let c = ctx();
-        let call = OperationCall { operation: String::from("POST /mesh/c"), payload: at_b, metadata: BTreeMap::new() };
+        let call = OperationCall { operation: String::from("PUT /mesh/c"), payload: at_b, metadata: BTreeMap::new() };
         let headers = BTreeMap::new();
         let mut pipeline = Pipeline::new().with_retry(RetryPolicy::new(2, 0, 0));
-        let req = PipelineRequest::new(&c, &call, invoker.as_ref(), &headers, "POST", "/mesh/c");
+        let req = PipelineRequest::new(&c, &call, invoker.as_ref(), &headers, "PUT", "/mesh/c");
         let recovered = pipeline.invoke(req).await.expect("retry recovery");
         assert_eq!(recovered.status, 200);
 

@@ -5,14 +5,17 @@
 /// wait when `token` is cancelled. Returns `Some(())` when the
 /// caller should retry, `None` when it should stop.
 pub(super) async fn retry_backoff_sleep(
-    pipeline: &super::super::Pipeline,
+    pipeline: &super::Pipeline,
     failure_status: u16,
     attempt: u32,
     method: &str,
     token: &orion_contracts::CancellationToken,
     now_ms: u64,
 ) -> Option<()> {
-    let predicate = pipeline.retry_predicate.clone().unwrap_or_else(orion_resilience::server_error_status_predicate);
+    let predicate = pipeline
+        .retry_predicate
+        .clone()
+        .unwrap_or_else(|| orion_resilience::idempotent_only(orion_resilience::server_status_predicate()));
     let method_class = orion_resilience::method_class_for(method);
     let allowed = predicate.should_retry(&orion_resilience::RetryContext {
         signal: orion_resilience::RetrySignal::Status(failure_status),

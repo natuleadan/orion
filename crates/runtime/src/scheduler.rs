@@ -27,6 +27,7 @@ pub struct Scheduler {
     active_locks: BTreeMap<String, u64>,
     paused: bool,
     shut_down: bool,
+    aborted: bool,
 }
 
 impl Scheduler {
@@ -46,11 +47,25 @@ impl Scheduler {
  ///
  /// Returns [`RuntimeError::ShutdownTriggered`] if [`Self::shutdown`] has already been called.
     pub const fn resume(&mut self) -> Result<(), RuntimeError> {
+        if self.aborted {
+            return Err(RuntimeError::Aborted);
+        }
         if self.shut_down {
             return Err(RuntimeError::ShutdownTriggered);
         }
         self.paused = false;
         Ok(())
+    }
+
+ /// Permanently aborts scheduling; no tick or resume is admitted afterwards.
+    pub const fn abort(&mut self) {
+        self.aborted = true;
+        self.paused = true;
+    }
+
+ /// Returns whether the scheduler was explicitly aborted.
+    pub const fn is_aborted(&self) -> bool {
+        self.aborted
     }
 
  /// Permanently shuts down the scheduler, rejecting any future [`Self::resume`] or ticks.
@@ -110,7 +125,7 @@ impl Scheduler {
         lock: &dyn DistributedLockPort,
         overlap: OverlapPolicy,
     ) -> Result<bool, DomainError> {
-        if self.shut_down || self.paused {
+        if self.aborted || self.shut_down || self.paused {
             return Ok(false);
         }
         if matches!(overlap, OverlapPolicy::SkipIfRunning) && self.running_jobs.contains(job_name) {
@@ -236,3 +251,37 @@ impl orion_contracts::AsyncTimerPort for StdThreadTimer {
     }
 }
 
+
+
+#[cfg(test)]
+mod tests {
+    use super::{OverlapPolicy, Scheduler};
+    use crate::error::RuntimeError;
+    use orion_contracts::{BoxFuture, DomainError, DistributedLockPort};
+
+    struct Allow;
+    impl DistributedLockPort for Allow {
+        fn try_acquire(&self, _key: &str, _ttl_ms: u64) -> BoxFuture<'_, Result<Option<u64>, DomainError>> {
+            Box::pin(async { Ok(Some(1)) })
+        }
+        fn release(&self, _key: &str, _token: u64) -> BoxFuture<'_, Result<(), DomainError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn abort_is_terminal_and_distinct_from_shutdown() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        runtime.block_on(async {
+            let mut scheduler = Scheduler::new();
+            scheduler.abort();
+            assert!(scheduler.is_aborted());
+            assert_eq!(scheduler.resume(), Err(RuntimeError::Aborted));
+            let fired = scheduler.trigger_no_catchup_with("job", 10, &Allow, OverlapPolicy::AllowConcurrent).await.expect("trigger");
+            assert!(!fired, "aborted scheduler admits no ticks");
+            scheduler.shutdown();
+            assert!(scheduler.is_aborted(), "shutdown preserves aborted state");
+            assert_eq!(scheduler.resume(), Err(RuntimeError::Aborted));
+        });
+    }
+}

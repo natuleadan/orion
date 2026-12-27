@@ -116,6 +116,7 @@ fn response_max_age_caps_the_stored_ttl() {
         let ctx = context(ProjectionRole::Admin, TenantScope::Global);
         let get = call("orders.list", b"x");
         let mut out = Ok(output_with(200, &[("cache-control", "public, max-age=1")]));
+        let _ = cache.before(&ctx, &get, &headers).await.expect("before store");
         cache.after(&ctx, &get, &headers, &mut out).await.expect("store write");
         assert_eq!(
             *store.ttls.lock().expect("ttls lock"),
@@ -138,6 +139,7 @@ fn request_no_cache_bypasses_the_read() {
         let ctx = context(ProjectionRole::Admin, TenantScope::Global);
         let get = call("orders.list", b"x");
         let mut out = Ok(output_with(200, &[]));
+        let _ = cache.before(&ctx, &get, &headers).await.expect("before store");
         cache.after(&ctx, &get, &headers, &mut out).await.expect("store write");
         assert_eq!(store.entries.lock().expect("entries lock").len(), 1, "entry stored");
         for cc in ["no-cache", "max-age=0", "no-store"] {
@@ -171,6 +173,7 @@ fn uncacheable_directives_status_and_vary_never_store() {
             let ctx = context(ProjectionRole::Admin, TenantScope::Global);
             let get = call("orders.list", b"x");
             let mut out = Ok(case);
+            let _ = cache.before(&ctx, &get, &headers).await.expect("before store");
             cache.after(&ctx, &get, &headers, &mut out).await.expect("after");
             assert!(
                 store.entries.lock().expect("entries lock").is_empty(),
@@ -191,6 +194,7 @@ fn uncacheable_directives_status_and_vary_never_store() {
         let ctx = context(ProjectionRole::Admin, TenantScope::Global);
         let get = call("orders.list", b"x");
         let mut out = Ok(output_with(200, &[("vary", "Accept")]));
+        let _ = cache.before(&ctx, &get, &headers).await.expect("before store");
         cache.after(&ctx, &get, &headers, &mut out).await.expect("after vary accept");
         assert_eq!(store.entries.lock().expect("entries lock").len(), 1, "Vary: Accept may store");
     });

@@ -155,7 +155,13 @@ pub trait OrionPlugin: Send + Sync {
  ///
  /// Returns [`ExtensionFault`] on failure.
     fn configure(&self) -> Result<(), ExtensionFault>;
- /// Registers providers/hooks into the runtime.
+ /// Finalizes registration after configuration; returns a fault to roll back.
+ ///
+ /// The contract is an ordering marker only: `register` receives no container
+ /// or registry and cannot add providers, routes or hooks itself. Real plugin
+ /// contributions are made through configured hooks and the runtime surfaces
+ /// available to the consumer. Duplicate names are rejected by boot before
+ /// any `configure` runs.
  ///
  /// # Errors
  ///

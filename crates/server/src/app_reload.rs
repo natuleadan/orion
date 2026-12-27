@@ -33,21 +33,23 @@ pub(crate) fn spawn(
     cancellation: &orion_contracts::CancellationToken,
 ) -> Option<ReloadTask> {
     let reload = reload?;
-    let (source, gate) = reload.config.as_ref()?;
-    let source = source.clone();
-    let gate = Arc::clone(gate);
-    let cancellation = cancellation.clone();
-    let tls_token = cancellation.clone();
-    let mut tasks = vec![tokio::spawn(async move {
-        crate::config_reload::run_config_reload_loop(source, &gate, cancellation).await
-    })];
-    #[cfg(all(feature = "rest", feature = "tls"))]
-    if let Some((pem, bridge)) = reload.tls.clone() {
+    let mut tasks = Vec::new();
+    if let Some((source, gate)) = reload.config.as_ref() {
+        let source = source.clone();
+        let gate = Arc::clone(gate);
+        let token = cancellation.clone();
         tasks.push(tokio::spawn(async move {
-            crate::tls_wiring::run_tls_reload_loop(pem, &bridge, tls_token).await
+            crate::config_reload::run_config_reload_loop(source, &gate, token).await
         }));
     }
-    Some(tasks)
+    #[cfg(all(feature = "rest", feature = "tls"))]
+    if let Some((pem, bridge)) = reload.tls.clone() {
+        let token = cancellation.clone();
+        tasks.push(tokio::spawn(async move {
+            crate::tls_wiring::run_tls_reload_loop(pem, &bridge, token).await
+        }));
+    }
+    if tasks.is_empty() { None } else { Some(tasks) }
 }
 
 pub(crate) fn abort(

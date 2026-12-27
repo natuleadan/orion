@@ -183,8 +183,10 @@ pub async fn serve_http_with_drain_ms(
         let _ready_emitted = hooks.emit_listener_ready_once_with_addr(&addr.to_string());
     }
     let in_flight = orion_runtime::InFlightTracker::new();
+    let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
+            Some(_joined) = tasks.join_next(), if !tasks.is_empty() => {}
             accepted = crate::tcp_accept::accept_tcp_with_options(&listener, policies.tcp_accept_options, policies.accept_control.as_deref()) => {
                 let (mut stream, peer) = accepted;
                 let conn_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
@@ -210,7 +212,7 @@ pub async fn serve_http_with_drain_ms(
                 };
                 let flight_guard = in_flight.enter(format!("http:{peer}"));
                 #[cfg(feature = "h2c")]
-                tokio::spawn(async move {
+                tasks.spawn(async move {
                     let _flight_guard = flight_guard;
                     if h2c::is_http2_preface(&stream).await {
                         h2_conn::serve_h2_stream(stream, peer, targets, conn_guard).await;
@@ -219,7 +221,7 @@ pub async fn serve_http_with_drain_ms(
                     }
                 });
                 #[cfg(not(feature = "h2c"))]
-                tokio::spawn(async move {
+                tasks.spawn(async move {
                     let _flight_guard = flight_guard;
                     Box::pin(handle_connection_guarded(stream, peer, targets, HttpTransportVersion::Http1, conn_guard)).await;
                 });
@@ -228,10 +230,11 @@ pub async fn serve_http_with_drain_ms(
                 if let Some(hooks) = &hooks {
                     let _before_emitted = hooks.emit_pre_shutdown_once_with_signal("cancellation");
                 }
-                http_drain::drain_with_diagnostics(
+                http_drain::drain_with_connections(
                     &mux,
                     #[cfg(feature = "wss")]
                     policies.wss.as_deref(),
+                    &mut tasks,
                     shutdown_drain_ms,
                     Some(&in_flight),
                     policies.access_log.as_ref().map(|log| log.sink.as_ref()),

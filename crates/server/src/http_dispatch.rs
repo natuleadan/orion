@@ -110,75 +110,10 @@ pub(crate) fn transport_request_budget_ms(policies: &RoutePolicies, request: &Ht
 /// Completes the load-shedding permit after the exchange outcome is known.
 fn complete_shed_permit(permit: Option<crate::load_shedder::LoadShedPermit>, result: &DispatchResult, started: std::time::Instant) { crate::load_shedder::complete_permit(permit, crate::load_shedder::outcome_status(result), u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)); }
 
-async fn dispatch_isolated(
-    targets: ConnectionTargets,
-    mut request: HttpRequest,
-    peer: SocketAddr,
-    request_id: &str,
-    subject_slot: Option<Arc<std::sync::Mutex<Option<String>>>>,
-    query_credential_slot: Option<Arc<std::sync::atomic::AtomicBool>>,
-) -> Result<(u16, Vec<u8>, BTreeMap<String, String>), DomainError> {
-    let ConnectionTargets { mux, invoker, factory, admission: _, policies, cancellation, hooks, transport_security: _, peer_credentials } = targets;
-    let started = std::time::Instant::now();
-    let timeout_ms = transport_request_budget_ms(&policies, &request);
-    let mut shed_permit = crate::load_shedder::admit_policies(&policies, crate::access_log::unix_ms_u64(), &request.path, &request.headers, peer)?;
-    let hooks_ref = hooks.clone();
-    let destroy_emitted = hooks.as_ref().map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)));
-    let tracked_destroy = destroy_emitted.clone();
-    if matches!(policies.dispatch_profile, crate::server_config::DispatchProfile::Inline) {
-        let dispatch = dispatch_with_hooks_tracked(
-            mux.as_ref(), invoker.as_ref(), factory.as_ref(), &mut request, peer, &policies, &cancellation,
-            hooks, peer_credentials, tracked_destroy, subject_slot, query_credential_slot, request_id,
-        );
-        let outcome = match timeout_ms {
-            Some(budget_ms) => tokio::time::timeout(Duration::from_millis(budget_ms), dispatch).await,
-            None => Ok(dispatch.await),
-        };
-        let result: DispatchResult = outcome.unwrap_or_else(|_| {
-            if policies.red_metrics { crate::access_log::record_http_outcome(504, started); }
-            crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 504, "HTTP_REQUEST_TIMEOUT", destroy_emitted.as_deref());
-            Err(DomainError::new(ErrorKind::Timeout, "HTTP_REQUEST_TIMEOUT", "request timed out"))
-        });
-        complete_shed_permit(shed_permit.take(), &result, started);
-        return result;
-    }
-    let record_outcome = policies.red_metrics;
-    let request_id_owned = request_id.to_owned();
-    let joined_fut = tokio::spawn(async move {
-        dispatch_with_hooks_tracked(
-            mux.as_ref(), invoker.as_ref(), factory.as_ref(), &mut request, peer, &policies,
-            &cancellation, hooks, peer_credentials, tracked_destroy, subject_slot, query_credential_slot, &request_id_owned,
-        )
-        .await
-    });
-    let abort_handle = joined_fut.abort_handle();
-    let joined_outcome = match timeout_ms {
-        Some(budget_ms) => tokio::time::timeout(Duration::from_millis(budget_ms), joined_fut).await,
-        None => Ok(joined_fut.await),
-    };
-    match joined_outcome {
-        Ok(Ok(output)) => {
-            complete_shed_permit(shed_permit.take(), &output, started);
-            output
-        }
-        Ok(Err(join)) if join.is_panic() => {
-            if record_outcome { crate::access_log::record_http_outcome(500, started); }
-            crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 500, "HTTP_SERVER", destroy_emitted.as_deref());
-            Err(DomainError::new(ErrorKind::Internal, "HTTP_SERVER", "request handler panicked"))
-        }
-        Ok(Err(_)) => {
-            if record_outcome { crate::access_log::record_http_outcome(503, started); }
-            crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 503, "HTTP_SERVER", destroy_emitted.as_deref());
-            Err(internal("request cancelled"))
-        }
-        Err(_) => {
-            abort_handle.abort();
-            if record_outcome { crate::access_log::record_http_outcome(504, started); }
-            crate::request_hooks::emit_panicked_dispatch_once(hooks_ref.as_ref(), request_id, 504, "HTTP_REQUEST_TIMEOUT", destroy_emitted.as_deref());
-            Err(DomainError::new(ErrorKind::Timeout, "HTTP_REQUEST_TIMEOUT", "request timed out"))
-        }
-    }
-}
+#[path = "http_dispatch_isolated.rs"]
+mod isolated_impl;
+use isolated_impl::dispatch_isolated;
+
 #[cfg(test)]
 pub(crate) async fn handle_connection<S>(mut stream: S, peer: SocketAddr, targets: ConnectionTargets, version: crate::HttpTransportVersion) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
@@ -325,10 +260,28 @@ async fn dispatch_early(
     #[cfg(feature = "rest")] if !policies.rewrites.is_empty() && let Some(rewritten) = policies.rewrites.resolve(&request.path) { request.path = rewritten; }
     #[cfg(feature = "rest")] if let Some(policy) = &policies.ip_filter && let Err(error) = crate::ip_filter::enforce(policy, &request.path, &request.headers, peer, peer_credentials, policies) { return Some(Err(error)); }
     #[cfg(feature = "wss")]
-    if let Some(gateway) = policies.wss.as_deref()
-        && let Some(upgrade) = gateway.dispatch_upgrade(request, now_ms)
-    {
-        return Some(upgrade.map(|up| (up.status, up.body, up.headers)));
+    if policies.wss.as_deref().is_some_and(|gateway| gateway.is_upgrade_request(request)) {
+        let gateway = policies.wss.as_deref().expect("checked above");
+        let mode = if gateway.allows_anonymous_upgrade() {
+            crate::wss_session::UpgradeAuth::AnonymousAllowed
+        } else {
+            crate::wss_session::UpgradeAuth::Required
+        };
+        #[cfg(feature = "auth")]
+        let subject_res = crate::wss_session::resolve_upgrade_subject(
+            request,
+            policies.auth.as_deref(),
+            mode,
+        );
+        #[cfg(not(feature = "auth"))]
+        let subject_res = crate::wss_session::resolve_upgrade_subject(request, mode);
+        let subject = match subject_res {
+            Ok(subject) => subject,
+            Err(error) => return Some(Err(error)),
+        };
+        if let Some(upgrade) = gateway.dispatch_upgrade_with_client(request, &subject, now_ms) {
+            return Some(upgrade.map(|(up, _client)| (up.status, up.body, up.headers)));
+        }
     }
     #[cfg(feature = "rest")]
     if let Some(reply) = crate::http_redirect::apply(request, policies) {

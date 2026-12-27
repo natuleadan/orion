@@ -95,8 +95,10 @@ pub async fn serve_http_unix_with_drain_ms(
         let _ready_emitted = hooks.emit_listener_ready_once_with_addr(&path.display().to_string());
     }
     let in_flight = orion_runtime::InFlightTracker::new();
+    let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
+            Some(_joined) = tasks.join_next(), if !tasks.is_empty() => {}
             accepted = accept_with_retry(&listener, &cancellation) => {
                 let Some(mut stream) = accepted? else {
                     continue;
@@ -138,7 +140,7 @@ pub async fn serve_http_unix_with_drain_ms(
                     peer_credentials: Some(creds),
                 };
                 let flight_guard = in_flight.enter(format!("uds:{}", path.display()));
-                tokio::spawn(async move {
+                tasks.spawn(async move {
                     let _flight_guard = flight_guard;
                     handle_connection_guarded(stream, peer, targets, crate::HttpTransportVersion::Http1, conn_guard).await;
                 });
@@ -147,10 +149,11 @@ pub async fn serve_http_unix_with_drain_ms(
                 if let Some(hooks) = &hooks {
                     let _before_emitted = hooks.emit_pre_shutdown_once_with_signal("cancellation");
                 }
-                http_drain::drain_with_diagnostics(
+                http_drain::drain_with_connections(
                     &mux,
                     #[cfg(feature = "wss")]
                     policies.wss.as_deref(),
+                    &mut tasks,
                     shutdown_drain_ms,
                     Some(&in_flight),
                     policies.access_log.as_ref().map(|log| log.sink.as_ref()),

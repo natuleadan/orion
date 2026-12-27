@@ -4,12 +4,13 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use orion_contracts::{DomainError, PubSubPort};
 use orion_resilience::{BandwidthQuota, RateLimiter, ReconnectStateMachine};
 
 use crate::codec::{WssError, WssFrame, WssFrameCodec, WssOpcode, WssRole};
 
 mod session_quota;
+#[path = "hub_broadcast.rs"]
+mod hub_broadcast;
 
 /// Default heartbeat timeout for outbound reconnect liveness.
 const DEFAULT_RECONNECT_STALE_TIMEOUT_MS: u64 = 30_000;
@@ -159,44 +160,6 @@ impl RoomHub {
         if let Some(members) = self.rooms.get_mut(room) {
             members.remove(client_id);
         }
-    }
-
- /// Broadcasts `payload` to every member of `room`, evicting slow consumers whose inbox overflows.
-    pub fn broadcast(&mut self, room: &str, payload: &[u8]) -> usize {
-        let Some(members) = self.rooms.get(room) else {
-            return 0;
-        };
-        let mut delivered = 0_usize;
-        let mut evicted = Vec::new();
-        for member in members {
-            let queue = self.inbox.entry(member.clone()).or_default();
-            if queue.len() >= self.max_inbox_per_client {
-                evicted.push(member.clone());
-                continue;
-            }
-            queue.push_back(payload.to_vec());
-            delivered += 1;
-        }
-        for slow_id in evicted {
-            self.remove_client(&slow_id);
-        }
-        delivered
-    }
-
- /// Broadcasts locally and publishes onto an external [`PubSubPort`] for multi-node fanout.
- ///
- /// # Errors
- ///
- /// Returns [`DomainError`] if `pubsub.publish` fails.
-    pub async fn broadcast_distributed(
-        &mut self,
-        room: &str,
-        payload: &[u8],
-        pubsub: &dyn PubSubPort,
-    ) -> Result<usize, DomainError> {
-        let count = self.broadcast(room, payload);
-        pubsub.publish(room, payload).await?;
-        Ok(count)
     }
 
  /// Revokes active connections belonging to `subject_id` issued before `valid_after_unix`.

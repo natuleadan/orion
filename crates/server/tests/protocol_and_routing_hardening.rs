@@ -423,7 +423,7 @@ fn mcp_adapter_serves_resources_prompts_and_per_tool_closures() {
         })
         .with_tool_fn(
             "list_orders",
-            ToolPolicy::new(None::<&str>, ToolAccess::ReadOnly, 4_096),
+            ToolPolicy::new(None::<&str>, ToolAccess::ReadOnly, 4_096).with_readonly_tool(),
             |_args| Ok(orion_codec::JsonValue::Integer(7)),
         )
         .with_tool_fn(

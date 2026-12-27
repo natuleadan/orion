@@ -59,8 +59,10 @@ pub async fn serve_https_with_drain_ms(
         let _ = registry.emit_listener_ready_once_with_addr(&addr.to_string());
     }
     let in_flight = orion_runtime::InFlightTracker::new();
+    let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
+            Some(_joined) = tasks.join_next(), if !tasks.is_empty() => {}
             accepted = crate::tcp_accept::accept_tcp_with_options(&listener, policies.tcp_accept_options, policies.accept_control.as_deref()) => {
                 let (stream, peer) = accepted;
                 let conn_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
@@ -86,7 +88,7 @@ pub async fn serve_https_with_drain_ms(
                     peer_credentials: None,
                 };
                 let flight_guard = in_flight.enter(format!("https:{peer}"));
-                tokio::spawn(async move {
+                tasks.spawn(async move {
                     let _flight_guard = flight_guard;
                     if let Ok(tls_stream) = acceptor.accept(stream).await {
                         let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
@@ -113,10 +115,11 @@ pub async fn serve_https_with_drain_ms(
                 if let Some(ref registry) = hooks {
                     let _ = registry.emit_pre_shutdown_once_with_signal("cancellation");
                 }
-                http_drain::drain_with_diagnostics(
+                http_drain::drain_with_connections(
                     &mux,
                     #[cfg(feature = "wss")]
                     policies.wss.as_deref(),
+                    &mut tasks,
                     shutdown_drain_ms,
                     Some(&in_flight),
                     policies.access_log.as_ref().map(|log| log.sink.as_ref()),

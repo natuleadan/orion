@@ -108,6 +108,7 @@ fn hit_only_for_same_tenant_role_and_payload() {
             payload: b"rows-A".to_vec(),
             metadata: BTreeMap::new(),
         });
+        let _ = cache.before(&admin, &get, &headers).await.expect("before store");
         cache.after(&admin, &get, &headers, &mut miss).await.expect("store write");
 
         // Different credential level must never receive the entry.
@@ -148,10 +149,12 @@ fn never_caches_errors_auth_set_cookie_or_no_store() {
             payload: b"boom".to_vec(),
             metadata: BTreeMap::new(),
         });
+        let _ = cache.before(&ctx, &get, &headers).await.expect("before server error");
         cache.after(&ctx, &get, &headers, &mut server_error).await.expect("after");
         let mut err_outcome: Result<orion_contracts::OperationOutput, DomainError> = Err(
             DomainError::new(ErrorKind::Internal, "HANDLER", "handler failed"),
         );
+        let _ = cache.before(&ctx, &get, &headers).await.expect("before error outcome");
         cache.after(&ctx, &get, &headers, &mut err_outcome).await.expect("after err");
 
         let mut authed = call("orders.list", b"x");
@@ -161,6 +164,7 @@ fn never_caches_errors_auth_set_cookie_or_no_store() {
             payload: b"secret".to_vec(),
             metadata: BTreeMap::new(),
         });
+        let _ = cache.before(&ctx, &authed, &headers).await.expect("before authed");
         cache.after(&ctx, &authed, &headers, &mut ok).await.expect("after authed");
 
         let mut cookie = Ok(orion_contracts::OperationOutput {
@@ -168,6 +172,7 @@ fn never_caches_errors_auth_set_cookie_or_no_store() {
             payload: b"c".to_vec(),
             metadata: BTreeMap::from([(String::from("set-cookie"), String::from("sid=1"))]),
         });
+        let _ = cache.before(&ctx, &get, &headers).await.expect("before cookie");
         cache.after(&ctx, &get, &headers, &mut cookie).await.expect("after cookie");
 
         let mut no_store = Ok(orion_contracts::OperationOutput {
@@ -175,6 +180,7 @@ fn never_caches_errors_auth_set_cookie_or_no_store() {
             payload: b"n".to_vec(),
             metadata: BTreeMap::from([(String::from("Cache-Control"), String::from("no-store"))]),
         });
+        let _ = cache.before(&ctx, &get, &headers).await.expect("before no-store");
         cache.after(&ctx, &get, &headers, &mut no_store).await.expect("after no-store");
 
         assert!(
@@ -202,6 +208,7 @@ fn authorization_call_never_reads_cache() {
             payload: b"rows".to_vec(),
             metadata: BTreeMap::new(),
         });
+        let _ = cache.before(&ctx, &get, &headers).await.expect("before store");
         cache.after(&ctx, &get, &headers, &mut ok).await.expect("store");
 
         let mut authed = get.clone();
@@ -243,6 +250,7 @@ fn store_failure_degrades_to_miss_and_invalidate_prefix_works() {
             payload: b"rows".to_vec(),
             metadata: BTreeMap::new(),
         });
+        let _ = cache2.before(&ctx, &get, &headers).await.expect("before store");
         cache2.after(&ctx, &get, &headers, &mut ok2).await.expect("store");
         for value in healthy.entries.lock().expect("entries").values_mut() {
             if let Some(last) = value.last_mut() {
@@ -255,6 +263,16 @@ fn store_failure_degrades_to_miss_and_invalidate_prefix_works() {
         }
         assert_eq!(cache2.corrupt_reads(), 1, "tampered envelope must increment corrupt_reads");
         assert_eq!(cache2.write_failures(), 0, "healthy store has zero write failures");
+        assert!(
+            healthy.entries.lock().expect("entries").is_empty(),
+            "corrupt key is evicted immediately"
+        );
+        let mut ok3 = Ok(orion_contracts::OperationOutput {
+            status: 200,
+            payload: b"rows".to_vec(),
+            metadata: BTreeMap::new(),
+        });
+        cache2.after(&ctx, &get, &headers, &mut ok3).await.expect("store again");
         assert_eq!(cache2.invalidate_prefix().await.expect("invalidate"), 1);
         match cache2.before(&ctx, &get, &headers).await.expect("before after invalidate") {
             InterceptDecision::Continue => {}
@@ -277,6 +295,7 @@ run(async {
         payload: b"rows".to_vec(),
         metadata: BTreeMap::new(),
     });
+    let _ = cache.before(&ctx, &get, &headers).await.expect("before store");
     cache.after(&ctx, &get, &headers, &mut ok).await.expect("store");
 
     let authed_headers =
@@ -329,6 +348,7 @@ run(async {
             String::from("application/json"),
         )]),
     });
+    let _ = cache.before(&ctx, &get, &json_headers).await.expect("before store");
     cache.after(&ctx, &get, &json_headers, &mut ok).await.expect("store json");
 
     match cache.before(&ctx, &get, &csv_headers).await.expect("before csv") {
@@ -363,6 +383,7 @@ run(async {
         payload: b"rows".to_vec(),
         metadata: BTreeMap::from([(String::from("Cache-Control"), String::from("private"))]),
     });
+    let _ = cache.before(&ctx, &get, &headers).await.expect("before store");
     cache.after(&ctx, &get, &headers, &mut ok).await.expect("after");
     assert!(
         store.entries.lock().expect("entries lock").is_empty(),
@@ -444,6 +465,7 @@ fn route_ttl_override_reaches_the_store_per_operation() {
                 payload: b"rows".to_vec(),
                 metadata: BTreeMap::new(),
             });
+            let _ = cache.before(&admin, &request, &headers).await.expect("before store");
             cache.after(&admin, &request, &headers, &mut outcome).await.expect("store write");
         }
 
@@ -451,4 +473,3 @@ fn route_ttl_override_reaches_the_store_per_operation() {
         assert_eq!(recorded, vec![5_000, 30_000, 60_000]);
     });
 }
-

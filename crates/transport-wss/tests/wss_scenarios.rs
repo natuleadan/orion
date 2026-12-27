@@ -107,9 +107,9 @@ fn room_hub_revocation_slow_consumer_and_wss_client() {
     hub.bind_session("c2", "user-b", 200);
 
  // Slow consumer eviction after inbox capacity (2) exceeded.
-    assert_eq!(hub.broadcast("room-1", b"m1"), 2);
-    assert_eq!(hub.broadcast("room-1", b"m2"), 2);
-    assert_eq!(hub.broadcast("room-1", b"m3"), 0);
+    assert_eq!(hub.broadcast("room-1", b"m1").len(), 2);
+    assert_eq!(hub.broadcast("room-1", b"m2").len(), 2);
+    assert_eq!(hub.broadcast("room-1", b"m3").len(), 0);
 
     hub.join("room-1", "c1");
     hub.bind_session("c1", "user-a", 100);
@@ -126,7 +126,7 @@ fn room_hub_revocation_slow_consumer_and_wss_client() {
         let std::task::Poll::Ready(res) = f.as_mut().poll(&mut cx) else {
             panic!("expected ready future");
         };
-        assert_eq!(res.expect("pubsub"), 1);
+        assert_eq!(res.expect("pubsub").len(), 1);
     }
     let drained = hub.shutdown_drain();
     assert_ne!(drained.len(), 0);

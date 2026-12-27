@@ -18,6 +18,9 @@ mod builders_impl;
 mod csrf_stage;
 pub(crate) mod csp_nonce;
 mod stages;
+mod retry_sleep;
+#[path = "pipeline/concurrency_stage.rs"]
+mod concurrency_stage;
 #[path = "pipeline/idempotency_claim.rs"]
 mod idempotency_claim;
 mod quotas;
@@ -27,6 +30,8 @@ mod error_chain;
 mod dispatch_budget;
 mod entry;
 mod invoke;
+#[path = "pipeline/invoke_resilience.rs"]
+mod invoke_resilience;
 mod layers;
 mod participants;
 pub(crate) use participants::Participant;

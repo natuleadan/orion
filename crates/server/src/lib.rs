@@ -205,7 +205,7 @@ pub use http_proxy::{HttpProxyAdapter, ProxyExchange, ProxyRequestModifier, Prox
 pub use http_envelopes::{cursor_page_response, page_response};
 pub use runtime_metrics::{RuntimeMetricsSnapshot, runtime_metrics};
 pub use runtime_tuning::{RuntimeTuning, TunedRuntime};
-pub use tcp_accept::{AcceptControl, TcpAcceptOptions};
+pub use tcp_accept::{AcceptControl, TcpAcceptOptions, TcpNodelay};
 #[cfg(feature = "rest")]
 pub use templates::{DirTemplateEngine, MissingKeyPolicy};
 pub use state::{AppState, DispatchExtensions, JsonCodecHandle, NamespacedStateStore};

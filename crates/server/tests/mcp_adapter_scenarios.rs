@@ -39,7 +39,7 @@ fn adapter() -> McpAdapter {
         )
         .with_tool(
             "list",
-            ToolPolicy::new(None::<&str>, ToolAccess::ReadOnly, 4_096),
+            ToolPolicy::new(None::<&str>, ToolAccess::ReadOnly, 4_096).with_readonly_tool(),
         )
         .with_tool(
             "compute",

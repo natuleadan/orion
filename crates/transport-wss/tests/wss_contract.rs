@@ -46,7 +46,7 @@ fn rfc6455_accept_key_unmasked_rejection_and_fragmentation_roundtrip() {
     let mut hub = RoomHub::new();
     hub.join("telemetry", "c1");
     hub.join("telemetry", "c2");
-    assert_eq!(hub.broadcast("telemetry", b"tick"), 2);
+    assert_eq!(hub.broadcast("telemetry", b"tick").len(), 2);
     assert_eq!(hub.drain_client("c1"), vec![b"tick".to_vec()]);
 
     let mut wss_cli = WssClient::new(4_096, 50, 400, 3);

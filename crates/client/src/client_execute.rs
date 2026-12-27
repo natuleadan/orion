@@ -2,15 +2,24 @@
 //! admission, bounded attempts, and descriptor sending (see `super`).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use orion_contracts::{CancellationToken, DomainError, ErrorKind, OperationCall, OperationOutput};
 use orion_resilience::{
-    RetryContext, RetryPolicy, RetryPredicateFn, RetrySignal, transport_kinds_predicate,
+    RetryContext, RetryPolicy, RetryPredicateFn, RetrySignal, idempotent_only,
+    server_status_predicate, transport_kinds_predicate,
 };
 
 use super::{host_now_ms, sleep_or_cancelled, verb_method_class, OutboundCallOutcome, OutboundHttpClient};
 use crate::client::ClientTarget;
 use crate::request_descriptor::{OutboundVerb, RequestDescriptor};
+
+fn default_client_predicate() -> RetryPredicateFn {
+    idempotent_only(Arc::new(|context: &RetryContext| {
+        transport_kinds_predicate().should_retry(context)
+            || server_status_predicate().should_retry(context)
+    }))
+}
 
 impl OutboundHttpClient {
     /// Executes one logical outbound call: breaker admission, bounded
@@ -29,9 +38,8 @@ impl OutboundHttpClient {
         predicate: Option<RetryPredicateFn>,
         cancel: Option<&CancellationToken>,
     ) -> Result<OperationOutput, DomainError> {
-        let predicate = predicate.unwrap_or_else(transport_kinds_predicate);
+        let predicate = predicate.unwrap_or_else(default_client_predicate);
         let mut verb = verb_arg;
-        let method_class = verb_method_class(verb);
         let now_ms = host_now_ms();
         {
             let mut breaker = self.breaker.lock().expect("outbound breaker lock poisoned");
@@ -74,9 +82,30 @@ impl OutboundHttpClient {
             None
         };
         let effective_call: &OperationCall = owned_call.as_ref().unwrap_or(call);
+        let method_class = verb_method_class(verb);
         let mut attempt: u32 = 0;
         loop {
-            match self.send_guarded(effective_call, verb).await {
+            let (signal, result) = match self.send_guarded(effective_call, verb).await {
+                Ok((status, payload)) => (RetrySignal::Status(status), Ok((status, payload))),
+                Err(error) => (RetrySignal::Transport(error.kind()), Err(error)),
+            };
+            let context = RetryContext { signal, method_class };
+            let retryable = predicate.should_retry(&context);
+            let entropy = now_ms ^ u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let delay = if retryable {
+                retry.and_then(|policy| policy.delay_for_attempt_with_entropy(attempt, entropy))
+            } else {
+                None
+            };
+            if let Some(ms) = delay {
+                attempt = attempt.saturating_add(1);
+                if sleep_or_cancelled(ms, cancel).await {
+                    self.record_breaker(OutboundCallOutcome::ClientError, now_ms);
+                    return Err(DomainError::new(ErrorKind::Cancelled, "OUTBOUND_CANCELLED", "outbound call cancelled between attempts"));
+                }
+                continue;
+            }
+            match result {
                 Ok((status, payload)) => {
                     let outcome = if status >= 400 {
                         OutboundCallOutcome::ClientError
@@ -91,29 +120,13 @@ impl OutboundHttpClient {
                     });
                 }
                 Err(error) => {
-                    let context = RetryContext { signal: RetrySignal::Transport(error.kind()), method_class };
-                    let retryable = predicate.should_retry(&context);
-                    let entropy = now_ms ^ u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                    let delay = if retryable {
-                        retry.and_then(|p| p.delay_for_attempt_with_entropy(attempt, entropy))
+                    let outcome = if matches!(error.kind(), ErrorKind::Unavailable | ErrorKind::Timeout) {
+                        OutboundCallOutcome::ServerFailure
                     } else {
-                        None
+                        OutboundCallOutcome::ClientError
                     };
-                    if let Some(ms) = delay {
-                        attempt = attempt.saturating_add(1);
-                        if sleep_or_cancelled(ms, cancel).await {
-                            self.record_breaker(OutboundCallOutcome::ClientError, now_ms);
-                            return Err(DomainError::new(ErrorKind::Cancelled, "OUTBOUND_CANCELLED", "outbound call cancelled between attempts"));
-                        }
-                    } else {
-                        let outcome = if matches!(error.kind(), ErrorKind::Unavailable | ErrorKind::Timeout) {
-                            OutboundCallOutcome::ServerFailure
-                        } else {
-                            OutboundCallOutcome::ClientError
-                        };
-                        self.record_breaker(outcome, now_ms);
-                        return Err(error);
-                    }
+                    self.record_breaker(outcome, now_ms);
+                    return Err(error);
                 }
             }
         }
@@ -158,8 +171,10 @@ impl OutboundHttpClient {
         let url = call.operation.clone();
         let headers_vec: Vec<(String, String)> = headers.into_iter().collect();
         let client = self.clone();
+        let max_response_bytes = self.max_response_bytes;
+        let timeout_ms = if self.defaults.default_timeout_ms > 0 { self.defaults.default_timeout_ms } else { 10_000 };
         tokio::task::spawn_blocking(move || -> Result<(u16, Vec<u8>), DomainError> {
-            let exchange = client.exchange_once_pinned(&url, &verb_token, &payload, &headers_vec, 4 * 1024 * 1024, 10_000)?;
+            let exchange = client.pinned_exchange(&url, &verb_token, &payload, &headers_vec, max_response_bytes, timeout_ms, crate::client_fetch::MutatorPolicy::AlreadyApplied)?;
             if (300..400).contains(&exchange.status) {
                 if let Some(location) = crate::client_fetch::exchange_header(&exchange.headers, "location")
                     && orion_security::HeaderSanitize::validate_location(location).is_err()
@@ -170,6 +185,9 @@ impl OutboundHttpClient {
             }
             if exchange.status >= 500 {
                 return Err(DomainError::new(ErrorKind::Unavailable, "FACADE_HTTP_STATUS", "outbound response status is a server failure"));
+            }
+            if u64::try_from(exchange.body.len()).unwrap_or(u64::MAX) > max_response_bytes {
+                return Err(DomainError::new(ErrorKind::InvalidInput, "FACADE_RESPONSE_TOO_LARGE", "outbound response exceeds cap"));
             }
             Ok((exchange.status, exchange.body))
         })

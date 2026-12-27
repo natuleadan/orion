@@ -39,6 +39,17 @@ impl PemReloadSource {
 
 impl ReloadSource<ServerTlsConfig> for PemReloadSource {
     fn load(&mut self) -> Result<ServerTlsConfig, DomainError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&self.key)
+                .map_err(|_err| tls_failure("TLS_KEY_READ"))?
+                .permissions()
+                .mode();
+            if mode & 0o077 != 0 {
+                return Err(tls_failure("TLS_KEY_PERMISSIONS"));
+            }
+        }
         let config = ServerTlsConfig {
             cert_chain_pem: std::fs::read(&self.cert).map_err(|_err| tls_failure("TLS_CERT_READ"))?,
             private_key_pem: std::fs::read(&self.key).map_err(|_err| tls_failure("TLS_KEY_READ"))?,
@@ -59,6 +70,7 @@ impl ReloadSource<ServerTlsConfig> for PemReloadSource {
 #[derive(Debug)]
 pub struct TlsReloadBridge {
     target: ReloadableTlsAcceptor,
+    template: ServerTlsConfig,
     applied: Mutex<Option<ServerTlsConfig>>,
 }
 
@@ -73,8 +85,15 @@ impl TlsReloadBridge {
             .map_err(|_err| tls_failure("TLS_INITIAL_PEM"))?;
         Ok(Self {
             target,
+            template: initial.clone(),
             applied: Mutex::new(Some(initial.clone())),
         })
+    }
+
+    /// Returns the last configuration applied to the live acceptor.
+    #[must_use]
+    pub fn applied_config(&self) -> Option<ServerTlsConfig> {
+        self.applied.lock().ok().and_then(|guard| guard.clone())
     }
 
     /// Publishes `candidate` when it differs from the last applied config.
@@ -84,11 +103,17 @@ impl TlsReloadBridge {
     /// Returns [`DomainError`] when the candidate is invalid or the state is poisoned.
     pub fn sync(&self, candidate: &ServerTlsConfig) -> Result<bool, DomainError> {
         let mut applied = self.applied.lock().map_err(|_err| tls_internal("TLS_BRIDGE_LOCK"))?;
-        if applied.as_ref() == Some(candidate) {
+        let mut effective = candidate.clone();
+        effective.min_tls_version = self.template.min_tls_version;
+        effective.enable_early_data = self.template.enable_early_data;
+        if effective.client_ca_pem.is_none() && self.template.client_ca_pem.is_some() {
+            effective.client_ca_pem.clone_from(&self.template.client_ca_pem);
+        }
+        if applied.as_ref() == Some(&effective) {
             return Ok(false);
         }
-        self.target.reload(candidate).map_err(|_err| tls_failure("TLS_RELOAD"))?;
-        *applied = Some(candidate.clone());
+        self.target.reload(&effective).map_err(|_err| tls_failure("TLS_RELOAD"))?;
+        *applied = Some(effective);
         Ok(true)
     }
 
@@ -173,6 +198,11 @@ mod tests {
             "openssl identity generation failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).expect("key permissions");
+        }
         (cert_path, key_path)
     }
 
@@ -253,4 +283,43 @@ mod tests {
             .block_on(run_reload_loop(target, source, cancellation))
             .expect("exits");
     }
+    #[test]
+    fn bridge_preserves_initial_tls_policy_and_client_ca() {
+        let (cert_path, key_path) = ephemeral_identity_paths();
+        let cert_bytes = std::fs::read(&cert_path).expect("cert");
+        let ca_bytes = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../transport-rest/tests/corpus/tls/client-ca.pem"),
+        )
+        .expect("client ca");
+        let initial = ServerTlsConfig {
+            cert_chain_pem: cert_bytes,
+            private_key_pem: std::fs::read(&key_path).expect("key"),
+            client_ca_pem: Some(ca_bytes.clone()),
+            min_tls_version: TlsMinVersion::Tls13,
+            enable_early_data: true,
+        };
+        let bridge = TlsReloadBridge::new(&initial).expect("bridge");
+        let mut candidate = config_from(&cert_path, &key_path);
+        candidate.min_tls_version = TlsMinVersion::Tls12;
+        candidate.enable_early_data = false;
+        candidate.client_ca_pem = None;
+        assert!(!bridge.sync(&candidate).expect("policy merge"), "policy-only drift is normalized to no-op");
+        let applied = bridge.applied_config().expect("applied");
+        assert_eq!(applied.min_tls_version, TlsMinVersion::Tls13);
+        assert!(applied.enable_early_data);
+        assert_eq!(applied.client_ca_pem, Some(ca_bytes));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pem_source_rejects_group_or_world_readable_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let (cert_path, key_path) = ephemeral_identity_paths();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let mut source = PemReloadSource::new(cert_path, key_path);
+        let error = source.load().expect_err("world readable key rejected");
+        assert_eq!(error.code(), "TLS_KEY_PERMISSIONS");
+    }
+
 }

@@ -36,6 +36,10 @@ pub struct ToolPolicy {
     pub max_payload_bytes: u64,
     /// Policy for unknown fields in tool arguments.
     pub unknown_fields: UnknownFieldsPolicy,
+    /// Declared call kind (default `Write`; never inferred from the tool name).
+    pub call_kind: ToolCallKind,
+    /// Optional human-readable description emitted by `tools/list`.
+    pub description: Option<String>,
 }
 
 impl ToolPolicy {
@@ -50,7 +54,31 @@ impl ToolPolicy {
             access,
             max_payload_bytes,
             unknown_fields: UnknownFieldsPolicy::Reject,
+            call_kind: ToolCallKind::Write,
+            description: None,
         }
+    }
+
+    /// Marks this tool as read-only in access and declared call kind.
+    #[must_use]
+    pub fn with_readonly_tool(mut self) -> Self {
+        self.access = ToolAccess::ReadOnly;
+        self.call_kind = ToolCallKind::Read;
+        self
+    }
+
+    /// Declares the tool call kind explicitly.
+    #[must_use]
+    pub const fn with_tool_kind(mut self, call_kind: ToolCallKind) -> Self {
+        self.call_kind = call_kind;
+        self
+    }
+
+    /// Sets the tool description emitted by `tools/list`.
+    #[must_use]
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
     }
 
  /// Replaces the unknown-field policy for this tool.

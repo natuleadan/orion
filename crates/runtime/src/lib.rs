@@ -32,6 +32,8 @@ pub mod config;
 pub mod error;
 #[cfg(feature = "events")]
 pub mod events;
+#[cfg(feature = "events")]
+pub mod typed_topic;
 pub mod hooks;
 #[cfg(feature = "work")]
 pub mod job_events;

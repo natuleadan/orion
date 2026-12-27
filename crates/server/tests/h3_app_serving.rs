@@ -41,12 +41,12 @@ impl OperationInvoker for NoopInvoker {
     fn invoke<'a>(
         &'a self,
         _ctx: &'a CallContext,
-        _call: OperationCall,
+        call: OperationCall,
     ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
-        Box::pin(async {
+        Box::pin(async move {
             Ok(OperationOutput {
-                status: 404,
-                payload: b"not-found".to_vec(),
+                status: 200,
+                payload: call.payload,
                 metadata: BTreeMap::new(),
             })
         })
@@ -126,6 +126,7 @@ fn ephemeral_h3_identity() -> (Vec<u8>, Vec<u8>) {
 }
 
 #[cfg(feature = "http3")]
+#[expect(clippy::too_many_lines, reason = "single H3 end-to-end scenario keeps assertions contiguous")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_run_serves_http3_over_udp_with_hooks_logs_and_body_cap() {
     let probe_udp = UdpSocket::bind("127.0.0.1:0").expect("ephemeral udp");
@@ -153,7 +154,7 @@ async fn app_run_serves_http3_over_udp_with_hooks_logs_and_body_cap() {
         .with_h3_tls_pem(cert_pem.clone(), key_pem)
         .with_mux(mux)
         .with_invoker(Arc::new(NoopInvoker))
-        .with_pipeline_factory(Arc::new(|| Pipeline::new().with_max_body_bytes(8)))
+        .with_pipeline_factory(Arc::new(|| Pipeline::new().with_max_body_bytes(64)))
         .with_access_log(Arc::new(MemoryLogSink(Arc::clone(&logs))), AccessLogMode::All)
         .with_hooks(Arc::new(hooks))
         .with_cancellation(cancel.clone())
@@ -200,11 +201,37 @@ async fn app_run_serves_http3_over_udp_with_hooks_logs_and_body_cap() {
         "POST",
         "/too-big",
         &[],
-        b"0123456789abcdef",
+        &[b'x'; 65],
     )
     .await
     .expect("h3 413 response");
     assert_eq!(big_res.status, 413, "oversized H3 body must return 413");
+
+    let gzip_res = roundtrip_h3_pinned(
+        addr,
+        "localhost",
+        &cert_pem,
+        "POST",
+        "/echo",
+        &[(String::from("content-encoding"), String::from("gzip"))],
+        &orion_codec::gzip_compress(b"hello"),
+    )
+    .await
+    .expect("h3 gzip response");
+    assert_eq!(gzip_res.status, 200, "gzip request decoded in H3: {:?}", gzip_res.body);
+    assert_eq!(gzip_res.body, b"hello");
+    let bomb_res = roundtrip_h3_pinned(
+        addr,
+        "localhost",
+        &cert_pem,
+        "POST",
+        "/echo",
+        &[(String::from("content-encoding"), String::from("gzip"))],
+        &orion_codec::gzip_compress(&[b'a'; 512]),
+    )
+    .await
+    .expect("h3 gzip bomb response");
+    assert_eq!(bomb_res.status, 413, "gzip bomb rejected in H3");
 
     let panic_res = roundtrip_h3_pinned(addr, "localhost", &cert_pem, "GET", "/panic", &[], b"")
         .await

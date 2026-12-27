@@ -120,11 +120,28 @@ pub fn apply_family(
     factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
     family: Option<TransportFamily>,
 ) -> Arc<dyn Fn() -> Pipeline + Send + Sync> {
-    match family {
-        Some(family) => {
-            let profile = TransportProfile::for_family(family);
-            Arc::new(move || profile.configure(factory()))
-        }
+    apply_family_and_profile(factory, family, None)
+}
+
+/// Installs an explicit transport profile when present, else the family preset.
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use orion_server::{Pipeline, TransportFamily, transport_quotas::apply_family_and_profile};
+///
+/// let factory = apply_family_and_profile(Arc::new(Pipeline::new), Some(TransportFamily::Udp), None);
+/// let _ = factory();
+/// ```
+pub fn apply_family_and_profile(
+    factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
+    family: Option<TransportFamily>,
+    profile: Option<TransportProfile>,
+) -> Arc<dyn Fn() -> Pipeline + Send + Sync> {
+    let selected = profile.or_else(|| family.map(TransportProfile::for_family));
+    match selected {
+        Some(profile) => Arc::new(move || profile.configure(factory())),
         None => factory,
     }
 }

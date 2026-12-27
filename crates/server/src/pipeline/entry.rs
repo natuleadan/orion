@@ -99,7 +99,7 @@ impl Pipeline {
         let subject = subject_owned.as_deref();
         let budget = dispatch_budget::dispatch_budget(rv, self.failure_policy, self.timeout_ms);
         let outcome = self
-            .run_intercepted_handler(&mut eff_req, subject, now_ms, budget)
+            .run_intercepted_handler(&mut eff_req, subject, now_ms, budget, rv)
             .await;
         let mut outcome = self.translate(outcome);
         self.apply_error_recoverers(&eff_req, rv.map(|(_, policy)| policy), &mut outcome).await;

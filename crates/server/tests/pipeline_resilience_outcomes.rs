@@ -301,7 +301,7 @@ fn retry_storm_alone_never_opens_the_logical_breaker() {
         for logical in 1..=3_u32 {
             let call = mk_call("orders.create", b"{}");
             let err = pipeline
-                .invoke(PipelineRequest::new(&ctx, &call, &invoker, &empty, "POST", "/orders"))
+                .invoke(PipelineRequest::new(&ctx, &call, &invoker, &empty, "GET", "/orders"))
                 .await
                 .expect_err("handler keeps failing");
             assert_eq!(err.code(), "INVOKER_FAILURE", "logical call {logical} reached the handler");
@@ -318,7 +318,7 @@ fn retry_storm_alone_never_opens_the_logical_breaker() {
         // the very first logical call.
         let call = mk_call("orders.create", b"{}");
         let rejected = pipeline
-            .invoke(PipelineRequest::new(&ctx, &call, &invoker, &empty, "POST", "/orders"))
+            .invoke(PipelineRequest::new(&ctx, &call, &invoker, &empty, "GET", "/orders"))
             .await
             .expect("global breaker opens as a 503 output");
         assert_eq!(rejected.status, 503, "open global breaker maps to 503");

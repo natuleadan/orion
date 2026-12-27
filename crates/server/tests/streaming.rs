@@ -58,7 +58,7 @@ fn wss_handshake_origin_is_fail_closed() {
 #[test]
 fn keepalive_backoff_and_room_fanout() {
     let mut hub = RoomHub::new(); hub.join("telemetry", "c1"); hub.join("telemetry", "c2");
-    assert_eq!(hub.broadcast("telemetry", b"tick"), 2); assert_eq!(hub.drain_client("c1"), vec![b"tick".to_vec()]);
+    assert_eq!(hub.broadcast("telemetry", b"tick").len(), 2); assert_eq!(hub.drain_client("c1"), vec![b"tick".to_vec()]);
     let mut client = WssClient::new(4_096, 50, 400, 3);
     assert_eq!(client.next_reconnect_delay_ms(), Some(50)); assert_ne!(client.encode_text("ping", [1, 2, 3, 4]), Vec::new()); }
 
@@ -91,7 +91,7 @@ fn job_lanes_and_sse_fanout_are_isolated() {
 #[test] fn pubsub_publish_and_broadcast_count() {
  #[derive(Debug)] struct Rec(Mutex<Vec<String>>);
  impl orion_contracts::PubSubPort for Rec { fn publish<'a>(&'a self, topic: &'a str, _: &'a [u8]) -> BoxFuture<'a, Result<(), DomainError>> { self.0.lock().expect("rec").push(String::from(topic)); Box::pin(async { Ok(()) }) } }
- let rec = Rec(Mutex::new(Vec::new())); let mut hub = RoomHub::new(); hub.join("room", "c1"); assert_eq!(block_on(hub.broadcast_distributed("room", b"hi", &rec)).expect("publish"), 1, "one local recipient");
+ let rec = Rec(Mutex::new(Vec::new())); let mut hub = RoomHub::new(); hub.join("room", "c1"); assert_eq!(block_on(hub.broadcast_distributed("room", b"hi", &rec)).expect("publish").len(), 1, "one local recipient");
  assert_eq!(rec.0.lock().expect("rec").as_slice(), &[String::from("room")], "pubsub observed publish");
 }
 

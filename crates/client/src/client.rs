@@ -154,6 +154,7 @@ pub struct OutboundHttpClient {
     pub(crate) interceptors: std::sync::Arc<crate::client_interceptors::OutboundInterceptors>,
     pub(crate) cookie_store: Option<std::sync::Arc<crate::outbound_cookies::OutboundCookieStore>>,
     pub(crate) redirect_policy: RedirectPolicy,
+    max_response_bytes: u64,
 }
 
 impl OutboundHttpClient {
@@ -172,7 +173,21 @@ impl OutboundHttpClient {
             interceptors: std::sync::Arc::new(crate::client_interceptors::OutboundInterceptors::default()),
             cookie_store: None,
             redirect_policy: RedirectPolicy::default(),
+            max_response_bytes: 4 * 1024 * 1024,
         }
+    }
+
+    /// Sets the response-body ceiling used by the outbound port and descriptors (default 4 MiB).
+    #[must_use]
+    pub const fn with_max_response_bytes(mut self, max_response_bytes: u64) -> Self {
+        self.max_response_bytes = max_response_bytes;
+        self
+    }
+
+    /// Returns the configured response-body ceiling.
+    #[must_use]
+    pub const fn max_response_bytes(&self) -> u64 {
+        self.max_response_bytes
     }
 
     /// Installs the shared cookie store consulted and updated on

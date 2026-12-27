@@ -106,10 +106,19 @@ where
         return LiveProtocol::PassThrough;
     };
     #[cfg(feature = "auth")]
-    let subject_res =
-        crate::wss_session::resolve_upgrade_subject(request, targets.policies.auth.as_deref());
+    let subject_res = {
+        let mode = if gateway.allows_anonymous_upgrade() {
+            crate::wss_session::UpgradeAuth::AnonymousAllowed
+        } else {
+            crate::wss_session::UpgradeAuth::Required
+        };
+        crate::wss_session::resolve_upgrade_subject(request, targets.policies.auth.as_deref(), mode)
+    };
     #[cfg(not(feature = "auth"))]
-    let subject_res = crate::wss_session::resolve_upgrade_subject(request);
+    let subject_res = crate::wss_session::resolve_upgrade_subject(
+        request,
+        crate::wss_session::UpgradeAuth::Required,
+    );
     let subject = match subject_res {
         Ok(sub) => sub,
         Err(err) => {
