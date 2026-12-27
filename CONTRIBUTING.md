@@ -13,11 +13,18 @@ Thank you for contributing to this repository.
    cargo xtask validate
    ```
 
+Validation checklist before opening a PR:
+
+- `cargo xtask validate` passes (8 gates).
+- `cargo xtask profiles` passes when you touch features, targets, or consumer profiles.
+- `cargo xtask notices` run (and `ThirdPartyNotices.txt` updated) when dependencies change.
+
 ## Commit Message Specification
 
-Every commit is validated locally by `.githooks/commit-msg` and in CI by `Conventional Commits`:
+Every commit is validated locally by `.githooks/commit-msg` (which also checks that `user.email` ends with `@users.noreply.github.com`; author/committer equality is not checked) and, for pull requests only, in CI by the `Conventional Commits` job (`cargo xtask commit-check --range`). Direct pushes to `dev` are not commit-checked in CI, and `- **Label**:` bullets must not include trailers such as `Co-authored-by:`:
 
 - **Header**: `type(scope): description` (lowercase English, 3 to 6 words, no trailing period).
+- **Allowed types**: `feat`, `fix`, `upgrade`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`, `ci`, `revert`. Note: `build` is not allowed, the `(scope)` is mandatory, and breaking-change `!` syntax is not supported. The description must be lowercase ASCII (no uppercase letters), 3 to 6 words, no trailing period; the full header is at most 100 characters (`validate_header` in `crates/xtask/src/commit.rs`).
 - **Allowed scopes**: `core`, `api`, `cli`, `domain`, `math`, `tools`, `ui`, `config`, `docs`, `ci`, `workflow`, `hooks`, `release`, `license`, `deps`, `security`.
 - **Body**: A single blank line followed by at least 3 consecutive `- **Label**: text` bullets (3 to 10 words each, no blank lines between bullets).
 
@@ -35,17 +42,24 @@ feat(math): add bounded multiplication domain operation
 
 We do not accept unsolicited external pull requests. Pull request creation is restricted to maintainers and code owners (`collaborators_only`).
 
-If you encounter a bug, have an enhancement request, or want to propose an architectural change, please open an issue using our structured issue templates. Maintainers review issues regularly and incorporate validated solutions directly into the codebase.
+If you encounter a bug, have an enhancement request, or want to propose an architectural change, please open an issue using our structured issue templates. Maintainers may review issues and, at their sole discretion, incorporate solutions into the codebase.
 
 For authorized maintainers:
 - Branch from `dev` and target `dev` for feature work.
-- `main` accepts rebase-only pull requests from `dev` after all CI (`validate`, `security`) checks pass.
+- The `main` branch protection applies to every PR targeting `main`: it requires 1 approving review including a code-owner review (as defined in `.github/CODEOWNERS`), resolved review threads, an up-to-date branch (strict status-check policy), and passing required checks `validate` and `Conventional Commits`, and allows rebase-only merges. The `security` workflow, the Windows/macOS validate jobs, and `Consumer profiles` are **not** required checks for `main`. By policy, `main` PRs come from `dev` after `cargo xtask validate` passes locally; branch protection itself does not restrict the source branch.
 - Update `ThirdPartyNotices.txt` with `cargo xtask notices` if you add or update any crate dependency.
+
+## Contributions, Ideas, and Rights
+
+By submitting content to this project — code, documentation, issue reports, feature proposals, or any other material, through pull requests (collaborators), issues, or templates — you agree that:
+
+- To the extent you hold rights in it, your submission is licensed under the Apache License 2.0 as provided in `LICENSE` §§2, 3 and 5 (which control in case of divergence). This is a non-exclusive license, not an assignment of ownership. Natuleadan and the project maintainers may use, modify, incorporate, sublicense and distribute it as permitted by that License, including distributing Derivative Works as a whole under different terms as permitted by `LICENSE` §4; the Apache-2.0 terms for your original submission itself are not withdrawn.
+- Only submit material you own or are authorized by the rights holder (including, where applicable, your employer) to license on these terms; do not submit confidential, proprietary, or third-party material you are not authorized to license. Material conspicuously marked "Not a Contribution" is excluded as provided in `LICENSE` §1. Nothing in this section waives rights that cannot be waived under applicable law, or requires removal of notices that `LICENSE` §4(c)-(d) requires distributors to retain.
+- Acceptance, incorporation, timing, and attribution are at the maintainers' sole discretion: submitting an idea or patch does not guarantee it will be used, or that you will be credited or recognized in any commit, release, or changelog, and maintainers may rewrite, squash, or re-commit submissions without preserving authorship. Authorship shown by the platform on issues/pull requests is platform-generated metadata and is not a credit promise.
 
 ## Branch Protection & Governance
 
-- `.github/CODEOWNERS` assigns `* @leojara95`; `main-protection` requires a PR from `dev`, code owner review, passing `validate` and Conventional Commits checks, and rebase-only merge.
-- `release-tags` protects `refs/tags/v*`; `dev` has no ruleset and receives the automatic `dev-<sha>` tag.
+- Enforcement detail lives in the `main-protection` ruleset (see Pull Request Workflow above); `release-tags` protects `refs/tags/v*`; `dev` has no ruleset and receives the automatic `dev-<sha>` tag.
 
 ## Repository Documentation Standards
 
@@ -53,11 +67,12 @@ Every documentation file in this repository fulfills a strict, non-overlapping r
 
 | File | Audience | Purpose & Content Specification |
 | :--- | :--- | :--- |
-| `README.md` | Developers / Evaluators | Commercial frontpage: header badges, value proposition ("What" and "Why"), highlights, quickstart, use cases, Mermaid diagram, roadmap, layout, gate table, doc links, community, and license. |
-| `ARCHITECTURE.md` | Architects / Engineers | Technical system design: 6-component domain layout (`entity`, `dto`, `repository`, `service`, `controller`, `mod`), unidirectional dependency rules, immutable lint/MSRV policy tripwires, and decoupled protocol boundaries. |
-| `CONTRIBUTING.md` | Contributors | Contributor workflow: branch lifecycle (`dev` to `main`), Conventional Commit grammar, documentation hierarchy rules, and validation checklist. |
-| `SECURITY.md` | Security Auditors | Vulnerability disclosure channels, response SLAs (48h triage), and supply-chain security controls (3-day cooldown, automated SBOM inventory, dependency audits). |
-| `AGENTS.md` | Autonomous AI Agents | Machine-facing instructions: zero-formatter prohibition, strict author/committer identity unification, command reference, and hygiene assertions. |
-| `CHANGELOG.md` | Tooling / Humans | SemVer release history generated and maintained automatically by native xtask release tooling from conventional commits. Manual edits forbidden. |
+| `README.md` | Developers / Evaluators | Project front page: header badges, value proposition ("What" and "Why"), highlights, quickstart, use cases, Mermaid diagram, status, layout, gate table, doc links, community, and license. |
+| `ARCHITECTURE.md` | Architects / Engineers | Technical system design: 8-file domain layout (`mod.rs` + 6 layer files + `custom.rs`; see ARCHITECTURE.md), unidirectional dependency rules, immutable lint/MSRV policy tripwires, decoupled protocol boundaries, and public API contracts. |
+| `CONTRIBUTING.md` | Contributors | Contributor workflow: branch lifecycle (`dev` to `main`), Conventional Commit grammar, documentation hierarchy rules, and the requirement to run `cargo xtask validate` before opening a PR. |
+| `SECURITY.md` | Security Auditors | Vulnerability disclosure via GitHub Security Advisories (see SECURITY.md), and supply-chain security controls (3-day cooldown gate, dependency audits). |
+| `AGENTS.md` | Autonomous AI Agents | Machine-facing instructions: zero-formatter prohibition, maintainer noreply identity (checked locally by the commit-msg hook), and toolchain/validation commands; hygiene rules live in README.md §8. |
+| `crates/<workspace-crate>/README.md`, `apps/cli/README.md` | Consumers | Per-package landing page: purpose, install snippet, and that package's feature table. Each crate's `lib.rs` docs are generated from its README via `include_str!`, so the file is the single source for crate-level docs. |
+| `CHANGELOG.md` | Tooling / Humans | Version history (numbers are version identifiers only and carry no compatibility promise; see README §7); new sections are written by `cargo xtask release` (Apply mode) and verified by `cargo xtask validate`. Do not edit manually. |
 | `LICENSE` / `NOTICE` | Legal | Verbatim Apache-2.0 license terms and legal Natuleadan copyright declarations. |
 | `ThirdPartyNotices.txt` | Legal / Compliance | Complete license notice inventory of all compiled/linked third-party dependencies, generated automatically by native tooling (`cargo xtask notices`). |
