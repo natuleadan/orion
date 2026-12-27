@@ -10,6 +10,9 @@ use crate::route_policies::RoutePolicies;
 /// CPU sampler returning usage in thousandths (`0..=1000`).
 pub type CpuSampler = Arc<dyn Fn() -> u32 + Send + Sync>;
 
+/// Memory pressure sampler returning usage in thousandths (`0..=1000`).
+pub type MemorySampler = Arc<dyn Fn() -> u32 + Send + Sync>;
+
 /// Request priority for shedder admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -20,11 +23,13 @@ pub enum ShedPriority {
     High,
 }
 
-/// Thread-safe pressure shedder with a pluggable CPU sampler.
+/// Thread-safe pressure shedder with a pluggable CPU sampler and optional
+/// memory-pressure ceiling (for example from a cgroup monitor).
 pub struct PressureShedderGate {
     inner: Mutex<PressureShedder>,
     base_threshold_milli: u32,
     cpu_milli: CpuSampler,
+    memory_ceiling: Option<(u32, MemorySampler)>,
 }
 
 impl core::fmt::Debug for PressureShedderGate {
@@ -41,7 +46,21 @@ impl PressureShedderGate {
             inner: Mutex::new(PressureShedder::new(cpu_threshold_milli)),
             base_threshold_milli: cpu_threshold_milli.clamp(100, 1_000),
             cpu_milli,
+            memory_ceiling: None,
         }
+    }
+
+    /// Configures an opt-in memory-pressure ceiling (`100..=1000` thousandths).
+    /// When memory pressure reaches the threshold for the request priority lane,
+    /// the gate sheds traffic even if CPU is idle.
+    #[must_use]
+    pub fn with_memory_pressure(
+        mut self,
+        memory_threshold_milli: u32,
+        memory_milli: MemorySampler,
+    ) -> Self {
+        self.memory_ceiling = Some((memory_threshold_milli.clamp(100, 1_000), memory_milli));
+        self
     }
 
     /// Admits one request at `now_ms`, or fails with `503` (`LOAD_SHEDDED`).
@@ -61,6 +80,19 @@ impl PressureShedderGate {
         now_ms: u64,
         priority: ShedPriority,
     ) -> Result<LoadShedPermit, DomainError> {
+        if let Some((mem_base, sampler)) = &self.memory_ceiling {
+            let mem_threshold = match priority {
+                ShedPriority::High => mem_base.saturating_add(100).min(1_000),
+                _ => *mem_base,
+            };
+            if sampler() >= mem_threshold {
+                return Err(DomainError::new(
+                    ErrorKind::Unavailable,
+                    "LOAD_SHEDDED",
+                    "node memory pressure: request shed before dispatch",
+                ));
+            }
+        }
         let cpu_milli = (self.cpu_milli)();
         let threshold = match priority {
             ShedPriority::High => self.base_threshold_milli.saturating_add(100).min(1_000),
@@ -270,6 +302,18 @@ mod tests {
         let err = shed.expect_err("hot CPU above capacity must shed");
         assert_eq!(err.code(), "LOAD_SHEDDED");
         drop(held);
+    }
+
+    #[test]
+    fn memory_pressure_sheds_normal_before_high_priority() {
+        let gate = Arc::new(
+            PressureShedderGate::new(900, Arc::new(|| 100))
+                .with_memory_pressure(800, Arc::new(|| 850)),
+        );
+        let normal = gate.admit_priority(100, super::ShedPriority::Normal);
+        assert_eq!(normal.expect_err("normal traffic must shed at 850 >= 800").code(), "LOAD_SHEDDED");
+        let high = gate.admit_priority(100, super::ShedPriority::High);
+        assert!(high.is_ok(), "high-priority lane gets +100 headroom (900)");
     }
 
     #[cfg(target_os = "linux")]

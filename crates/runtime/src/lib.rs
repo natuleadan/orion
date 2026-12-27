@@ -9,6 +9,7 @@ pub mod cache_cluster;
 #[cfg(feature = "cache")]
 pub mod load_flights;
 pub mod cgroup;
+pub mod cgroup_monitor;
 pub mod semaphore;
 pub mod single_flight;
 #[cfg(all(feature = "work", feature = "events"))]
@@ -73,7 +74,7 @@ pub use cache::{
     effective_cache_ttl_ms, is_cacheable_status, is_http_response_cacheable, parse_cache_control,
     vary_blocks_storage,
 };
-pub use cgroup::read_cgroup_limit;
+pub use cgroup::{CgroupMemory, address_space_headroom_bytes, discover_memory, read_cgroup_limit, vm_rss_bytes};
 pub use semaphore::{BoundedSemaphore, SemaphorePermit};
 pub use single_flight::SingleFlight;
 #[cfg(all(feature = "work", feature = "events"))]
@@ -146,3 +147,4 @@ pub use scheduler_publish::CronPublisher;
 pub use scheduler_interval::{IntervalJob, MissedTickPolicy};
 #[cfg(feature = "cache")]
 pub use load_flights::LoadFlights;
+pub use cgroup_monitor::CgroupMemoryMonitor;
