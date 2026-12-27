@@ -7,6 +7,17 @@ body:
     attributes:
       value: |
         Thanks for taking the time to report an issue!
+
+        **Rights notice:** by submitting content here — code, documentation,
+        proposals, or ideas — you agree to
+        [CONTRIBUTING.md](https://github.com/natuleadan/orion/blob/dev/CONTRIBUTING.md#contributions-ideas-and-rights):
+        to the extent you hold rights in it, your submission is licensed under
+        the Apache License 2.0, is a non-exclusive license (not an assignment),
+        and carries **no guarantee of acceptance, incorporation, or
+        attribution**. Only submit material you are authorized to license on
+        those terms; do not submit confidential or third-party material you
+        are not authorized to license. The linked CONTRIBUTING.md section
+        controls over this summary.
   - type: textarea
     id: what-happened
     attributes:
@@ -31,11 +42,92 @@ body:
       description: What you expected to happen.
     validations:
       required: true
+  - type: dropdown
+    id: affected-crates
+    attributes:
+      label: Affected crate(s)
+      description: Which crate(s) contain the defect? (directory names under crates/ plus apps/cli; package names are natuleadan-orion-<directory>, except xtask, whose package is also named xtask)
+      multiple: true
+      options:
+        - contracts
+        - crypto
+        - codec
+        - wire
+        - pq
+        - auth
+        - security
+        - resilience
+        - runtime
+        - data
+        - embedded
+        - transport-rest
+        - transport-wss
+        - transport-grpc
+        - transport-h3
+        - facade
+        - gen
+        - xtask
+        - apps/cli
+        - other
+    validations:
+      required: true
+  - type: dropdown
+    id: consumer-profile
+    attributes:
+      label: Consumer profile
+      description: Which consumer profile (runtime class × features × target) were you using? See crates/xtask/src/policy/mod.rs.
+      multiple: false
+      options:
+        - server-rest
+        - server-rest-arm64
+        - server-rest-amd32
+        - server-rest-arm32
+        - server-auth
+        - server-full
+        - server-pq
+        - server-windows
+        - arm64-wire-pq
+        - wasm-pq
+        - wasm-wire
+        - mcu-core-riscv
+        - mcu-core-thumb
+        - mcu-alloc-riscv
+        - mcu-alloc-thumb
+        - mcu-pq-riscv
+        - mcu-pq-thumb
+        - other / not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: target-triple
+    attributes:
+      label: Target triple
+      description: The --target triple the failing code was built for.
+      multiple: false
+      options:
+        - x86_64-unknown-linux-gnu
+        - aarch64-unknown-linux-gnu
+        - i686-unknown-linux-gnu
+        - armv7-unknown-linux-gnueabihf
+        - x86_64-pc-windows-msvc
+        - wasm32-unknown-unknown
+        - riscv32imc-unknown-none-elf
+        - thumbv7em-none-eabihf
+        - other
+    validations:
+      required: true
+  - type: textarea
+    id: feature-flags
+    attributes:
+      label: Feature flags / Cargo dependencies
+      description: Exact features enabled, e.g. `pq,alloc` or facade `rest,tls`. Paste the relevant `Cargo.toml` dependency lines.
+    validations:
+      required: true
   - type: textarea
     id: environment
     attributes:
       label: Environment Info
-      description: OS version, toolchain version, etc.
+      description: OS/host plus full `rustc -Vv` output (paste, don't summarize).
       render: shell
     validations:
-      required: false
+      required: true

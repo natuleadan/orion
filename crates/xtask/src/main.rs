@@ -293,7 +293,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "Usage: cargo xtask <validate|lint-check|profiles|slow|coverage|miri|supply|fuzz|mutants|bench|bench-http|commit-check|notices [--check]|release [--check|--apply|--notes <path>]>"
+                "Usage: cargo xtask <validate|lint-check|hygiene|profiles|slow|coverage|miri|supply|fuzz|mutants|bench|bench-http|commit-check|notices [--check]|release [--check|--apply|--notes <path>]>"
             );
             ExitCode::FAILURE
         }

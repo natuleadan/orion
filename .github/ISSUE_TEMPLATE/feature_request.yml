@@ -7,6 +7,89 @@ body:
     attributes:
       value: |
         Thank you for suggesting an idea!
+
+        **Rights notice:** by submitting content here — code, documentation,
+        proposals, or ideas — you agree to
+        [CONTRIBUTING.md](https://github.com/natuleadan/orion/blob/dev/CONTRIBUTING.md#contributions-ideas-and-rights):
+        to the extent you hold rights in it, your submission is licensed under
+        the Apache License 2.0, is a non-exclusive license (not an assignment),
+        and carries **no guarantee of acceptance, incorporation, or
+        attribution**. Only submit material you are authorized to license on
+        those terms; do not submit confidential or third-party material you
+        are not authorized to license. The linked CONTRIBUTING.md section
+        controls over this summary.
+  - type: dropdown
+    id: affected-crates
+    attributes:
+      label: Affected crate(s)
+      description: Which crate(s) would this feature belong in? (directory names under crates/ plus apps/cli; package names are natuleadan-orion-<directory>, except xtask, whose package is also named xtask)
+      multiple: true
+      options:
+        - contracts
+        - crypto
+        - codec
+        - wire
+        - pq
+        - auth
+        - security
+        - resilience
+        - runtime
+        - data
+        - embedded
+        - transport-rest
+        - transport-wss
+        - transport-grpc
+        - transport-h3
+        - facade
+        - gen
+        - xtask
+        - apps/cli
+        - other
+    validations:
+      required: true
+  - type: dropdown
+    id: consumer-profile
+    attributes:
+      label: Consumer profile(s)
+      description: Which consumer profile(s) would use this? See crates/xtask/src/policy/mod.rs.
+      multiple: true
+      options:
+        - server-rest
+        - server-rest-arm64
+        - server-rest-amd32
+        - server-rest-arm32
+        - server-auth
+        - server-full
+        - server-pq
+        - server-windows
+        - arm64-wire-pq
+        - wasm-pq
+        - wasm-wire
+        - mcu-core-riscv
+        - mcu-core-thumb
+        - mcu-alloc-riscv
+        - mcu-alloc-thumb
+        - mcu-pq-riscv
+        - mcu-pq-thumb
+        - other / not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: false
+      options:
+        - transport (REST/WSS/gRPC/H3)
+        - pq/crypto
+        - embedded/no_std
+        - facade/composition
+        - runtime/data
+        - xtask/cli/gen
+        - documentation
+        - other
+    validations:
+      required: true
   - type: textarea
     id: problem
     attributes:

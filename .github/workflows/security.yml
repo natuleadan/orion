@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   audit:
-    name: Dependency Audit & SBOM
+    name: Dependency Audit & Inventory
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
