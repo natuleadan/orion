@@ -7,6 +7,8 @@ extern crate alloc;
 extern crate std;
 
 pub mod canonical;
+#[cfg(feature = "cidr-table")]
+pub mod cidr;
 #[cfg(feature = "alloc")]
 pub mod csp_nonce;
 #[cfg(feature = "alloc")]
@@ -31,6 +33,8 @@ pub use headers::{
     strip_untrusted_headers, strip_untrusted_headers_map,
 };
 pub use canonical::canonicalize_path;
+#[cfg(feature = "cidr-table")]
+pub use cidr::{CidrError, IpNet, IpPrefixTable, Ipv4Net, Ipv4PrefixTable, Ipv6Net, Ipv6PrefixTable};
 #[cfg(feature = "alloc")]
 pub use csp_nonce::{nonce_from_entropy, render_with_nonce};
 #[cfg(feature = "alloc")]

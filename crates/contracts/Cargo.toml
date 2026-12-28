@@ -17,9 +17,10 @@ alloc = []
 std = ["alloc"]
 test-util = ["alloc"]
 otel = ["alloc"]
+slot-map = ["alloc"]
 
 [dev-dependencies]
-natuleadan-orion-contracts = { path = ".", features = ["test-util"] }
+natuleadan-orion-contracts = { path = ".", features = ["test-util", "slot-map"] }
 
 [lints]
 workspace = true

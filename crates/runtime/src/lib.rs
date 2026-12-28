@@ -7,6 +7,8 @@ pub mod cache;
 #[cfg(feature = "cache")]
 pub mod cache_cluster;
 #[cfg(feature = "cache")]
+pub mod cache_loading;
+#[cfg(feature = "cache")]
 pub mod load_flights;
 pub mod cgroup;
 pub mod cgroup_monitor;
@@ -26,6 +28,7 @@ pub mod stream_ops;
 pub mod console_log_sink;
 pub mod multi_log_sink;
 pub mod cron;
+pub mod cron_next;
 pub mod deterministic;
 #[cfg(feature = "toml-config")]
 pub mod config;
@@ -152,5 +155,8 @@ pub use scheduler_publish::CronPublisher;
 pub use scheduler_interval::{IntervalJob, MissedTickPolicy};
 #[cfg(feature = "cache")]
 pub use load_flights::LoadFlights;
+#[cfg(feature = "cache")]
+pub use cache_loading::{LoadError, LoadingCache, LoadingCacheConfig, LoadingOutcome, LoadingStats};
+pub use cron_next::CronMask;
 pub use cgroup_monitor::CgroupMemoryMonitor;
 pub use in_flight::{ActiveOperation, InFlightGuard, InFlightTracker};

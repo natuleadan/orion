@@ -76,6 +76,62 @@ impl BloomFilter {
     pub fn clear(&mut self) {
         self.words.fill(0);
     }
+
+    /// Returns the number of hash probes per item.
+    #[must_use]
+    pub const fn hash_count(&self) -> usize {
+        self.hashes
+    }
+
+    /// Returns the number of bits currently set to `1`.
+    #[must_use]
+    pub fn popcount(&self) -> usize {
+        self.words
+            .iter()
+            .fold(0_usize, |acc, word| acc.saturating_add(usize::try_from(word.count_ones()).unwrap_or(0)))
+    }
+
+    /// Merges `other` into `self` via bitwise OR when dimensions and probe counts match.
+    ///
+    /// Returns `false` if bit capacity or hash count differ.
+    pub fn merge(&mut self, other: &Self) -> bool {
+        if self.bits != other.bits || self.hashes != other.hashes {
+            return false;
+        }
+        for (dst, &src) in self.words.iter_mut().zip(other.words.iter()) {
+            *dst |= src;
+        }
+        true
+    }
+
+    /// Intersects `other` into `self` via bitwise AND when dimensions and probe counts match.
+    ///
+    /// Returns `false` if bit capacity or hash count differ.
+    pub fn intersect(&mut self, other: &Self) -> bool {
+        if self.bits != other.bits || self.hashes != other.hashes {
+            return false;
+        }
+        for (dst, &src) in self.words.iter_mut().zip(other.words.iter()) {
+            *dst &= src;
+        }
+        true
+    }
+
+    /// Sizes a Bloom filter for `expected_items` and target false-positive rate `fpr` in `(0, 1)`.
+    #[cfg(feature = "sketches")]
+    #[must_use]
+    pub fn with_fpr(expected_items: usize, fpr: f64) -> Option<Self> {
+        if expected_items == 0 || !fpr.is_finite() || fpr <= 0.0 || fpr >= 1.0 {
+            return None;
+        }
+        let ln2 = core::f64::consts::LN_2;
+        let n = f64::from(u32::try_from(expected_items).unwrap_or(u32::MAX));
+        let m_f = -(n * crate::sketches::math::ln_f64(fpr)) / (ln2 * ln2);
+        let bits = crate::sketches::math::ceil_to_usize(m_f).max(64);
+        let k_f = (f64::from(u32::try_from(bits).unwrap_or(u32::MAX)) / n) * ln2;
+        let hashes = crate::sketches::math::ceil_to_usize(k_f).clamp(1, 32);
+        Some(Self::with_hashes(bits, hashes))
+    }
 }
 
 fn probe_index(h1: u64, h2: u64, i: usize, m: u64) -> usize {

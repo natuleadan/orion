@@ -12,6 +12,14 @@ pub mod context;
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub mod context_cancel;
 pub mod decimal;
+#[path = "decimal_wide.rs"]
+mod decimal_wide;
+#[path = "decimal_parse.rs"]
+mod decimal_parse;
+#[path = "decimal_alloc.rs"]
+mod decimal_alloc;
+#[cfg(feature = "slot-map")]
+pub mod slot_map;
 pub mod error;
 #[cfg(feature = "alloc")]
 pub mod inline_vec;
@@ -61,6 +69,9 @@ pub mod test_util;
 
 #[cfg(feature = "alloc")]
 pub use inline_vec::InlineVec;
+#[cfg(feature = "slot-map")]
+pub use slot_map::{SlotKey, SlotMap};
+pub use decimal::RoundingMode;
 pub use audit::{SecurityAuditEvent, SecurityAuditKind};
 pub use context::{Clock, CorrelationId, EntropySource, MonotonicClockPort, ProjectionRole, ReadConsistency, TenantScope};
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]

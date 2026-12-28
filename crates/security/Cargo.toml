@@ -15,6 +15,7 @@ name = "orion_security"
 default = ["alloc"]
 alloc = ["natuleadan-orion-contracts/alloc", "natuleadan-orion-crypto/alloc"]
 std = ["alloc", "natuleadan-orion-contracts/std", "natuleadan-orion-crypto/std"]
+cidr-table = ["alloc"]
 
 [dependencies]
 natuleadan-orion-contracts = { path = "../contracts", default-features = false }

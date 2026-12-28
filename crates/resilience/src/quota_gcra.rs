@@ -172,6 +172,9 @@ impl GcraPolicy {
     }
 }
 
+/// Default upper bound on tracked keys in [`GcraLimiter`].
+pub const DEFAULT_MAX_TRACKED_KEYS: usize = 4_096;
+
 /// Stateful in-memory GCRA limiter: one TAT per key behind a policy.
 ///
 /// ```
@@ -187,13 +190,51 @@ impl GcraPolicy {
 pub struct GcraLimiter {
     policy: GcraPolicy,
     tats: BTreeMap<String, u64>,
+    max_entries: usize,
 }
 
 impl GcraLimiter {
     /// Creates a limiter from a validated policy.
     #[must_use]
     pub fn new(policy: GcraPolicy) -> Self {
-        Self { policy, tats: BTreeMap::new() }
+        Self {
+            policy,
+            tats: BTreeMap::new(),
+            max_entries: DEFAULT_MAX_TRACKED_KEYS,
+        }
+    }
+
+    /// Sets the maximum number of tracked keys (`>= 1`).
+    #[must_use]
+    pub fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries.max(1);
+        self
+    }
+
+    /// Evicts every tracked key whose TAT has elapsed (`tat <= now_ms`),
+    /// returning how many idle keys were removed.
+    pub fn retain_active(&mut self, now_ms: u64) -> usize {
+        let before = self.tats.len();
+        self.tats.retain(|_, tat| *tat > now_ms);
+        before.saturating_sub(self.tats.len())
+    }
+
+    fn make_room(&mut self, now_ms: u64) {
+        if self.tats.len() < self.max_entries {
+            return;
+        }
+        let _ = self.retain_active(now_ms);
+        while self.tats.len() >= self.max_entries {
+            let victim = self
+                .tats
+                .iter()
+                .min_by_key(|(key, tat)| (**tat, key.as_str()))
+                .map(|(key, _)| key.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            self.tats.remove(&victim);
+        }
     }
 
     /// Convenience constructor from raw values; `None` means invalid input.
@@ -233,12 +274,12 @@ impl GcraLimiter {
         if cost == 0 {
             return Ok(());
         }
-        if self.tats.len() > 4096 {
-            self.tats.retain(|_, tat| *tat > now_ms);
-        }
         let stored = self.tats.get(key).copied();
         match self.policy.decide(stored, now_ms, cost) {
             GcraDecision::Admitted { tat_ms } => {
+                if !self.tats.contains_key(key) {
+                    self.make_room(now_ms);
+                }
                 self.tats.insert(String::from(key), tat_ms);
                 Ok(())
             }

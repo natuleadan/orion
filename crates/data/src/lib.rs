@@ -25,6 +25,9 @@ pub mod outbox;
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub mod pool;
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
+pub mod pool_keyed;
+pub mod pool_stats;
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub mod query;
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub mod table;
@@ -68,6 +71,9 @@ pub use outbox::{
 pub use outbox::InMemoryOutbox;
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub use pool::{DEGRADED_UTILIZATION_PCT, PoolPermit, PoolRegistry, SessionFactory, SessionPool};
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
+pub use pool_keyed::{KeyedPoolPermit, KeyedResourcePool};
+pub use pool_stats::{PoolLifecycleConfig, PoolStats};
 #[cfg(feature = "std")]
 pub use pool::{StdPoolPermit, StdPoolRegistry, StdSessionPool};
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
