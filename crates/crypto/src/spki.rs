@@ -19,25 +19,11 @@ fn hex_digit(value: u8) -> char {
     }
 }
 
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn decode_hex(text: &str) -> Option<[u8; 32]> {
-    let bytes = text.as_bytes();
-    if bytes.len() != 64 {
+    if text.len() != 64 {
         return None;
     }
-    let mut out = [0_u8; 32];
-    for (slot, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
-        *slot = (hex_value(pair[0])? << 4) | hex_value(pair[1])?;
-    }
-    Some(out)
+    crate::hex::decode_hex(text)?.try_into().ok()
 }
 
 fn strip_prefix(pin: &str) -> Option<&str> {

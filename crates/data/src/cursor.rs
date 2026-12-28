@@ -3,7 +3,6 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 use orion_contracts::{DomainError, ErrorKind};
 use orion_crypto::{hmac_sha256, verify_hmac_sha256};
@@ -38,27 +37,11 @@ impl CursorRequest {
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    orion_crypto::encode_hex(bytes)
 }
 
 fn decode_hex(hex: &str) -> Result<Vec<u8>, DomainError> {
-    if !hex.len().is_multiple_of(2) {
-        return Err(invalid_token("malformed cursor token"));
-    }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_bytes().as_chunks::<2>().0 {
-        if !pair.iter().all(u8::is_ascii_hexdigit) {
-            return Err(invalid_token("malformed cursor token"));
-        }
-        let text = core::str::from_utf8(pair).map_err(|_e| invalid_token("malformed cursor token"))?;
-        let byte = u8::from_str_radix(text, 16).map_err(|_e| invalid_token("malformed cursor token"))?;
-        out.push(byte);
-    }
-    Ok(out)
+    orion_crypto::decode_hex(hex).ok_or_else(|| invalid_token("malformed cursor token"))
 }
 
 fn invalid_token(message: &'static str) -> DomainError {

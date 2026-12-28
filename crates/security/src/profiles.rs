@@ -97,7 +97,7 @@ impl Cidr {
 /// use orion_security::{SecurityError, TrustedCidrs};
 ///
 /// let cidrs = TrustedCidrs::<64>::try_from(["10.0.0.0/8"].as_slice())?;
-/// let address: std::net::IpAddr = "10.1.2.3"
+/// let address: core::net::IpAddr = "10.1.2.3"
 ///     .parse()
 ///     .map_err(|_| SecurityError::InvalidCidr)?;
 /// assert!(cidrs.allows(address));
@@ -192,10 +192,10 @@ pub enum SsrfProfile {
 ///
 /// let cidrs = TrustedCidrs::try_from(["10.0.0.0/8"].as_slice())?;
 /// let policy = VlanSsrfPolicy::new(&cidrs);
-/// let trusted: std::net::IpAddr = "10.1.2.3"
+/// let trusted: core::net::IpAddr = "10.1.2.3"
 ///     .parse()
 ///     .map_err(|_| SecurityError::InvalidCidr)?;
-/// let public: std::net::IpAddr = "8.8.8.8"
+/// let public: core::net::IpAddr = "8.8.8.8"
 ///     .parse()
 ///     .map_err(|_| SecurityError::InvalidCidr)?;
 /// policy.validate_ip(trusted)?;

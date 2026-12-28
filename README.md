@@ -69,7 +69,16 @@ natuleadan-orion-server = { git = "https://github.com/natuleadan/orion", branch 
 
 Pin `rev = "<commit-sha>"` instead of `branch = "dev"` for reproducible builds. The 17 consumer profiles (runtime class × capability × target, §8 note) document which feature sets compile on each device class; workspace-crate READMEs under `crates/*/README.md` (internal `xtask` and workspace-excluded `lint-fixture` have none) carry each package's own feature table — see [`crates/server/README.md`](crates/server/README.md) for the server feature definitions used above.
 
-Depend on individual crates when you need only that piece — `natuleadan-orion-client` for outbound-only binaries, `natuleadan-orion-mux` for your own dispatch loop, or the Tier 0–2 crates (`contracts`, `crypto`, `codec`, `wire`, `pq`, `auth`, `security`, `resilience`) for `no_std` components. Depend on `natuleadan-orion-server` when you want the composed service surface (`App`, pipeline, serving); with `default = []` it compiles only its core, and each transport or capability you enable pulls in just that piece.
+Depend on individual crates when you need only that piece — `natuleadan-orion-client` for outbound-only binaries, `natuleadan-orion-mux` for your own dispatch loop, or the Tier 0–2 crates (`contracts`, `crypto`, `codec`, `wire`, `pq`, `auth`, `security`, `resilience`) for `no_std` components without `tokio` or `orion-server`. Use `default-features = false` for minimal `no_std` builds:
+
+```toml
+[dependencies]
+natuleadan-orion-contracts = { git = "https://github.com/natuleadan/orion", branch = "dev", default-features = false }
+natuleadan-orion-crypto = { git = "https://github.com/natuleadan/orion", branch = "dev", default-features = false }
+natuleadan-orion-resilience = { git = "https://github.com/natuleadan/orion", branch = "dev", default-features = false }
+```
+
+Depend on `natuleadan-orion-server` when you want the composed service surface (`App`, pipeline, serving); with `default = []` it compiles only its core, and each transport or capability you enable pulls in just that piece.
 
 Other native `xtask` operations:
 

@@ -2,11 +2,15 @@
 //! in reverse order (each `gzip` layer bounded by `max_body`);
 //! `identity` passes through; unknown codings are rejected.
 
+#[cfg(feature = "resilience")]
 use std::collections::BTreeMap;
 
 use std::sync::Arc;
 
+#[cfg(feature = "resilience")]
 use orion_contracts::{DomainError, ErrorKind};
+#[cfg(not(feature = "resilience"))]
+use orion_contracts::DomainError;
 
 /// Consumer inbound decoder: bounded bytes in, plain bytes out.
 pub(crate) type RequestDecoderFn = Arc<dyn Fn(&[u8], usize) -> Result<Vec<u8>, DomainError> + Send + Sync>;
@@ -31,6 +35,7 @@ impl core::fmt::Debug for RequestDecoders {
     }
 }
 
+#[cfg(feature = "resilience")]
 pub(crate) fn decode_gzip_if_needed(
     headers: &mut BTreeMap<String, String>,
     body: Vec<u8>,
@@ -95,7 +100,7 @@ pub(crate) fn decode_gzip_if_needed(
 }
 
 
-#[cfg(test)]
+#[cfg(all(test, feature = "resilience"))]
 mod gunzip_tests {
     use std::collections::BTreeMap;
 

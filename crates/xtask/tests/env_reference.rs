@@ -101,9 +101,13 @@ fn environment_reads_stay_inside_the_closed_reference() {
         .collect();
 
     let mut files = Vec::new();
-    let crates_dir = root.join("crates");
-    for entry in fs::read_dir(&crates_dir).expect("crates dir").flatten() {
-        collect_rs_files(&entry.path().join("src"), &mut files);
+    for dir_name in ["crates", "apps"] {
+        let base_dir = root.join(dir_name);
+        if let Ok(entries) = fs::read_dir(&base_dir) {
+            for entry in entries.flatten() {
+                collect_rs_files(&entry.path().join("src"), &mut files);
+            }
+        }
     }
 
     let mut offenders = Vec::new();

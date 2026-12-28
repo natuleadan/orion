@@ -6,11 +6,35 @@ use std::path::{Path, PathBuf};
 const UTILITY_CRATES: &[&str] = &[
     "contracts",
     "crypto",
+    "pq",
     "codec",
     "auth",
     "security",
     "resilience",
     "wire",
+];
+
+const PURE_TIER_CRATES: &[&str] = &[
+    "contracts",
+    "crypto",
+    "pq",
+    "codec",
+    "auth",
+    "security",
+    "resilience",
+    "wire",
+    "data",
+];
+
+const FORBIDDEN_IO_DEPS: &[&str] = &[
+    "tokio",
+    "hyper",
+    "quinn",
+    "h3",
+    "h3-quinn",
+    "rustls",
+    "tokio-rustls",
+    "socket2",
 ];
 
 fn workspace_root() -> PathBuf {
@@ -94,4 +118,56 @@ fn portable_counter_declares_availability_gate() {
         gate.contains("target_has_atomic") && gate.contains("feature = \"std\""),
         "portable counter must declare its availability gate"
     );
+}
+
+#[test]
+fn pure_tier_crates_forbid_io_and_runtime_dependencies() {
+    let root = workspace_root();
+    for name in PURE_TIER_CRATES {
+        let manifest = fs::read_to_string(root.join("crates").join(name).join("Cargo.toml"))
+            .expect("crate manifest");
+        let mut in_deps = false;
+        for (index, raw) in manifest.lines().enumerate() {
+            let line = raw.trim();
+            if line.starts_with('[') {
+                in_deps = line == "[dependencies]"
+                    || line == "[build-dependencies]"
+                    || (line.starts_with("[target.")
+                        && (line.ends_with(".dependencies]") || line.ends_with(".build-dependencies]")));
+                continue;
+            }
+            if !in_deps || line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let dep_name = line.split('=').next().map_or("", str::trim);
+            assert!(
+                !FORBIDDEN_IO_DEPS.contains(&dep_name),
+                "crates/{name}/Cargo.toml:{}: pure tier crate must not depend on `{dep_name}`",
+                index + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn pure_tier_crates_forbid_ambient_fs_net_and_wall_clock() {
+    let root = workspace_root();
+    let forbidden = ["std::fs::", "std::net::Tcp", "std::net::Udp", "SystemTime::now"];
+    for name in PURE_TIER_CRATES {
+        let mut files = Vec::new();
+        collect_sources(&root.join("crates").join(name).join("src"), &mut files);
+        for path in files {
+            let source = fs::read_to_string(&path).expect("read source");
+            for (index, line) in source.lines().enumerate() {
+                for token in forbidden {
+                    assert!(
+                        !line.contains(token),
+                        "{}:{}: pure tier crate must not call `{token}`",
+                        path.display(),
+                        index + 1
+                    );
+                }
+            }
+        }
+    }
 }

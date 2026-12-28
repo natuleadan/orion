@@ -36,7 +36,7 @@ Every generated business domain is organized into eight single-purpose files:
 ## Workspace Layers & Adding a Domain Module
 
 1. Generate a new domain scaffold with `cargo run -p natuleadan-orion-cli -- gen <domain> [<out_dir>]` (or install the `orion` binary from `apps/cli` first; `<out_dir>` defaults to `src/modules`; use `regen` to regenerate preserving `custom.rs`) (`crates/gen` + `apps/cli`).
-2. Keep Tier 0–2 crates (`natuleadan-orion-contracts`, `natuleadan-orion-crypto`, `natuleadan-orion-codec`, `natuleadan-orion-wire`, `natuleadan-orion-pq`, `natuleadan-orion-auth`, `natuleadan-orion-security`, `natuleadan-orion-resilience`) `#![no_std]`-compatible and dependency-minimal; tiers are defined in `crate_tier` in `crates/xtask/tests/architecture.rs`.
+2. Keep Tier 0–2 crates (`natuleadan-orion-contracts`, `natuleadan-orion-crypto`, `natuleadan-orion-codec`, `natuleadan-orion-wire`, `natuleadan-orion-pq`, `natuleadan-orion-auth`, `natuleadan-orion-security`, `natuleadan-orion-resilience`) `#![no_std]`-compatible and dependency-minimal (zero `tokio`, network, or filesystem dependencies); consumers can depend on them directly with `default-features = false` without pulling `natuleadan-orion-server` or `tokio`. Tiers are defined in `crate_tier` in `crates/xtask/tests/architecture.rs`.
 3. Keep transport adapters (`natuleadan-orion-transport-rest`, `natuleadan-orion-transport-wss`, `natuleadan-orion-transport-grpc`, `natuleadan-orion-transport-h3`) behind opt-in features in `natuleadan-orion-server` (`default = []`).
 4. Run `cargo xtask validate` to verify all eight gates pass. `cargo xtask profiles` (17 compile cells) is a separate CI job and is not part of that total.
 

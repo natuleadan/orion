@@ -148,13 +148,7 @@ impl<'a> CsrfContext<'a> {
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    out
+    orion_crypto::encode_hex(bytes)
 }
 
 fn hex_val(byte: u8) -> Option<u8> {

@@ -178,27 +178,10 @@ fn cursor_offset(key: &[u8; 32], token: &str) -> Result<DecodedCursor, RestError
 pub(crate) const KEYSET_CURSOR_VERSION: u8 = 2;
 
 fn decode_hex(hex: &str) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
+    if hex.bytes().any(|byte| byte.is_ascii_uppercase()) {
         return None;
     }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    let bytes = hex.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        let high = hex_value(bytes[index])?;
-        let low = hex_value(bytes[index + 1])?;
-        out.push(high * 16 + low);
-        index += 2;
-    }
-    Some(out)
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
+    orion_crypto::decode_hex(hex)
 }
 
 fn parse_sorts(

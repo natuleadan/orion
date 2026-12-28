@@ -47,6 +47,7 @@ pub mod sse;
 pub mod toml;
 #[cfg(feature = "toml")]
 pub mod toml_config;
+pub mod compression_level;
 #[cfg(feature = "compression")]
 pub mod compression;
 #[cfg(feature = "compression")]
@@ -114,9 +115,10 @@ pub use toml_config::{
     ParserOutcome, ReplayOutcome, parse_cgroup_limit, reject_unknown_keys, replay_toml,
     resolve_operational_value,
 };
+pub use compression_level::CompressionLevel;
 #[cfg(feature = "compression")]
 pub use compression::{
-    CompressionLevel, GzipStreamDecoder, GzipStreamEncoder, fuzz_parse_gzip, gzip_compress,
+    GzipStreamDecoder, GzipStreamEncoder, fuzz_parse_gzip, gzip_compress,
     deflate_compress_with_level, gzip_compress_into, gzip_compress_with_level,
     gzip_decompress_bounded,
 };

@@ -13,8 +13,8 @@ name = "orion_server"
 
 [features]
 default = []
-resilience = ["dep:natuleadan-orion-client", "natuleadan-orion-client/resilience", "natuleadan-orion-runtime/cache"]
-rest = ["dep:natuleadan-orion-transport-rest", "natuleadan-orion-transport-rest?/assets", "natuleadan-orion-transport-rest?/multipart", "natuleadan-orion-client/rest"]
+resilience = ["natuleadan-orion-runtime/cache", "natuleadan-orion-codec/compression", "natuleadan-orion-client?/resilience"]
+rest = ["dep:natuleadan-orion-transport-rest", "natuleadan-orion-transport-rest?/assets", "natuleadan-orion-transport-rest?/multipart", "natuleadan-orion-client?/rest"]
 rest-formats = ["resilience", "rest", "natuleadan-orion-transport-rest?/sse", "natuleadan-orion-transport-rest?/multipart", "natuleadan-orion-transport-rest?/crypto"]
 tls = ["natuleadan-orion-transport-rest?/tls", "natuleadan-orion-transport-grpc?/tls", "natuleadan-orion-adapters?/tls", "natuleadan-orion-client/tls"]
 wss = ["dep:natuleadan-orion-transport-wss", "resilience", "dep:natuleadan-orion-adapters", "natuleadan-orion-adapters/wss", "natuleadan-orion-client/wss"]
@@ -23,7 +23,7 @@ wire-gateway = ["dep:natuleadan-orion-adapters", "natuleadan-orion-adapters/wire
 udp = ["natuleadan-orion-mux/udp"]
 mcp = ["dep:natuleadan-orion-adapters", "natuleadan-orion-adapters/mcp"]
 uds = ["natuleadan-orion-mux/uds", "resilience"]
-outbound-http = ["natuleadan-orion-client/outbound-http"]
+outbound-http = ["dep:natuleadan-orion-client", "natuleadan-orion-client/outbound-http"]
 outbound-sse = ["natuleadan-orion-client/outbound-sse"]
 outbound-wss = ["natuleadan-orion-client/outbound-wss"]
 outbound-grpc = ["natuleadan-orion-client/outbound-grpc"]
@@ -45,7 +45,7 @@ profiling = []
 natuleadan-orion-contracts = { path = "../contracts", features = ["std"] }
 natuleadan-orion-runtime = { path = "../runtime", features = ["work", "events"] }
 natuleadan-orion-crypto = { path = "../crypto", features = ["std"] }
-natuleadan-orion-codec = { path = "../codec", features = ["std", "json", "compression"] }
+natuleadan-orion-codec = { path = "../codec", features = ["std", "json"] }
 natuleadan-orion-security = { path = "../security", features = ["std"] }
 natuleadan-orion-resilience = { path = "../resilience" }
 natuleadan-orion-mux = { path = "../mux" }

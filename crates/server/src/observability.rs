@@ -66,8 +66,10 @@ impl EmailPort for InMemoryEmailSink {
 pub use crate::access_log::{AccessLogSubjectMode, RedirectLogLevel};
 pub use crate::app_logger::AppLogger;
 pub use crate::file_log_sink::FileLogSink;
+#[cfg(feature = "outbound-http")]
 #[path = "otlp_http_sink.rs"]
 mod otlp_http_sink;
+#[cfg(feature = "outbound-http")]
 pub use otlp_http_sink::OtlpHttpSink;
 pub use crate::health_probes::{
     CgroupMemoryIndicator, PoolHealthProbe, ProcessLivenessIndicator,

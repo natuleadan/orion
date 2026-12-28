@@ -112,15 +112,8 @@ fn host_now_ms() -> u64 {
     u64::try_from(millis).unwrap_or(u64::MAX)
 }
 
-const HEX: &[u8; 16] = b"0123456789abcdef";
-
 fn hex_encode(bytes: &[u8]) -> String {
-    let mut encoded = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
-        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    encoded
+    orion_crypto::encode_hex(bytes)
 }
 
 static OUTBOUND_SEQ: AtomicU64 = AtomicU64::new(1);

@@ -11,7 +11,8 @@ use orion_runtime::audit_bridge::AuditBridge;
 /// # Examples
 ///
 /// ```
-/// use orion_client::{AuditBridge}; use orion_server::{record_auth_failure};
+/// use orion_runtime::audit_bridge::AuditBridge;
+/// use orion_server::record_auth_failure;
 ///
 /// let audit = AuditBridge::new();
 /// record_auth_failure(&audit, "alice@example.test", "invalid_password");
