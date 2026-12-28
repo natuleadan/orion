@@ -27,14 +27,11 @@ pub(super) async fn retry_backoff_sleep(
         .as_ref()
         .filter(|_| allowed)
         .and_then(|policy| policy.delay_for_attempt_with_entropy(attempt, entropy))?;
-    let mut remaining = delay_ms;
-    while remaining > 0 {
-        if token.is_cancelled() {
-            return None;
+    tokio::select! {
+        biased;
+        () = token.wait() => None,
+        () = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {
+            if token.is_cancelled() { None } else { Some(()) }
         }
-        let step = remaining.min(10);
-        tokio::time::sleep(std::time::Duration::from_millis(step)).await;
-        remaining -= step;
     }
-    if token.is_cancelled() { None } else { Some(()) }
 }

@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-license-file.workspace = true
 description = "Portable no_std wire protocol: LEB128/ZigZag/COBS/CRC32C, Envelope, 6-state O(n) Reassembler, and BoundedRingQueue."
 
 [lib]

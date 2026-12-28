@@ -380,19 +380,19 @@ fn verb_method_class(verb: OutboundVerb) -> RetryMethodClass {
     }
 }
 
-/// Sleeps in slices of at most 10 ms so a cancellation token is
-/// observed between attempts. Returns `true` when cancelled.
+/// Sleeps for `ms` milliseconds, waking immediately when `cancel` fires.
+/// Returns `true` when cancelled.
 async fn sleep_or_cancelled(ms: u64, cancel: Option<&CancellationToken>) -> bool {
-    let mut remaining = ms;
-    while remaining > 0 {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return true;
+    if let Some(token) = cancel {
+        tokio::select! {
+            biased;
+            () = token.wait() => true,
+            () = tokio::time::sleep(Duration::from_millis(ms)) => token.is_cancelled(),
         }
-        let step = remaining.min(10);
-        tokio::time::sleep(Duration::from_millis(step)).await;
-        remaining -= step;
+    } else {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        false
     }
-    cancel.is_some_and(CancellationToken::is_cancelled)
 }
 
 #[cfg(test)]

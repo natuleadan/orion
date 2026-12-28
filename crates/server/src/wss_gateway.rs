@@ -206,9 +206,13 @@ impl WssGateway {
     /// Spawns the production keepalive ticker until cancellation is requested.
     pub fn spawn_keepalive(self: Arc<Self>, cancellation: CancellationToken) {
         tokio::spawn(async move {
-            while !cancellation.is_cancelled() {
-                tokio::time::sleep(Duration::from_millis(KEEPALIVE_TICK_MS)).await;
-                self.tick(unix_now_ms());
+            loop {
+                tokio::select! {
+                    () = cancellation.wait() => break,
+                    () = tokio::time::sleep(Duration::from_millis(KEEPALIVE_TICK_MS)) => {
+                        self.tick(unix_now_ms());
+                    }
+                }
             }
         });
     }

@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-license-file.workspace = true
 description = "Composed service surface for Orion: App builder, ProtocolMux pipeline serving, server configuration and WSS/OpenAPI serving adapters."
 
 [lib]

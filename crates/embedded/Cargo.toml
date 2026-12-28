@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-license-file.workspace = true
 description = "Pure core no_std embedded node profile with static 256B-4KiB buffers, watchdog, tx/rx, and cancel."
 
 [lib]

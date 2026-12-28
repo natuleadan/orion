@@ -481,11 +481,7 @@ impl App {
                 crate::state::DispatchExtensions { app_state: self.state_bag.clone(), namespaced_state: self.shared_state_store.clone(), json_codec: self.json_codec.clone(), max_ranges: self.route_policies().max_ranges, default_layout: self.route_policies().default_layout },
                 0,
             );
-            let call = OperationCall {
-                operation: String::from("work.tick"),
-                payload: Vec::new(),
-                metadata: std::collections::BTreeMap::new(),
-            };
+            let call = OperationCall { operation: String::from("work.tick"), payload: Vec::new(), metadata: std::collections::BTreeMap::new() };
             let headers = std::collections::BTreeMap::new();
             let request = PipelineRequest::new(&ctx, &call, invoker.as_ref(), &headers, "WORK", "/work");
             let request = match &self.state_bag {
@@ -493,7 +489,10 @@ impl App {
                 None => request,
             };
             let _ = (self.factory)().invoke(request).await?;
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::select! {
+                () = cancellation.wait() => break,
+                () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
         }
         Ok(())
     }

@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-license-file.workspace = true
 description = "No-std codecs for JSON, NDJSON, SSE, TOML, OpenAPI, and bounded compression."
 
 [lib]

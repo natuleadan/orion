@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-license-file.workspace = true
 description = "HTTP/1.1 and HTTP/2 REST transport adapter with strict extractors, OWASP guards, and opt-in TLS."
 
 [lib]

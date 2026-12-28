@@ -5,8 +5,8 @@ use std::vec::Vec;
 
 use crate::status::GrpcStatus;
 
-const TAG_CODE: u64 = 0x0a;
-const TAG_MESSAGE: u64 = 0x10;
+const TAG_CODE: u64 = 0x08;
+const TAG_MESSAGE: u64 = 0x12;
 const TAG_DETAIL: u64 = 0x1a;
 
 /// Decoded status details with typed binary entries.
@@ -80,10 +80,41 @@ pub fn decode_status_details(bytes: &[u8], max_bytes: usize) -> Result<StatusDet
                 let slice = take(bytes, &mut pos, len)?;
                 out.details.push(slice.to_vec());
             }
-            _ => return Err(GrpcStatus::InvalidArgument),
+            _ => skip_unknown_field(bytes, &mut pos, tag, max_bytes)?,
         }
     }
     Ok(out)
+}
+
+fn skip_unknown_field(
+    bytes: &[u8],
+    pos: &mut usize,
+    tag: u64,
+    max_bytes: usize,
+) -> Result<(), GrpcStatus> {
+    if tag >> 3 == 0 {
+        return Err(GrpcStatus::InvalidArgument);
+    }
+    match tag & 0x07 {
+        0 => {
+            let _ = read_varint(bytes, pos)?;
+            Ok(())
+        }
+        1 => {
+            let _ = take(bytes, pos, 8)?;
+            Ok(())
+        }
+        2 => {
+            let len = read_len(bytes, pos, max_bytes)?;
+            let _ = take(bytes, pos, len)?;
+            Ok(())
+        }
+        5 => {
+            let _ = take(bytes, pos, 4)?;
+            Ok(())
+        }
+        _ => Err(GrpcStatus::InvalidArgument),
+    }
 }
 
 fn write_tag(out: &mut Vec<u8>, tag: u64) {
@@ -134,4 +165,74 @@ fn take<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], Gr
 
 fn u64_or_zero(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_status_details, encode_status_details, GrpcStatus, StatusDetails};
+
+    #[test]
+    fn encodes_canonical_protobuf_wire_tags_for_code_and_message() {
+        let details = StatusDetails {
+            code: 3,
+            message: String::from("bad"),
+            details: Vec::new(),
+        };
+        let encoded = encode_status_details(&details, 1024).expect("canonical status encodes");
+        assert_eq!(encoded, b"\x08\x03\x12\x03bad");
+        let decoded = decode_status_details(&encoded, 1024).expect("canonical status decodes");
+        assert_eq!(decoded, details);
+    }
+
+    #[test]
+    fn skips_unknown_protobuf_fields_across_valid_wire_types() {
+        let mut wire = Vec::new();
+        // field 4, wire type 0 (varint = 150)
+        wire.extend_from_slice(&[0x20, 0x96, 0x01]);
+        // field 1, wire type 0 (code = 7 PermissionDenied)
+        wire.extend_from_slice(&[0x08, 0x07]);
+        // field 5, wire type 1 (64-bit fixed)
+        wire.push(0x29);
+        wire.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        // field 2, wire type 2 (message = "denied")
+        wire.extend_from_slice(b"\x12\x06denied");
+        // field 6, wire type 2 (length-delimited "hi")
+        wire.extend_from_slice(b"\x32\x02hi");
+        // field 7, wire type 5 (32-bit fixed)
+        wire.push(0x3d);
+        wire.extend_from_slice(&[9, 10, 11, 12]);
+
+        let decoded = decode_status_details(&wire, 1024).expect("unknown fields skipped");
+        assert_eq!(decoded.code, 7);
+        assert_eq!(decoded.message, "denied");
+    }
+
+    #[test]
+    fn rejects_zero_field_number_and_unsupported_wire_types() {
+        // field 0, wire type 0
+        assert_eq!(decode_status_details(&[0x00, 0x01], 64), Err(GrpcStatus::InvalidArgument));
+        // field 4, wire types 3, 4, 6, 7
+        for wire_type in [3_u8, 4, 6, 7] {
+            let tag = (4_u8 << 3) | wire_type;
+            assert_eq!(
+                decode_status_details(&[tag, 0x00], 64),
+                Err(GrpcStatus::InvalidArgument),
+                "wire type {wire_type} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_or_oversized_unknown_fields() {
+        // truncated varint (continuation bit set)
+        assert_eq!(decode_status_details(&[0x20, 0x80], 64), Err(GrpcStatus::InvalidArgument));
+        // truncated 64-bit fixed (only 4 bytes)
+        assert_eq!(decode_status_details(&[0x29, 1, 2, 3, 4], 64), Err(GrpcStatus::InvalidArgument));
+        // truncated 32-bit fixed (only 2 bytes)
+        assert_eq!(decode_status_details(&[0x3d, 1, 2], 64), Err(GrpcStatus::InvalidArgument));
+        // truncated length-delimited (claims 5 bytes, only 2 present)
+        assert_eq!(decode_status_details(&[0x32, 0x05, b'a', b'b'], 64), Err(GrpcStatus::InvalidArgument));
+        // length-delimited unknown field exceeding max_bytes
+        assert_eq!(decode_status_details(&[0x32, 0x10], 8), Err(GrpcStatus::ResourceExhausted));
+    }
 }

@@ -189,12 +189,15 @@ impl SpanRuntime {
         tokio::spawn(async move {
             let period = interval.max(std::time::Duration::from_millis(1));
             loop {
-                if cancel.is_cancelled() {
-                    runtime.flush();
-                    break;
+                tokio::select! {
+                    () = cancel.wait() => {
+                        runtime.flush();
+                        break;
+                    }
+                    () = tokio::time::sleep(period) => {
+                        runtime.flush();
+                    }
                 }
-                tokio::time::sleep(period).await;
-                runtime.flush();
             }
         })
     }

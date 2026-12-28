@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-license-file.workspace = true
 description = "Pure Rust RFC 6455/8441 WebSocket codec (wasm32-safe), RoomHub, and WssClient."
 
 [lib]

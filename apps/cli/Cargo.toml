@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-license-file.workspace = true
 description = "Operational inspection, code generation, and diagnostics CLI for Orion."
 
 [lib]

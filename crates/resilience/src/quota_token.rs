@@ -8,7 +8,6 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use crate::error::ResilienceError;
 
@@ -100,20 +99,26 @@ impl TokenBucketLimiter {
         self.buckets.len()
     }
 
+    /// Drops every tracked bucket that has refilled back to full burst capacity
+    /// at `now_ms`, returning how many idle buckets were evicted.
+    pub fn retain_active(&mut self, now_ms: u64) -> usize {
+        let before = self.buckets.len();
+        let cap_milli = u64::from(self.burst.get()) * MILLI_PER_TOKEN;
+        let rate_per_sec = u64::from(self.rate_per_sec.get());
+        self.buckets.retain(|_, state| {
+            let (balance_milli, last_refill_ms) = *state;
+            let elapsed_ms = now_ms.saturating_sub(last_refill_ms);
+            let added_milli = elapsed_ms.saturating_mul(rate_per_sec);
+            balance_milli.saturating_add(added_milli) < cap_milli
+        });
+        before.saturating_sub(self.buckets.len())
+    }
+
     fn make_room(&mut self, now_ms: u64) {
         if self.buckets.len() < self.max_entries {
             return;
         }
-        let cap_milli = u64::from(self.burst.get()) * MILLI_PER_TOKEN;
-        let full: Vec<String> = self
-            .buckets
-            .iter()
-            .filter(|(_, state)| self.refilled(**state, now_ms).0 >= cap_milli)
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in full {
-            self.buckets.remove(&key);
-        }
+        let _ = self.retain_active(now_ms);
         while self.buckets.len() >= self.max_entries {
             let victim = self
                 .buckets
@@ -348,5 +353,23 @@ mod tests {
         assert_eq!(full.tracked(), 2);
         assert_eq!(full.check_and_consume("c", 0), Ok(1), "new key fits after deterministic eviction");
         assert_eq!(full.tracked(), 2);
+    }
+
+    #[test]
+    fn retain_active_evicts_only_refilled_entries_and_returns_count() {
+        let mut limiter = token_limiter(1, 2);
+        assert_eq!(limiter.check_and_consume("idle", 0), Ok(1));
+        assert_eq!(limiter.try_acquire_n("busy", 0, 2), Ok(0));
+        assert_eq!(limiter.tracked(), 2);
+
+        // At t = 1000 ms, "idle" is back at burst (2) while "busy" only has 1 token.
+        let evicted = limiter.retain_active(1_000);
+        assert_eq!(evicted, 1);
+        assert_eq!(limiter.tracked(), 1);
+        assert_eq!(limiter.remaining("busy", 1_000), 1);
+
+        // At t = 2000 ms, "busy" has also refilled to full burst.
+        assert_eq!(limiter.retain_active(2_000), 1);
+        assert_eq!(limiter.tracked(), 0);
     }
 }

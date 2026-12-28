@@ -392,11 +392,20 @@ impl<T, F, L: LockFactory> DerefMut for PoolPermit<T, F, L> {
     }
 }
 
+impl<T, F, L: LockFactory> PoolPermit<T, F, L> {
+    /// Discards the checked-out session without returning it to the idle queue.
+    pub fn discard(mut self) {
+        let Some(item) = self.item.take() else { return };
+        if let Ok(mut guard) = self.pool.state.lock() {
+            guard.in_use = guard.in_use.saturating_sub(1);
+        }
+        drop(item);
+    }
+}
+
 impl<T, F, L: LockFactory> Drop for PoolPermit<T, F, L> {
     fn drop(&mut self) {
-        let Some(item) = self.item.take() else {
-            return;
-        };
+        let Some(item) = self.item.take() else { return };
         if let Ok(mut guard) = self.pool.state.lock() {
             guard.in_use = guard.in_use.saturating_sub(1);
             guard.idle.push(item);

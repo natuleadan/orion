@@ -233,14 +233,12 @@ impl ResilientClient {
                 return result;
             };
             attempt = attempt.saturating_add(1);
-            let mut remaining = delay;
-            while remaining > 0 {
-                if token.is_cancelled() {
+            tokio::select! {
+                biased;
+                () = token.wait() => {
                     return Err(DomainError::new(ErrorKind::Cancelled, "RESILIENT_CLIENT_CANCELLED", "pooled call cancelled between attempts"));
                 }
-                let step = remaining.min(10);
-                tokio::time::sleep(std::time::Duration::from_millis(step)).await;
-                remaining -= step;
+                () = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {}
             }
         }
     }

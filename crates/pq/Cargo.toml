@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-license-file.workspace = true
 description = "Sovereign post-quantum and hybrid cryptography for Orion."
 
 [lib]

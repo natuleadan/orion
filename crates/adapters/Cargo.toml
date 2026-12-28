@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-license-file.workspace = true
 description = "Protocol adapters for Orion: HTTP/3, gRPC wire gateway and sessions, bidi streams and MCP, over the mux core."
 
 [lib]

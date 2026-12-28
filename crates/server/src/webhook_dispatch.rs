@@ -50,29 +50,14 @@ pub trait Backoff: Send + Sync {
     /// Resolves after `delay_ms`, or records it in a test implementation.
     fn wait(&self, delay_ms: u64) -> BoxFuture<'_, ()>;
 
-    /// Waits via [`Self::wait`], polling the token every 10 ms so
-    /// cancellation is observed during the wait. Returns `true`
-    /// when the token was cancelled before the wait completed.
+    /// Waits via [`Self::wait`], waking immediately when `token` is cancelled.
+    /// Returns `true` when the token was cancelled before the wait completed.
     fn wait_cancellable<'a>(&'a self, delay_ms: u64, token: &'a CancellationToken) -> BoxFuture<'a, bool> {
         Box::pin(async move {
-            let mut fut = core::pin::pin!(self.wait(delay_ms));
-            loop {
-                if token.is_cancelled() {
-                    return true;
-                }
-                let ready = {
-                    let waker = core::task::Waker::noop();
-                    let mut context = core::task::Context::from_waker(waker);
-                    matches!(fut.as_mut().poll(&mut context), core::task::Poll::Ready(()))
-                };
-                if ready {
-                    return token.is_cancelled();
-                }
-                if tokio::runtime::Handle::try_current().is_ok() {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
+            tokio::select! {
+                biased;
+                () = token.wait() => true,
+                () = self.wait(delay_ms) => token.is_cancelled(),
             }
         })
     }

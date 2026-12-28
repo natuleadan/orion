@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-license-file.workspace = true
 description = "Isolated test harness and test client for Orion services: recorded calls, stub invokers, token forging and policy matrices."
 
 [lib]

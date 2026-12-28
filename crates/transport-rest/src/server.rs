@@ -316,10 +316,10 @@ pub fn build_tls_acceptor(cfg: &ServerTlsConfig) -> Result<tokio_rustls::TlsAcce
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let wants_verifier = match cfg.min_tls_version {
-        TlsMinVersion::Tls12 => rustls::ServerConfig::builder_with_provider(provider)
+        TlsMinVersion::Tls12 => rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_protocol_versions(tls_protocol_versions(TlsMinVersion::Tls12))
             .map_err(|_err| RestError::TlsConfigError)?,
-        TlsMinVersion::Tls13 => rustls::ServerConfig::builder_with_provider(provider)
+        TlsMinVersion::Tls13 => rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_protocol_versions(tls_protocol_versions(TlsMinVersion::Tls13))
             .map_err(|_err| RestError::TlsConfigError)?,
     };
@@ -329,9 +329,10 @@ pub fn build_tls_acceptor(cfg: &ServerTlsConfig) -> Result<tokio_rustls::TlsAcce
             let der = ca.map_err(|_e| RestError::TlsConfigError)?;
             roots.add(der).map_err(|_e| RestError::TlsConfigError)?;
         }
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-            .build()
-            .map_err(|_e| RestError::TlsConfigError)?;
+        let verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|_e| RestError::TlsConfigError)?;
         wants_verifier
             .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)
@@ -407,6 +408,33 @@ mod tests {
             build_tls_acceptor(&strict).is_ok(),
             "TLS 1.3-only acceptor must build"
         );
+    }
+
+    #[test]
+    fn tls12_and_mtls_build_without_global_crypto_provider() {
+        use super::{ServerTlsConfig, build_tls_acceptor};
+
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_none(),
+            "test must run without a process-global crypto provider"
+        );
+        let (cert, key) = crate::test_support::ephemeral_server_identity();
+        let tls12 = ServerTlsConfig {
+            cert_chain_pem: cert.clone(),
+            private_key_pem: key.clone(),
+            client_ca_pem: None,
+            min_tls_version: TlsMinVersion::Tls12,
+            enable_early_data: false,
+        };
+        assert!(build_tls_acceptor(&tls12).is_ok(), "TLS 1.2 acceptor must build");
+        let mtls = ServerTlsConfig {
+            cert_chain_pem: cert.clone(),
+            private_key_pem: key,
+            client_ca_pem: Some(cert),
+            min_tls_version: TlsMinVersion::Tls12,
+            enable_early_data: false,
+        };
+        assert!(build_tls_acceptor(&mtls).is_ok(), "mTLS acceptor must build without global provider");
     }
 }
 

@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-license-file.workspace = true
 description = "SSRF-guarded outbound HTTP clients, outbound SSE decoding and resilient call policies for Orion."
 
 [lib]

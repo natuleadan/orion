@@ -273,3 +273,19 @@ fn deadline_acquire_uses_injected_clock_and_typed_timeout() {
         .expect("released session");
     assert_eq!(*permit, 1);
 }
+
+#[test]
+fn discard_drops_broken_session_without_returning_to_idle() {
+    let (pool, created) = counting_pool(1);
+    let first = pool.try_acquire().expect("pool lock").expect("first session");
+    assert_eq!(*first, 1);
+    assert_eq!(pool.in_use_count().expect("in_use"), 1);
+
+    first.discard();
+    assert_eq!(pool.idle_count().expect("idle"), 0);
+    assert_eq!(pool.in_use_count().expect("in_use"), 0);
+
+    let second = pool.try_acquire().expect("pool lock").expect("replacement session");
+    assert_eq!(*second, 2, "discarded session must not be reused");
+    assert_eq!(created.load(Ordering::SeqCst), 2);
+}

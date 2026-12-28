@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-license-file.workspace = true
 description = "Protocol sniffing and dispatch core for Orion: ProtocolMux, protocol adapter traits, and neutral request and peer-credential types."
 
 [lib]
