@@ -3,10 +3,11 @@
 mod panic_hook;
 
 use std::env;
+use std::path::Path;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use orion_cli::{CommandFailure, default_workspace_snapshot, execute, parse_args};
+use orion_cli::{CommandFailure, default_workspace_snapshot, execute, parse_args, workspace_snapshot};
 
 const EXIT_USAGE: u8 = 2;
 const EXIT_IO: u8 = 3;
@@ -33,7 +34,10 @@ fn run_with_writers<W1: Write, W2: Write>(
         }
     };
 
-    let snapshot = default_workspace_snapshot();
+    let snapshot = workspace_snapshot(Path::new("."))
+        .ok()
+        .filter(|derived| !derived.modules.is_empty())
+        .unwrap_or_else(default_workspace_snapshot);
     match execute(&cmd, format, &snapshot, stdout) {
         Ok(()) => match stdout.flush() {
             Ok(()) => ExitCode::SUCCESS,

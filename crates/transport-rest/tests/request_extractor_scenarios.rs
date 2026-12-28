@@ -396,3 +396,38 @@ fn default_cap_admits_max_plaintext_plus_envelope_overhead() {
         .expect("max plaintext under the default envelope cap opens");
     assert_eq!(opened.len(), 1_048_576);
 }
+
+#[test]
+fn configured_extractor_runs_pipe_without_consumer_newtype() {
+    use orion_transport_rest::request_extractor::{Stateless, run_configured_extractor};
+
+    let page = TransformedQueryParam::new("page", parse_int::<String>().with_default(7));
+    let limit = TransformedQueryParam::new("limit", parse_int::<String>());
+    let session = RequiredCookie::new("session");
+    let body_req = request("", br#"{"a":1}"#);
+
+    assert_eq!(run_configured_extractor(&page, &body_req), Ok(7));
+    assert_eq!(run_configured_extractor(&limit, &request("limit=3", b"")), Ok(3));
+    assert_eq!(
+        run_configured_extractor(&limit, &request("limit=1&limit=2", b"")),
+        Err(RestError::BadRequest("duplicate query parameter rejected"))
+    );
+    assert_eq!(
+        run_configured_extractor(&limit, &request("limit=abc", b"")),
+        Err(RestError::BadRequest("invalid integer parameter"))
+    );
+
+    let cookie_req = get_request("", &[(String::from("Cookie"), String::from("session=tok-1"))]);
+    assert_eq!(run_configured_extractor(&session, &cookie_req), Ok(String::from("tok-1")));
+    assert_eq!(
+        run_configured_extractor(&session, &body_req),
+        Err(RestError::BadRequest("missing required cookie"))
+    );
+
+    let captured = SharedBody::from_request(&body_req);
+    assert_eq!(
+        run_configured_extractor(&Stateless::<SharedBody>::new(), &body_req),
+        Ok(captured.clone())
+    );
+    assert_eq!(SharedBody::extract(&body_req, &captured), Ok(captured));
+}

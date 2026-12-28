@@ -5,7 +5,7 @@ use std::any::{Any, TypeId};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use orion_contracts::{DomainError, ErrorKind};
+use orion_contracts::{BoxFuture, DomainError, ErrorKind};
 use orion_runtime::{ModuleGraph, RuntimeError, Scope, ProviderCatalog};
 
 use crate::harness::TestHarness;
@@ -98,6 +98,25 @@ impl HarnessModulePlan {
         self
     }
 
+    /// Replaces an existing singleton with an async test factory (lazy resolution).
+    ///
+    /// Async overrides are constructed on first [`BuiltHarnessModule::resolve_async`]
+    /// call, including for eager registrations; they are not built during
+    /// [`Self::assemble`].
+    #[must_use]
+    pub fn override_async_factory<T, F>(mut self, deps: Vec<TypeId>, factory: F) -> Self
+    where
+        T: Any + Send + Sync + 'static,
+        F: Fn() -> BoxFuture<'static, Result<T, RuntimeError>> + Send + Sync + 'static,
+    {
+        if let Err(err) = self.catalog.replace_async_provider::<T, F>(Scope::Singleton, deps, factory)
+            && self.error.is_none()
+        {
+            self.error = Some(runtime_err(&err));
+        }
+        self
+    }
+
     /// Validates the topological module boot order, checks DI scopes, builds eager
     /// singletons and binds an isolated [`TestHarness`].
     ///
@@ -165,6 +184,15 @@ impl BuiltHarnessModule {
     /// Resolves a compiled provider of type `T`.
     pub fn resolve<T: Any + Send + Sync + 'static>(&mut self) -> Option<Arc<T>> {
         self.catalog.try_resolve::<T>()
+    }
+
+    /// Resolves an async singleton override, falling back to a synchronous provider.
+    pub async fn resolve_async<T: Any + Send + Sync + 'static>(&mut self) -> Option<Arc<T>> {
+        match self.catalog.try_resolve_async::<T>().await {
+            Ok(value) => value,
+            Err(RuntimeError::ProviderNotFound) => self.catalog.try_resolve::<T>(),
+            Err(_) => None,
+        }
     }
 
     /// Returns the isolated [`TestHarness`].

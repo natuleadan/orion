@@ -323,9 +323,86 @@ fn check_no_std_target(root: &Path, member: &WorkspaceMember, target: &str) -> b
     }
 }
 
+/// Returns feature names declared in the server manifest, excluding `default`.
+pub(crate) fn declared_features(manifest: &str) -> Vec<String> {
+    let mut in_features = false;
+    let mut entries = Vec::new();
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_features = trimmed.split('#').next().unwrap_or_default().trim() == "[features]";
+            continue;
+        }
+        if in_features
+            && let Some((key, _)) = trimmed.split_once('=')
+        {
+            let key = key.trim();
+            if !key.is_empty() && key != "default" && !key.starts_with('#') {
+                entries.push(key.to_owned());
+            }
+        }
+    }
+    entries
+}
+
+/// Checks that every declared server feature compiles alone with defaults off.
+pub(crate) fn check_each_feature_alone(root: &Path) -> bool {
+    let Ok(manifest) = std::fs::read_to_string(root.join("crates/server/Cargo.toml")) else {
+        println!("FAIL feature-alone: server manifest unreadable");
+        return false;
+    };
+    let features = declared_features(&manifest);
+    if features.is_empty() {
+        println!("FAIL feature-alone: no features discovered");
+        return false;
+    }
+    let mut ok = true;
+    for feature in features {
+        let result = Command::new("cargo")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .args([
+                "check",
+                "--locked",
+                "-p",
+                "natuleadan-orion-server",
+                "--no-default-features",
+                "--features",
+                &feature,
+            ])
+            .current_dir(root)
+            .output();
+        match result {
+            Ok(res) if res.status.success() => {}
+            Ok(res) => {
+                println!("FAIL feature-alone: {feature}");
+                let stderr = String::from_utf8_lossy(&res.stderr);
+                if !stderr.trim().is_empty() {
+                    println!("{}", stderr.trim());
+                }
+                ok = false;
+            }
+            Err(err) => {
+                println!("FAIL feature-alone: {feature}: {err}");
+                ok = false;
+            }
+        }
+    }
+    ok
+}
+
 #[cfg(test)]
 mod tests {
-    use super::WSS_WASM_FEATURES;
+    use super::{WSS_WASM_FEATURES, declared_features};
+
+    #[test]
+    fn server_declared_features_are_all_discovered_for_single_flag_checks() {
+        let features = declared_features(include_str!("../../server/Cargo.toml"));
+        assert_eq!(features.len(), 27, "every non-default server feature is discovered");
+        assert!(features.contains(&"profiling".to_owned()));
+        assert!(features.contains(&"socket-keepalive".to_owned()));
+        assert!(!features.contains(&"default".to_owned()));
+    }
 
     #[test]
     fn wss_wasm_gate_names_alloc_feature() {

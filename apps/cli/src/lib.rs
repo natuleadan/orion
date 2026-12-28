@@ -4,6 +4,7 @@ mod deploy;
 mod kube_flags;
 mod error;
 mod snapshot;
+mod workspace_snapshot;
 mod redact;
 mod render;
 mod render_dot;
@@ -21,6 +22,7 @@ pub use deploy::{DeployTarget, execute_deploy, parse_deploy};
 use deploy::{ExtractedFlags, extract_flags};
 pub use error::CommandFailure;
 pub use snapshot::{InspectionSnapshot, default_workspace_snapshot};
+pub use workspace_snapshot::workspace_snapshot;
 pub use redact::redact_secret_literals;
 pub use render::{
     DoctorFinding, ModuleNode, RouteEntry, escape_json_str, render_doctor, render_graph,

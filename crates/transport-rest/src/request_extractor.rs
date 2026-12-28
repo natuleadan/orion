@@ -8,10 +8,13 @@
 //! [`RequestExtractor::extract`] directly when running several extractors
 //! (the [`run_extractor`] helper captures per call).
 //! [`TransformedQueryParam`] adapts an existing [`ValueTransformer`]
-//! over a named query parameter; it deliberately does not implement
-//! [`RequestExtractor`] because the trait's associated function cannot
-//! carry pipe instance state — wrap it in a consumer newtype whose
-//! `extract` delegates to a configured `TransformedQueryParam`.
+//! over a named query parameter; instance-state extraction is available
+//! opt-in through [`ConfiguredExtractor`] and [`run_configured_extractor`],
+//! which share one [`SharedBody`] capture without a consumer newtype.
+
+#[path = "request_extractor_configured.rs"]
+mod configured;
+pub use configured::{ConfiguredExtractor, Stateless, run_configured_extractor};
 
 use core::convert::Infallible;
 
@@ -141,9 +144,8 @@ impl RequestExtractor for String {
 /// missing parameter. Duplicated or malformed query parameters
 /// reject through the strict query parser first.
 ///
-/// This type deliberately does not implement [`RequestExtractor`]: the
-/// trait's associated function cannot carry pipe instance state, so
-/// consumers wrap it in a newtype whose `extract` delegates here.
+/// Instance-state extraction is available through [`ConfiguredExtractor`]
+/// and [`run_configured_extractor`] without a consumer newtype.
 ///
 /// # Examples
 ///
@@ -302,8 +304,8 @@ pub(crate) fn extract_pagination(request: &HttpRequest, _body: &SharedBody, max_
 /// [`cookie_value`] free function which reports absence as `None`.
 /// A present bare cookie name yields an empty value, so non-emptiness
 /// validation remains the consumer's job. Like [`TransformedQueryParam`],
-/// this is an instance extractor: wrap it in a consumer newtype to
-/// use it through [`RequestExtractor`].
+/// this is an instance extractor: use [`ConfiguredExtractor`] to run it
+/// without a consumer newtype.
 ///
 /// # Examples
 ///

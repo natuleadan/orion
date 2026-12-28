@@ -274,6 +274,13 @@ fn main() -> ExitCode {
             }
         }
         Some("commit-check") => commit::run(&root, &args[1..]),
+        Some("feature-alone") => {
+            if typecheck::check_each_feature_alone(&root) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Some("slow") => cmd_slow(&root),
         Some(cmd @ ("coverage" | "miri" | "supply" | "fuzz" | "mutants" | "bench" | "release-check" | "bench-http")) => {
             match run_extended(&root, cmd) {
@@ -313,7 +320,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "Usage: cargo xtask <validate|lint-check|hygiene|profiles|slow|coverage|miri|supply|fuzz|mutants|bench|release-check|bench-http|commit-check|notices [--check]|release [--check|--apply|--notes <path>]>"
+                "Usage: cargo xtask <validate|lint-check|hygiene|profiles|feature-alone|slow|coverage|miri|supply|fuzz|mutants|bench|release-check|bench-http|commit-check|notices [--check]|release [--check|--apply|--notes <path>]>"
             );
             ExitCode::FAILURE
         }

@@ -46,6 +46,17 @@ jobs:
       - name: Compile fuzz targets without running them
         run: cargo +nightly fuzz check
 
+  feature-alone:
+    name: single-flag feature checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check each declared server feature alone
+        run: cargo xtask feature-alone
+
   bench-smoke:
     name: benchmark smoke
     runs-on: ubuntu-24.04
