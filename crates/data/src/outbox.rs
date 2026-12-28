@@ -69,8 +69,12 @@ pub trait OutboxContract: Send + Sync {
 
     /// Enqueues an outbox record within the active [`UnitOfWork`].
     ///
+    /// The in-memory implementation stages records through
+    /// [`GenericInMemoryUnitOfWork`] and rejects other unit-of-work types;
+    /// durable backends implement this method against their own transaction.
+    ///
     /// # Errors
-    /// Returns [`DomainError`] if persistence fails.
+    /// Returns [`DomainError`] if persistence fails or the unit of work is incompatible.
     fn append_in_tx(
         &self,
         uow: &mut dyn UnitOfWork,
@@ -94,6 +98,22 @@ pub trait OutboxContract: Send + Sync {
     fn mark_dispatched(&self, id: &str, token: u64) -> Result<(), DomainError>;
 }
 
+/// Recovery operations exposed independently so trait objects can requeue
+/// and reclaim expired leases without downcasting to the in-memory type.
+pub trait OutboxRecovery: OutboxContract {
+    /// Returns an in-flight record to pending (or dead-letter at `max_attempts`).
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] when the record is missing, not in flight, the token is stale, or locks are poisoned.
+    fn requeue_in_flight(&self, id: &str, token: u64, max_attempts: u32) -> Result<OutboxStatus, DomainError>;
+
+    /// Reclaims expired in-flight leases at `now_ms`.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if locks are poisoned.
+    fn reclaim_expired(&self, now_ms: u64, max_attempts: u32) -> Result<usize, DomainError>;
+}
+
 /// In-memory [`OutboxContract`] implementation for deterministic testing.
 ///
 /// The lock primitive is injected through `F`; hosts keep using [`InMemoryOutbox`].
@@ -101,6 +121,7 @@ pub struct GenericInMemoryOutbox<F: LockFactory> {
     records: Arc<F::Lock<Vec<OutboxRecord>>>,
     leases: Arc<F::Lock<BTreeMap<String, u64>>>,
     lease_ttl_ms: u64,
+    lock_name: String,
 }
 
 impl<F: LockFactory> fmt::Debug for GenericInMemoryOutbox<F> {
@@ -120,6 +141,7 @@ impl<F: LockFactory> Default for GenericInMemoryOutbox<F> {
             records: Arc::new(F::Lock::new(Vec::new())),
             leases: Arc::new(F::Lock::new(BTreeMap::new())),
             lease_ttl_ms: OUTBOX_LEASE_TTL_MS,
+            lock_name: String::from("orion:outbox:dispatch"),
         }
     }
 }
@@ -130,6 +152,16 @@ impl<F: LockFactory> GenericInMemoryOutbox<F> {
     #[must_use]
     pub fn with_lease_ttl_ms(mut self, lease_ttl_ms: u64) -> Self {
         self.lease_ttl_ms = lease_ttl_ms;
+        self
+    }
+
+    /// Sets the distributed lock key used by [`OutboxContract::claim_pending`].
+    ///
+    /// Give each independent outbox/tenant its own key so deployments do not
+    /// serialize unrelated dispatchers behind one global lock.
+    #[must_use]
+    pub fn with_lock_name(mut self, lock_name: impl Into<String>) -> Self {
+        self.lock_name = lock_name.into();
         self
     }
 
@@ -159,11 +191,7 @@ impl<F: LockFactory> GenericInMemoryOutbox<F> {
     }
 
 
-    /// Returns an in-flight record to [`OutboxStatus::Pending`] (or [`OutboxStatus::DeadLetter`] at `max_attempts`).
-    ///
-    /// # Errors
-    /// Returns [`DomainError`] if the record is missing, not in flight, the token is stale, or locks are poisoned.
-    pub fn requeue_in_flight(
+    fn requeue_in_flight_inner(
         &self,
         id: &str,
         token: u64,
@@ -213,7 +241,7 @@ impl<F: LockFactory> GenericInMemoryOutbox<F> {
     ///
     /// # Errors
     /// Returns [`DomainError`] if either internal lock is poisoned.
-    pub fn reclaim_expired(
+    fn reclaim_expired_inner(
         &self,
         now_ms: u64,
         max_attempts: u32,
@@ -307,7 +335,7 @@ where
         now_ms: u64,
     ) -> BoxFuture<'a, Result<Vec<OutboxRecord>, DomainError>> {
         Box::pin(async move {
-            let Some(token) = lock.try_acquire("orion:outbox:dispatch", self.lease_ttl_ms).await? else {
+            let Some(token) = lock.try_acquire(&self.lock_name, self.lease_ttl_ms).await? else {
                 return Ok(Vec::new());
             };
             let claimed = {
@@ -340,7 +368,7 @@ where
                 }
                 out
             };
-            if let Err(error) = lock.release("orion:outbox:dispatch", token).await {
+            if let Err(error) = lock.release(&self.lock_name, token).await {
                 let mut guard = self.records.lock().map_err(|_poison| {
                     DomainError::new(
                         ErrorKind::Internal,
@@ -413,5 +441,20 @@ where
         rec.leased_until_ms = None;
         lease_guard.remove(id);
         Ok(())
+    }
+}
+
+
+impl<F: LockFactory + 'static> OutboxRecovery for GenericInMemoryOutbox<F>
+where
+    F::Lock<Vec<OutboxRecord>>: Send + Sync + 'static,
+    F::Lock<BTreeMap<String, u64>>: Send + Sync,
+{
+    fn requeue_in_flight(&self, id: &str, token: u64, max_attempts: u32) -> Result<OutboxStatus, DomainError> {
+        Self::requeue_in_flight_inner(self, id, token, max_attempts)
+    }
+
+    fn reclaim_expired(&self, now_ms: u64, max_attempts: u32) -> Result<usize, DomainError> {
+        Self::reclaim_expired_inner(self, now_ms, max_attempts)
     }
 }

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use orion_contracts::{ErrorKind, PoolHealthState};
 use orion_data::pool::{
-    DEGRADED_UTILIZATION_PCT, PoolPermit, PoolRegistry, SessionFactory, SessionPool,
+    DEGRADED_UTILIZATION_PCT, PoolPermit, PoolRegistry, SessionFactory, SessionPool, SpinWait,
 };
 
 mod common;
@@ -175,4 +175,101 @@ fn futures_block_on<F: std::future::Future>(future: F) -> F::Output {
         Poll::Ready(output) => output,
         Poll::Pending => panic!("health future must be immediately ready"),
     }
+}
+
+
+#[test]
+fn concurrent_acquires_never_deliver_one_session_twice_and_release_on_panic() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Barrier, Mutex};
+
+    let next = Arc::new(AtomicUsize::new(0));
+    let factory_next = Arc::clone(&next);
+    let pool: SessionPool<usize, _, SpinFactory> =
+        SessionPool::new(2, move || factory_next.fetch_add(1, Ordering::SeqCst) + 1);
+    let active: Arc<Mutex<BTreeSet<usize>>> = Arc::new(Mutex::new(BTreeSet::new()));
+    let barrier = Arc::new(Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let pool = pool.clone();
+        let active = Arc::clone(&active);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..32 {
+                if let Ok(Some(permit)) = pool.try_acquire() {
+                    let id = *permit;
+                    assert!(
+                        active.lock().expect("active lock").insert(id),
+                        "same session delivered twice concurrently"
+                    );
+                    std::thread::yield_now();
+                    active.lock().expect("active lock").remove(&id);
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("thread");
+    }
+    assert!(pool.idle_count().expect("idle") <= 2);
+
+    let (pool2, _) = counting_pool(1);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _held = pool2.try_acquire().expect("pool lock").expect("session");
+        panic!("unwind while holding permit");
+    }));
+    assert!(result.is_err());
+    let reacquired = pool2
+        .try_acquire_with_deadline(10, &StepClock::new(0, 0), &mut SpinWait)
+        .expect("pool lock after unwind")
+        .expect("permit returned during unwind");
+    assert_eq!(*reacquired, 1);
+}
+
+struct StepClock {
+    now: std::sync::atomic::AtomicUsize,
+    increment: usize,
+}
+
+impl StepClock {
+    fn new(start: usize, increment: usize) -> Self {
+        Self { now: std::sync::atomic::AtomicUsize::new(start), increment }
+    }
+}
+
+impl orion_contracts::MonotonicClockPort for StepClock {
+    fn now_ms(&self) -> u64 {
+        let previous = self.now.fetch_add(self.increment, Ordering::SeqCst);
+        u64::try_from(previous).unwrap_or(u64::MAX)
+    }
+}
+
+struct StepWait;
+
+impl orion_data::pool::PoolWait for StepWait {
+    fn wait(&mut self) {
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn deadline_acquire_uses_injected_clock_and_typed_timeout() {
+    let (pool, _) = counting_pool(1);
+    let held = pool.try_acquire().expect("pool lock").expect("only session");
+    let clock = StepClock::new(0, 5);
+    let mut wait = StepWait;
+    let err = pool
+        .try_acquire_with_deadline(10, &clock, &mut wait)
+        .expect_err("deadline expires");
+    assert_eq!(err.kind(), ErrorKind::Timeout);
+    assert_eq!(err.code(), "POOL_ACQUIRE_TIMEOUT");
+
+    drop(held);
+    let permit = pool
+        .try_acquire_with_deadline(100, &clock, &mut SpinWait)
+        .expect("pool lock")
+        .expect("released session");
+    assert_eq!(*permit, 1);
 }

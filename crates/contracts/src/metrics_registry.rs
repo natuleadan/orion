@@ -166,7 +166,6 @@ pub struct MetricHistogram {
     labels: Vec<(String, String)>,
     buckets: DurationBuckets,
     counts: [AtomicU64; MAX_DURATION_BUCKETS + 1],
-    sum_ms: AtomicU64,
     sum_us: AtomicU64,
     count: AtomicU64,
 }
@@ -179,7 +178,6 @@ impl MetricHistogram {
             labels,
             buckets,
             counts: core::array::from_fn(|_| AtomicU64::new(0)),
-            sum_ms: AtomicU64::new(0),
             sum_us: AtomicU64::new(0),
             count: AtomicU64::new(0),
         }
@@ -194,7 +192,6 @@ impl MetricHistogram {
     pub fn record_us(&self, duration_us: u64) {
         self.count.fetch_add(1, Ordering::Relaxed);
         self.sum_us.fetch_add(duration_us, Ordering::Relaxed);
-        self.sum_ms.fetch_add(duration_us / 1_000, Ordering::Relaxed);
         let index = self.buckets.bucket_for_us(duration_us).unwrap_or(self.buckets.len());
         self.counts[index].fetch_add(1, Ordering::Relaxed);
     }

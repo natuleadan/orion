@@ -352,6 +352,7 @@ mod tests {
         assert!(parse_ddl("CREATE TABLE t (x INT); CREATE TABLE t (y INT);").is_err(), "duplicate table");
         assert!(parse_ddl("CREATE TABLE t (x INT").is_err(), "unterminated list");
         assert!(parse_ddl("SELECT 1;").is_err(), "no create table");
+        assert!(parse_ddl("ALTER TABLE t ADD COLUMN y INT;").is_err(), "alter rejected typed");
         assert!(parse_ddl("CREATE TABLE t (1bad INT);").is_err(), "numeric identifier");
         assert!(parse_ddl("CREATE TABLE t (x INT, PRIMARY KEY (missing));").is_err(), "pk on unknown column");
         assert!(parse_ddl("CREATE TABLE t ();").is_err(), "empty column list");

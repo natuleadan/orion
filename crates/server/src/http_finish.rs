@@ -28,6 +28,7 @@ struct RouteMetrics {
     record_status: bool,
     record_duration: bool,
     path_has_template: bool,
+    gate: crate::route_policies::TelemetryGate,
 }
 
 pub(super) fn recorded_status(status: u16, outcome: WriteOutcome) -> u16 {
@@ -60,7 +61,7 @@ fn record_route_outcome(metrics: RouteMetrics, status: u16, recorded: u16, start
     if let Some(template) = metrics.template {
         if metrics.record_status { crate::http_metrics::record_route_status(template, metrics.method, recorded); }
         if metrics.record_duration { crate::http_metrics::record_route_duration(template, metrics.method, elapsed_ms(started)); }
-    } else if status == 404 && !metrics.path_has_template {
+    } else if status == 404 && !metrics.path_has_template && metrics.gate.is_on() {
         orion_contracts::record_unmatched();
     }
 }
@@ -85,7 +86,7 @@ where
     let timeouts = targets.policies.timeouts;
     let ts_ms = crate::access_log::unix_ms_u64();
     let started = std::time::Instant::now();
-    let _in_flight = crate::http_metrics::InFlightGuard::new();
+    let _in_flight = crate::http_metrics::InFlightGuard::new(targets.policies.telemetry_gate);
     let access_log = targets.policies.access_log.clone();
     if let Some(captured) = &mut log_capture { request_id.clone_into(&mut captured.request_id); }
     let span_capture = targets.policies.span_exporter.as_ref().map(|runtime| ServerSpanCapture::capture(&request, &targets.mux, runtime.clone()));
@@ -132,6 +133,7 @@ where
             let _ = tokio::time::timeout(std::time::Duration::from_millis(timeouts.write_chunk_ms.max(1)), stream.write_all(head.as_bytes())).await;
         }
     }
+    let telemetry_gate = targets.policies.telemetry_gate;
     let response = Box::pin(dispatch_isolated(targets, request, peer, &request_id, subject_slot.clone(), query_credential_slot.clone())).await;
     if let (Some(captured), Some(slot)) = (&mut log_capture, &subject_slot) && let Ok(mut guard) = slot.lock() {
         captured.subject = guard.take();
@@ -141,7 +143,7 @@ where
         Err(error) => error.kind().http_status(),
     };
     let logging = ExchangeLogging { access_log, log_capture, span_capture };
-    let metrics = RouteMetrics { template: route_template, method: request_method, record_status, record_duration, path_has_template };
+    let metrics = RouteMetrics { template: route_template, method: request_method, record_status, record_duration, path_has_template, gate: telemetry_gate };
     let mut write_failed = false;
     let mut actual = if graceful.is_cancelled() || response_version == ResponseVersion::Http10 {
         ConnectionDisposition::Close

@@ -150,3 +150,30 @@ fn series_cap_and_record_duration() {
     assert!(rendered.contains("timed_ms_bucket{le=\"2.5\"} 1\n"), "duration lands by milliseconds: {rendered}");
     assert!(rendered.contains("timed_ms_sum 1.5\n"), "sum renders seconds: {rendered}");
 }
+
+
+#[test]
+fn exposition_parses_with_hostile_help_and_rejects_hostile_labels() {
+    let registry = InstrumentCatalog::new();
+    let counter = registry
+        .counter("parseable_total", "Line one\nLine two \\ \"quoted\"")
+        .expect("valid metric");
+    counter.inc();
+    assert!(registry
+        .counter_labeled("parseable_total", "bad", &[("route", "bad\nvalue")])
+        .is_err());
+    let rendered = registry.render_prometheus();
+    let mut help_lines = 0_usize;
+    for line in rendered.lines() {
+        if let Some(help) = line.strip_prefix("# HELP parseable_total ") {
+            help_lines += 1;
+            assert!(!help.contains('\n'), "newline escaped in HELP");
+            assert!(help.contains("\\n") && help.contains("\\\\"), "escape present: {help}");
+        }
+        if line.starts_with("# TYPE parseable_total ") {
+            assert!(line.ends_with("counter"));
+        }
+    }
+    assert_eq!(help_lines, 1, "one HELP line per family");
+    assert!(rendered.contains("parseable_total 1\n"));
+}

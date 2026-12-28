@@ -120,7 +120,7 @@ async fn roundtrip_route(invoker: Arc<dyn OperationInvoker>, request: &[u8]) -> 
     let mut mux = ProtocolMux::new();
     mux.register_http(Box::new(RouteMetaHttp));
     let policies =
-        RoutePolicies { metrics_opt_ins: crate::route_policies::MetricsOptIns { status: true, ..Default::default() }, ..RoutePolicies::default() };
+        RoutePolicies { metrics_opt_ins: crate::route_policies::MetricsOptIns { status: true, ..Default::default() }, telemetry_gate: crate::route_policies::TelemetryGate::On, ..RoutePolicies::default() };
     let targets = ConnectionTargets {
         mux: Arc::new(mux),
         invoker,

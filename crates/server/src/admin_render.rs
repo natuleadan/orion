@@ -58,20 +58,15 @@ pub(super) async fn render_admin_response(
                 return (status, Vec::new(), body);
             }
             let now_secs = crate::access_log::unix_ms_u64() / 1_000;
-            let last = runtime.profile_last_capture_secs.load(std::sync::atomic::Ordering::SeqCst);
             let cooldown_secs = if runtime.profile_cooldown_secs == 0 { PROFILE_COOLDOWN_SECS } else { runtime.profile_cooldown_secs };
-            if last != 0 && now_secs.saturating_sub(last) < cooldown_secs {
-                let remaining = cooldown_secs - now_secs.saturating_sub(last);
-                return (
-                    429,
-                    vec![(String::from("retry-after"), remaining.to_string())],
-                    b"{\"error\":\"profile cooldown\"}".to_vec(),
-                );
-            }
-            runtime
-                .profile_last_capture_secs
-                .store(now_secs, std::sync::atomic::Ordering::SeqCst);
+            let (previous, claimed) = match claim_profile_cooldown(runtime, now_secs, cooldown_secs) {
+                Ok(pair) => pair,
+                Err(rejection) => return rejection,
+            };
             let (status, body) = crate::profiling::render_profile_response(&request.method);
+            if status != 200 {
+                rollback_profile_cooldown(runtime, claimed, previous);
+            }
             return (status, Vec::new(), body);
         }
     }
@@ -175,22 +170,64 @@ fn render_pprof_route(
         return Some((400, Vec::new(), b"{\"error\":\"seconds must be 1..=30\"}".to_vec()));
     };
     let now_secs = crate::access_log::unix_ms_u64() / 1_000;
-    let last = runtime.profile_last_capture_secs.load(std::sync::atomic::Ordering::SeqCst);
     let cooldown_secs = if runtime.profile_cooldown_secs == 0 { PROFILE_COOLDOWN_SECS } else { runtime.profile_cooldown_secs };
-    if last != 0 && now_secs.saturating_sub(last) < cooldown_secs {
-        let remaining = cooldown_secs - now_secs.saturating_sub(last);
-        return Some((429, vec![(String::from("retry-after"), remaining.to_string())], b"{\"error\":\"profile cooldown\"}".to_vec()));
-    }
-    runtime.profile_last_capture_secs.store(now_secs, std::sync::atomic::Ordering::SeqCst);
+    let (previous, claimed) = match claim_profile_cooldown(runtime, now_secs, cooldown_secs) {
+        Ok(pair) => pair,
+        Err((status, headers, body)) => return Some((status, headers, body)),
+    };
     let (format, content_type) = if base_path.ends_with("flamegraph") {
         (crate::profiling::ProfileFormat::Flamegraph, "image/svg+xml")
     } else {
         (crate::profiling::ProfileFormat::Protobuf, "application/octet-stream")
     };
-    Some(match profiler.capture_profile(format, seconds) {
-        Ok(body) => (200, vec![(String::from("content-type"), String::from(content_type))], body),
-        Err(_) => (500, Vec::new(), b"{\"error\":\"profile capture failed\"}".to_vec()),
-    })
+    let captured = profiler.capture_profile(format, seconds);
+    let response = if let Ok(body) = captured {
+        (200, vec![(String::from("content-type"), String::from(content_type))], body)
+    } else {
+        rollback_profile_cooldown(runtime, claimed, previous);
+        (500, Vec::new(), b"{\"error\":\"profile capture failed\"}".to_vec())
+    };
+    Some(response)
+}
+
+type ProfileRejection = (u16, Vec<(String, String)>, Vec<u8>);
+
+fn claim_profile_cooldown(
+    runtime: &crate::http_server::AdminRuntimeConfig,
+    now_secs: u64,
+    cooldown_secs: u64,
+) -> Result<(u64, u64), ProfileRejection> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let slot = &runtime.profile_last_capture_secs;
+    let claimed = now_secs.max(1);
+    let mut last = slot.load(SeqCst);
+    loop {
+        if last != 0 && now_secs.saturating_sub(last) < cooldown_secs {
+            let remaining = cooldown_secs - now_secs.saturating_sub(last);
+            return Err((
+                429,
+                vec![(String::from("retry-after"), remaining.to_string())],
+                b"{\"error\":\"profile cooldown\"}".to_vec(),
+            ));
+        }
+        match slot.compare_exchange_weak(last, claimed, SeqCst, SeqCst) {
+            Ok(_) => return Ok((last, claimed)),
+            Err(actual) => last = actual,
+        }
+    }
+}
+
+fn rollback_profile_cooldown(
+    runtime: &crate::http_server::AdminRuntimeConfig,
+    claimed: u64,
+    previous: u64,
+) {
+    let _ = runtime.profile_last_capture_secs.compare_exchange(
+        claimed,
+        previous,
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+    );
 }
 
 /// Parses the `seconds` query value for pprof captures (default 1, range 1..=30).

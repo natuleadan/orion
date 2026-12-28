@@ -182,6 +182,7 @@ where
                 targets.transport_security,
                 ResponseBodyMode::for_method(&request.method),
                 ResponseVersion::Http11,
+                targets.policies.telemetry_gate,
             )
             .await;
             LiveProtocol::Handled
@@ -329,6 +330,7 @@ where
                 targets.transport_security,
                 ResponseBodyMode::for_method(&request.method),
                 version,
+                targets.policies.telemetry_gate,
             )
             .await;
             return Err(());
@@ -353,6 +355,7 @@ where
             targets.transport_security,
             ResponseBodyMode::for_method(&request.method),
             version,
+            targets.policies.telemetry_gate,
         )
         .await;
         drop(guard);
@@ -417,7 +420,7 @@ where
             let status = err.kind().http_status();
             crate::request_hooks::emit_pre_dispatch_rejection(targets.hooks.as_ref(), None, status, &err);
             let version = rejection_version_for(&state.keepalive_buffer, &err);
-            reject_observed_with_version(stream, targets.policies.access_log.as_ref(), None, started, status, &err, targets.transport_security, version).await;
+            reject_observed_with_version(stream, targets.policies.access_log.as_ref(), None, started, status, &err, targets.transport_security, version, targets.policies.telemetry_gate).await;
             return ConnectionDisposition::Close;
         }
     };

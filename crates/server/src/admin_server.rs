@@ -7,7 +7,7 @@ use orion_contracts::{CancellationToken, DomainError};
 use tokio::net::TcpListener;
 
 use crate::access_log::{
-    AccessLogRuntime, capture_log_fields, elapsed_ms, record_http_outcome, reject_observed,
+    AccessLogRuntime, capture_log_fields, elapsed_ms, reject_observed,
     reject_observed_with_security_mode, unix_ms_u64,
 };
 use crate::admission::ConnectionAdmission;
@@ -20,7 +20,7 @@ use crate::http_probe::{liveness_report_indicators, readiness_report_indicators}
 use crate::http_server::wait_cancelled;
 use crate::http_version::TransportSecurity;
 use orion_mux::mux::ProtocolMux;
-use crate::route_policies::{RegisteredHealthProbes, RoutePolicies};
+use crate::route_policies::{RegisteredHealthProbes, RoutePolicies, TelemetryGate};
 use crate::server_config::ServerTimeouts;
 
 const ADMIN_MAX_CONNECTIONS: usize = 64;
@@ -83,6 +83,8 @@ pub(crate) struct AdminRuntimeConfig {
     pub(crate) profile_last_capture_secs: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Consumer-supplied profile capture served at `/debug/pprof/*` when set.
     pub(crate) profiler: Option<std::sync::Arc<dyn crate::profiling::ProfileCapturePort>>,
+    /// Optional access guard applied to every admin request before dispatch.
+    pub(crate) authorizer: Option<Arc<dyn crate::admin_auth::AdminAuthorizer>>,
 }
 
 /// Evaluates registered health indicators on `/_live`, `/_ready`, `/_health`,
@@ -194,6 +196,7 @@ pub(crate) async fn serve_admin_runtime(
     cancellation: CancellationToken,
     runtime: AdminRuntimeConfig,
 ) -> Result<(), DomainError> {
+    crate::admin_auth::validate_admin_bind(addr, runtime.authorizer.as_ref())?;
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|_err| internal("admin bind failed"))?;
@@ -220,7 +223,7 @@ pub(crate) async fn serve_admin_runtime_with_listener(
                 let conn_guard = match admission.accept() {
                     Ok(guard) => guard,
                     Err(err) => {
-                        reject_observed(&mut stream, runtime.access_log.as_ref(), None, std::time::Instant::now(), err.kind().http_status(), &err).await;
+                        reject_observed(&mut stream, runtime.access_log.as_ref(), None, std::time::Instant::now(), err.kind().http_status(), &err, admin_telemetry_gate(&runtime)).await;
                         continue;
                     }
                 };
@@ -258,7 +261,7 @@ async fn handle_admin_connection(
     {
         Ok(request) => request,
         Err(err) => {
-            reject_observed(&mut stream, runtime.access_log.as_ref(), None, started, err.kind().http_status(), &err).await;
+            reject_observed(&mut stream, runtime.access_log.as_ref(), None, started, err.kind().http_status(), &err, admin_telemetry_gate(runtime)).await;
             return;
         }
     };
@@ -287,6 +290,7 @@ async fn handle_admin_connection(
                 TransportSecurity::Plain,
                 body_mode,
                 crate::http_io::ResponseVersion::Http11,
+                admin_telemetry_gate(runtime),
             )
             .await;
             if let Some(span) = &span_capture { span.finish(status); }
@@ -313,15 +317,34 @@ async fn handle_admin_connection(
             TransportSecurity::Plain,
             body_mode,
             crate::http_io::ResponseVersion::Http11,
+            admin_telemetry_gate(runtime),
         )
         .await;
         if let Some(span) = &span_capture { span.finish(status); }
         return;
     }
     let request_id = crate::request_hooks::normalize_request_id(&mut request, admin_policies.request_id_mode);
+    if let Err(err) = crate::admin_auth::authorize_admin(runtime.authorizer.as_ref(), &request) {
+        let status = err.kind().http_status();
+        reject_observed_with_security_mode(
+            &mut stream,
+            runtime.access_log.as_ref(),
+            capture.as_ref(),
+            started,
+            status,
+            &err,
+            TransportSecurity::Plain,
+            body_mode,
+            crate::http_io::ResponseVersion::Http11,
+            admin_telemetry_gate(runtime),
+        )
+        .await;
+        if let Some(span) = &span_capture { span.finish(status); }
+        return;
+    }
     let ts_ms = unix_ms_u64();
     let response = render::render_admin_response(&request, runtime, cancellation).await;
-    record_http_outcome(response.0, started);
+    admin_telemetry_gate(runtime).record_http_outcome(response.0, started);
     if let Some(access_log) = &runtime.access_log {
         let err_code = (response.0 >= 400).then_some("ADMIN_HTTP_ERROR");
         access_log.emit_captured(
@@ -370,3 +393,16 @@ mod render;
 #[cfg(test)]
 #[path = "admin_server_tests.rs"]
 mod tests;
+
+fn admin_telemetry_gate(runtime: &AdminRuntimeConfig) -> TelemetryGate {
+    if runtime.registry.is_some()
+        || runtime.slo.is_some()
+        || runtime.stats_reporter.is_some()
+        || runtime.span_runtime.is_some()
+        || runtime.metrics.is_some()
+    {
+        TelemetryGate::On
+    } else {
+        TelemetryGate::Off
+    }
+}

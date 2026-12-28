@@ -155,12 +155,31 @@ impl StandardErrorTranslator {
     #[must_use]
     pub fn to_problem_json(err: &DomainError) -> String {
         let status = err.kind().http_status();
-        let code = err.code().replace('"', "\\\"");
-        let detail = err.message().replace('"', "\\\"");
+        let code = escape_json_component(err.code());
+        let detail = escape_json_component(err.message());
         format!(
             "{{\"type\":\"about:blank\",\"title\":\"{code}\",\"status\":{status},\"detail\":\"{detail}\"}}"
         )
     }
+}
+
+fn escape_json_component(value: &str) -> String {
+    use core::fmt::Write as _;
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(escaped, "\\u{:04x}", u32::from(c));
+            }
+            c => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 impl ErrorTranslator for StandardErrorTranslator {

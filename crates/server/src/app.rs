@@ -36,7 +36,7 @@ impl std::fmt::Debug for App {
 pub struct App {
     pub(crate) mode: StartMode, pub(crate) started_at: std::time::Instant,
     pub(crate) bind: Option<BindAddress>,
-    pub(crate) admin_bind: Option<SocketAddr>, pub(crate) admin_max_connections: usize, pub(crate) admin_max_body_bytes: usize, pub(crate) profile_cooldown_secs: u64, pub(crate) profiler: Option<Arc<dyn crate::profiling::ProfileCapturePort>>,
+    pub(crate) admin_bind: Option<SocketAddr>, pub(crate) admin_max_connections: usize, pub(crate) admin_max_body_bytes: usize, pub(crate) profile_cooldown_secs: u64, pub(crate) profiler: Option<Arc<dyn crate::profiling::ProfileCapturePort>>, pub(crate) span_flush_interval_ms: u64, pub(crate) admin_authorizer: Option<Arc<dyn crate::admin_auth::AdminAuthorizer>>,
     pub(crate) probe_config: Option<orion_mux::mux::ProbeConfig>,
     pub(crate) admission: Option<crate::admission::ConnectionAdmission>,
     #[cfg(feature = "auth")]
@@ -140,7 +140,7 @@ impl App {
             https_policy: self.https_policy,
             access_log: self.access_log.clone(),
             span_exporter: self.span_exporter.clone(),
-            metrics_opt_ins: self.metrics_opt_ins, red_metrics: self.metrics_opt_ins.red || self.metrics_opt_ins.status || self.metrics_opt_ins.duration || self.metrics_registry.is_some(), response_compression: self.response_compression, response_encoders: self.response_encoders.clone(), request_decoders: crate::http_gunzip::RequestDecoders::from_vec(self.request_decoders.clone()), compression_level: self.compression_level, accept_control: self.accept_control.clone(), tcp_accept_options: self.tcp_accept_options,
+            metrics_opt_ins: self.metrics_opt_ins, telemetry_gate: if (crate::route_policies::TelemetryOptIns { metrics: self.metrics_opt_ins, registry: self.metrics_registry.is_some(), slo: self.slo_window.is_some(), vitals: self.metrics.is_some() }.enabled()) { crate::route_policies::TelemetryGate::On } else { crate::route_policies::TelemetryGate::Off }, response_compression: self.response_compression, response_encoders: self.response_encoders.clone(), request_decoders: crate::http_gunzip::RequestDecoders::from_vec(self.request_decoders.clone()), compression_level: self.compression_level, accept_control: self.accept_control.clone(), tcp_accept_options: self.tcp_accept_options,
             health_probes: self.health_probes.clone(), health_probe_timeout_ms: self.health_probe_timeout_ms,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             trusted_proxies: self.trusted_proxies.clone(),
@@ -431,24 +431,22 @@ impl App {
     where
         F: std::future::Future<Output = Result<(), DomainError>>,
     {
-        match self.admin_bind {
+        let flush_task = (self.span_flush_interval_ms > 0)
+            .then(|| self.span_exporter.as_ref().map(|runtime| runtime.spawn_periodic_flush(
+                std::time::Duration::from_millis(self.span_flush_interval_ms), self.cancellation.clone())))
+            .flatten();
+        let result = match self.admin_bind {
             Some(admin) => {
                 let admin_runtime = crate::http_server::AdminRuntimeConfig {
-                    metrics: self.metrics.clone(),
-                    probe_config: self.probe_config.clone(),
-                    registry: self.metrics_registry.clone(),
-                    slo: self.slo_window,
-                    span_runtime: self.span_exporter.clone(),
-                    stats_reporter: self.stats_reporter.clone(),
+                    metrics: self.metrics.clone(), probe_config: self.probe_config.clone(),
+                    registry: self.metrics_registry.clone(), slo: self.slo_window,
+                    span_runtime: self.span_exporter.clone(), stats_reporter: self.stats_reporter.clone(),
                     health_probes: self.health_probes.clone(), health_probe_timeout_ms: self.health_probe_timeout_ms,
-                    admission: self.admission.clone(),
-                    access_log: self.access_log.clone(),
-                    trusted_proxies: self.trusted_proxies.clone(),
-                    live_trusted_proxies: self.live_trusted_proxies.clone(),
-                    timeouts: Some(self.timeouts),
+                    admission: self.admission.clone(), access_log: self.access_log.clone(),
+                    trusted_proxies: self.trusted_proxies.clone(), live_trusted_proxies: self.live_trusted_proxies.clone(), timeouts: Some(self.timeouts),
                     accept_control: self.accept_control.clone(),
                     tcp_accept_options: self.tcp_accept_options, started_at: Some(self.started_at), #[cfg(all(feature = "resilience", feature = "toml-config"))] operational_config: self.operational_config.clone(), #[cfg(all(feature = "resilience", feature = "toml-config"))] operational_gate: self.live_gate.clone(),
-                    profile_last_capture_secs: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), max_connections: self.admin_max_connections, max_body_bytes: self.admin_max_body_bytes, profile_cooldown_secs: self.profile_cooldown_secs, profiler: self.profiler.clone(),
+                    profile_last_capture_secs: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), max_connections: self.admin_max_connections, max_body_bytes: self.admin_max_body_bytes, profile_cooldown_secs: self.profile_cooldown_secs, profiler: self.profiler.clone(), authorizer: self.admin_authorizer.clone(),
                 };
                 tokio::select! {
                     result = serve_fut => result,
@@ -460,7 +458,11 @@ impl App {
                 }
             }
             None => serve_fut.await,
+        };
+        if let Some(handle) = flush_task {
+            handle.abort();
         }
+        result
     }
 
     async fn run_work(&self) -> Result<(), DomainError> {

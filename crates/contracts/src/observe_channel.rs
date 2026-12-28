@@ -124,6 +124,32 @@ impl SpanBatchChannel {
         }
     }
 
+    /// Takes the buffered spans out of the channel under the caller's lock.
+    ///
+    /// Returns the fixed backing array and the number of valid entries so an
+    /// exporter can run outside the lock; callers either restore the batch on
+    /// retry or call [`Self::account_dropped`] when it is rejected.
+    #[must_use]
+    pub fn take_batch(&mut self) -> ([FinishedSpan; SPAN_CHANNEL_CAPACITY], usize) {
+        let count = self.len;
+        let spans = core::mem::replace(&mut self.spans, [PLACEHOLDER; SPAN_CHANNEL_CAPACITY]);
+        self.len = 0;
+        (spans, count)
+    }
+
+    /// Restores spans taken via [`Self::take_batch`] after a retryable export.
+    pub fn restore_batch(&mut self, spans: &[FinishedSpan]) {
+        for span in spans {
+            let _ = self.try_push(*span);
+        }
+    }
+
+    /// Accounts `count` spans taken via [`Self::take_batch`] as dropped.
+    pub fn account_dropped(&mut self, count: usize) {
+        self.dropped
+            .fetch_add(u64::try_from(count).unwrap_or(u64::MAX));
+    }
+
     /// Returns the cumulative count of discarded spans.
     #[must_use]
     pub fn dropped(&self) -> u64 {

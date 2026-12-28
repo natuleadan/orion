@@ -212,6 +212,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn concurrent_publishes_to_one_destination_leave_complete_content() {
+        let dir = scratch_dir("concurrent");
+        std::fs::create_dir_all(&dir).expect("seed dir");
+        let dest = dir.join("shared.bin");
+        let mut handles = Vec::new();
+        for index in 0..8_u8 {
+            let dest = dest.clone();
+            handles.push(std::thread::spawn(move || {
+                let payload = vec![index; 4_096];
+                publish_atomic(&dest, |output| {
+                    output.write_all(&payload).map_err(|_error| SpoolError::Publish)
+                })
+                .expect("concurrent publish");
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("publish thread");
+        }
+        let bytes = std::fs::read(&dest).expect("read dest");
+        assert_eq!(bytes.len(), 4_096);
+        assert!(bytes.iter().all(|byte| *byte == bytes[0]), "content never interleaves");
+        let count = std::fs::read_dir(&dir).expect("list dir").filter_map(Result::ok).count();
+        assert_eq!(count, 1, "no temporary leftovers");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn publish_preserves_existing_destination_permissions() {

@@ -15,7 +15,7 @@ use orion_contracts::{
 };
 use orion_data::{
     CachedDriver, CrudOperation, CrudPolicy, DataValue, DriverPort, DriverRow,
-    GenericInMemoryDriver, QuerySpec, ReadWriteRouter, TableContract,
+    GenericInMemoryDriver, MutationPort, QuerySpec, ReadWriteRouter, TableContract,
 };
 
 mod common;
@@ -261,4 +261,27 @@ fn cached_driver_keys_include_projection_role() {
     assert_eq!(cache.sets.load(Ordering::SeqCst), 2, "public role does not reuse the admin entry");
     poll_once(driver.execute_query(&public_ctx, &table, &spec)).expect("public hits cache");
     assert_eq!(cache.sets.load(Ordering::SeqCst), 2, "second public read hits its own entry");
+}
+
+
+#[test]
+fn cached_driver_mutation_port_invalidates_generation_for_read_your_writes() {
+    let inner = seeded(&[1]);
+    let cache = Arc::new(StubCache::default());
+    let driver = CachedDriver::new(inner, Arc::<StubCache>::clone(&cache), 60_000);
+    let mut writable = table();
+    writable.crud_policy = CrudPolicy::all();
+    let spec = QuerySpec::new(10, 0);
+    let ctx = ctx(ReadConsistency::Primary);
+
+    let before = poll_once(driver.execute_query(&ctx, &writable, &spec)).expect("initial read");
+    assert_eq!(ids(&before), [1]);
+    assert_eq!(cache.sets.load(Ordering::SeqCst), 1);
+
+    let mut row = DriverRow::new();
+    row.insert("item_id".to_owned(), DataValue::I64(2));
+    poll_once(driver.insert(&ctx, &writable, row)).expect("write through decorator");
+    let after = poll_once(driver.execute_query(&ctx, &writable, &spec)).expect("read after write");
+    assert_eq!(ids(&after), [1, 2], "write advances generation so stale rows are not served");
+    assert_eq!(cache.sets.load(Ordering::SeqCst), 2, "post-write read repopulates cache");
 }

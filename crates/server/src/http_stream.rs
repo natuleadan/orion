@@ -14,7 +14,7 @@ use orion_contracts::{
 use std::io::IoSlice;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use crate::access_log::{LogCapture, elapsed_ms, hex_bytes, record_http_outcome, unix_ms_u64};
+use crate::access_log::{LogCapture, elapsed_ms, hex_bytes, unix_ms_u64};
 use crate::http_dispatch::{
     correlation_headers, error_body_correlated, parse_traceparent,
 };
@@ -268,7 +268,7 @@ async fn handle_streaming_failure<S: AsyncWrite + Unpin>(
 ) {
     let status = error.kind().http_status();
     let ts_ms = unix_ms_u64();
-    record_http_outcome(status, started);
+    targets.policies.record_http_outcome(status, started);
     match stage {
         StreamFailureStage::AfterHead(bytes_written) => {
             if error.kind() == ErrorKind::Timeout && error.code() == "HTTP_WRITE_TIMEOUT" {
@@ -331,7 +331,7 @@ where
     if path_only.starts_with("/_") || path_only == "/metrics" || targets.mux.route_http(&request.method, path_only, None).is_some() {
         return None;
     }
-    let _in_flight = InFlightGuard::new();
+    let _in_flight = InFlightGuard::new(targets.policies.telemetry_gate);
     let span = targets
         .policies
         .span_exporter
@@ -394,7 +394,7 @@ where
             let bytes = bounded.bytes_written();
             let err_code = finish_res.as_ref().err().map(|e| e.code().to_owned());
             let final_status = finish_res.as_ref().map_or_else(|e| e.kind().http_status(), |()| status);
-            if targets.policies.red_metrics { record_http_outcome(final_status, started); }
+            targets.policies.record_http_outcome(final_status, started);
             if let Some(runtime) = &targets.policies.access_log {
                 runtime.emit_captured(enriched_log.as_ref(), final_status, elapsed_ms(started), bytes, err_code.as_deref());
             }

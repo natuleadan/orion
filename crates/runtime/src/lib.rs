@@ -46,6 +46,7 @@ pub mod jobs;
 #[cfg(feature = "work")]
 pub mod job_store;
 pub mod kv;
+pub mod bounded_log_sink;
 pub mod log_rotate;
 pub mod pubsub_inmemory;
 pub mod stores;
@@ -138,6 +139,7 @@ pub use watch_port::{
     InMemoryWatchSource, WatchEvent, WatchReceiver, WatchSourcePort, drain_watch,
     pump_watch_to_live_config,
 };
+pub use bounded_log_sink::BoundedLogSink;
 pub use log_rotate::RotatingFileLogSink;
 pub use multi_log_sink::MultiLogSink;
 pub use console_log_sink::ConsoleLogSink;

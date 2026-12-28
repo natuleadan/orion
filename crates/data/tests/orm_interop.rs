@@ -17,7 +17,7 @@ use orion_contracts::{
 use orion_data::{
     CrudOperation, CrudPolicy, DataValue, DriverPort, DriverRow, FilterExpr, FilterOp,
     GenericInMemoryDriver, GenericInMemoryLedger, GenericInMemoryOutbox,
-    GenericInMemoryUnitOfWork, OutboxContract, OutboxRecord, OutboxStatus, QuerySpec,
+    GenericInMemoryUnitOfWork, OutboxContract, OutboxRecovery, OutboxRecord, OutboxStatus, QuerySpec,
     SortDirection, StandardErrorTranslator, TableContract, camel_to_snake_whitelisted,
 };
 

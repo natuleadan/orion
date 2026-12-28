@@ -1,5 +1,10 @@
 //! Optional route policies assembled by the composition root.
 
+#[path = "telemetry_gate.rs"]
+mod telemetry_gate;
+pub use telemetry_gate::TelemetryGate;
+pub(crate) use telemetry_gate::TelemetryOptIns;
+
 use std::collections::BTreeMap;
 use orion_security::TrustedCidrs;
 
@@ -121,7 +126,7 @@ pub(crate) struct ChallengeExtrasOwned {
 }
 
 /// Per-request dispatch policies assembled from builder configuration.
-#[derive(Debug, Default, Clone)] #[expect(clippy::struct_excessive_bools, reason = "four independent toggles on a wide policy struct; grouping would churn every consumer")]
+#[derive(Debug, Default, Clone)]
 #[non_exhaustive]
 pub struct RoutePolicies {
     /// Auth router, WebSocket gateway, and HTTPS enforcement before dispatch.
@@ -148,7 +153,7 @@ pub struct RoutePolicies {
     #[cfg(feature = "resilience")]
     pub(crate) access_log: Option<crate::access_log::AccessLogRuntime>, #[cfg(feature = "resilience")] pub(crate) span_exporter: Option<crate::server_span::SpanRuntime>,
     /// Opt-in metrics surfaces, effective RED gate, and response compression flag.
-    pub(crate) metrics_opt_ins: MetricsOptIns, pub(crate) red_metrics: bool, pub(crate) response_compression: bool,
+    pub(crate) metrics_opt_ins: MetricsOptIns, pub(crate) telemetry_gate: TelemetryGate, pub(crate) response_compression: bool,
     /// Optional runtime switch pausing TCP acceptance across clones.
     pub(crate) accept_control: Option<std::sync::Arc<crate::tcp_accept::AcceptControl>>,
     /// Per-socket options applied to every accepted TCP connection (opt-in).
@@ -194,6 +199,14 @@ impl RoutePolicies {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Records one HTTP outcome when this application has telemetry enabled.
+    #[cfg(feature = "resilience")]
+    pub(crate) fn record_http_outcome(&self, status: u16, started: std::time::Instant) {
+        if self.telemetry_gate.is_on() {
+            crate::access_log::record_http_outcome(status, started);
+        }
     }
 
     /// Selects request-id derivation at ingress (see `RequestIdMode`).

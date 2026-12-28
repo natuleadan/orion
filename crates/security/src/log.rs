@@ -1,6 +1,6 @@
 //! Log-field escaping that prevents forged records and terminal control injection.
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 
 fn push_escaped_char(out: &mut String, character: char) {
     match character {
@@ -397,59 +397,29 @@ pub enum LogValue {
     Bool(bool),
 }
 
-/// Builds a structured log line from typed field values.
+#[path = "log_bounded.rs"]
+mod bounded_impl;
+pub use bounded_impl::{
+    DEFAULT_TYPED_LOG_FIELD_BYTES, format_typed_log_bounded, format_typed_log_json_bounded,
+};
+
+/// Builds a structured log line from typed field values with bounded text fields.
 ///
 /// Sensitive field names mask `Text` values exactly like
 /// [`format_redacted_log`]; `Redacted` always renders `***`.
 #[must_use]
 pub fn format_typed_log(fields: &[(&str, LogValue)]) -> String {
-    let mut line = String::new();
-    for (index, (key, value)) in fields.iter().enumerate() {
-        if index > 0 {
-            line.push(' ');
-        }
-        line.push_str(key);
-        line.push('=');
-        match value {
-            LogValue::Text(text) if is_sensitive_log_name(key) => line.push_str("***"),
-            LogValue::Text(text) => line.push_str(&escape_log_value(&redact_pii(text))),
-            LogValue::Redacted => line.push_str("***"),
-            LogValue::Number(number) => line.push_str(&number.to_string()),
-            LogValue::Bool(flag) => line.push_str(if *flag { "true" } else { "false" }),
-        }
-    }
-    line
+    format_typed_log_bounded(fields, DEFAULT_TYPED_LOG_FIELD_BYTES)
 }
 
-/// Builds a single-line JSON log record from typed field values.
+/// Builds a single-line JSON log record from typed field values with bounded text fields.
 ///
 /// Redaction matches [`format_typed_log`]: sensitive field names mask
 /// `Text` values, `Redacted` always renders `"***"`, numbers and booleans
 /// render bare, and keys keep caller order. Keys are JSON-escaped verbatim.
 #[must_use]
 pub fn format_typed_log_json(fields: &[(&str, LogValue)]) -> String {
-    let mut line = String::from("{");
-    for (index, (key, value)) in fields.iter().enumerate() {
-        if index > 0 {
-            line.push(',');
-        }
-        line.push('"');
-        line.push_str(&escape_json_string(key));
-        line.push_str("\":");
-        match value {
-            LogValue::Text(text) if is_sensitive_log_name(key) => line.push_str("\"***\""),
-            LogValue::Text(text) => {
-                line.push('"');
-                line.push_str(&escape_json_string(&redact_pii(text)));
-                line.push('"');
-            }
-            LogValue::Redacted => line.push_str("\"***\""),
-            LogValue::Number(number) => line.push_str(&number.to_string()),
-            LogValue::Bool(flag) => line.push_str(if *flag { "true" } else { "false" }),
-        }
-    }
-    line.push('}');
-    line
+    format_typed_log_json_bounded(fields, DEFAULT_TYPED_LOG_FIELD_BYTES)
 }
 
 /// Builds a structured log line, redacting PII and escaping every value.

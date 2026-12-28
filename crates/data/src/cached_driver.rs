@@ -12,6 +12,7 @@ use orion_contracts::{BoxFuture, CacheStore, CallContext, DomainError, ErrorKind
 
 use crate::driver::{DataValue, DialectMarker, DriverKind, DriverPort, DriverRow};
 use crate::query::{QuerySpec, TableContract};
+use crate::table::MutationPort;
 
 fn fnv1a(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -24,12 +25,15 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 /// [`DriverPort`] decorator caching query results in a byte store with a TTL.
 ///
-/// Writes go straight to the inner driver; cached reads may serve stale rows
-/// until the TTL expires (the usual read-through trade-off).
+/// Writes through [`MutationPort`] delegate to the inner driver and advance a
+/// table-agnostic generation embedded in every cache key, so reads after a
+/// write miss stale entries immediately. Direct writes that bypass this
+/// decorator remain able to serve stale rows until the TTL expires.
 pub struct CachedDriver<D: DriverPort> {
     inner: D,
     cache: Arc<dyn CacheStore>,
     ttl_ms: u64,
+    generation: AtomicUsize,
     corrupt_reads: AtomicUsize,
     write_failures: AtomicUsize,
 }
@@ -51,6 +55,7 @@ impl<D: DriverPort> CachedDriver<D> {
             inner,
             cache,
             ttl_ms: ttl_ms.max(1),
+            generation: AtomicUsize::new(0),
             corrupt_reads: AtomicUsize::new(0),
             write_failures: AtomicUsize::new(0),
         }
@@ -72,8 +77,9 @@ impl<D: DriverPort> CachedDriver<D> {
         // Length-prefixed components keep the canonical form injective, and
         // the projection role is part of the key so rows visible only to a
         // privileged role are never served to a lower one from cache.
-        let components: [String; 14] = [
+        let components: [String; 15] = [
             String::from(self.inner.driver_name()),
+            alloc::format!("{}", self.generation.load(Ordering::Acquire)),
             table.table_name.clone(),
             alloc::format!("{:?}", spec.filters),
             alloc::format!("{:?}", spec.sorts),
@@ -142,6 +148,64 @@ impl<D: DriverPort> DriverPort for CachedDriver<D> {
         ctx: &'a CallContext,
     ) -> BoxFuture<'a, Result<Box<dyn UnitOfWork>, DomainError>> {
         self.inner.begin_uow(ctx)
+    }
+}
+
+impl<D: DriverPort + MutationPort> MutationPort for CachedDriver<D> {
+    fn insert<'a>(
+        &'a self,
+        ctx: &'a CallContext,
+        table: &'a TableContract,
+        row: DriverRow,
+    ) -> BoxFuture<'a, Result<(), DomainError>> {
+        Box::pin(async move {
+            self.inner.insert(ctx, table, row).await?;
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        })
+    }
+
+    fn update_by_id<'a>(
+        &'a self,
+        ctx: &'a CallContext,
+        table: &'a TableContract,
+        id_column: &'a str,
+        id: &'a DataValue,
+        row: DriverRow,
+    ) -> BoxFuture<'a, Result<(), DomainError>> {
+        Box::pin(async move {
+            self.inner.update_by_id(ctx, table, id_column, id, row).await?;
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        })
+    }
+
+    fn delete_by_id<'a>(
+        &'a self,
+        ctx: &'a CallContext,
+        table: &'a TableContract,
+        id_column: &'a str,
+        id: &'a DataValue,
+        deleted_at_ms: i64,
+    ) -> BoxFuture<'a, Result<usize, DomainError>> {
+        Box::pin(async move {
+            let affected = self.inner.delete_by_id(ctx, table, id_column, id, deleted_at_ms).await?;
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            Ok(affected)
+        })
+    }
+
+    fn batch_insert<'a>(
+        &'a self,
+        ctx: &'a CallContext,
+        table: &'a TableContract,
+        rows: Vec<DriverRow>,
+    ) -> BoxFuture<'a, Result<(), DomainError>> {
+        Box::pin(async move {
+            self.inner.batch_insert(ctx, table, rows).await?;
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        })
     }
 }
 

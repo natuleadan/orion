@@ -193,7 +193,7 @@ pub async fn serve_http_with_drain_ms(
                     Some(Ok(guard)) => Some(guard),
                     Some(Err(err)) => {
                         crate::request_hooks::emit_pre_dispatch_rejection(hooks.as_ref(), None, 503, &err);
-                        crate::access_log::reject_observed(&mut stream, policies.access_log.as_ref(), None, std::time::Instant::now(), 503, &err).await;
+                        crate::access_log::reject_observed(&mut stream, policies.access_log.as_ref(), None, std::time::Instant::now(), 503, &err, policies.telemetry_gate).await;
                         crate::access_log::graceful_reject_close(&mut stream).await;
                         continue;
                     }

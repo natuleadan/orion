@@ -176,3 +176,24 @@ fn query_spec_caps_are_caller_supplied_with_documented_defaults() {
     assert_eq!(capped.effective_limit(), 10, "caller limit cap applies");
     assert_eq!(capped.effective_offset(), 20, "caller offset cap applies");
 }
+
+
+#[test]
+fn hostile_external_code_is_not_echoed_and_problem_json_escapes_controls() {
+    let translator = StandardErrorTranslator;
+    let hostile = "SELECT password FROM users -- host=db.internal password=hunter2";
+    let error = translator.translate_code(hostile);
+    assert_eq!(error.code(), "ORION_DATA_STORAGE_FAILURE");
+    assert!(!error.message().contains("SELECT"), "hostile code never reaches message");
+    let body = StandardErrorTranslator::to_problem_json(&error);
+    assert!(!body.contains("hunter2") && !body.contains("db.internal"));
+
+    let escaped = orion_contracts::DomainError::new(
+        orion_contracts::ErrorKind::Internal,
+        "CODE\"\n",
+        "line1\n\"quoted\"\\path\tend",
+    );
+    let json = StandardErrorTranslator::to_problem_json(&escaped);
+    assert!(json.contains("\\n") && json.contains("\\\"") && json.contains("\\\\"), "escape survives: {json}");
+    assert!(!json.contains("line1\n\"quoted\""), "raw newline must not break JSON");
+}

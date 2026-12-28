@@ -115,6 +115,7 @@ pub async fn serve_http_unix_with_drain_ms(
                             std::time::Instant::now(),
                             err.kind().http_status(),
                             &err,
+                            policies.telemetry_gate,
                         )
                         .await;
                         continue;
@@ -123,7 +124,7 @@ pub async fn serve_http_unix_with_drain_ms(
                 let conn_guard = match admission.as_ref().map(crate::admission::ConnectionAdmission::accept) {
                     Some(Ok(guard)) => Some(guard),
                     Some(Err(err)) => {
-                        crate::access_log::reject_observed(&mut stream, policies.access_log.as_ref(), None, std::time::Instant::now(), 503, &err).await;
+                        crate::access_log::reject_observed(&mut stream, policies.access_log.as_ref(), None, std::time::Instant::now(), 503, &err, policies.telemetry_gate).await;
                         continue;
                     }
                     None => None,

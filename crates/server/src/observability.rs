@@ -155,7 +155,7 @@ impl crate::builder::AppBuilder {
     /// (`with_red_metrics`, `with_route_status_metrics`,
     /// `with_route_duration_metrics` or `with_metrics_registry`); the
     /// pipeline instances built for this app then record outcomes at
-    /// their exit. Pre-dispatch transport rejections still record.
+    /// their exit.
     #[must_use]
     pub fn with_red_metrics(mut self) -> Self {
         self.metrics_opt_ins.red = true;
@@ -332,4 +332,21 @@ impl crate::builder::AppBuilder {
         );
         self
     }
+
+    /// Enables a periodic background flush of batched spans every `interval_ms`
+    /// milliseconds; `0` disables it (default). Requires a configured span exporter.
+    #[must_use]
+    pub const fn with_span_flush_interval_ms(mut self, interval_ms: u64) -> Self {
+        self.span_flush_interval_ms = interval_ms;
+        self
+    }
+
+    /// Installs an explicit access guard for the admin listener and permits
+    /// non-loopback admin binds. Requests are authorized before any admin route.
+    #[must_use]
+    pub fn with_admin_authorizer(mut self, authorizer: Arc<dyn crate::admin_auth::AdminAuthorizer>) -> Self {
+        self.admin_authorizer = Some(authorizer);
+        self
+    }
+
 }

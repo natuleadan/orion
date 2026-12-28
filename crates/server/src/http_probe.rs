@@ -87,12 +87,12 @@ async fn join_with_timeout<'a, T: Unpin>(
     results.into_iter().map(|v| v.ok_or(())).collect()
 }
 
-/// Polls `indicators` concurrently with an individual timeout and aggregates
+/// Polls `indicators` concurrently under one aggregate deadline and aggregates
 /// a readiness verdict: `200` all healthy, `207` any degraded, `503` on any
 /// saturated, failed, or timed-out indicator.
 ///
-/// Each indicator is wrapped in `tokio::time::timeout`; slow pools fail the
-/// probe instead of stalling shutdown.
+/// `timeout_ms` is the total probe budget shared by every indicator; fast
+/// indicators still report their own outcome when another one exhausts it.
 pub async fn readiness_report(
     indicators: &[(&str, &dyn orion_contracts::HealthProbe)],
     timeout_ms: u64,
@@ -126,7 +126,7 @@ pub async fn readiness_report(
     (worst, parts.join(","))
 }
 
-/// Aggregates `readiness_verdict` verdicts with an individual timeout:
+/// Aggregates `readiness_verdict` verdicts under one shared probe deadline:
 /// `200` all ok, `207` any degraded, `503` on any unhealthy, failed,
 /// or timed-out indicator.
 pub async fn readiness_report_indicators(
@@ -141,7 +141,7 @@ pub async fn readiness_report_indicators(
     .await
 }
 
-/// Aggregates `liveness_verdict` verdicts with an individual timeout.
+/// Aggregates `liveness_verdict` verdicts under one shared probe deadline.
 pub async fn liveness_report_indicators(
     indicators: &[(&str, &dyn orion_contracts::HealthProbe)],
     timeout_ms: u64,

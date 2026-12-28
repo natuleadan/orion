@@ -123,7 +123,7 @@ pub(crate) async fn handle_connection<S>(mut stream: S, peer: SocketAddr, target
         Some(Ok(guard)) => Some(guard),
         Some(Err(err)) => {
             drop(crate::http_metrics::ConnectionCountGuard::new());
-            crate::access_log::reject_observed_with_security_mode(&mut stream, targets.policies.access_log.as_ref(), None, started, 503, &err, targets.transport_security, crate::http_io::ResponseBodyMode::Normal, crate::http_io::ResponseVersion::Http11).await;
+            crate::access_log::reject_observed_with_security_mode(&mut stream, targets.policies.access_log.as_ref(), None, started, 503, &err, targets.transport_security, crate::http_io::ResponseBodyMode::Normal, crate::http_io::ResponseVersion::Http11, targets.policies.telemetry_gate).await;
             crate::access_log::graceful_reject_close(&mut stream).await;
             return;
         }
@@ -210,7 +210,7 @@ async fn dispatch_inner(
             Ok((status, _, _)) => *status,
             Err(error) => error.kind().http_status(),
         };
-        if policies.red_metrics { crate::access_log::record_http_outcome(status, started); }
+        policies.record_http_outcome(status, started);
         return early;
     }
     let strict_correlation = strict_correlation_id(request, policies.request_id_mode);

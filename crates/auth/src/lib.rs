@@ -30,6 +30,9 @@ pub mod router;
 mod router_asymmetric;
 pub mod session;
 pub mod session_cookie;
+#[cfg(feature = "std")]
+#[path = "session_kv.rs"]
+pub mod session_kv;
 pub mod session_store;
 pub mod totp_store;
 pub(crate) mod token_shape;
@@ -75,6 +78,8 @@ pub use session_cookie::{
 pub use session_store::{
     VolatileSessionStore, RefreshFamilyStore, SessionRecord, SessionVaultPort,
 };
+#[cfg(feature = "std")]
+pub use session_kv::KvSessionVault;
 pub use session::{
     AsymmetricSignatureVerifier, CookieFlags, RelationAuthzPort, SignatureVerifier,
     TotpVerifier, anti_oracle_guard, validate_cookie_policy,

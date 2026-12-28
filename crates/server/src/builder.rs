@@ -39,7 +39,7 @@ mod resilience_ext;
 /// Explicit composition root for an Orion application.
 #[expect(clippy::struct_excessive_bools, reason = "independent builder toggles on a wide composition struct")]
 pub struct AppBuilder {
-    mode: StartMode, bind: Option<BindAddress>, admin_bind: Option<SocketAddr>, pub(crate) admin_max_connections: usize, pub(crate) admin_max_body_bytes: usize, pub(crate) profile_cooldown_secs: u64, pub(crate) profiler: Option<Arc<dyn crate::profiling::ProfileCapturePort>>,
+    mode: StartMode, bind: Option<BindAddress>, admin_bind: Option<SocketAddr>, pub(crate) admin_max_connections: usize, pub(crate) admin_max_body_bytes: usize, pub(crate) profile_cooldown_secs: u64, pub(crate) profiler: Option<Arc<dyn crate::profiling::ProfileCapturePort>>, pub(crate) span_flush_interval_ms: u64, pub(crate) admin_authorizer: Option<Arc<dyn crate::admin_auth::AdminAuthorizer>>,
     probe_config: Option<orion_mux::mux::ProbeConfig>, admission: Option<crate::admission::ConnectionAdmission>,
     #[cfg(feature = "auth")]
     auth: Option<Arc<orion_auth::AuthRouter>>,
@@ -105,7 +105,7 @@ impl Default for AppBuilder {
             wss: None,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             operational: None,
-            admin_bind: None, admin_max_connections: 0, admin_max_body_bytes: 0, profile_cooldown_secs: 0, profiler: None,
+            admin_bind: None, admin_max_connections: 0, admin_max_body_bytes: 0, profile_cooldown_secs: 0, profiler: None, span_flush_interval_ms: 0, admin_authorizer: None,
             #[cfg(feature = "resilience")]
             access_log: None, #[cfg(feature = "resilience")] access_log_subject_mode: crate::access_log::AccessLogSubjectMode::Omit, access_log_format: crate::access_log::AccessLogFormat::KeyValue, #[cfg(feature = "resilience")] access_log_redirect_level: crate::access_log::RedirectLogLevel::Info, access_log_extra_fields: Vec::new(), access_log_excluder: None, access_log_completion_hook: None,
             #[cfg(feature = "rest")]
@@ -159,6 +159,7 @@ impl AppBuilder {
     /// Adds a dedicated administrative probe listener.
     #[must_use]
     pub const fn with_admin_bind(mut self, addr: SocketAddr) -> Self { self.admin_bind = Some(addr); self }
+
     /// Sets the probe configuration used by the admin listener,
     /// including injected `/_version` metadata.
     #[must_use]
@@ -303,6 +304,9 @@ impl AppBuilder {
     /// Returns [`DomainError`] when the listener, invoker, or eager DI verification fails.
     pub fn build(mut self) -> Result<App, DomainError> {
         if self.mode.serves() && self.bind.is_none() { return Err(missing("listener address")); }
+        if let Some(admin) = self.admin_bind {
+            crate::admin_auth::validate_admin_bind(admin, self.admin_authorizer.as_ref())?;
+        }
         if self.mode != StartMode::Embedded && self.invoker.is_none() { return Err(missing("operation invoker")); }
         if self.csrf_cookie_mode.is_some() && self.csrf_signing_key.is_none() && !self.csrf_unsigned_opt_out {
             return Err(DomainError::new(orion_contracts::ErrorKind::InvalidInput, "CSRF_SIGNING_KEY_REQUIRED", "csrf cookie issuance requires a signing key or explicit unsigned opt-out"));
@@ -317,7 +321,7 @@ impl AppBuilder {
         let profile = self.transport_profile.take().or_else(|| self.transport_family.map(crate::transport_profile::TransportProfile::for_family));
         if let Some(ref profile) = profile { if self.transport_family.is_none() { self.transport_family = Some(profile.family()); } shared_guards.fill_missing(profile.shared_guards()); }
         let shared = Arc::new(shared_guards);
-        let outcome_metrics = self.metrics_opt_ins.red || self.metrics_opt_ins.status || self.metrics_opt_ins.duration || self.metrics_registry.is_some();
+        let outcome_metrics = crate::route_policies::TelemetryOptIns { metrics: self.metrics_opt_ins, registry: self.metrics_registry.is_some(), slo: self.slo_window.is_some(), vitals: self.metrics.is_some() }.enabled();
         let family_factory = crate::transport_quotas::apply_family_and_profile(unshared_factory, self.transport_family, profile);
         let request_scope = self.request_scope.clone(); let factory_breaker_observer = self.breaker_observer.clone();
         let bypass_unmatched_requests = self.bypass_unmatched_requests; let csrf_signing_key = self.csrf_signing_key; let auth_challenge_mode = self.auth_challenge_mode; let factory_app_state = self.app_state.clone(); let factory_json_codec = self.json_codec.clone(); let factory_error_renderer = self.error_renderer.clone(); let factory_max_body = self.default_max_body_bytes; let factory_default_layout = self.default_layout.clone(); let csrf_cookie_mode = self.csrf_cookie_mode; let csrf_token_ttl_secs = self.csrf_token_ttl_secs; let csrf_same_site = self.csrf_same_site; let csrf_unsigned_opt_out = self.csrf_unsigned_opt_out; let csp_nonce_entropy = self.csp_nonce_entropy.clone();
@@ -343,7 +347,7 @@ impl AppBuilder {
         Ok(App {
             started_at: std::time::Instant::now(), #[cfg(all(feature = "resilience", feature = "toml-config"))] operational_config: operational_snapshot, mode: self.mode,
             bind: self.bind,
-            admin_bind: self.admin_bind, admin_max_connections: self.admin_max_connections, admin_max_body_bytes: self.admin_max_body_bytes, profile_cooldown_secs: self.profile_cooldown_secs, profiler: self.profiler,
+            admin_bind: self.admin_bind, admin_max_connections: self.admin_max_connections, admin_max_body_bytes: self.admin_max_body_bytes, profile_cooldown_secs: self.profile_cooldown_secs, profiler: self.profiler, span_flush_interval_ms: self.span_flush_interval_ms, admin_authorizer: self.admin_authorizer.clone(),
             probe_config: self.probe_config,
             admission,
             #[cfg(feature = "auth")]

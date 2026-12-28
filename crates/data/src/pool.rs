@@ -26,10 +26,14 @@ use core::fmt;
 use core::ops::{Deref, DerefMut};
 
 use orion_contracts::{
-    BoxFuture, DomainError, ErrorKind, HealthProbe, PoolHealth, PoolHealthState,
+    BoxFuture, DomainError, ErrorKind, HealthProbe, MonotonicClockPort, PoolHealth, PoolHealthState,
 };
 
 use crate::lock::{Lock, LockFactory};
+
+#[path = "pool_wait.rs"]
+mod pool_wait;
+pub use pool_wait::{PoolWait, SpinWait};
 
 /// Utilization percentage at or above which the pool reports degraded.
 ///
@@ -224,12 +228,10 @@ where
 
     /// Acquires a session with a bounded number of attempts.
     ///
-    /// Retries `try_acquire` up to `max_attempts` times (spinning
-    /// between attempts; pacing is the caller's retry policy). When
-    /// the pool stays exhausted, fails typed with
-    /// `ErrorKind::Timeout` instead of returning `Ok(None)` — the
-    /// bounded-failure form for request paths that must not spin
-    /// unboundedly. `max_attempts` of zero means a single attempt.
+    /// Attempt-count helper for request paths that need a typed failure; it
+    /// is not a wall-clock deadline. Prefer [`Self::try_acquire_with_deadline`]
+    /// with an injected monotonic clock for time-bounded acquisition.
+    /// `max_attempts` of zero means a single attempt.
     ///
     /// # Errors
     ///
@@ -241,12 +243,13 @@ where
         max_attempts: u32,
     ) -> Result<Option<PoolPermit<T, F, L>>, DomainError> {
         let attempts = max_attempts.max(1);
+        let mut spin = SpinWait;
         for attempt in 0..attempts {
             if let Some(permit) = self.try_acquire()? {
                 return Ok(Some(permit));
             }
             if attempt + 1 < attempts {
-                core::hint::spin_loop();
+                spin.wait();
             }
         }
         Err(DomainError::new(
@@ -254,6 +257,38 @@ where
             "POOL_ACQUIRE_TIMEOUT",
             "timed out acquiring a session from the pool",
         ))
+    }
+
+    /// Acquires a session until `deadline_ms` on the injected monotonic clock.
+    ///
+    /// Each retry checks the clock first and then performs one injected
+    /// [`PoolWait`] step, so embedded targets can use a cooperative step and
+    /// host targets can yield or block without burning a core in a pure spin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Timeout`] (`POOL_ACQUIRE_TIMEOUT`) when the
+    /// deadline passes while the pool stays exhausted, or the internal locked
+    /// error when the pool lock is poisoned.
+    pub fn try_acquire_with_deadline(
+        &self,
+        deadline_ms: u64,
+        clock: &dyn MonotonicClockPort,
+        wait: &mut dyn PoolWait,
+    ) -> Result<Option<PoolPermit<T, F, L>>, DomainError> {
+        loop {
+            if let Some(permit) = self.try_acquire()? {
+                return Ok(Some(permit));
+            }
+            if clock.now_ms() >= deadline_ms {
+                return Err(DomainError::new(
+                    ErrorKind::Timeout,
+                    "POOL_ACQUIRE_TIMEOUT",
+                    "timed out acquiring a session from the pool",
+                ));
+            }
+            wait.wait();
+        }
     }
 
     /// Returns how many sessions are currently idle.

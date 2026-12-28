@@ -58,6 +58,8 @@ pub mod http_probe;
 pub(crate) mod http_gunzip;
 pub mod http_proxy;
 pub mod ip_filter;
+#[cfg(feature = "resilience")]
+pub mod admin_auth;
 pub mod profiling;
 pub mod stats_reporter;
 #[cfg(feature = "resilience")]
@@ -198,6 +200,8 @@ mod http_date;
 pub mod static_files;
 
 pub use h2_settings::H2Settings;
+#[cfg(feature = "resilience")]
+pub use admin_auth::AdminAuthorizer;
 pub use profiling::{ProfileCapturePort, ProfileFormat};
 pub use stats_reporter::{StatsReporter, StatsSnapshot};
 pub use http_proxy::{HttpProxyAdapter, ProxyExchange, ProxyRequestModifier, ProxyResponseModifier};

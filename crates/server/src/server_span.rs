@@ -12,9 +12,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use orion_contracts::SampleRate;
 use orion_contracts::observe::{
-    ExportOutcome, FinishedSpan, FinishedSpanAttributeValue, FlushOutcome, SPAN_CHANNEL_CAPACITY,
+    ExportOutcome, FinishedSpan, FinishedSpanAttributeValue, SPAN_CHANNEL_CAPACITY,
     SpanBatchChannel, SpanExporter, TraceContext,
 };
+
+#[path = "server_span_export.rs"]
+mod export_impl;
 
 use crate::http_server::HttpRequest;
 use orion_mux::http_util::fnv_digest;
@@ -98,14 +101,20 @@ impl SpanRuntime {
                 Ok(_) | Err(_) => self.record_export_failure(),
             },
             SpanSink::Batched { exporter, channel } => {
-                if let Ok(mut buffered) = channel.lock() {
-                    let _ = buffered.try_push(span);
-                    if buffered.len() >= SPAN_CHANNEL_CAPACITY {
-                        match buffered.flush_to(exporter.as_ref(), state) {
-                            Ok(FlushOutcome::Empty | FlushOutcome::Exported { .. }) => {}
-                            Ok(_) | Err(_) => self.record_export_failure(),
+                let batch = match channel.lock() {
+                    Ok(mut buffered) => {
+                        let _ = buffered.try_push(span);
+                        if buffered.len() >= SPAN_CHANNEL_CAPACITY {
+                            let (spans, count) = buffered.take_batch();
+                            Some((spans, count))
+                        } else {
+                            None
                         }
                     }
+                    Err(_) => None,
+                };
+                if let Some((spans, count)) = batch {
+                    self.export_outside_lock(exporter.as_ref(), channel, &spans[..count], state);
                 }
             }
         }
@@ -131,11 +140,19 @@ impl SpanRuntime {
                 }
             }
             SpanSink::Batched { exporter, channel } => {
-                if let Ok(mut buffered) = channel.lock() {
-                    match buffered.flush_to(exporter.as_ref(), None) {
-                        Ok(FlushOutcome::Empty | FlushOutcome::Exported { .. }) => {}
-                        Ok(_) | Err(_) => self.record_export_failure(),
+                let batch = match channel.lock() {
+                    Ok(mut buffered) => {
+                        if buffered.is_empty() {
+                            None
+                        } else {
+                            let (spans, count) = buffered.take_batch();
+                            Some((spans, count))
+                        }
                     }
+                    Err(_) => None,
+                };
+                if let Some((spans, count)) = batch {
+                    self.export_outside_lock(exporter.as_ref(), channel, &spans[..count], None);
                 }
                 if exporter.flush().is_err() {
                     self.record_export_failure();

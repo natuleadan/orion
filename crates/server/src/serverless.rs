@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use orion_contracts::{CancellationToken, DomainError, ErrorKind, OperationInvoker};
 
-use crate::access_log::{capture_log_fields, elapsed_ms, record_http_outcome, unix_ms_u64};
+use crate::access_log::{capture_log_fields, elapsed_ms, unix_ms_u64};
 use crate::admission::ConnectionAdmission;
 use crate::http_dispatch::{correlation_headers, error_body_correlated, sanitize_inbound};
 use crate::http_server::HttpRequest;
@@ -319,7 +319,7 @@ impl ServerlessApp {
         };
         if let Some(template) = template {
             crate::http_metrics::record_route_status(template, method_label, status);
-        } else if status == 404 && !path_has_template {
+        } else if status == 404 && !path_has_template && policies.telemetry_gate.is_on() {
             orion_contracts::record_unmatched();
         }
         let (mut response, response_bytes, error_code) =
@@ -413,7 +413,7 @@ impl ServerlessApp {
         span_capture: Option<&ServerSpanCapture>,
     ) -> ServerlessResponse {
         let status = error.kind().http_status();
-        record_http_outcome(status, started);
+        self.policies.record_http_outcome(status, started);
         emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(request_id), status, error);
         let body = error_body_correlated(error, request_id, ts_ms);
         if let Some(runtime) = &self.policies.access_log {

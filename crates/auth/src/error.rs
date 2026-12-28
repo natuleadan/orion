@@ -36,6 +36,8 @@ pub enum AccessFailure {
     AccountLocked,
  /// Password hash creation failed.
     PasswordHashFailed,
+    /// External session store is unavailable or timed out (fail-closed).
+    StoreUnavailable,
 }
 
 impl fmt::Display for AccessFailure {
@@ -55,6 +57,7 @@ impl fmt::Display for AccessFailure {
             Self::InvalidInput => f.write_str("invalid input"),
             Self::AccountLocked => f.write_str("account temporarily locked"),
             Self::PasswordHashFailed => f.write_str("password hash creation failed"),
+            Self::StoreUnavailable => f.write_str("session store unavailable"),
         }
     }
 }
@@ -96,6 +99,9 @@ impl From<AccessFailure> for DomainError {
             }
             AccessFailure::PasswordHashFailed => {
                 (ErrorKind::Internal, "AUTH_PASSWORD_HASH_FAILED", "password hash creation failed")
+            }
+            AccessFailure::StoreUnavailable => {
+                (ErrorKind::Unavailable, "SESSION_STORE_UNAVAILABLE", "session store unavailable")
             }
         };
         Self::new(kind, code, msg)

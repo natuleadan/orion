@@ -300,3 +300,84 @@ fn admin_body_cap_rejects_oversized_requests_before_dispatch() {
     let defaulted = roundtrip(AdminRuntimeConfig::default());
     assert!(defaulted.contains("405"), "same body under the default cap reaches the handler: {}", &defaulted[..defaulted.len().min(200)]);
 }
+
+#[test]
+fn slo_families_are_absent_from_admin_metrics_without_slo_opt_in() {
+    use std::net::TcpStream as StdTcpStream;
+
+    use crate::http_server::AdminRuntimeConfig;
+
+    fn metrics(runtime: AdminRuntimeConfig) -> String {
+        let (addr, cancellation, server) = spawn_admin_runtime(runtime);
+        let mut stream = StdTcpStream::connect(addr).expect("connect admin");
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
+            .expect("write request");
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut stream, &mut raw).expect("read metrics");
+        cancellation.cancel();
+        let _ = server.join();
+        raw
+    }
+
+    let without_slo = metrics(AdminRuntimeConfig::default());
+    assert!(without_slo.starts_with("HTTP/1.1 200"), "metrics served");
+    assert!(!without_slo.contains("orion_slo_window_requests"), "SLO families absent by default");
+
+    assert!(!without_slo.contains("orion_slo_allowed_errors"), "no SLO budget families without opt-in");
+}
+
+#[test]
+fn admin_authorizer_guards_every_admin_family_at_the_listener() {
+    use std::net::TcpStream as StdTcpStream;
+
+    use orion_contracts::{DomainError, ErrorKind};
+
+    use crate::admin_auth::AdminAuthorizer;
+    use crate::http_server::{AdminRuntimeConfig, HttpRequest};
+
+    struct Bearer;
+
+    impl AdminAuthorizer for Bearer {
+        fn authorize(&self, request: &HttpRequest) -> Result<(), DomainError> {
+            let ok = request.headers.get("authorization").is_some_and(|v| v == "Bearer test-token");
+            if ok {
+                Ok(())
+            } else {
+                Err(DomainError::new(ErrorKind::Unauthorized, "ADMIN_TOKEN_REQUIRED", "admin token required"))
+            }
+        }
+    }
+
+    enum Auth {
+        Anonymous,
+        Bearer,
+    }
+
+    fn status(runtime: &AdminRuntimeConfig, path: &str, auth: &Auth) -> u16 {
+        let (addr, cancellation, server) = spawn_admin_runtime(runtime.clone());
+        let mut stream = StdTcpStream::connect(addr).expect("connect admin");
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("read timeout");
+        let auth_header = match auth {
+            Auth::Anonymous => "",
+            Auth::Bearer => "authorization: Bearer test-token\r\n",
+        };
+        stream
+            .write_all(format!("GET {path} HTTP/1.1\r\nhost: localhost\r\n{auth_header}connection: close\r\n\r\n").as_bytes())
+            .expect("write request");
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut stream, &mut raw).expect("read response");
+        cancellation.cancel();
+        let _ = server.join();
+        raw.split_whitespace().nth(1).and_then(|code| code.parse().ok()).expect("status code")
+    }
+
+    let runtime = AdminRuntimeConfig { authorizer: Some(std::sync::Arc::new(Bearer)), ..AdminRuntimeConfig::default() };
+    for path in [
+        "/metrics", "/_metrics", "/_version", "/_config", "/_profile",
+        "/debug/pprof/", "/_health", "/_live", "/_ready",
+    ] {
+        assert_eq!(status(&runtime, path, &Auth::Anonymous), 401, "anonymous denied on {path}");
+        assert_ne!(status(&runtime, path, &Auth::Bearer), 401, "authorized request passes guard on {path}");
+    }
+}

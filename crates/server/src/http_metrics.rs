@@ -250,20 +250,28 @@ pub(crate) fn render_route_status() -> String {
     out
 }
 
-/// Scope guard holding one dispatched request in the in-flight gauge.
-pub(crate) struct InFlightGuard;
+/// Scope guard holding one dispatched request in the in-flight gauge when enabled.
+pub(crate) struct InFlightGuard {
+    active: bool,
+}
 
 impl InFlightGuard {
-    /// Enters one dispatched request into the gauge.
-    pub(crate) fn new() -> Self {
-        orion_contracts::requests_in_flight_enter();
-        Self
+    /// Enters one dispatched request into the gauge only when `gate` is on.
+    pub(crate) fn new(gate: crate::route_policies::TelemetryGate) -> Self {
+        if gate.is_on() {
+            orion_contracts::requests_in_flight_enter();
+            Self { active: true }
+        } else {
+            Self { active: false }
+        }
     }
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        orion_contracts::requests_in_flight_exit();
+        if self.active {
+            orion_contracts::requests_in_flight_exit();
+        }
     }
 }
 

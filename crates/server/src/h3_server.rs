@@ -13,7 +13,7 @@ use orion_transport_h3::wire::{H3StreamError, read_h3_request, send_h3_response}
 use orion_transport_h3::{AltSvcConfig, BindAddressUdp, QpackGuard};
 use tokio::sync::Notify;
 
-use crate::access_log::{capture_log_fields, elapsed_ms, hex_bytes, record_http_outcome, unix_ms_u64};
+use crate::access_log::{capture_log_fields, elapsed_ms, hex_bytes, unix_ms_u64};
 use crate::http_dispatch::{DispatchResult, error_body_correlated, sanitize_inbound};
 use crate::http_drain;
 use crate::http_metrics::{InFlightGuard, record_route_status};
@@ -270,7 +270,7 @@ fn finish_h3_observability(state: &H3ServeState, request: &HttpRequest, started:
     };
     let has_template = template.is_some() || state.mux.has_route_template(&request.method, &request.path);
     let obs_method = static_method(&request.method);
-    if state.policies.red_metrics { record_http_outcome(status, started); }
+    state.policies.record_http_outcome(status, started);
     if let Some(runtime) = &state.policies.access_log {
         runtime.emit_captured(obs_log.as_ref(), status, elapsed_ms(started), resp_len, error_code);
     }
@@ -279,7 +279,7 @@ fn finish_h3_observability(state: &H3ServeState, request: &HttpRequest, started:
     }
     if let Some(tpl) = template {
         record_route_status(tpl, obs_method, status);
-    } else if status == 404 && !has_template {
+    } else if status == 404 && !has_template && state.policies.telemetry_gate.is_on() {
         orion_contracts::record_unmatched();
     }
 }
@@ -384,13 +384,13 @@ async fn handle_h3_stream<S>(
 {
     let started = Instant::now();
     let ts_ms = unix_ms_u64();
-    let _in_flight = InFlightGuard::new();
+    let _in_flight = InFlightGuard::new(state.policies.telemetry_gate);
     let _req_guard = match state.admission.as_ref().map(crate::admission::ConnectionAdmission::start_request) {
         Some(Ok(guard)) => Some(guard),
         Some(Err(error)) => {
             let status = error.kind().http_status();
             let req_id = format!("req-{ts_ms:016x}");
-            record_http_outcome(status, started);
+            state.policies.record_http_outcome(status, started);
             emit_pre_dispatch_rejection(state.hooks.as_ref(), Some(&req_id), status, &error);
             let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
             emit_pre_dispatch_log(&state.policies, None, &req_id, status, started, resp_len, error.code());

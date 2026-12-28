@@ -9,8 +9,9 @@ use crate::http_io::{
     write_response_with_version,
 };
 use crate::http_server::TransportSecurity;
+use crate::route_policies::TelemetryGate;
 
-use super::{AccessLogRuntime, LogCapture, elapsed_ms, record_http_outcome, unix_ms_u64};
+use super::{AccessLogRuntime, LogCapture, elapsed_ms, unix_ms_u64};
 
 /// Writes a pre-dispatch rejection response, then records it.
 ///
@@ -24,6 +25,7 @@ pub(crate) async fn reject_observed<S>(
     started: Instant,
     status: u16,
     err: &DomainError,
+    gate: TelemetryGate,
 ) where
     S: tokio::io::AsyncWrite + Unpin,
 {
@@ -35,11 +37,13 @@ pub(crate) async fn reject_observed<S>(
         status,
         err,
         TransportSecurity::Plain,
+        gate,
     )
     .await;
 }
 
 /// Writes a pre-dispatch rejection with explicit [`TransportSecurity`], then records it.
+#[expect(clippy::too_many_arguments, reason = "rejection writer carries logging context, security mode and telemetry gate")]
 pub(crate) async fn reject_observed_with_security<S>(
     stream: &mut S,
     runtime: Option<&AccessLogRuntime>,
@@ -48,6 +52,7 @@ pub(crate) async fn reject_observed_with_security<S>(
     status: u16,
     err: &DomainError,
     security: TransportSecurity,
+    gate: TelemetryGate,
 ) where
     S: tokio::io::AsyncWrite + Unpin,
 {
@@ -61,6 +66,7 @@ pub(crate) async fn reject_observed_with_security<S>(
         security,
         ResponseBodyMode::Normal,
         ResponseVersion::Http11,
+        gate,
     )
     .await;
 }
@@ -76,11 +82,12 @@ pub(crate) async fn reject_observed_with_version<S>(
     err: &DomainError,
     security: TransportSecurity,
     version: ResponseVersion,
+    gate: TelemetryGate,
 ) where
     S: tokio::io::AsyncWrite + Unpin,
 {
     let duration_ms = elapsed_ms(started);
-    record_http_outcome(status, started);
+    gate.record_http_outcome(status, started);
     let ts = unix_ms_u64();
     let request_id = capture
         .map(|cap| cap.request_id.as_str())
@@ -114,11 +121,12 @@ pub(crate) async fn reject_observed_with_security_mode<S>(
     security: TransportSecurity,
     body_mode: ResponseBodyMode,
     version: ResponseVersion,
+    gate: TelemetryGate,
 ) where
     S: tokio::io::AsyncWrite + Unpin,
 {
     let duration_ms = elapsed_ms(started);
-    record_http_outcome(status, started);
+    gate.record_http_outcome(status, started);
     let ts = unix_ms_u64();
     let request_id = capture
         .map(|cap| cap.request_id.as_str())
@@ -171,6 +179,7 @@ where
 mod tests {
     use super::reject_observed_with_security_mode;
     use crate::http_io::{ResponseBodyMode, ResponseVersion};
+    use crate::route_policies::TelemetryGate;
     use crate::http_version::TransportSecurity;
     use orion_contracts::{DomainError, ErrorKind};
 
@@ -188,6 +197,7 @@ mod tests {
             TransportSecurity::Plain,
             ResponseBodyMode::Normal,
             ResponseVersion::Http10,
+            TelemetryGate::Off,
         )
         .await;
         let text = String::from_utf8(stream).expect("utf8 wire");

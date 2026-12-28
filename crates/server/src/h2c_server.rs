@@ -330,7 +330,7 @@ impl H2Service {
         }
         if let Some(template) = capture.template {
             crate::http_metrics::record_route_status(template, capture.method, status);
-        } else if status == 404 && !capture.has_template {
+        } else if status == 404 && !capture.has_template && self.policies.telemetry_gate.is_on() {
             orion_contracts::record_unmatched();
         }
     }
@@ -370,7 +370,7 @@ impl H2Service {
             Ok(body) => body,
             Err(error) => {
                 let status = error.kind().http_status();
-                crate::access_log::record_http_outcome(status, started);
+                self.policies.record_http_outcome(status, started);
                 crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(req_id), status, &error);
                 let resp_len = error_body_correlated(&error, req_id, ts_ms).len();
                 self.emit_pre_dispatch_access_log(Some(req_id_probe), status, started, resp_len, error.code());
@@ -389,13 +389,13 @@ impl H2Service {
     async fn handle(&self, request: hyper::Request<Incoming>) -> hyper::Response<OwnedBody> {
         let started = std::time::Instant::now();
         let ts_ms = crate::access_log::unix_ms_u64();
-        let _in_flight = crate::http_metrics::InFlightGuard::new();
+        let _in_flight = crate::http_metrics::InFlightGuard::new(self.policies.telemetry_gate);
         let _request_guard = match self.admission.as_ref().map(ConnectionAdmission::start_request) {
             Some(Ok(guard)) => Some(guard),
             Some(Err(error)) => {
                 let status = error.kind().http_status();
                 let req_id = format!("req-{ts_ms:016x}");
-                crate::access_log::record_http_outcome(status, started);
+                self.policies.record_http_outcome(status, started);
                 crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(&req_id), status, &error);
                 let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
                 self.emit_pre_dispatch_access_log(None, status, started, resp_len, error.code());
@@ -428,7 +428,7 @@ impl H2Service {
         let req_id = crate::request_hooks::normalize_request_id(&mut http_request, self.policies.request_id_mode);
         if let Err(error) = crate::http_dispatch::sanitize_inbound(&mut http_request, self.peer, &self.policies) {
             let status = error.kind().http_status();
-            crate::access_log::record_http_outcome(status, started);
+            self.policies.record_http_outcome(status, started);
             crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(&req_id), status, &error);
             let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
             self.emit_pre_dispatch_access_log(Some(&http_request), status, started, resp_len, error.code());
@@ -458,7 +458,7 @@ impl H2Service {
             Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), dispatch_fut).await {
                 Ok(res) => res,
                 Err(_elapsed) => {
-                    crate::access_log::record_http_outcome(504, started);
+                    self.policies.record_http_outcome(504, started);
                     crate::request_hooks::emit_panicked_dispatch_once(
                         self.hooks.as_ref(),
                         &req_id,
@@ -489,7 +489,7 @@ impl H2Service {
             Ok(permit) => Ok(permit),
             Err(error) => {
                 let status = error.kind().http_status();
-                crate::access_log::record_http_outcome(status, started);
+                self.policies.record_http_outcome(status, started);
                 crate::request_hooks::emit_pre_dispatch_rejection(self.hooks.as_ref(), Some(req_id), status, &error);
                 let resp_len = error_body_correlated(&error, req_id, ts_ms).len();
                 self.emit_pre_dispatch_access_log(Some(http_request), status, started, resp_len, error.code());

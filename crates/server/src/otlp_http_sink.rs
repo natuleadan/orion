@@ -5,13 +5,15 @@
 //! telemetry SDK. Transport and server failures increment `failures()` without
 //! panicking or propagating to callers, matching the [`LogSink`] contract.
 //!
-//! Note: [`OutboundHttpClient::fetch_method`] performs synchronous blocking
-//! `TcpStream` I/O. Wire this sink to batched/background exporters or
-//! `spawn_blocking` contexts rather than hot inline Tokio worker threads.
+//! [`OutboundHttpClient::fetch_method`] performs synchronous blocking
+//! `TcpStream` I/O. Inside a Tokio runtime, [`LogSink::emit`] offloads each
+//! export onto the blocking pool under a bounded in-flight cap; outside Tokio
+//! it performs the request inline. Callers need not wrap `emit` in another
+//! `spawn_blocking` layer.
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use orion_contracts::LogSink;
 
@@ -19,6 +21,7 @@ use orion_client::client::{ClientTarget, OutboundHttpClient};
 
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_MAX_RESPONSE_BYTES: u64 = 65_536;
+const MAX_IN_FLIGHT_EXPORTS: usize = 16;
 
 /// OTLP/HTTP JSON [`LogSink`] backed by [`OutboundHttpClient`].
 #[derive(Clone)]
@@ -29,6 +32,7 @@ pub struct OtlpHttpSink {
     max_response_bytes: u64,
     headers: Vec<(String, String)>,
     failures: Arc<AtomicU64>,
+    in_flight: Arc<AtomicUsize>,
 }
 
 impl fmt::Debug for OtlpHttpSink {
@@ -53,6 +57,7 @@ impl OtlpHttpSink {
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             headers: Vec::new(),
             failures: Arc::new(AtomicU64::new(0)),
+            in_flight: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -84,8 +89,8 @@ impl OtlpHttpSink {
     }
 }
 
-impl LogSink for OtlpHttpSink {
-    fn emit(&self, line: &str) {
+impl OtlpHttpSink {
+    fn emit_blocking(&self, line: &str) {
         let mut req_headers = Vec::with_capacity(self.headers.len() + 1);
         req_headers.push((String::from("content-type"), String::from("application/json")));
         for (name, value) in &self.headers {
@@ -107,6 +112,47 @@ impl LogSink for OtlpHttpSink {
             Err(_) => {
                 self.failures.fetch_add(1, Ordering::Relaxed);
             }
+        }
+    }
+}
+
+struct InFlightSlot(Arc<AtomicUsize>);
+
+impl Drop for InFlightSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl LogSink for OtlpHttpSink {
+    fn emit(&self, line: &str) {
+        let mut reserved = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if reserved >= MAX_IN_FLIGHT_EXPORTS {
+                self.failures.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            match self.in_flight.compare_exchange_weak(
+                reserved,
+                reserved + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => reserved = actual,
+            }
+        }
+        let slot = InFlightSlot(Arc::clone(&self.in_flight));
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let sink = self.clone();
+            let owned = line.to_owned();
+            drop(handle.spawn_blocking(move || {
+                let _slot = slot;
+                sink.emit_blocking(&owned);
+            }));
+        } else {
+            let _slot = slot;
+            self.emit_blocking(line);
         }
     }
 }

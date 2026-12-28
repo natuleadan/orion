@@ -62,7 +62,7 @@ pub use lock::{Lock, LockFactory, PoisonError};
 pub use lock::StdFactory;
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub use outbox::{
-    GenericInMemoryOutbox, OutboxContract, OutboxRecord, OutboxStatus, OUTBOX_LEASE_TTL_MS,
+    GenericInMemoryOutbox, OutboxContract, OutboxRecord, OutboxRecovery, OutboxStatus, OUTBOX_LEASE_TTL_MS,
 };
 #[cfg(feature = "std")]
 pub use outbox::InMemoryOutbox;

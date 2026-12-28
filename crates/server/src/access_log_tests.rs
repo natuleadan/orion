@@ -85,7 +85,7 @@ pub(crate) async fn roundtrip_with(
 ) -> String {
     let (mut client, server) = tokio::io::duplex(65_536);
     let peer: std::net::SocketAddr = "1.2.3.4:5678".parse().expect("peer");
-    let policies = RoutePolicies { access_log: Some(runtime), ..RoutePolicies::default() };
+    let policies = RoutePolicies { access_log: Some(runtime), telemetry_gate: crate::route_policies::TelemetryGate::On, ..RoutePolicies::default() };
     let targets = ConnectionTargets {
         mux: Arc::new(ProtocolMux::new()),
         invoker,

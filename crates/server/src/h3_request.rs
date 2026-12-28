@@ -1,6 +1,6 @@
 //! HTTP/3 request validation and bounded body decoding.
 
-use super::{BTreeMap, DomainError, ErrorKind, H3ServeState, H3StreamError, HttpRequest, Instant, SocketAddr, emit_pre_dispatch_log, emit_pre_dispatch_rejection, error_body_correlated, read_h3_request, record_http_outcome, sanitize_inbound, send_h3_problem};
+use super::{BTreeMap, DomainError, ErrorKind, H3ServeState, H3StreamError, HttpRequest, Instant, SocketAddr, emit_pre_dispatch_log, emit_pre_dispatch_rejection, error_body_correlated, read_h3_request, sanitize_inbound, send_h3_problem};
 
 pub(super) async fn read_validated_h3_request<S>(
     state: &H3ServeState,
@@ -40,7 +40,7 @@ where
                 H3StreamError::BodyTimeout => (408, DomainError::new(ErrorKind::RequestTimeout, "H3_BODY_TIMEOUT", "HTTP/3 request body reading timed out")),
                 _ => return None,
             };
-            record_http_outcome(status, started);
+            state.policies.record_http_outcome(status, started);
             emit_pre_dispatch_rejection(state.hooks.as_ref(), Some(&req_id), status, &domain_err);
             let resp_len = error_body_correlated(&domain_err, &req_id, ts_ms).len();
             emit_pre_dispatch_log(&state.policies, Some(&req_probe), &req_id, status, started, resp_len, domain_err.code());
@@ -59,7 +59,7 @@ where
     let req_id = crate::request_hooks::normalize_request_id(&mut http_request, state.policies.request_id_mode);
     if let Err(error) = sanitize_inbound(&mut http_request, peer, &state.policies) {
         let status = error.kind().http_status();
-        record_http_outcome(status, started);
+        state.policies.record_http_outcome(status, started);
         emit_pre_dispatch_rejection(state.hooks.as_ref(), Some(&req_id), status, &error);
         let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
         emit_pre_dispatch_log(&state.policies, Some(&http_request), &req_id, status, started, resp_len, error.code());
@@ -71,7 +71,7 @@ where
         Ok(decoded) => http_request.body = decoded,
         Err(error) => {
             let status = error.kind().http_status();
-            record_http_outcome(status, started);
+            state.policies.record_http_outcome(status, started);
             emit_pre_dispatch_rejection(state.hooks.as_ref(), Some(&req_id), status, &error);
             let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
             emit_pre_dispatch_log(&state.policies, Some(&http_request), &req_id, status, started, resp_len, error.code());

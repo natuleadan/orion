@@ -93,12 +93,12 @@ pub(super) fn validate_labels(labels: &[(&str, &str)]) -> Result<Vec<(String, St
 impl InstrumentCatalog {
     /// Renders every registered series in Prometheus text exposition format.
     ///
-    /// # Panics
-    ///
-    /// Panics when the registry lock is poisoned.
     #[must_use]
     pub fn render_prometheus(&self) -> String {
-        let inner = self.inner.lock().expect("metrics registry lock");
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut out = String::new();
         let mut emitted: Vec<String> = Vec::new();
         for (key, kind) in inner.iter() {
