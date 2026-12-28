@@ -20,21 +20,14 @@ use orion_resilience::RateLimiter;
 use orion_mux::mux::ProtocolMux;
 use crate::pipeline::Pipeline;
 
-impl std::fmt::Debug for AppBuilder {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AppBuilder")
-            .field("mode", &self.mode)
-            .field("bind", &self.bind)
-            .field("invoker", &self.invoker.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
 #[path = "builder_auth_ext.rs"]
 mod auth_ext_impl;
 
 #[path = "builder_resilience_ext.rs"]
 mod resilience_ext;
+
+#[path = "builder_container_ext.rs"]
+mod container_ext;
 
 /// Explicit composition root for an Orion application.
 #[expect(clippy::struct_excessive_bools, reason = "independent builder toggles on a wide composition struct")]
@@ -86,6 +79,7 @@ pub struct AppBuilder {
     #[cfg(feature = "rest-formats")]
     pub(crate) sse_hub: Option<Arc<crate::sse_hub::SseHub>>,
     container: Option<orion_runtime::ProviderCatalog>,
+    pub(crate) container_overrides: Vec<container_ext::ProviderOverride>,
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
     pub(crate) reload: Option<crate::app_reload::ReloadConfig>,
     #[cfg(all(feature = "resilience", feature = "toml-config"))]
@@ -136,7 +130,7 @@ impl Default for AppBuilder {
             #[cfg(feature = "rest-formats")]
             sse_hub: None,
             hooks: None, uds_peer_policy: None, request_scope: None, breaker_observer: None, response_compression: false, compression_level: orion_codec::CompressionLevel::Default,
-            container: None, transport_family: None, transport_profile: None,
+            container: None, container_overrides: Vec::new(), transport_family: None, transport_profile: None,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
             reload: None,
             #[cfg(all(feature = "resilience", feature = "toml-config"))]
@@ -298,6 +292,7 @@ impl AppBuilder {
         self
     }
 
+
     /// Validates the composition and produces a runnable [`App`].
     ///
     /// # Errors
@@ -311,8 +306,14 @@ impl AppBuilder {
         if self.csrf_cookie_mode.is_some() && self.csrf_signing_key.is_none() && !self.csrf_unsigned_opt_out {
             return Err(DomainError::new(orion_contracts::ErrorKind::InvalidInput, "CSRF_SIGNING_KEY_REQUIRED", "csrf cookie issuance requires a signing key or explicit unsigned opt-out"));
         }
+        let overrides_pending = !self.container_overrides.is_empty();
         let built_container = match self.container.take() {
-            Some(mut container) => { container.build_eager().map_err(DomainError::from)?; Some(Arc::new(std::sync::Mutex::new(container))) }
+            Some(mut container) => {
+                self.apply_container_overrides(&mut container).map_err(DomainError::from)?;
+                container.build_eager().map_err(DomainError::from)?;
+                Some(Arc::new(std::sync::Mutex::new(container)))
+            }
+            None if overrides_pending => return Err(missing("service container for provider overrides")),
             None => None,
         };
         let base_factory = Arc::clone(&self.factory);

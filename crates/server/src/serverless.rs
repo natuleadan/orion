@@ -360,6 +360,7 @@ impl ServerlessApp {
                 if let Some((name, value)) = crate::http_dispatch::response_time_header(self.policies.response_time_header_mode, started) {
                     crate::http_dispatch::join_list_header(&mut headers, name, &value);
                 }
+                crate::http_dispatch::merge_security_headers(&mut headers, self.policies.security_headers_for(orion_security::TransportPosture::Tls));
                 let body = crate::http_server::maybe_compress_response(
                     Some(&self.policies),
                     status,
@@ -430,6 +431,7 @@ impl ServerlessApp {
         }
         let mut headers = correlation_headers(request_id, ts_ms);
         headers.insert(String::from("content-type"), String::from("application/problem+json"));
+        crate::http_dispatch::merge_security_headers(&mut headers, self.policies.security_headers_for(orion_security::TransportPosture::Tls));
         ServerlessResponse { status, headers, body }
     }
 }

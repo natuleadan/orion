@@ -30,9 +30,9 @@ impl IdentityService {
         Self { router }
     }
 
-    /// Authenticates a bearer token at `now_ms` (unix seconds).
-    pub fn verify_bearer_credential(&self, token: &str, now_ms: u64) -> Result<AuthPrincipal, orion_auth::AccessFailure> {
-        self.router.authenticate(Some(token), None, None, None, None, now_ms)
+    /// Authenticates a bearer token at `now_unix` (unix seconds).
+    pub fn verify_bearer_credential(&self, token: &str, now_unix: u64) -> Result<AuthPrincipal, orion_auth::AccessFailure> {
+        self.router.authenticate(Some(token), None, None, None, None, now_unix)
     }
 }
 ";
@@ -293,26 +293,26 @@ impl BlobStorePort for RemoteBlobStore {
 }
 "#;
 
-pub(super) const MAIL_DISPATCH_RS: &str = r"//! Ready-made email module over the `MailTransportPort` contract.
+pub(super) const MAIL_DISPATCH_RS: &str = r"//! Ready-made email module over the `EmailPort` contract.
 
 pub mod service;
 ";
 
-pub(super) const MAIL_DELIVERY_RS: &str = r"//! Email service delegating delivery to an [`MailTransportPort`](orion_contracts::MailTransportPort).
+pub(super) const MAIL_DELIVERY_RS: &str = r"//! Email service delegating delivery to an [`EmailPort`](orion_contracts::EmailPort).
 
 use std::sync::Arc;
 
-use orion_contracts::{DomainError, EmailMessage, MailTransportPort};
+use orion_contracts::{DomainError, EmailMessage, EmailPort};
 
-/// Email service over a shared [`MailTransportPort`].
+/// Email service over a shared [`EmailPort`].
 pub struct MailDeliveryService {
-    sender: Arc<dyn MailTransportPort>,
+    sender: Arc<dyn EmailPort>,
 }
 
 impl MailDeliveryService {
     /// Creates a service over `sender`.
     #[must_use]
-    pub fn new(sender: Arc<dyn MailTransportPort>) -> Self {
+    pub fn new(sender: Arc<dyn EmailPort>) -> Self {
         Self { sender }
     }
 

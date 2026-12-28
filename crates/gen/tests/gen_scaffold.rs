@@ -87,7 +87,7 @@ fn ready_resources_render_their_trees_and_write() {
 
     let email = render_scaffold_bundle(ScaffoldBundleKind::Email).expect("email renders");
     let email_service = email.iter().find(|f| f.file_name == "service.rs").expect("service").content.clone();
-    assert!(email_service.contains("MailTransportPort"), "email service uses the port: {email_service}");
+    assert!(email_service.contains("EmailPort"), "email service uses the port: {email_service}");
 
     let upload = render_scaffold_bundle(ScaffoldBundleKind::BlobTransfer).expect("upload renders");
     let upload_service = upload.iter().find(|f| f.file_name == "service.rs").expect("service").content.clone();

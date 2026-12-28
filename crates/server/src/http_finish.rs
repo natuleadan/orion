@@ -187,9 +187,7 @@ where
             if query_credential_slot.as_ref().is_some_and(|slot| slot.load(std::sync::atomic::Ordering::SeqCst)) {
                 crate::http_dispatch::mark_cache_control_private(&mut extra);
             }
-            for (name, value) in sec_headers.iter() {
-                extra.entry(name.clone()).or_insert_with(|| value.clone());
-            }
+            crate::http_dispatch::merge_security_headers(&mut extra, &sec_headers);
             if let Some(server) = &server_header {
                 extra.entry(String::from("server")).or_insert_with(|| server.clone());
             }

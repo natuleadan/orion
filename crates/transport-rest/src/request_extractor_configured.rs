@@ -5,7 +5,9 @@ use core::marker::PhantomData;
 use crate::error::RestError;
 use crate::extract::SharedBody;
 use crate::http_types::HttpRequest;
-use crate::request_extractor::{RequestExtractor, RequiredCookie, TransformedQueryParam};
+use orion_contracts::DomainError;
+
+use crate::request_extractor::{RequestExtractor, RequiredCookie, SchemaValidatedBody, TransformedQueryParam};
 
 /// Extractor carrying per-instance configuration over one buffered request.
 pub trait ConfiguredExtractor {
@@ -52,6 +54,19 @@ impl ConfiguredExtractor for RequiredCookie {
         _body: &SharedBody,
     ) -> Result<Self::Output, Self::Rejection> {
         RequiredCookie::extract(self, request.headers())
+    }
+}
+
+impl ConfiguredExtractor for SchemaValidatedBody {
+    type Output = orion_codec::JsonValue;
+    type Rejection = DomainError;
+
+    fn extract_configured(
+        &self,
+        _request: &HttpRequest,
+        body: &SharedBody,
+    ) -> Result<Self::Output, Self::Rejection> {
+        SchemaValidatedBody::extract(self, body)
     }
 }
 

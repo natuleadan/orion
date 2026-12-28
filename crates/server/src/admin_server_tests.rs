@@ -381,3 +381,41 @@ fn admin_authorizer_guards_every_admin_family_at_the_listener() {
         assert_ne!(status(&runtime, path, &Auth::Bearer), 401, "authorized request passes guard on {path}");
     }
 }
+
+#[tokio::test]
+async fn admin_metrics_renders_per_provider_vitals() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use crate::admission::ProviderVitals;
+    use crate::http_server::{AdminRuntimeConfig, HttpRequest};
+    use super::render::render_admin_response;
+    use orion_runtime::{ProviderCatalog, Scope};
+
+    #[derive(Debug)]
+    struct Database;
+    let mut catalog = ProviderCatalog::new();
+    catalog
+        .try_register::<Database, _>(Scope::Singleton, Vec::new(), || Database)
+        .expect("register provider");
+    let _ = catalog.try_resolve::<Database>();
+
+    let runtime = AdminRuntimeConfig {
+        metrics: Some(Arc::new(ProviderVitals::new())),
+        container: Some(Arc::new(std::sync::Mutex::new(catalog))),
+        ..AdminRuntimeConfig::default()
+    };
+    let req = HttpRequest {
+        method: String::from("GET"),
+        path: String::from("/_metrics"),
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+        is_http2: false,
+    };
+    let (status, _, body) =
+        render_admin_response(&req, &runtime, &orion_contracts::CancellationToken::new()).await;
+    assert_eq!(status, 200);
+    let text = String::from_utf8(body).expect("utf8 metrics");
+    assert!(text.contains("\"providers\":["), "per-provider breakdown rendered: {text}");
+    assert!(text.contains("\"constructs\":1"), "successful construction counted: {text}");
+}

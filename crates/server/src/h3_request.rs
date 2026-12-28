@@ -44,7 +44,7 @@ where
             emit_pre_dispatch_rejection(state.hooks.as_ref(), Some(&req_id), status, &domain_err);
             let resp_len = error_body_correlated(&domain_err, &req_id, ts_ms).len();
             emit_pre_dispatch_log(&state.policies, Some(&req_probe), &req_id, status, started, resp_len, domain_err.code());
-            send_h3_problem(stream, status, &domain_err, &req_id, ts_ms, &state.alt_svc, crate::http_io::ResponseBodyMode::for_method(&req_probe.method)).await;
+            send_h3_problem(stream, status, &domain_err, &req_id, ts_ms, state, crate::http_io::ResponseBodyMode::for_method(&req_probe.method)).await;
             return None;
         }
     };
@@ -63,7 +63,7 @@ where
         emit_pre_dispatch_rejection(state.hooks.as_ref(), Some(&req_id), status, &error);
         let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
         emit_pre_dispatch_log(&state.policies, Some(&http_request), &req_id, status, started, resp_len, error.code());
-        send_h3_problem(stream, status, &error, &req_id, ts_ms, &state.alt_svc, crate::http_io::ResponseBodyMode::for_method(&http_request.method)).await;
+        send_h3_problem(stream, status, &error, &req_id, ts_ms, state, crate::http_io::ResponseBodyMode::for_method(&http_request.method)).await;
         return None;
     }
     let body = std::mem::take(&mut http_request.body);
@@ -75,10 +75,9 @@ where
             emit_pre_dispatch_rejection(state.hooks.as_ref(), Some(&req_id), status, &error);
             let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
             emit_pre_dispatch_log(&state.policies, Some(&http_request), &req_id, status, started, resp_len, error.code());
-            send_h3_problem(stream, status, &error, &req_id, ts_ms, &state.alt_svc, crate::http_io::ResponseBodyMode::for_method(&http_request.method)).await;
+            send_h3_problem(stream, status, &error, &req_id, ts_ms, state, crate::http_io::ResponseBodyMode::for_method(&http_request.method)).await;
             return None;
         }
     }
     Some((http_request, req_id, accept_encoding))
 }
-

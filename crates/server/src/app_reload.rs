@@ -126,6 +126,7 @@ impl crate::builder::AppBuilder {
         source: crate::tls_wiring::PemReloadSource,
         bridge: Arc<crate::tls_wiring::TlsReloadBridge>,
     ) -> Self {
+        self.tls = Some(bridge.acceptor());
         self.reload.get_or_insert_with(ReloadConfig::default).tls = Some((source, bridge));
         self
     }

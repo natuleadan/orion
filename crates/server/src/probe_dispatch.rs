@@ -59,6 +59,7 @@ pub(crate) async fn dispatch_probe_paths(
         cancellation,
         &policies.health_probes,
         policies.health_probe_timeout_ms,
+        None,
     )
     .await
     {

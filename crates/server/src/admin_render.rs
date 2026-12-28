@@ -79,6 +79,7 @@ pub(super) async fn render_admin_response(
         cancellation,
         &runtime.health_probes,
         runtime.health_probe_timeout_ms,
+        config,
     )
     .await
     {
@@ -89,7 +90,7 @@ pub(super) async fn render_admin_response(
     }
     match runtime.metrics.as_ref() {
         Some(health) if request.path == "/_metrics" => {
-            let (status, body) = metrics_body(health).await;
+            let (status, body) = metrics_body(health, runtime.container.as_deref()).await;
             (status, Vec::new(), body)
         }
         _ => ProtocolMux::handle_admin_probe_configured(

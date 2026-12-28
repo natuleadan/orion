@@ -64,8 +64,8 @@ pub use body_signature::{
     BodySignatureVerifier, BodySigner, GuardedSignatureHeaders, HmacBodySigner, SignedResponseHeaders,
 };
 pub use request_extractor::{
-    RequestExtractor, PaginationQuery, TransformedQueryParam, RequiredCookie, SchemaValidatedBody,
-    run_extractor,
+    ConfiguredExtractor, RequestExtractor, PaginationQuery, Stateless, TransformedQueryParam,
+    RequiredCookie, SchemaValidatedBody, run_configured_extractor, run_extractor,
 };
 pub use validated_body::{Validate, ValidatedBody};
 #[cfg(feature = "crypto")]

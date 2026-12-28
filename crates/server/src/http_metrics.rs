@@ -275,7 +275,14 @@ impl Drop for InFlightGuard {
     }
 }
 
-pub(crate) async fn metrics_body(health: &crate::admission::ProviderVitals) -> (u16, Vec<u8>) {
+pub(crate) async fn metrics_body(
+    health: &crate::admission::ProviderVitals,
+    container: Option<&std::sync::Mutex<orion_runtime::ProviderCatalog>>,
+) -> (u16, Vec<u8>) {
+    let providers = container
+        .and_then(|lock| lock.lock().ok())
+        .map(|catalog| render_provider_vitals(&catalog.provider_vitals()))
+        .unwrap_or_default();
     match health.health().await {
         Ok(snapshot) => {
             let state = match snapshot.state {
@@ -287,7 +294,7 @@ pub(crate) async fn metrics_body(health: &crate::admission::ProviderVitals) -> (
             (
                 200,
                 format!(
-                    "{{\"state\":\"{state}\",\"utilization_pct\":{},\"errors\":{}}}",
+                    "{{\"state\":\"{state}\",\"utilization_pct\":{},\"errors\":{},\"providers\":[{providers}]}}",
                     snapshot.utilization_pct,
                     health.recorded_failures()
                 )
@@ -296,6 +303,32 @@ pub(crate) async fn metrics_body(health: &crate::admission::ProviderVitals) -> (
         }
         Err(_) => (503, b"{\"error\":\"health unavailable\"}".to_vec()),
     }
+}
+
+fn render_provider_vitals(entries: &[orion_runtime::ProviderVitalEntry]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let name = orion_security::log::escape_json_string(&entry.name);
+        let failure = entry
+            .latest_failure
+            .as_deref()
+            .map(|reason| {
+                let redacted = orion_security::log::redact_pii(reason);
+                let escaped = orion_security::log::escape_json_string(&redacted);
+                format!(",\"latest_failure\":\"{escaped}\"")
+            })
+            .unwrap_or_default();
+        let _ = write!(
+            out,
+            "{{\"name\":\"{name}\",\"constructs\":{},\"errors\":{}{failure}}}",
+            entry.constructs, entry.errors
+        );
+    }
+    out
 }
 
 #[cfg(test)]
@@ -409,5 +442,21 @@ mod tests {
             .parse()
             .expect("parallelism parses");
         assert!(level >= 1, "parallelism at least 1: {level}");
+    }
+
+    #[test]
+    fn provider_vitals_json_escapes_hostile_names_and_failures() {
+        let entry = orion_runtime::ProviderVitalEntry {
+            name: String::from("bad\"name\\path"),
+            constructs: 0,
+            errors: 2,
+            latest_failure: Some(String::from("error \"quoted\" \\ path\n")),
+        };
+        let rendered = format!("[{}]", super::render_provider_vitals(&[entry]));
+        assert!(rendered.contains("bad\\\"name\\\\path"), "name escapes cleanly: {rendered}");
+        assert!(
+            rendered.contains("\\\"quoted\\\" \\\\ path\\n"),
+            "failure escapes cleanly: {rendered}"
+        );
     }
 }

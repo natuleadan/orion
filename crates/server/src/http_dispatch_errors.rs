@@ -102,6 +102,19 @@ pub(crate) fn take_early_hints(headers: &mut BTreeMap<String, String>) -> Option
 
 pub(crate) fn correlation_headers(request_id: &str, timestamp_ms: u64) -> BTreeMap<String, String> { BTreeMap::from([(String::from("x-request-id"), HeaderSanitize::sanitize_component(request_id)), (String::from("x-request-timestamp"), timestamp_ms.to_string())]) }
 
+/// Merges rendered security headers case-insensitively, preserving existing
+/// route-level values and normalizing inserted keys to lowercase.
+pub(crate) fn merge_security_headers(
+    extra: &mut BTreeMap<String, String>,
+    headers: &[(String, String)],
+) {
+    for (name, value) in headers {
+        if !extra.keys().any(|existing| existing.eq_ignore_ascii_case(name)) {
+            extra.insert(name.to_ascii_lowercase(), value.clone());
+        }
+    }
+}
+
 /// Challenge headers for a 401 response, per the policies' challenge mode.
 ///
 /// Legacy mode emits the RFC 7617 `Basic` challenge only when the request
@@ -322,9 +335,7 @@ pub(crate) fn error_finish_headers(
 ) -> BTreeMap<String, String> {
     let mut headers = correlation_headers(request_id, ts_ms);
     headers.insert(String::from("content-type"), String::from("application/problem+json"));
-    for (name, value) in policy_headers {
-        headers.entry(name.clone()).or_insert_with(|| value.clone());
-    }
+    merge_security_headers(&mut headers, policy_headers);
     if let Some((name, value)) = response_time_header(response_time_mode, started) {
         join_list_header(&mut headers, name, &value);
     }

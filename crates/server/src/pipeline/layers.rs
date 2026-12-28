@@ -88,15 +88,10 @@ impl Pipeline {
                     self.run_layers_after_entered(index + 1, ctx, &mut outcome).await;
                     return outcome.map(Some);
                 }
-                Ok(Err(error)) => {
+                Ok(Err(error)) | Err(error) => {
                     let mut outcome = Err(error);
                     self.run_layers_after_entered(index + 1, ctx, &mut outcome).await;
-                    return outcome.map(|_| None);
-                }
-                Err(error) => {
-                    let mut outcome = Err(error);
-                    self.run_layers_after_entered(index + 1, ctx, &mut outcome).await;
-                    return outcome.map(|_| None);
+                    return outcome.map(Some);
                 }
             }
         }

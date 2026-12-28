@@ -438,7 +438,7 @@ impl App {
         let result = match self.admin_bind {
             Some(admin) => {
                 let admin_runtime = crate::http_server::AdminRuntimeConfig {
-                    metrics: self.metrics.clone(), probe_config: self.probe_config.clone(),
+                    metrics: self.metrics.clone(), container: self.service_container.clone(), probe_config: self.probe_config.clone(),
                     registry: self.metrics_registry.clone(), slo: self.slo_window,
                     span_runtime: self.span_exporter.clone(), stats_reporter: self.stats_reporter.clone(),
                     health_probes: self.health_probes.clone(), health_probe_timeout_ms: self.health_probe_timeout_ms,

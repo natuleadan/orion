@@ -103,3 +103,47 @@ fn non_workspace_manifest_yields_empty_modules_and_bounded_read_handles_oversize
     assert_eq!(snap.modules[1].name, "b");
     let _ = fs::remove_dir_all(&huge);
 }
+
+#[test]
+fn real_workspace_graph_has_no_dangling_edges() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let snap = workspace_snapshot(&root).expect("derive own workspace");
+    let names: std::collections::BTreeSet<&str> =
+        snap.modules.iter().map(|m| m.name.as_str()).collect();
+    assert!(names.len() >= 20, "live workspace members discovered");
+    let mut connected = 0_usize;
+    for module in &snap.modules {
+        if !module.deps.is_empty() {
+            connected += 1;
+        }
+        for dep in &module.deps {
+            assert!(names.contains(dep.as_str()), "dangling edge from {} to {dep}", module.name);
+        }
+    }
+    assert!(connected >= 10, "live workspace graph is connected");
+    let server = snap.modules.iter().find(|m| m.name == "natuleadan-orion-server").expect("server module");
+    assert!(server.deps.iter().any(|d| d == "natuleadan-orion-contracts"), "server depends on contracts");
+}
+
+#[test]
+fn dependency_names_containing_path_do_not_corrupt_edge_parsing() {
+    let root = std::env::temp_dir().join(format!(
+        "orion-cli-pathdep-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("crates/a")).expect("a dir");
+    fs::create_dir_all(root.join("crates/b")).expect("b dir");
+    fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\n").expect("root");
+    fs::write(
+        root.join("crates/a/Cargo.toml"),
+        "[package]\nname = \"pathfinder-a\"\n\n[dependencies]\nnatuleadan-orion-pathfinder = { version = \"0.2\", path = \"../b\" }\n",
+    )
+    .expect("a");
+    fs::write(root.join("crates/b/Cargo.toml"), "[package]\nname = \"pathfinder-b\"\n").expect("b");
+    let snap = workspace_snapshot(&root).expect("snapshot");
+    assert_eq!(snap.modules[0].name, "pathfinder-a");
+    assert_eq!(snap.modules[0].deps, vec![String::from("pathfinder-b")]);
+    let _ = fs::remove_dir_all(&root);
+}

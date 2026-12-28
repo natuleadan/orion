@@ -34,9 +34,7 @@ impl H2Service {
                 if query_credential_slot.as_ref().is_some_and(|slot| slot.load(std::sync::atomic::Ordering::SeqCst)) {
                     crate::http_dispatch::mark_cache_control_private(&mut response_headers);
                 }
-                for (name, value) in self.policies.security_headers_for(if matches!(self.transport_security, crate::http_version::TransportSecurity::Tls) { orion_security::TransportPosture::Tls } else { orion_security::TransportPosture::Plain }) {
-                    response_headers.entry(name.clone()).or_insert_with(|| value.clone());
-                }
+                crate::http_dispatch::merge_security_headers(&mut response_headers, self.policies.security_headers_for(if matches!(self.transport_security, crate::http_version::TransportSecurity::Tls) { orion_security::TransportPosture::Tls } else { orion_security::TransportPosture::Plain }));
                 let status_forbids = crate::http_io::status_forbids_body(status);
                 let forbids_body = status_forbids || is_head;
                 let body = if status_forbids {

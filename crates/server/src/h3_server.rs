@@ -126,6 +126,7 @@ pub(crate) async fn serve_h3_with_drain_ms(
         alt_svc: AltSvcConfig { port: bound_port, max_age_secs: 86_400 }.header_value(),
         qpack: QpackGuard::default(), active_streams: Arc::new(AtomicUsize::new(0)), stream_done: Arc::new(Notify::new()),
     };
+    let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             incoming = server.accept_incoming() => {
@@ -142,7 +143,7 @@ pub(crate) async fn serve_h3_with_drain_ms(
                     None => None,
                 };
                 let conn_state = state.clone();
-                tokio::spawn(async move {
+                tasks.spawn(async move {
                     let _count_guard = crate::http_metrics::ConnectionCountGuard::new();
                     Box::pin(handle_h3_connection(conn_state, peer, incoming, conn_guard)).await;
                 });
@@ -151,14 +152,22 @@ pub(crate) async fn serve_h3_with_drain_ms(
                 if let Some(ref registry) = hooks {
                     let _ = registry.emit_pre_shutdown_once_with_signal("cancellation");
                 }
-                http_drain::drain(&state.mux, #[cfg(feature = "wss")] policies.wss.as_deref(), shutdown_drain_ms).await;
-                wait_active_streams(&state.active_streams, &state.stream_done, shutdown_drain_ms).await;
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(shutdown_drain_ms.max(1));
+                http_drain::drain(&state.mux, #[cfg(feature = "wss")] policies.wss.as_deref(), remaining_ms(deadline)).await;
+                wait_active_streams(&state.active_streams, &state.stream_done, remaining_ms(deadline)).await;
                 server.close();
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
                 return Ok(());
             }
         }
     }
     Ok(())
+}
+
+fn remaining_ms(deadline: tokio::time::Instant) -> u64 {
+    u64::try_from(deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis())
+        .unwrap_or(0)
 }
 
 async fn wait_active_streams(active: &AtomicUsize, notify: &Notify, drain_ms: u64) {
@@ -239,13 +248,14 @@ async fn send_h3_problem<S>(
     error: &DomainError,
     req_id: &str,
     ts_ms: u64,
-    alt_svc: &str,
+    state: &H3ServeState,
     body_mode: crate::http_io::ResponseBodyMode,
 ) where
     S: orion_transport_h3::wire::H3SendStream,
 {
     let mut headers = BTreeMap::from([(String::from("content-type"), String::from("application/problem+json")), (String::from("x-request-id"), String::from(req_id)), (String::from("x-timestamp-ms"), ts_ms.to_string())]);
-    h3_security_headers(&mut headers, alt_svc);
+    h3_security_headers(&mut headers, &state.alt_svc);
+    crate::http_dispatch::merge_security_headers(&mut headers, state.policies.security_headers_for(orion_security::TransportPosture::Tls));
     let body = error_body_correlated(error, req_id, ts_ms);
     let wire_body: &[u8] = head_suppressed_body(&body, &mut headers, body_mode);
     let _ = send_h3_response(stream, status, &headers, wire_body).await;
@@ -394,7 +404,7 @@ async fn handle_h3_stream<S>(
             emit_pre_dispatch_rejection(state.hooks.as_ref(), Some(&req_id), status, &error);
             let resp_len = error_body_correlated(&error, &req_id, ts_ms).len();
             emit_pre_dispatch_log(&state.policies, None, &req_id, status, started, resp_len, error.code());
-            send_h3_problem(&mut stream, status, &error, &req_id, ts_ms, &state.alt_svc, crate::http_io::ResponseBodyMode::for_method(req.method().as_str())).await;
+            send_h3_problem(&mut stream, status, &error, &req_id, ts_ms, state, crate::http_io::ResponseBodyMode::for_method(req.method().as_str())).await;
             return;
         }
         None => None,
@@ -416,9 +426,7 @@ async fn handle_h3_stream<S>(
                 crate::http_dispatch::join_list_header(&mut response_headers, name, &value);
             }
             if query_credential_slot.load(std::sync::atomic::Ordering::SeqCst) { crate::http_dispatch::mark_cache_control_private(&mut response_headers); }
-            for (name, value) in state.policies.security_headers_for(orion_security::TransportPosture::Tls) {
-                response_headers.entry(name.clone()).or_insert_with(|| value.clone());
-            }
+            crate::http_dispatch::merge_security_headers(&mut response_headers, state.policies.security_headers_for(orion_security::TransportPosture::Tls));
             let body = maybe_compress_response(Some(&state.policies), status, accept_encoding.as_deref(), http_request.headers.get("cache-control").map(String::as_str), http_request.headers.get("range").map(String::as_str), &mut response_headers, body);
             h3_security_headers(&mut response_headers, &state.alt_svc);
             let wire_body: &[u8] = head_suppressed_body(&body, &mut response_headers, crate::http_io::ResponseBodyMode::for_method(&http_request.method));
@@ -428,7 +436,7 @@ async fn handle_h3_stream<S>(
         Err(error) => {
             let status = error.kind().http_status();
             let resp_body = error_body_correlated(&error, &req_id, ts_ms);
-            send_h3_problem(&mut stream, status, &error, &req_id, ts_ms, &state.alt_svc, crate::http_io::ResponseBodyMode::for_method(&http_request.method)).await;
+            send_h3_problem(&mut stream, status, &error, &req_id, ts_ms, state, crate::http_io::ResponseBodyMode::for_method(&http_request.method)).await;
             (status, u64::try_from(resp_body.len()).unwrap_or(u64::MAX), Some(error.code().to_owned()))
         }
     };

@@ -163,3 +163,39 @@ async fn served_route_without_entropy_keeps_static_csp() {
     cancel.cancel();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn global_and_route_csp_emit_exactly_one_case_insensitive_header() {
+    let addr = ephemeral_addr();
+    let route_table = table();
+    let (hooks, ready) = ready_hooks();
+    let cancel = CancellationToken::new();
+    let global = orion_security::SecurityHeadersPolicy {
+        csp: Some(String::from("default-src none")),
+        ..orion_security::SecurityHeadersPolicy::default()
+    };
+    let app = AppBuilder::new()
+        .with_mode(StartMode::Serve)
+        .with_bind(BindAddress::Tcp(addr))
+        .with_invoker(Arc::new(nonce_router()))
+        .with_pipeline_factory(Arc::new(move || Pipeline::new().with_route_table(route_table.clone())))
+        .with_security_headers(global)
+        .with_csp_nonce_entropy(Box::new(XorShift(0x9e37_79b9_7f4a_7c15)))
+        .with_hooks(hooks)
+        .with_cancellation(cancel.clone())
+        .build()
+        .expect("build");
+    let server = tokio::spawn(async move { app.run().await });
+    wait_ready(&ready).await;
+    let response = get(addr, "/page").await;
+    cancel.cancel();
+    let _ = server.await;
+
+    let header_block = response.split("\r\n\r\n").next().unwrap_or("");
+    let csp_lines: Vec<&str> = header_block
+        .lines()
+        .filter(|line| line.split_once(':').is_some_and(|(name, _)| name.eq_ignore_ascii_case("content-security-policy")))
+        .collect();
+    assert_eq!(csp_lines.len(), 1, "exactly one CSP header reaches the wire: {header_block}");
+    assert!(csp_lines[0].contains("'nonce-"), "route nonce survives merge: {}", csp_lines[0]);
+}

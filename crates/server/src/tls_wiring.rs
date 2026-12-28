@@ -90,6 +90,12 @@ impl TlsReloadBridge {
         })
     }
 
+    /// Returns a handle to the live acceptor served by the HTTPS listener.
+    #[must_use]
+    pub fn acceptor(&self) -> ReloadableTlsAcceptor {
+        self.target.clone()
+    }
+
     /// Returns the last configuration applied to the live acceptor.
     #[must_use]
     pub fn applied_config(&self) -> Option<ServerTlsConfig> {
@@ -125,9 +131,13 @@ impl TlsReloadBridge {
 
 /// Drives PEM reload signals into a live TLS bridge until cancellation.
 ///
+/// Invalid PEM material or unreadable key permissions are ignored for that
+/// signal so the loop remains alive for subsequent reloads.
+///
 /// # Errors
 ///
-/// Returns [`DomainError`] when the source or the bridge rejects a candidate.
+/// The signature retains [`DomainError`] for API stability; source and
+/// reload failures are currently absorbed rather than terminating the loop.
 pub async fn run_tls_reload_loop<S>(
     mut source: S,
     bridge: &TlsReloadBridge,
@@ -142,8 +152,11 @@ where
             signal = signals.recv() => {
                 match signal {
                     ReloadSignal::Hangup => {
-                        let candidate = source.load()?;
-                        bridge.sync(&candidate)?;
+                        // Invalid PEM material or permissions must not terminate
+                        // the reload loop; keep listening for the next signal.
+                        if let Ok(candidate) = source.load() {
+                            let _ = bridge.sync(&candidate);
+                        }
                     }
                     _ => return Ok(()),
                 }
@@ -322,4 +335,21 @@ mod tests {
         assert_eq!(error.code(), "TLS_KEY_PERMISSIONS");
     }
 
+    #[cfg(all(feature = "resilience", feature = "rest", feature = "tls", feature = "toml-config"))]
+    #[test]
+    fn builder_tls_reload_shares_the_live_acceptor_with_https_serving() {
+        use crate::builder::AppBuilder;
+
+        let (cert_path, key_path) = ephemeral_identity_paths();
+        let initial = config_from(&cert_path, &key_path);
+        let bridge = TlsReloadBridge::new(&initial).expect("bridge");
+        let live = bridge.acceptor();
+        let app = AppBuilder::new().with_tls_reload(
+            PemReloadSource::new(cert_path, key_path),
+            std::sync::Arc::new(bridge),
+        );
+        assert!(app.tls.is_some(), "HTTPS listener uses the reloadable acceptor");
+        assert!(app.reload.as_ref().and_then(|r| r.tls.as_ref()).is_some(), "reload source wired");
+        assert_eq!(live.reload_count(), 0);
+    }
 }

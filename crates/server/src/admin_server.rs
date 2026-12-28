@@ -54,6 +54,7 @@ pub async fn serve_admin_with_config(
 #[derive(Clone, Default)]
 pub(crate) struct AdminRuntimeConfig {
     pub(crate) metrics: Option<Arc<crate::admission::ProviderVitals>>,
+    pub(crate) container: Option<Arc<std::sync::Mutex<orion_runtime::ProviderCatalog>>>,
     pub(crate) probe_config: Option<orion_mux::mux::ProbeConfig>,
     pub(crate) registry: Option<Arc<orion_contracts::metrics_registry::InstrumentCatalog>>,
     pub(crate) slo: Option<crate::http_metrics::SloWindow>,
@@ -94,8 +95,25 @@ pub(crate) async fn evaluate_registered_probe(
     cancellation: &CancellationToken,
     indicators: &RegisteredHealthProbes,
     timeout_ms: u64,
+    config: Option<&orion_mux::mux::ProbeConfig>,
 ) -> Option<(u16, String)> {
+    use orion_mux::mux::ProbeKind;
     if indicators.0.is_empty() {
+        return None;
+    }
+    let live_cfg = config.is_none_or(|cfg| cfg.path_for(ProbeKind::Live).is_some());
+    let ready_cfg = config.is_none_or(|cfg| cfg.path_for(ProbeKind::Ready).is_some());
+    let readiness_cfg = config.is_none_or(|cfg| cfg.path_for(ProbeKind::Readiness).is_some());
+    let health_cfg = config.is_none_or(|cfg| cfg.path_for(ProbeKind::Health).is_some());
+    let live = (live_cfg && matches!(path, "/_live" | "/_liveness" | "/health/live"))
+        || config.and_then(|cfg| cfg.path_for(ProbeKind::Live)) == Some(path);
+    let ready = (ready_cfg && matches!(path, "/_ready" | "/health/ready"))
+        || (readiness_cfg && matches!(path, "/_readiness" | "/health/ready"))
+        || config.and_then(|cfg| cfg.path_for(ProbeKind::Ready)) == Some(path)
+        || config.and_then(|cfg| cfg.path_for(ProbeKind::Readiness)) == Some(path);
+    let health = (health_cfg && matches!(path, "/_health" | "/health"))
+        || config.and_then(|cfg| cfg.path_for(ProbeKind::Health)) == Some(path);
+    if !live && !ready && !health {
         return None;
     }
     let budget_ms = if timeout_ms == 0 {
@@ -111,33 +129,28 @@ pub(crate) async fn evaluate_registered_probe(
             (name.as_str(), item)
         })
         .collect();
-    match path {
-        "/_ready" | "/_readiness" => {
-            if cancellation.is_cancelled() {
-                Some((503, String::from("draining")))
-            } else {
-                Some(readiness_report_indicators(&refs, budget_ms).await)
-            }
+    if ready {
+        if cancellation.is_cancelled() {
+            return Some((503, String::from("draining")));
         }
-        "/_live" | "/_liveness" => Some(liveness_report_indicators(&refs, budget_ms).await),
-        "/_health" => {
-            if cancellation.is_cancelled() {
-                Some((503, String::from("draining")))
-            } else {
-                let (live_code, live_report) = liveness_report_indicators(&refs, budget_ms).await;
-                let (ready_code, ready_report) = readiness_report_indicators(&refs, budget_ms).await;
-                let status = if live_code == 503 || ready_code == 503 {
-                    503
-                } else if live_code == 207 || ready_code == 207 {
-                    207
-                } else {
-                    200
-                };
-                Some((status, format!("live:{live_report}|ready:{ready_report}")))
-            }
-        }
-        _ => None,
+        return Some(readiness_report_indicators(&refs, budget_ms).await);
     }
+    if live {
+        return Some(liveness_report_indicators(&refs, budget_ms).await);
+    }
+    if cancellation.is_cancelled() {
+        return Some((503, String::from("draining")));
+    }
+    let (live_code, live_report) = liveness_report_indicators(&refs, budget_ms).await;
+    let (ready_code, ready_report) = readiness_report_indicators(&refs, budget_ms).await;
+    let status = if live_code == 503 || ready_code == 503 {
+        503
+    } else if live_code == 207 || ready_code == 207 {
+        207
+    } else {
+        200
+    };
+    Some((status, format!("live:{live_report}|ready:{ready_report}")))
 }
 
 /// Serves admin probes with an optional custom metrics registry.
@@ -393,6 +406,10 @@ mod render;
 #[cfg(test)]
 #[path = "admin_server_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "probe_alias_tests.rs"]
+mod probe_alias_tests;
 
 fn admin_telemetry_gate(runtime: &AdminRuntimeConfig) -> TelemetryGate {
     if runtime.registry.is_some()

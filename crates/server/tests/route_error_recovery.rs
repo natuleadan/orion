@@ -80,6 +80,7 @@ impl OperationInvoker for EchoOk {
 struct RouteRecover {
     status: u16,
     payload: &'static [u8],
+    calls: Arc<AtomicU32>,
 }
 
 impl ErrorRecoverer for RouteRecover {
@@ -88,6 +89,7 @@ impl ErrorRecoverer for RouteRecover {
         _ctx: &'a CallContext,
         _error: &'a DomainError,
     ) -> BoxFuture<'a, Option<OperationOutput>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             Some(OperationOutput {
                 status: self.status,
@@ -104,6 +106,8 @@ fn route_recoverer_wins_over_global_and_transforms_body_and_status() {
         let empty = BTreeMap::new();
         let ctx = context();
         let calls = Arc::new(AtomicU32::new(0));
+        let route_recover_calls = Arc::new(AtomicU32::new(0));
+        let global_recover_calls = Arc::new(AtomicU32::new(0));
         let invoker = Failing { calls: Arc::clone(&calls) };
         let table = RouteTable::new()
             .group(
@@ -111,12 +115,17 @@ fn route_recoverer_wins_over_global_and_transforms_body_and_status() {
                 RoutePolicy::new().with_error_recoverer(Arc::new(RouteRecover {
                     status: 202,
                     payload: b"route",
+                    calls: Arc::clone(&route_recover_calls),
                 })),
             )
             .route("/orders", "orders");
         let mut pipeline = Pipeline::new()
             .with_route_table(table)
-            .with_error_recoverer(Arc::new(RouteRecover { status: 418, payload: b"global" }));
+            .with_error_recoverer(Arc::new(RouteRecover {
+                status: 418,
+                payload: b"global",
+                calls: Arc::clone(&global_recover_calls),
+            }));
         let call = mk_call("orders.create", b"{}");
         let out = pipeline
             .invoke(PipelineRequest::new(&ctx, &call, &invoker, &empty, "POST", "/orders"))
@@ -125,6 +134,8 @@ fn route_recoverer_wins_over_global_and_transforms_body_and_status() {
         assert_eq!(out.status, 202, "route status wins");
         assert_eq!(out.payload, b"route", "route body wins");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "handler ran once");
+        assert_eq!(route_recover_calls.load(Ordering::SeqCst), 1, "route recoverer ran once");
+        assert_eq!(global_recover_calls.load(Ordering::SeqCst), 0, "global recoverer not invoked");
     });
 }
 
@@ -156,13 +167,18 @@ fn route_recoverer_handles_pre_handler_validation_without_global() {
         let empty = BTreeMap::new();
         let ctx = context();
         let calls = Arc::new(AtomicU32::new(0));
+        let route_recover_calls = Arc::new(AtomicU32::new(0));
         let invoker = EchoOk { calls: Arc::clone(&calls) };
         let table = RouteTable::new()
             .group(
                 "orders",
                 RoutePolicy::new()
                     .with_body_schema(&BODY_SCHEMA)
-                    .with_error_recoverer(Arc::new(RouteRecover { status: 200, payload: b"recovered" })),
+                    .with_error_recoverer(Arc::new(RouteRecover {
+                        status: 200,
+                        payload: b"recovered",
+                        calls: Arc::clone(&route_recover_calls),
+                    })),
             )
             .route("/orders", "orders");
         let mut pipeline = Pipeline::new().with_route_table(table);
@@ -174,5 +190,6 @@ fn route_recoverer_handles_pre_handler_validation_without_global() {
         assert_eq!(out.status, 200);
         assert_eq!(out.payload, b"recovered");
         assert_eq!(calls.load(Ordering::SeqCst), 0, "handler never runs on schema rejection");
+        assert_eq!(route_recover_calls.load(Ordering::SeqCst), 1, "route recoverer handled rejection");
     });
 }

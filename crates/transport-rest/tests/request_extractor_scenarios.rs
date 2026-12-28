@@ -430,4 +430,12 @@ fn configured_extractor_runs_pipe_without_consumer_newtype() {
         Ok(captured.clone())
     );
     assert_eq!(SharedBody::extract(&body_req, &captured), Ok(captured));
+
+    let validated = orion_transport_rest::SchemaValidatedBody::new(&BODY_SCHEMA);
+    let _: &dyn orion_transport_rest::ConfiguredExtractor<
+        Output = orion_codec::JsonValue,
+        Rejection = orion_contracts::DomainError,
+    > = &validated;
+    assert!(run_configured_extractor(&validated, &request("", br#"{"name":"amy"}"#)).is_ok());
+    assert!(run_configured_extractor(&validated, &request("", br#"{"name":" "}"#)).is_err());
 }
