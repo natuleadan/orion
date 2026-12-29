@@ -48,3 +48,21 @@ fn lock_primitive_is_a_consumer_provided_port() {
         "test-only spin stays exactly pinned"
     );
 }
+
+#[test]
+fn data_manifest_uses_weak_crypto_features_and_forbids_concrete_db_drivers() {
+    assert!(
+        MANIFEST.contains("natuleadan-orion-crypto?/alloc"),
+        "alloc feature must propagate crypto weakly via ?"
+    );
+    assert!(
+        MANIFEST.contains("natuleadan-orion-crypto?/std"),
+        "std feature must propagate crypto weakly via ?"
+    );
+    for forbidden in ["sqlx", "diesel", "tokio-postgres", "redis", "rusqlite", "redb", "rocksdb"] {
+        assert!(
+            !MANIFEST.contains(forbidden),
+            "orion-data must remain engine-agnostic (found {forbidden})"
+        );
+    }
+}

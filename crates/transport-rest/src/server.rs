@@ -15,6 +15,7 @@ use crate::error::RestError;
 pub mod upload;
 #[path = "upload_publish.rs"]
 pub(crate) mod upload_publish;
+pub use upload_publish::{PublishDurability, publish_atomic_with};
 
 pub use upload::{SpoolError, BodyStorageMode, SpoolStorage, UploadSpool};
 

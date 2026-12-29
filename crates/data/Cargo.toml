@@ -13,8 +13,8 @@ name = "orion_data"
 
 [features]
 default = []
-alloc = ["natuleadan-orion-contracts/alloc", "natuleadan-orion-codec/alloc", "natuleadan-orion-codec/json", "natuleadan-orion-crypto/alloc"]
-std = ["alloc", "natuleadan-orion-contracts/std", "natuleadan-orion-codec/std", "natuleadan-orion-crypto/std"]
+alloc = ["natuleadan-orion-contracts/alloc", "natuleadan-orion-codec/alloc", "natuleadan-orion-codec/json", "natuleadan-orion-crypto?/alloc"]
+std = ["alloc", "natuleadan-orion-contracts/std", "natuleadan-orion-codec/std", "natuleadan-orion-crypto?/std"]
 crypto = ["dep:natuleadan-orion-crypto"]
 
 [dependencies]

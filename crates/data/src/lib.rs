@@ -17,6 +17,10 @@ pub mod access;
 #[cfg(all(feature = "crypto", any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr"))))]
 pub mod cursor;
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
+pub mod guards;
+#[cfg(all(feature = "crypto", any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr"))))]
+pub mod migration;
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub mod ledger;
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub mod lock;
@@ -51,6 +55,12 @@ pub use driver::{
 };
 #[cfg(feature = "std")]
 pub use driver::InMemoryDriver;
+#[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
+pub use guards::{QueryBudgetDriver, ReadOnlyDriver};
+#[cfg(all(feature = "crypto", any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr"))))]
+pub use migration::{
+    AppliedMigration, MigrationScript, migration_checksum_hex, plan_pending_migrations,
+};
 #[cfg(any(feature = "std", all(feature = "alloc", target_has_atomic = "ptr")))]
 pub use ledger::GenericInMemoryLedger;
 #[cfg(feature = "std")]

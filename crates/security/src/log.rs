@@ -376,6 +376,10 @@ pub fn format_redacted_log(fields: &[(&str, &str)]) -> String {
         line.push('=');
         if is_sensitive_log_name(key) {
             line.push_str("***");
+        } else if matches!(*key, "trace_id" | "span_id")
+            && value.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            line.push_str(&escape_log_value(value));
         } else {
             line.push_str(&escape_log_value(&redact_pii(value)));
         }

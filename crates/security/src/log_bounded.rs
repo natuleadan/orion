@@ -35,6 +35,10 @@ fn bounded_prefix(input: &str, max_bytes: usize) -> &str {
     &input[..end]
 }
 
+fn is_hex_trace_field(key: &str, value: &str) -> bool {
+    matches!(key, "trace_id" | "span_id") && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Formats typed fields with text fields capped at `max_field_bytes`.
 #[must_use]
 pub fn format_typed_log_bounded(fields: &[(&str, LogValue)], max_field_bytes: usize) -> String {
@@ -47,6 +51,9 @@ pub fn format_typed_log_bounded(fields: &[(&str, LogValue)], max_field_bytes: us
         line.push('=');
         match value {
             LogValue::Text(_) if is_sensitive_log_name(key) => line.push_str("***"),
+            LogValue::Text(text) if is_hex_trace_field(key, text) => {
+                line.push_str(&escape_log_value_bounded(text, max_field_bytes));
+            }
             LogValue::Text(text) => {
                 let redacted = redact_pii(bounded_prefix(text, max_field_bytes.saturating_mul(8)));
                 line.push_str(&escape_log_value_bounded(&redacted, max_field_bytes));
@@ -72,6 +79,11 @@ pub fn format_typed_log_json_bounded(fields: &[(&str, LogValue)], max_field_byte
         line.push_str("\":");
         match value {
             LogValue::Text(_) if is_sensitive_log_name(key) => line.push_str("\"***\""),
+            LogValue::Text(text) if is_hex_trace_field(key, text) => {
+                line.push('"');
+                line.push_str(&escape_json_bounded(text, max_field_bytes));
+                line.push('"');
+            }
             LogValue::Text(text) => {
                 let redacted = redact_pii(bounded_prefix(text, max_field_bytes.saturating_mul(8)));
                 line.push('"');

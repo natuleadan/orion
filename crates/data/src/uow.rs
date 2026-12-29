@@ -190,11 +190,26 @@ impl ErrorTranslator for StandardErrorTranslator {
                 "ORION_DATA_CONFLICT",
                 "resource already exists",
             ),
-            "40P01" | "DEADLOCK" | "SQLITE_BUSY" => DomainError::new(
-                ErrorKind::Unavailable,
-                "ORION_DATA_CONTENTION",
-                "transient storage contention",
+            "40P01" | "40001" | "DEADLOCK" | "SERIALIZATION_FAILURE" | "SQLITE_BUSY" | "SQLITE_LOCKED" => {
+                DomainError::new(
+                    ErrorKind::Unavailable,
+                    "ORION_DATA_CONTENTION",
+                    "transient storage contention",
+                )
+            }
+            "57014" | "TIMEOUT" | "QUERY_TIMEOUT" | "SQLITE_INTERRUPT" => DomainError::new(
+                ErrorKind::Timeout,
+                "ORION_DATA_TIMEOUT",
+                "storage operation timed out",
             ),
+            "08000" | "08001" | "08003" | "08004" | "08006" | "08007"
+            | "CONNECTION_FAILURE" | "CONNECTION_CLOSED" | "CONNECTION_REFUSED" => {
+                DomainError::new(
+                    ErrorKind::Unavailable,
+                    "ORION_DATA_CONNECTION",
+                    "storage connection unavailable",
+                )
+            }
             "NO_ROWS" | "NOT_FOUND" => DomainError::new(
                 ErrorKind::NotFound,
                 "ORION_DATA_NOT_FOUND",
@@ -204,6 +219,11 @@ impl ErrorTranslator for StandardErrorTranslator {
                 ErrorKind::InvalidInput,
                 "ORION_DATA_FOREIGN_KEY",
                 "referenced record is invalid",
+            ),
+            "23502" | "23514" | "23000" | "CONSTRAINT_VIOLATION" => DomainError::new(
+                ErrorKind::InvalidInput,
+                "ORION_DATA_CONSTRAINT",
+                "storage constraint violation",
             ),
             _ => DomainError::new(
                 ErrorKind::Internal,
@@ -272,5 +292,29 @@ impl TxScope {
 impl core::fmt::Debug for TxScope {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("TxScope(..)")
+    }
+}
+
+#[cfg(test)]
+mod translator_tests {
+    use orion_contracts::{ErrorKind, ErrorTranslator};
+
+    use super::StandardErrorTranslator;
+
+    #[test]
+    fn translates_extended_sql_codes_and_never_leaks_unknown_input() {
+        let tr = StandardErrorTranslator;
+        assert_eq!(tr.translate_code("40001").kind(), ErrorKind::Unavailable);
+        assert_eq!(tr.translate_code("SQLITE_LOCKED").kind(), ErrorKind::Unavailable);
+        assert_eq!(tr.translate_code("57014").kind(), ErrorKind::Timeout);
+        assert_eq!(tr.translate_code("08006").kind(), ErrorKind::Unavailable);
+        assert_eq!(tr.translate_code("23502").kind(), ErrorKind::InvalidInput);
+        assert_eq!(tr.translate_code("23514").kind(), ErrorKind::InvalidInput);
+
+        let raw = "SELECT * FROM users WHERE password='super_secret_canary'";
+        let err = tr.translate_code(raw);
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert!(!err.message().contains("super_secret_canary"));
+        assert!(!err.code().contains("super_secret_canary"));
     }
 }

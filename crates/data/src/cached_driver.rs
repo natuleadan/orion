@@ -250,17 +250,38 @@ fn encode_value(out: &mut Vec<u8>, value: &DataValue) {
     }
 }
 
+const ROW_FRAME_MAGIC: [u8; 4] = *b"ORDR";
+const ROW_FRAME_VERSION: u8 = 1;
+const ROW_FRAME_HEADER_LEN: usize = 13;
+
+fn frame_checksum(version: u8, payload: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    hash ^= u64::from(version);
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
+    for &b in payload {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 fn encode_rows(rows: &[DriverRow]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&u32::try_from(rows.len()).unwrap_or(u32::MAX).to_le_bytes());
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&u32::try_from(rows.len()).unwrap_or(u32::MAX).to_le_bytes());
     for row in rows {
-        out.extend_from_slice(&u32::try_from(row.len()).unwrap_or(u32::MAX).to_le_bytes());
+        payload.extend_from_slice(&u32::try_from(row.len()).unwrap_or(u32::MAX).to_le_bytes());
         for (name, value) in row {
-            out.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
-            out.extend_from_slice(name.as_bytes());
-            encode_value(&mut out, value);
+            payload.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
+            payload.extend_from_slice(name.as_bytes());
+            encode_value(&mut payload, value);
         }
     }
+    let checksum = frame_checksum(ROW_FRAME_VERSION, &payload);
+    let mut out = Vec::with_capacity(ROW_FRAME_HEADER_LEN + payload.len());
+    out.extend_from_slice(&ROW_FRAME_MAGIC);
+    out.push(ROW_FRAME_VERSION);
+    out.extend_from_slice(&checksum.to_le_bytes());
+    out.extend_from_slice(&payload);
     out
 }
 
@@ -330,17 +351,30 @@ fn decode_value(cursor: &mut Cursor<'_>) -> Option<DataValue> {
 }
 
 fn decode_rows(bytes: &[u8]) -> Result<Vec<DriverRow>, DomainError> {
-    let mut cursor = Cursor { bytes, pos: 0 };
+    if bytes.len() < ROW_FRAME_HEADER_LEN
+        || bytes[0..4] != ROW_FRAME_MAGIC
+        || bytes[4] != ROW_FRAME_VERSION
+    {
+        return Err(decode_error());
+    }
+    let stored_checksum = u64::from_le_bytes([
+        bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11], bytes[12],
+    ]);
+    let payload = &bytes[ROW_FRAME_HEADER_LEN..];
+    if frame_checksum(ROW_FRAME_VERSION, payload) != stored_checksum {
+        return Err(decode_error());
+    }
+    let mut cursor = Cursor { bytes: payload, pos: 0 };
     let row_count = usize::try_from(cursor.u32_le().ok_or_else(decode_error)?).map_err(|_error| decode_error())?;
     // Every row encodes at least a 4-byte column count; reject counts the
     // payload cannot hold before allocating for them.
-    if row_count > bytes.len() / 4 {
+    if row_count > payload.len() / 4 {
         return Err(decode_error());
     }
     let mut rows = Vec::with_capacity(row_count);
     for _ in 0..row_count {
         let col_count = usize::try_from(cursor.u32_le().ok_or_else(decode_error)?).map_err(|_error| decode_error())?;
-        if col_count > (bytes.len() - cursor.pos) / 3 {
+        if col_count > (payload.len() - cursor.pos) / 3 {
             return Err(decode_error());
         }
         let mut row: DriverRow = BTreeMap::new();
@@ -353,8 +387,30 @@ fn decode_rows(bytes: &[u8]) -> Result<Vec<DriverRow>, DomainError> {
         }
         rows.push(row);
     }
-    if cursor.pos != bytes.len() {
+    if cursor.pos != payload.len() {
         return Err(decode_error());
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod frame_integrity_tests {
+    use super::{DataValue, DriverRow, decode_rows, encode_rows};
+    use alloc::collections::BTreeMap;
+    use alloc::string::String;
+
+    #[test]
+    fn row_frame_detects_single_bit_flips_in_header_and_payload() {
+        let mut row: DriverRow = BTreeMap::new();
+        row.insert(String::from("id"), DataValue::I64(42));
+        row.insert(String::from("name"), DataValue::Text(String::from("alice")));
+        let encoded = encode_rows(&[row.clone()]);
+        assert_eq!(decode_rows(&encoded).expect("valid frame"), alloc::vec![row]);
+        assert!(decode_rows(&encoded[..12]).is_err(), "truncated header rejected");
+        for bit_pos in [0, 4, 5, encoded.len() - 1] {
+            let mut tampered = encoded.clone();
+            tampered[bit_pos] ^= 0x01;
+            assert!(decode_rows(&tampered).is_err(), "bit flip at {bit_pos} rejected");
+        }
+    }
 }

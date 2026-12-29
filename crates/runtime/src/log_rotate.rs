@@ -9,6 +9,19 @@ use orion_contracts::LogSink;
 
 use crate::RuntimeError;
 
+/// Durability sync policy applied by [`RotatingFileLogSink`] on rotation and close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum LogSyncMode {
+    /// Flush user-space buffers only (default, lowest latency).
+    #[default]
+    Buffered,
+    /// Call `File::sync_data` after flushing on rotation and close.
+    DataSync,
+    /// Call `File::sync_all` after flushing on rotation and close.
+    FullSync,
+}
+
 struct RotateState {
     writer: Option<BufWriter<File>>,
     bytes_written: u64,
@@ -20,6 +33,7 @@ pub struct RotatingFileLogSink {
     base_path: PathBuf,
     max_bytes: u64,
     max_backups: usize,
+    sync_mode: LogSyncMode,
     state: Mutex<RotateState>,
 }
 
@@ -29,6 +43,7 @@ impl core::fmt::Debug for RotatingFileLogSink {
             .field("base_path", &self.base_path)
             .field("max_bytes", &self.max_bytes)
             .field("max_backups", &self.max_backups)
+            .field("sync_mode", &self.sync_mode)
             .finish_non_exhaustive()
     }
 }
@@ -81,6 +96,7 @@ impl RotatingFileLogSink {
             base_path: path,
             max_bytes: max_bytes.max(256),
             max_backups,
+            sync_mode: LogSyncMode::Buffered,
             state: Mutex::new(RotateState {
                 writer: Some(BufWriter::new(file)),
                 bytes_written: len,
@@ -89,9 +105,29 @@ impl RotatingFileLogSink {
         })
     }
 
+    /// Configures the durability sync policy applied on rotation and close.
+    #[must_use]
+    pub const fn with_sync_mode(mut self, sync_mode: LogSyncMode) -> Self {
+        self.sync_mode = sync_mode;
+        self
+    }
+
+    fn sync_writer(&self, writer: &mut BufWriter<File>) {
+        let _ = writer.flush();
+        match self.sync_mode {
+            LogSyncMode::Buffered => {}
+            LogSyncMode::DataSync => {
+                let _ = writer.get_ref().sync_data();
+            }
+            LogSyncMode::FullSync => {
+                let _ = writer.get_ref().sync_all();
+            }
+        }
+    }
+
     fn rotate_locked(&self, state: &mut RotateState) {
         if let Some(mut w) = state.writer.take() {
-            let _ = w.flush();
+            self.sync_writer(&mut w);
         }
         if self.max_backups > 0 {
             for idx in (1..self.max_backups).rev() {
@@ -143,7 +179,7 @@ impl LogSink for RotatingFileLogSink {
     fn close(&self) {
         if let Ok(mut guard) = self.state.lock() {
             if let Some(mut w) = guard.writer.take() {
-                let _ = w.flush();
+                self.sync_writer(&mut w);
             }
             guard.closed = true;
         }
@@ -163,7 +199,7 @@ mod tests {
 
     use orion_contracts::LogSink;
 
-    use super::RotatingFileLogSink;
+    use super::{LogSyncMode, RotatingFileLogSink};
 
     #[test]
     fn rotating_log_sink_rotates_on_max_bytes_and_keeps_backups() {
@@ -175,7 +211,9 @@ mod tests {
         fs::create_dir_all(&dir).expect("mkdir");
         let base = dir.join("app.log");
 
-        let sink = RotatingFileLogSink::new(&base, 256, 2).expect("sink");
+        let sink = RotatingFileLogSink::new(&base, 256, 2)
+            .expect("sink")
+            .with_sync_mode(LogSyncMode::DataSync);
         let line = "a".repeat(120);
         for _ in 0..4 {
             sink.emit(&line);

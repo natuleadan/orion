@@ -103,6 +103,34 @@ impl Drop for TempGuard {
     }
 }
 
+/// Durability guarantee requested for atomic file publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum PublishDurability {
+    /// Flush into kernel page cache only (no `fsync`/`fdatasync` calls).
+    Buffered,
+    /// Sync file payload (`sync_data`) before atomic rename.
+    DataSync,
+    /// Full file sync (`sync_all`) plus parent directory sync after rename.
+    #[default]
+    FullSync,
+}
+
+#[cfg(unix)]
+fn is_tolerable_dir_sync_error(kind: io::ErrorKind) -> bool {
+    matches!(kind, io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput)
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(parent: &Path) -> Result<(), SpoolError> {
+    let dir = File::open(parent).map_err(|_error| SpoolError::Publish)?;
+    match dir.sync_all() {
+        Ok(()) => Ok(()),
+        Err(err) if is_tolerable_dir_sync_error(err.kind()) => Ok(()),
+        Err(_) => Err(SpoolError::Publish),
+    }
+}
+
 /// Writes through `fill` into a fresh sibling temporary, syncs it, and renames
 /// it over `destination`, so a failure mid-write never truncates the target.
 ///
@@ -111,6 +139,23 @@ impl Drop for TempGuard {
 /// Returns [`SpoolError::Publish`] when the temporary cannot be created,
 /// written, synced, or renamed into place.
 pub(crate) fn publish_atomic<F>(destination: &Path, fill: F) -> Result<(), SpoolError>
+where
+    F: FnOnce(&mut File) -> Result<(), SpoolError>,
+{
+    publish_atomic_with(destination, PublishDurability::FullSync, fill)
+}
+
+/// Atomically publishes through `fill` into a fresh sibling temporary, honoring
+/// an explicit [`PublishDurability`] policy before renaming over `destination`.
+///
+/// # Errors
+///
+/// Returns [`SpoolError::Publish`] on creation, write, sync, or rename failure.
+pub fn publish_atomic_with<F>(
+    destination: &Path,
+    durability: PublishDurability,
+    fill: F,
+) -> Result<(), SpoolError>
 where
     F: FnOnce(&mut File) -> Result<(), SpoolError>,
 {
@@ -144,13 +189,21 @@ where
     {
         let _ = output.set_permissions(existing.permissions());
     }
-    output.sync_all().map_err(|_error| SpoolError::Publish)?;
+    match durability {
+        PublishDurability::Buffered => {}
+        PublishDurability::DataSync => {
+            output.sync_data().map_err(|_error| SpoolError::Publish)?;
+        }
+        PublishDurability::FullSync => {
+            output.sync_all().map_err(|_error| SpoolError::Publish)?;
+        }
+    }
     drop(output);
     std::fs::rename(&guard.path, destination).map_err(|_error| SpoolError::Publish)?;
     guard.armed = false;
     #[cfg(unix)]
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
+    if durability == PublishDurability::FullSync {
+        sync_parent_dir(parent)?;
     }
     Ok(())
 }
@@ -160,7 +213,7 @@ mod tests {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{is_publish_temp_name, publish_atomic};
+    use super::{PublishDurability, is_publish_temp_name, publish_atomic, publish_atomic_with};
     use crate::server::upload::SpoolError;
 
     fn scratch_dir(label: &str) -> std::path::PathBuf {
@@ -254,6 +307,31 @@ mod tests {
         .expect("publish succeeds");
         let mode = std::fs::metadata(&dest).expect("stat").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "replacement must preserve existing file mode");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn durability_modes_publish_atomically() {
+        let dir = scratch_dir("dur");
+        std::fs::create_dir_all(&dir).expect("seed dir");
+        let dest = dir.join("modes.bin");
+        for (mode, payload) in [
+            (PublishDurability::Buffered, b"buf".as_slice()),
+            (PublishDurability::DataSync, b"dat".as_slice()),
+            (PublishDurability::FullSync, b"ful".as_slice()),
+        ] {
+            publish_atomic_with(&dest, mode, |f| {
+                f.write_all(payload).map_err(|_e| SpoolError::Publish)
+            })
+            .expect("publish mode");
+            assert_eq!(std::fs::read(&dest).expect("read"), payload);
+        }
+        #[cfg(unix)]
+        {
+            assert!(super::is_tolerable_dir_sync_error(std::io::ErrorKind::Unsupported));
+            assert!(super::is_tolerable_dir_sync_error(std::io::ErrorKind::InvalidInput));
+            assert!(!super::is_tolerable_dir_sync_error(std::io::ErrorKind::PermissionDenied));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

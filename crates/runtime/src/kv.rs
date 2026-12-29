@@ -1,41 +1,30 @@
 //! External-KV connection adapters with bounded local degradation.
 //!
 //! [`InMemoryKvConnection`] is the reference [`KvConnectionPort`]
-//! for tests and consumer doubles. Fallbacks are separate bounded
-//! in-memory stores owned by each adapter.
-//! [`KvCacheAdapter`] and [`KvRateLimitAdapter`] connect the
-//! consumer-supplied connection behind the `CacheStore` /
-//! `RateLimitStore` ports: transient connection failures degrade
-//! to a bounded in-memory fallback (counted, never a fabricated
-//! hit or remote success); permanent rejections propagate typed.
-//! The concrete network client is consumer code.
+//! for tests and consumer doubles, enforcing entry count, per-value,
+//! and cumulative byte ceilings with counted evictions.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use orion_contracts::{BoxFuture, DomainError, ErrorKind, KvConnectionPort, RateLimitStore};
-#[cfg(feature = "cache")]
-use orion_contracts::CacheStore;
+use orion_contracts::{BoxFuture, DomainError, ErrorKind, KvConnectionPort};
+
+#[path = "kv_adapters.rs"]
+mod adapters;
 
 #[cfg(feature = "cache")]
-use crate::cache::InMemoryCacheStore;
-use crate::stores::InMemoryRateLimitStore;
+pub use adapters::KvCacheAdapter;
+pub use adapters::KvRateLimitAdapter;
+
+/// Default cumulative byte budget for [`InMemoryKvConnection`] (`64 MiB`).
+pub const DEFAULT_KV_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-}
-
-/// Transient kinds degrade to the local fallback; permanent
-/// rejections (invalid input, auth, wrong type) propagate typed.
-fn degradable_error(error: &DomainError) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::Unavailable | ErrorKind::Timeout | ErrorKind::Internal
-    )
 }
 
 fn lock_error(code: &'static str, message: &'static str) -> DomainError {
@@ -46,62 +35,39 @@ fn lock_error(code: &'static str, message: &'static str) -> DomainError {
 struct KvState {
     entries: BTreeMap<String, (Vec<u8>, u64)>,
     order: VecDeque<String>,
+    total_bytes: usize,
     counters: BTreeMap<String, (u64, u64)>,
     counter_order: VecDeque<String>,
 }
 
-/// In-memory reference [`KvConnectionPort`] with TTL, anti-bomb caps,
-/// and fixed-window counters.
-///
-/// Values and counters live in disjoint namespaces in this reference
-/// implementation; a real connection shares one namespace.
-///
-/// # Examples
-///
-/// ```
-/// use std::future::Future;
-/// use std::task::{Context, Poll, Waker};
-///
-/// use orion_contracts::KvConnectionPort;
-/// use orion_runtime::InMemoryKvConnection;
-///
-/// fn block_on<F: Future>(future: F) -> F::Output {
-///     let mut future = Box::pin(future);
-///     let waker = Waker::noop();
-///     let mut context = Context::from_waker(waker);
-///     match future.as_mut().poll(&mut context) {
-///         Poll::Ready(output) => output,
-///         Poll::Pending => panic!("kv future must be immediately ready"),
-///     }
-/// }
-///
-/// let kv = InMemoryKvConnection::new();
-/// block_on(kv.set("k", b"v", 0)).expect("stores");
-/// assert_eq!(block_on(kv.get("k")).expect("reads").as_deref(), Some(b"v".as_slice()));
-/// assert_eq!(block_on(kv.incr("hits", 60_000)).expect("increments"), 1);
-/// assert_eq!(block_on(kv.incr("hits", 60_000)).expect("increments"), 2);
-/// ```
+/// In-memory reference [`KvConnectionPort`] with TTL, anti-bomb entry/byte caps,
+/// counted evictions, and fixed-window counters.
 pub struct InMemoryKvConnection {
     state: Mutex<KvState>,
     max_entries: usize,
     max_value_bytes: usize,
+    max_total_bytes: usize,
+    evictions: AtomicU64,
 }
 
 impl std::fmt::Debug for InMemoryKvConnection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (entries, counters) = match self.state.lock() {
-            Ok(guard) => (guard.entries.len(), guard.counters.len()),
+        let (entries, total_bytes, counters) = match self.state.lock() {
+            Ok(guard) => (guard.entries.len(), guard.total_bytes, guard.counters.len()),
             Err(poisoned) => {
                 let guard = poisoned.into_inner();
-                (guard.entries.len(), guard.counters.len())
+                (guard.entries.len(), guard.total_bytes, guard.counters.len())
             }
         };
         f.debug_struct("InMemoryKvConnection")
             .field("entries", &entries)
+            .field("total_bytes", &total_bytes)
             .field("counters", &counters)
             .field("max_entries", &self.max_entries)
             .field("max_value_bytes", &self.max_value_bytes)
-            .finish()
+            .field("max_total_bytes", &self.max_total_bytes)
+            .field("dropped_evictions", &self.dropped_evictions())
+            .finish_non_exhaustive()
     }
 }
 
@@ -112,27 +78,32 @@ impl Default for InMemoryKvConnection {
 }
 
 impl InMemoryKvConnection {
-    /// Creates a connection with a 10,000-entry cap and a 1 MiB value cap.
+    /// Creates a connection with 10,000-entry, 1 MiB value, and 64 MiB cumulative byte caps.
     #[must_use]
     pub fn new() -> Self {
         Self::with_limits(10_000, 1_048_576)
     }
 
-    /// Creates a connection with explicit anti-bomb limits.
+    /// Creates a connection with explicit entry and per-value anti-bomb limits.
     #[must_use]
     pub fn with_limits(max_entries: usize, max_value_bytes: usize) -> Self {
         Self {
             state: Mutex::new(KvState::default()),
             max_entries: max_entries.max(1),
             max_value_bytes,
+            max_total_bytes: DEFAULT_KV_MAX_TOTAL_BYTES,
+            evictions: AtomicU64::new(0),
         }
     }
 
+    /// Overrides the cumulative key+value byte ceiling (default `64 MiB`).
+    #[must_use]
+    pub const fn with_max_total_bytes(mut self, max_total_bytes: usize) -> Self {
+        self.max_total_bytes = max_total_bytes;
+        self
+    }
+
     /// Returns the number of stored value entries.
-    ///
-    /// Poison policy: fallible operations return `KV_LOCK` errors
-    /// after poisoning (adapters degrade on them); this infallible
-    /// observer recovers the guard for observability instead.
     #[must_use]
     pub fn len(&self) -> usize {
         match self.state.lock() {
@@ -147,10 +118,29 @@ impl InMemoryKvConnection {
         self.len() == 0
     }
 
+    /// Returns cumulative key+value bytes currently retained.
+    #[must_use]
+    pub fn total_bytes(&self) -> usize {
+        match self.state.lock() {
+            Ok(guard) => guard.total_bytes,
+            Err(poisoned) => poisoned.into_inner().total_bytes,
+        }
+    }
+
+    /// Returns total entries evicted due to entry or cumulative byte caps.
+    #[must_use]
+    pub fn dropped_evictions(&self) -> u64 {
+        self.evictions.load(Ordering::Acquire)
+    }
+
     fn get_locked(state: &mut KvState, key: &str) -> Option<Vec<u8>> {
         let (value, expires_at) = state.entries.get(key)?;
         if *expires_at != 0 && now_ms() >= *expires_at {
-            state.entries.remove(key);
+            if let Some((removed, _)) = state.entries.remove(key) {
+                state.total_bytes = state
+                    .total_bytes
+                    .saturating_sub(key.len().saturating_add(removed.len()));
+            }
             state.order.retain(|candidate| candidate != key);
             return None;
         }
@@ -176,7 +166,8 @@ impl KvConnectionPort for InMemoryKvConnection {
         ttl_ms: u64,
     ) -> BoxFuture<'a, Result<(), DomainError>> {
         Box::pin(async move {
-            if value.len() > self.max_value_bytes {
+            let entry_bytes = key.len().saturating_add(value.len());
+            if value.len() > self.max_value_bytes || entry_bytes > self.max_total_bytes {
                 return Err(DomainError::new(
                     ErrorKind::InvalidInput,
                     "KV_VALUE_TOO_LARGE",
@@ -188,16 +179,25 @@ impl KvConnectionPort for InMemoryKvConnection {
                 .lock()
                 .map_err(|_poisoned| lock_error("KV_LOCK", "kv connection lock poisoned"))?;
             let expires_at = if ttl_ms == 0 { 0 } else { now_ms().saturating_add(ttl_ms) };
-            // Dedup before push: re-inserted keys move to the newest
-            // position and `order` never holds stale duplicates.
+            if let Some((prev, _)) = state.entries.remove(key) {
+                state.total_bytes = state
+                    .total_bytes
+                    .saturating_sub(key.len().saturating_add(prev.len()));
+            }
             state.order.retain(|candidate| candidate != key);
             state.order.push_back(key.to_string());
             state.entries.insert(key.to_string(), (value.to_vec(), expires_at));
-            while state.entries.len() > self.max_entries {
+            state.total_bytes = state.total_bytes.saturating_add(entry_bytes);
+            while state.entries.len() > self.max_entries || state.total_bytes > self.max_total_bytes {
                 let Some(oldest) = state.order.pop_front() else {
                     break;
                 };
-                state.entries.remove(&oldest);
+                if let Some((removed, _)) = state.entries.remove(&oldest) {
+                    state.total_bytes = state
+                        .total_bytes
+                        .saturating_sub(oldest.len().saturating_add(removed.len()));
+                    self.evictions.fetch_add(1, Ordering::AcqRel);
+                }
             }
             Ok(())
         })
@@ -209,9 +209,16 @@ impl KvConnectionPort for InMemoryKvConnection {
                 .state
                 .lock()
                 .map_err(|_poisoned| lock_error("KV_LOCK", "kv connection lock poisoned"))?;
-            let removed = state.entries.remove(key).is_some();
-            state.order.retain(|candidate| candidate != key);
-            Ok(removed)
+            let removed = state.entries.remove(key);
+            if let Some((val, _)) = removed {
+                state.total_bytes = state
+                    .total_bytes
+                    .saturating_sub(key.len().saturating_add(val.len()));
+                state.order.retain(|candidate| candidate != key);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         })
     }
 
@@ -261,7 +268,11 @@ impl KvConnectionPort for InMemoryKvConnection {
                 .collect();
             let count = u64::try_from(doomed.len()).unwrap_or(u64::MAX);
             for key in &doomed {
-                state.entries.remove(key);
+                if let Some((val, _)) = state.entries.remove(key) {
+                    state.total_bytes = state
+                        .total_bytes
+                        .saturating_sub(key.len().saturating_add(val.len()));
+                }
             }
             state.order.retain(|candidate| !candidate.starts_with(prefix));
             Ok(count)
@@ -282,215 +293,53 @@ impl KvConnectionPort for InMemoryKvConnection {
     }
 }
 
-/// [`CacheStore`] over a [`KvConnectionPort`] with bounded local fallback.
-///
-/// Requires the `cache` feature (the fallback store lives there).
-/// `Ok` may mean "served by the local fallback only" after a
-/// transient connection failure — no remote durability or
-/// visibility is implied; retain an `Arc<KvCacheAdapter>` handle
-/// alongside any `Arc<dyn CacheStore>` slot to observe
-/// [`Self::degraded_ops`]. Permanent errors propagate typed.
-#[cfg(feature = "cache")]
-#[derive(Clone)]
-pub struct KvCacheAdapter {
-    kv: Arc<dyn KvConnectionPort>,
-    fallback: InMemoryCacheStore,
-    degraded: Arc<AtomicU64>,
-}
+#[cfg(test)]
+mod byte_cap_tests {
+    use core::future::Future;
+    use core::task::{Context, Poll, Waker};
 
-#[cfg(feature = "cache")]
-impl std::fmt::Debug for KvCacheAdapter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("KvCacheAdapter")
-            .field("degraded_ops", &self.degraded.load(Ordering::Relaxed))
-            .finish_non_exhaustive()
-    }
-}
+    use orion_contracts::{ErrorKind, KvConnectionPort};
 
-#[cfg(feature = "cache")]
-impl KvCacheAdapter {
-    /// Creates an adapter with an explicit bounded fallback.
-    #[must_use]
-    pub fn new(kv: Arc<dyn KvConnectionPort>, fallback: InMemoryCacheStore) -> Self {
-        Self { kv, fallback, degraded: Arc::new(AtomicU64::new(0)) }
+    use super::InMemoryKvConnection;
+
+    fn poll_ready<F: Future>(fut: F) -> F::Output {
+        let mut pinned = Box::pin(fut);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("in-memory kv future must complete immediately"),
+        }
     }
 
-    /// Creates an adapter with a default in-memory fallback (10,000 entries).
-    #[must_use]
-    pub fn with_local_fallback(kv: Arc<dyn KvConnectionPort>) -> Self {
-        Self::new(kv, InMemoryCacheStore::new())
-    }
+    #[test]
+    fn enforces_cumulative_byte_cap_anti_thrash_and_reclaims_bytes_on_delete() {
+        let kv = InMemoryKvConnection::with_limits(100, 100).with_max_total_bytes(16);
+        poll_ready(kv.set("k1", b"123456", 0)).expect("8 bytes");
+        poll_ready(kv.set("k2", b"abcdef", 0)).expect("16 bytes");
+        assert_eq!(kv.total_bytes(), 16);
+        assert_eq!(kv.dropped_evictions(), 0);
 
-    /// Number of degradation attempts (connection failures routed
-    /// to the local fallback), counted before the fallback runs.
-    #[must_use]
-    pub fn degraded_ops(&self) -> u64 {
-        self.degraded.load(Ordering::Relaxed)
-    }
+        // Oversized entry (> max_total_bytes) rejected without evicting live entries.
+        let err = poll_ready(kv.set("k3", b"01234567890123456", 0)).expect_err("too large");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(kv.len(), 2);
+        assert_eq!(kv.dropped_evictions(), 0);
 
-    fn degradable(error: &DomainError) -> bool {
-        degradable_error(error)
-    }
+        // Inserting k3 (8 bytes) evicts oldest k1 to stay within 16 bytes.
+        poll_ready(kv.set("k3", b"zzzzzz", 0)).expect("evicts k1");
+        assert_eq!(kv.total_bytes(), 16);
+        assert_eq!(kv.dropped_evictions(), 1);
+        assert_eq!(poll_ready(kv.get("k1")).expect("get k1"), None);
 
-    fn note_degraded(&self) {
-        self.degraded.fetch_add(1, Ordering::Relaxed);
-    }
-}
+        // Overwrite adjusts total_bytes without drift.
+        poll_ready(kv.set("k2", b"xy", 0)).expect("shrink k2");
+        assert_eq!(kv.total_bytes(), 12);
 
-#[cfg(feature = "cache")]
-impl CacheStore for KvCacheAdapter {
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, DomainError>> {
-        Box::pin(async move {
-            match self.kv.get(key).await {
-                Ok(value) => Ok(value),
-                Err(error) if Self::degradable(&error) => {
-                    self.note_degraded();
-                    self.fallback.get(key).await
-                }
-                Err(error) => Err(error),
-            }
-        })
-    }
-
-    fn set<'a>(
-        &'a self,
-        key: &'a str,
-        value: &'a [u8],
-        ttl_ms: u64,
-    ) -> BoxFuture<'a, Result<(), DomainError>> {
-        Box::pin(async move {
-            if ttl_ms == 0 {
-                // CacheStore semantics: zero expires immediately and
-                // must never persist through the connection port
-                // (whose zero means persist). Delete remotely, then
-                // mirror the expired tombstone into the fallback.
-                match self.kv.delete(key).await {
-                    Ok(_) => {}
-                    Err(error) if Self::degradable(&error) => self.note_degraded(),
-                    Err(error) => return Err(error),
-                }
-                return self.fallback.set(key, value, 0).await;
-            }
-            match self.kv.set(key, value, ttl_ms).await {
-                Ok(()) => {
-                    // Supersede any stale fallback copy so a later
-                    // outage cannot resurrect it.
-                    let _ = self.fallback.remove_key_sync(key);
-                    Ok(())
-                }
-                Err(error) if Self::degradable(&error) => {
-                    self.note_degraded();
-                    self.fallback.set(key, value, ttl_ms).await
-                }
-                Err(error) => Err(error),
-            }
-        })
-    }
-
-    fn remove_by_prefix<'a>(
-        &'a self,
-        prefix: &'a str,
-    ) -> BoxFuture<'a, Result<u64, DomainError>> {
-        Box::pin(async move {
-            // Always purge the fallback: invalidation must not leave
-            // overridable copies behind for the next outage.
-            let local = self.fallback.remove_by_prefix(prefix).await?;
-            match self.kv.delete_prefix(prefix).await {
-                Ok(count) => Ok(count.saturating_add(local)),
-                Err(error) => {
-                    if Self::degradable(&error) {
-                        self.note_degraded();
-                    }
-                    // Propagate: prefix deletion is idempotent and
-                    // callers re-drive it (partial remote deletion
-                    // stays possible after an error).
-                    Err(error)
-                }
-            }
-        })
-    }
-
-    fn get_many<'a>(
-        &'a self,
-        keys: &'a [&'a str],
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, DomainError>> {
-        Box::pin(async move {
-            match self.kv.get_many(keys).await {
-                Ok(values) => Ok(values),
-                Err(error) if Self::degradable(&error) => {
-                    self.note_degraded();
-                    let mut results = Vec::with_capacity(keys.len());
-                    for key in keys {
-                        results.push(self.fallback.get(key).await?);
-                    }
-                    Ok(results)
-                }
-                Err(error) => Err(error),
-            }
-        })
-    }
-}
-
-/// [`RateLimitStore`] over a [`KvConnectionPort`] with local fallback.
-///
-/// A transiently failed remote increment is never reported as a
-/// remote success: the fallback counter enforces the quota locally
-/// and the attempt is counted in [`Self::degraded_ops`]. `Ok` may
-/// mean "counted locally only"; permanent errors propagate typed.
-/// Retain an `Arc<KvRateLimitAdapter>` handle to observe the counter
-/// when the adapter is erased behind `Arc<dyn RateLimitStore>`.
-#[derive(Clone)]
-pub struct KvRateLimitAdapter {
-    kv: Arc<dyn KvConnectionPort>,
-    fallback: Arc<InMemoryRateLimitStore>,
-    degraded: Arc<AtomicU64>,
-}
-
-impl std::fmt::Debug for KvRateLimitAdapter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("KvRateLimitAdapter")
-            .field("degraded_ops", &self.degraded.load(Ordering::Relaxed))
-            .finish_non_exhaustive()
-    }
-}
-
-impl KvRateLimitAdapter {
-    /// Creates an adapter with an explicit local fallback counter.
-    #[must_use]
-    pub fn new(kv: Arc<dyn KvConnectionPort>, fallback: Arc<InMemoryRateLimitStore>) -> Self {
-        Self { kv, fallback, degraded: Arc::new(AtomicU64::new(0)) }
-    }
-
-    /// Creates an adapter with a fresh capped local fallback counter
-    /// (10,000 distinct keys, oldest evicted).
-    #[must_use]
-    pub fn with_local_fallback(kv: Arc<dyn KvConnectionPort>) -> Self {
-        Self::new(kv, Arc::new(InMemoryRateLimitStore::new().with_max_entries(10_000)))
-    }
-
-    /// Number of degradation attempts (increments routed to the
-    /// local fallback after a transient connection failure).
-    #[must_use]
-    pub fn degraded_ops(&self) -> u64 {
-        self.degraded.load(Ordering::Relaxed)
-    }
-}
-
-impl RateLimitStore for KvRateLimitAdapter {
-    fn increment<'a>(
-        &'a self,
-        key: &'a str,
-        window_ms: u64,
-    ) -> BoxFuture<'a, Result<u64, DomainError>> {
-        Box::pin(async move {
-            match self.kv.incr(key, window_ms).await {
-                Ok(count) => Ok(count),
-                Err(error) if degradable_error(&error) => {
-                    self.degraded.fetch_add(1, Ordering::Relaxed);
-                    self.fallback.increment(key, window_ms).await
-                }
-                Err(error) => Err(error),
-            }
-        })
+        // Delete & delete_prefix reclaim bytes to 0 without incrementing evictions.
+        assert!(poll_ready(kv.delete("k2")).expect("del k2"));
+        assert_eq!(poll_ready(kv.delete_prefix("k")).expect("del prefix"), 1);
+        assert_eq!(kv.total_bytes(), 0);
+        assert_eq!(kv.dropped_evictions(), 1);
     }
 }

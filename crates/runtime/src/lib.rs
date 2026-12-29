@@ -148,7 +148,7 @@ pub use watch_port::{
 pub use bounded_log_sink::BoundedLogSink;
 pub use contextual_log_sink::ContextualLogSink;
 pub use filtered_log_sink::{LogFilterLevel, LogFilterRule, LogFilterSpec, PrefixFilterLogSink};
-pub use log_rotate::RotatingFileLogSink;
+pub use log_rotate::{LogSyncMode, RotatingFileLogSink};
 pub use ring_log_sink::{MAX_RING_LOG_CAPACITY, RingLogSink};
 pub use multi_log_sink::MultiLogSink;
 pub use console_log_sink::ConsoleLogSink;

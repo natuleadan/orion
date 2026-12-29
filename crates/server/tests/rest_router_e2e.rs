@@ -179,7 +179,7 @@ async fn trailing_slash_opt_in_redirects_307_over_tcp_without_running_the_handle
         b"OPTIONS /orders/ HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n",
     )
     .await;
-    assert!(!options.contains("307"), "OPTIONS never redirects: {options}");
+    assert!(!options.starts_with("HTTP/1.1 307"), "OPTIONS never redirects: {options}");
     assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 1, "OPTIONS does not run the GET handler");
 
     cancel.cancel();
