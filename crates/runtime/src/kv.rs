@@ -303,7 +303,7 @@ mod byte_cap_tests {
     use super::InMemoryKvConnection;
 
     fn poll_ready<F: Future>(fut: F) -> F::Output {
-        let mut pinned = Box::pin(fut);
+        let mut pinned = core::pin::pin!(fut);
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
         match pinned.as_mut().poll(&mut cx) {

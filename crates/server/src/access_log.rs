@@ -161,16 +161,10 @@ impl AccessLogRuntime {
             }
             return;
         }
-        // One-pass borrowed render: identical bytes to building typed fields
-        // and formatting them (timestamp/duration excepted only by the clock),
-        // without cloning captured fields or allocating per field.
+        // One-pass borrowed render matching typed-field output without per-field clones.
         let mut line = String::with_capacity(256);
         macro_rules! sep {
-            () => {
-                if !line.is_empty() {
-                    line.push(' ');
-                }
-            };
+            () => { if !line.is_empty() { line.push(' '); } };
         }
         macro_rules! text_field {
             ($key:expr, $value:expr) => {{
@@ -179,6 +173,8 @@ impl AccessLogRuntime {
                 line.push('=');
                 if orion_security::log::is_sensitive_log_name($key) {
                     line.push_str("***");
+                } else if matches!($key, "trace_id" | "span_id") && $value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    line.push_str($value);
                 } else {
                     orion_security::log::write_redacted_escaped(&mut line, $value);
                 }

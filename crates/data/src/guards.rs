@@ -277,7 +277,6 @@ impl<D: MutationPort> MutationPort for QueryBudgetDriver<D> {
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
-    use alloc::boxed::Box;
     use alloc::collections::BTreeMap;
     use alloc::string::{String, ToString as _};
     use core::future::Future;
@@ -300,7 +299,7 @@ mod tests {
     };
 
     fn block_ready<F: Future>(fut: F) -> F::Output {
-        let mut pinned = Box::pin(fut);
+        let mut pinned = core::pin::pin!(fut);
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
         match pinned.as_mut().poll(&mut cx) {
