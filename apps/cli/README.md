@@ -21,7 +21,7 @@ Library import path stays `orion_cli` regardless of the package name.
 
 ## Usage
 
-Run `cargo run -p natuleadan-orion-cli -- <command>` or the installed `orion` binary. Commands: `start` (dry-run plan), `routes`, `openapi`, `proto`, `graph`, `doctor`, `metrics`, `version`, `model`, `docker|kube|cronjob` generators, `gen`, and `regen`.
+Run `cargo run -p natuleadan-orion-cli -- <command>` or the installed `orion` binary. Commands: `start` (dry-run plan), `routes`, `openapi`, `proto`, `graph`, `doctor`, `metrics`, `version`, `model`, `docker|kube|cronjob` generators, `gen`, `regen` (with `--check` drift verification), and `schema-diff` (`--against` baseline compatibility check).
 
 ## When to use it
 

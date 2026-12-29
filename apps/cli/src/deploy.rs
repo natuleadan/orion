@@ -246,6 +246,8 @@ pub(crate) struct ExtractedFlags<'a> {
     pub(crate) output_file: Option<String>,
     pub(crate) manifest_path: Option<String>,
     pub(crate) templates: Option<String>,
+    pub(crate) check: bool,
+    pub(crate) against: Option<String>,
     pub(crate) kube: KubeFlags,
 }
 
@@ -275,6 +277,8 @@ pub(crate) fn extract_flags<'a>(args: &[&'a str]) -> Result<ExtractedFlags<'a>, 
     let mut output_file: Option<String> = None;
     let mut manifest_path: Option<String> = None;
     let mut templates: Option<String> = None;
+    let mut check = false;
+    let mut against: Option<String> = None;
     let mut kube = KubeFlags::default();
     let mut positional = Vec::new();
     let mut i = 0;
@@ -348,6 +352,11 @@ pub(crate) fn extract_flags<'a>(args: &[&'a str]) -> Result<ExtractedFlags<'a>, 
         } else if let Some(val) = arg.strip_prefix("--templates=") {
             templates = Some(val.to_owned());
             i += 1;
+        } else if arg == "--check" {
+            check = true;
+            i += 1;
+        } else if let Some(value) = flag_value(args, &mut i, arg, "--against")? {
+            against = Some(value);
         } else {
             positional.push(arg);
             i += 1;
@@ -359,6 +368,8 @@ pub(crate) fn extract_flags<'a>(args: &[&'a str]) -> Result<ExtractedFlags<'a>, 
         output_file,
         manifest_path,
         templates,
+        check,
+        against,
         kube,
     })
 }

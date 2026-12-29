@@ -125,7 +125,7 @@ fn cli_dispatched_subcommands_match_closed_inventory() {
 
     let expected: BTreeSet<&str> = [
         "start", "routes", "openapi", "proto", "graph", "doctor", "metrics", "version", "gen",
-        "regen", "model", "docker", "kube", "cronjob",
+        "regen", "schema-diff", "model", "docker", "kube", "cronjob",
     ]
     .into_iter()
     .collect();

@@ -14,6 +14,10 @@ pub enum CommandFailure {
     InvalidFlag(String),
     /// `doctor` reported security/posture findings.
     DoctorFindings(usize),
+    /// Dry-run regeneration check detected drifted or missing files.
+    RegenDrift(usize),
+    /// Schema compatibility diff detected breaking changes.
+    BreakingSchemaChanges(usize),
     /// Domain generator failure.
     Gen(GenError),
     /// Writer I/O failure.
@@ -26,6 +30,8 @@ impl fmt::Display for CommandFailure {
             Self::UnknownCommand(cmd) => write!(f, "unknown command: {cmd}"),
             Self::InvalidFlag(msg) => write!(f, "invalid argument: {msg}"),
             Self::DoctorFindings(n) => write!(f, "doctor reported {n} finding(s)"),
+            Self::RegenDrift(n) => write!(f, "regeneration check detected {n} drifted file(s)"),
+            Self::BreakingSchemaChanges(n) => write!(f, "schema diff detected {n} breaking change(s)"),
             Self::Gen(err) => write!(f, "{err}"),
             Self::Io(err) => write!(f, "output error: {err}"),
         }

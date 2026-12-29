@@ -8,15 +8,12 @@ mod workspace_snapshot;
 mod redact;
 mod render;
 mod render_dot;
+mod schema_ops;
 
 use std::io::Write;
 use std::path::PathBuf;
 
-use orion_gen::{
-    AppSpec, CUSTOM_FILE_NAME, DomainSpec, ScaffoldKind, ScaffoldBundleKind, TemplateSet,
-    generate_artifact_to_dir, generate_app_to_dir, generate_ready_to_dir, generate_to_dir,
-    generate_to_dir_with_templates, regenerate_to_dir, regenerate_to_dir_with_templates,
-};
+use orion_gen::{ScaffoldBundleKind, ScaffoldKind};
 
 pub use deploy::{DeployTarget, execute_deploy, parse_deploy};
 use deploy::{ExtractedFlags, extract_flags};
@@ -106,6 +103,22 @@ pub enum CliCommand {
         /// Optional local template-override directory (`--templates`).
         templates: Option<PathBuf>,
     },
+    /// Verifies generated files match a fresh deterministic render without modifying disk.
+    RegenCheck {
+        /// Domain `snake_case` name.
+        domain: String,
+        /// Target parent directory.
+        out_dir: PathBuf,
+        /// Optional local template-override directory (`--templates`).
+        templates: Option<PathBuf>,
+    },
+    /// Compares two `OpenAPI` JSON documents for breaking removals vs additive changes.
+    SchemaDiff {
+        /// Path to the current `OpenAPI` JSON document.
+        current: PathBuf,
+        /// Path to the baseline `OpenAPI` JSON document (`--against`).
+        against: PathBuf,
+    },
     /// Generates a complete single-service application scaffold.
     GenApp {
         /// Application `snake_case` name.
@@ -147,7 +160,7 @@ pub enum CliCommand {
 /// # Errors
 /// Returns [`CommandFailure`] if the command is missing/unknown or `--output` is invalid.
 pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFailure> {
-    let ExtractedFlags { positional, format, output_file, manifest_path, templates, kube } = extract_flags(args)?;
+    let ExtractedFlags { positional, format, output_file, manifest_path, templates, check, against, kube } = extract_flags(args)?;
     let kube_flags_present = kube.present();
     let Some(&cmd) = positional.first() else {
         return Err(CommandFailure::UnknownCommand("<empty>".to_owned()));
@@ -164,7 +177,24 @@ pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFa
         "doctor" => CliCommand::Doctor,
         "metrics" => CliCommand::Metrics,
         "version" => CliCommand::Version,
-        "gen" | "regen" => parse_gen_command(cmd, &positional, templates.as_deref())?,
+        "gen" | "regen" => parse_gen_command(
+            cmd,
+            &positional,
+            templates.as_deref(),
+            if check { RegenMode::Check } else { RegenMode::Write },
+        )?,
+        "schema-diff" => {
+            let Some(&current) = positional.get(1) else {
+                return Err(CommandFailure::InvalidFlag("schema-diff requires <current.json>".to_owned()));
+            };
+            let Some(ref baseline) = against else {
+                return Err(CommandFailure::InvalidFlag("schema-diff requires --against <baseline.json>".to_owned()));
+            };
+            CliCommand::SchemaDiff {
+                current: PathBuf::from(current),
+                against: PathBuf::from(baseline),
+            }
+        }
         "model" => {
             let Some(&ddl) = positional.get(1) else {
                 return Err(CommandFailure::InvalidFlag("model requires <schema.sql>".to_owned()));
@@ -202,8 +232,14 @@ pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFa
     if output_file.is_some() && !matches!(parsed, CliCommand::Deploy(_)) {
         return Err(CommandFailure::InvalidFlag("--file is only supported for docker/kube/cronjob".to_owned()));
     }
-    if templates.is_some() && !matches!(parsed, CliCommand::Gen { .. } | CliCommand::Regen { .. }) {
+    if templates.is_some() && !matches!(parsed, CliCommand::Gen { .. } | CliCommand::Regen { .. } | CliCommand::RegenCheck { .. }) {
         return Err(CommandFailure::InvalidFlag("--templates is only supported for gen/regen".to_owned()));
+    }
+    if check && !matches!(parsed, CliCommand::RegenCheck { .. }) {
+        return Err(CommandFailure::InvalidFlag("--check is only supported for regen".to_owned()));
+    }
+    if against.is_some() && !matches!(parsed, CliCommand::SchemaDiff { .. }) {
+        return Err(CommandFailure::InvalidFlag("--against is only supported for schema-diff".to_owned()));
     }
     if kube_flags_present && !matches!(parsed, CliCommand::Deploy(DeployTarget::Kube { .. })) {
         return Err(CommandFailure::InvalidFlag("--namespace/--cpu-*/--memory-*/--hpa-* flags are only supported for kube".to_owned()));
@@ -211,7 +247,18 @@ pub fn parse_args(args: &[&str]) -> Result<(CliCommand, OutputFormat), CommandFa
     Ok((parsed, format))
 }
 
-fn parse_gen_command(cmd: &str, positional: &[&str], templates: Option<&str>) -> Result<CliCommand, CommandFailure> {
+#[derive(Clone, Copy)]
+enum RegenMode {
+    Write,
+    Check,
+}
+
+fn parse_gen_command(
+    cmd: &str,
+    positional: &[&str],
+    templates: Option<&str>,
+    mode: RegenMode,
+) -> Result<CliCommand, CommandFailure> {
     let Some(&head) = positional.get(1) else {
         return Err(CommandFailure::InvalidFlag("gen requires <domain>".to_owned()));
     };
@@ -246,10 +293,11 @@ fn parse_gen_command(cmd: &str, positional: &[&str], templates: Option<&str>) ->
             CliCommand::Gen { domain: head.to_owned(), out_dir: PathBuf::from(positional.get(2).copied().unwrap_or("src/modules")), templates: templates.map(PathBuf::from) }
         }
     } else if cmd == "regen" {
-        CliCommand::Regen {
-            domain: head.to_owned(),
-            out_dir: PathBuf::from(positional.get(2).copied().unwrap_or("src/modules")),
-            templates: templates.map(PathBuf::from),
+        let out_dir = PathBuf::from(positional.get(2).copied().unwrap_or("src/modules"));
+        let templates = templates.map(PathBuf::from);
+        match mode {
+            RegenMode::Check => CliCommand::RegenCheck { domain: head.to_owned(), out_dir, templates },
+            RegenMode::Write => CliCommand::Regen { domain: head.to_owned(), out_dir, templates },
         }
     } else {
         let domain = if head == "resource" {
@@ -266,111 +314,6 @@ fn parse_gen_command(cmd: &str, positional: &[&str], templates: Option<&str>) ->
 /// Executes a parsed CLI command, writing formatted output to `writer`.
 ///
 /// # Errors
-/// Returns [`CommandFailure`] if generation, writing, or `doctor` posture checks fail.
-fn execute_gen<W: Write>(
-    cmd: &CliCommand,
-    format: OutputFormat,
-    writer: &mut W,
-) -> Result<bool, CommandFailure> {
-    let handled = matches!(cmd, CliCommand::Gen { .. } | CliCommand::Regen { .. } | CliCommand::GenApp { .. } | CliCommand::GenArtifact { .. } | CliCommand::GenReady { .. });
-    if !handled {
-        return Ok(false);
-    }
-    match cmd {
-        CliCommand::Regen { domain, out_dir, templates } => {
-            let written = match templates {
-                Some(dir) => {
-                    let set = TemplateSet::load_from_dir(dir)?;
-                    regenerate_to_dir_with_templates(&DomainSpec::new(domain), out_dir, &set)?
-                }
-                None => regenerate_to_dir(&DomainSpec::new(domain), out_dir)?,
-            };
-            let custom_preserved =
-                !written.iter().any(|path| path.ends_with(CUSTOM_FILE_NAME));
-            let custom_note = if custom_preserved { "preserved" } else { "created" };
-            match format {
-                OutputFormat::Json => {
-                    let esc_domain = escape_json_str(domain);
-                    writeln!(
-                        writer,
-                        "{{\"domain\":\"{esc_domain}\",\"files\":{},\"custom_preserved\":{custom_preserved}}}",
-                        written.len()
-                    )?;
-                }
-                OutputFormat::Text | OutputFormat::Table | OutputFormat::Dot => {
-                    writeln!(
-                        writer,
-                        "regenerated {} files for '{domain}' (custom.rs {custom_note})",
-                        written.len()
-                    )?;
-                }
-            }
-        }
-        CliCommand::Gen { domain, out_dir, templates } => {
-            let written = match templates {
-                Some(dir) => {
-                    let set = TemplateSet::load_from_dir(dir)?;
-                    generate_to_dir_with_templates(&DomainSpec::new(domain), out_dir, &set)?
-                }
-                None => generate_to_dir(&DomainSpec::new(domain), out_dir)?,
-            };
-            match format {
-                OutputFormat::Json => {
-                    let esc_domain = escape_json_str(domain);
-                    writeln!(
-                        writer,
-                        "{{\"domain\":\"{esc_domain}\",\"files\":{}}}",
-                        written.len()
-                    )?;
-                }
-                OutputFormat::Text | OutputFormat::Table | OutputFormat::Dot => {
-                    writeln!(writer, "generated {} files for '{domain}'", written.len())?;
-                }
-            }
-        }
-        CliCommand::GenApp { name, out_dir } => {
-            let written = generate_app_to_dir(&AppSpec::new(name), out_dir)?;
-            match format {
-                OutputFormat::Json => {
-                    let esc_name = escape_json_str(name);
-                    writeln!(writer, "{{\"app\":\"{esc_name}\",\"files\":{}}}", written.len())?;
-                }
-                OutputFormat::Text | OutputFormat::Table | OutputFormat::Dot => {
-                    writeln!(writer, "generated app '{name}' with {} files", written.len())?;
-                }
-            }
-        }
-        CliCommand::GenArtifact { kind, name, out_dir } => {
-            let written = generate_artifact_to_dir(*kind, name, out_dir)?;
-            match format {
-                OutputFormat::Json => {
-                    let esc_name = escape_json_str(name);
-                    writeln!(writer, "{{\"artifact\":\"{}\",\"name\":\"{esc_name}\",\"files\":{}}}", kind.file_name(), written.len())?;
-                }
-                OutputFormat::Text | OutputFormat::Table | OutputFormat::Dot => {
-                    writeln!(writer, "generated artifact '{}' for '{name}'", kind.file_name())?;
-                }
-            }
-        }
-        CliCommand::GenReady { kind, out_dir } => {
-            let written = generate_ready_to_dir(*kind, out_dir)?;
-            match format {
-                OutputFormat::Json => {
-                    writeln!(writer, "{{\"scaffold_bundle\":\"{}\",\"files\":{}}}", kind.dir_name(), written.len())?;
-                }
-                OutputFormat::Text | OutputFormat::Table | OutputFormat::Dot => {
-                    writeln!(writer, "generated ready-resource '{}' with {} files", kind.dir_name(), written.len())?;
-                }
-            }
-        }
-        _ => {}
-    }
-    Ok(true)
-}
-
-/// Executes a parsed CLI command, writing formatted output to `writer`.
-///
-/// # Errors
 ///
 /// Returns [`CommandFailure`] if generation, writing, or `doctor` posture checks fail.
 pub fn execute<W: Write>(
@@ -379,10 +322,13 @@ pub fn execute<W: Write>(
     snapshot: &InspectionSnapshot,
     writer: &mut W,
 ) -> Result<(), CommandFailure> {
-    if execute_gen(cmd, format, writer)? {
+    if schema_ops::execute_gen(cmd, format, writer)? {
         return Ok(());
     }
     match cmd {
+        CliCommand::SchemaDiff { current, against } => {
+            schema_ops::execute_schema_diff(current, against, format, writer)?;
+        }
         CliCommand::Model { ddl_path } => {
             let sql = std::fs::read_to_string(ddl_path).map_err(CommandFailure::Io)?;
             let tables = orion_gen::parse_ddl(&sql).map_err(CommandFailure::Gen)?;
@@ -467,33 +413,4 @@ pub fn audit_routes(routes: &[RouteEntry]) -> Vec<DoctorFinding> {
         }
     }
     findings
-}
-
-#[cfg(test)]
-mod model_command_tests {
-    use super::{CliCommand, OutputFormat, default_workspace_snapshot, execute, parse_args};
-
-    #[test]
-    fn model_command_renders_entities_from_ddl_file() {
-        let dir = std::env::temp_dir().join(format!("orion-cli-model-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create dir");
-        let ddl_path = dir.join("schema.sql");
-        std::fs::write(
-            &ddl_path,
-            "CREATE TABLE orders (id BIGINT PRIMARY KEY, total DECIMAL(10, 2) NOT NULL, note TEXT);",
-        )
-        .expect("write ddl");
-        let ddl_str = ddl_path.to_str().expect("utf8 path");
-        let (cmd, _fmt) = parse_args(&["model", ddl_str]).expect("parse model");
-        assert!(matches!(cmd, CliCommand::Model { .. }));
-        let mut out = Vec::new();
-        execute(&cmd, OutputFormat::Text, &default_workspace_snapshot(), &mut out).expect("exec model");
-        let text = String::from_utf8(out).expect("utf8");
-        assert!(text.contains("pub struct Orders {"), "entity rendered: {text}");
-        assert!(text.contains("pub id: i64,"), "pk field: {text}");
-        assert!(text.contains("pub note: Option<String>,"), "nullable field: {text}");
-        let _ignored = std::fs::remove_dir_all(&dir);
-        assert!(parse_args(&["model"]).is_err(), "model requires a schema path");
-    }
-
 }
