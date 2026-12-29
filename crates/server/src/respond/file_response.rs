@@ -72,7 +72,7 @@ impl FileResponse {
         };
         let filename = self.download_name.as_deref().unwrap_or(&basename);
         let mut metadata = BTreeMap::new();
-        metadata.insert(String::from("content-type"), String::from(orion_transport_rest::multipart::detect_mime_from_bytes(&bytes)));
+        metadata.insert(String::from("content-type"), String::from(orion_transport_rest::multipart::sniff_mime(&bytes)));
         for (name, value) in orion_transport_rest::assets::safe_attachment_headers(filename) {
             let mut value = value;
             if self.inline && name.eq_ignore_ascii_case("content-disposition") {

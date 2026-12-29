@@ -18,6 +18,7 @@ pub mod hex;
 pub mod chacha20_poly1305;
 pub mod ct;
 pub mod error;
+pub mod hkdf;
 pub mod hmac;
 #[cfg(feature = "alloc")]
 pub mod keyring;
@@ -46,6 +47,10 @@ pub use chacha20_poly1305::{
 pub use ct::SecretBox;
 pub use ct::{SecretBytes, ct_eq};
 pub use error::CryptoError;
+pub use hkdf::{
+    hkdf_sha384, hkdf_sha384_expand, hkdf_sha384_extract, hkdf_sha512, hkdf_sha512_expand,
+    hkdf_sha512_extract,
+};
 pub use hmac::{
     HmacSha256, HmacSha384, HmacSha512, hkdf_sha256, hkdf_sha256_expand, hkdf_sha256_extract,
     hmac_sha256, hmac_sha384, hmac_sha512, verify_hmac_sha256, verify_hmac_sha384,

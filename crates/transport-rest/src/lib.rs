@@ -99,8 +99,8 @@ pub use presign::{
 };
 #[cfg(feature = "multipart")]
 pub use multipart::{
-    MultipartFields, MultipartLimits, MultipartPart, detect_mime_from_bytes, fuzz_parse_multipart,
-    parse_multipart,
+    MultipartFields, MultipartLimits, MultipartPart, ScriptableSniff, detect_mime_from_bytes,
+    fuzz_parse_multipart, parse_multipart, sniff_mime, sniff_mime_with,
 };
 #[cfg(feature = "multipart")]
 pub use multipart_stream::{
@@ -119,7 +119,10 @@ pub use versioning::{
 };
 pub use versioning_strategy::VersionStrategy;
 #[cfg(feature = "tls")]
-pub use server::{build_tls_acceptor, server_tls_config_from_pkcs12};
+pub use server::{
+    ServerTlsOptions, SniCertConfig, build_tls_acceptor, build_tls_acceptor_with_options,
+    server_tls_config_from_pkcs12,
+};
 #[cfg(feature = "tls")]
 pub use tls_client::{
     JwsAsymmetricAlg, JwsSignatureError, https_exchange_blocking, https_exchange_blocking_with_client_cert, https_exchange_blocking_with_client_cert_and_peer_check, https_exchange_blocking_with_peer_check,

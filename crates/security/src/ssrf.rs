@@ -50,8 +50,14 @@ impl SsrfPolicy {
             return Err(SecurityError::InvalidUrl);
         }
 
-        let lower_host = host.to_ascii_lowercase();
-        let trimmed_host = lower_host.strip_suffix('.').unwrap_or(&lower_host);
+        let lower_host = crate::url_norm::normalize_host_ascii(host).map_err(|err| {
+            if err == SecurityError::BidiForbidden {
+                err
+            } else {
+                SecurityError::SsrfBlocked
+            }
+        })?;
+        let trimmed_host = lower_host.as_str();
         if trimmed_host.is_empty() || trimmed_host.ends_with('.') {
             return Err(SecurityError::SsrfBlocked);
         }

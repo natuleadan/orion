@@ -248,9 +248,28 @@ pub(crate) fn check_upload_extension(filename: &str, allowed: &[&str]) -> Result
     Ok(())
 }
 
-/// Sniffs common binary and text MIME types from leading magic bytes.
+/// Policy governing whether content sniffing may return active markup or script
+/// media types (HTML, XML, SVG, or PostScript).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ScriptableSniff {
+    /// Never return scriptable MIME types (safe default for serving uploads).
+    #[default]
+    Deny,
+    /// Detect scriptable MIME types (useful for rejecting disguised uploads).
+    Allow,
+}
+
+/// Identifies common binary and text media types while refusing active markup
+/// and script media types by default.
 #[must_use]
-pub fn detect_mime_from_bytes(bytes: &[u8]) -> &'static str {
+pub fn sniff_mime(bytes: &[u8]) -> &'static str {
+    sniff_mime_with(bytes, ScriptableSniff::Deny)
+}
+
+/// Sniffs common binary and text MIME types under an explicit [`ScriptableSniff`] policy.
+#[must_use]
+pub fn sniff_mime_with(bytes: &[u8], scriptable: ScriptableSniff) -> &'static str {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return "image/png";
     }
@@ -265,6 +284,13 @@ pub fn detect_mime_from_bytes(bytes: &[u8]) -> &'static str {
     }
     if bytes.starts_with(b"%PDF-") {
         return "application/pdf";
+    }
+    if bytes.starts_with(b"%!PS-") {
+        return if scriptable == ScriptableSniff::Allow {
+            "application/postscript"
+        } else {
+            "application/octet-stream"
+        };
     }
     if bytes.starts_with(b"PK\x03\x04") {
         return "application/zip";
@@ -283,10 +309,18 @@ pub fn detect_mime_from_bytes(bytes: &[u8]) -> &'static str {
     if trimmed.starts_with(b"{") || trimmed.starts_with(b"[") {
         return "application/json";
     }
-    if (trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case(b"<htm"))
-        || (trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case(b"<!doctype"))
-    {
-        return "text/html";
+    if scriptable == ScriptableSniff::Allow {
+        if (trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case(b"<htm"))
+            || (trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case(b"<!doctype"))
+        {
+            return "text/html";
+        }
+        if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case(b"<svg") {
+            return "image/svg+xml";
+        }
+        if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case(b"<?xml") {
+            return "text/xml";
+        }
     }
     if !sample.is_empty()
         && core::str::from_utf8(sample).is_ok()
@@ -295,6 +329,16 @@ pub fn detect_mime_from_bytes(bytes: &[u8]) -> &'static str {
         return "text/plain";
     }
     "application/octet-stream"
+}
+
+/// Sniffs common binary and text MIME types from leading magic bytes, including
+/// scriptable markup detection for upload allowlist checks.
+///
+/// For serving untrusted files over HTTP, prefer [`sniff_mime`] so uploaded
+/// HTML/SVG/XML cannot be promoted to browser-executable content types.
+#[must_use]
+pub fn detect_mime_from_bytes(bytes: &[u8]) -> &'static str {
+    sniff_mime_with(bytes, ScriptableSniff::Allow)
 }
 
 /// Parses a bounded `multipart/form-data` body.

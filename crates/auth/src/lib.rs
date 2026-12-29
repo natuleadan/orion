@@ -13,6 +13,7 @@ pub mod error;
 pub mod introspection;
 pub mod jwt;
 pub mod jwt_claims;
+pub mod jwt_policy;
 pub mod jwt_replay;
 pub mod lockout;
 pub mod mfa;
@@ -51,6 +52,7 @@ pub use introspection::{
     CachingIntrospector, Introspection, JwksProvider, OAuthIntrospector, StaticJwks,
 };
 pub use jwt::{TokenClaims, TokenIssuer, b64url_decode, b64url_encode, fuzz_parse_jwt, require_mfa_verified, require_recent_auth};
+pub use jwt_policy::{JwtLimits, min_hmac_secret_len, normalize_typ};
 #[cfg(feature = "argon2")]
 pub use password::Argon2idPasswordHasher;
 pub use oauth_grant::{

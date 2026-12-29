@@ -1,143 +1,21 @@
 //! Strict `#![no_std]` JWT (`HS256`/`HS384`/`HS512`) issuer/verifier rejecting unsafe headers and confusion.
 
-pub(crate) fn reject_unsafe_header(hdr: &BTreeMap<String, JsonValue>) -> Result<(), AccessFailure> {
-    if hdr.contains_key("jku")
-        || hdr.contains_key("x5u")
-        || hdr.contains_key("jwk")
-        || hdr.contains_key("crit")
-    {
-        return Err(AccessFailure::TokenAlgorithmRejected);
-    }
-    Ok(())
-}
-
-/// Returns `true` when `kid` uses only the safe alphabet (`[A-Za-z0-9_.-]`).
-///
-/// Key IDs travel inside the unverified header, so hostile characters (path
-/// separators, whitespace, control bytes) are rejected before any comparison.
-pub(crate) const fn is_valid_kid(kid: &str) -> bool {
-    let bytes = kid.as_bytes();
-    if bytes.is_empty() {
-        return false;
-    }
-    let mut i = 0;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        let ok = matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-');
-        if !ok {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use orion_codec::{JsonValue, parse_json, to_json_string};
-use orion_crypto::{ct_eq, hmac_sha256, hmac_sha384, hmac_sha512};
+use orion_codec::{JsonValue, to_json_string};
+use orion_crypto::{SecretBox, ct_eq, hmac_sha256, hmac_sha384, hmac_sha512};
 
 use crate::error::AccessFailure;
+use crate::jwt_policy::{
+    JwtLimits, min_hmac_secret_len, parse_and_validate_header_with_typ,
+    validate_claims_json_with_policy,
+};
 use crate::jwt_replay::{JwtReplay, replay_jwt};
 
 pub use crate::jwt_claims::TokenClaims;
-
-// Strict JOSE header policy shared by HMAC and asymmetric verification so the
-// two paths cannot drift apart. Returns `(alg, kid)` from the unverified header.
-pub(crate) fn parse_and_validate_header(
-    hdr_b64: &str,
-    allowed_algs: &[&str],
-) -> Result<(String, String), AccessFailure> {
-    let hdr_bytes = b64url_decode(hdr_b64)?;
-    let hdr_str = core::str::from_utf8(&hdr_bytes).map_err(|_e| AccessFailure::InvalidToken)?;
-    let JsonValue::Object(hdr) = parse_json(hdr_str).map_err(|_e| AccessFailure::InvalidToken)? else {
-        return Err(AccessFailure::InvalidToken);
-    };
-    reject_unsafe_header(&hdr)?;
-    let Some(JsonValue::String(alg)) = hdr.get("alg") else {
-        return Err(AccessFailure::TokenAlgorithmRejected);
-    };
-    if !allowed_algs.contains(&alg.as_str()) {
-        return Err(AccessFailure::TokenAlgorithmRejected);
-    }
-    match hdr.get("kid") {
-        Some(JsonValue::String(kid)) if is_valid_kid(kid) => Ok((alg.clone(), kid.clone())),
-        _ => Err(AccessFailure::SignatureMismatch),
-    }
-}
-
-// Claim validation after signature verification, shared by both verifier paths.
-pub(crate) fn validate_claims_json(
-    pay_str: &str,
-    expected_purpose: &str,
-    now_secs: u64,
-    expected_issuer: Option<&str>,
-    expected_audience: Option<&str>,
-) -> Result<TokenClaims, AccessFailure> {
-    let JsonValue::Object(pay) = parse_json(pay_str).map_err(|_e| AccessFailure::InvalidToken)? else {
-        return Err(AccessFailure::InvalidToken);
-    };
-    let sub = match pay.get("sub") {
-        Some(JsonValue::String(s)) if !s.is_empty() => s.clone(),
-        _ => return Err(AccessFailure::InvalidToken),
-    };
-    let purpose = match pay.get("purpose") {
-        Some(JsonValue::String(p)) => p.clone(),
-        _ => return Err(AccessFailure::InvalidToken),
-    };
-    if purpose != expected_purpose {
-        return Err(AccessFailure::Forbidden);
-    }
-    let exp = extract_u64(&pay, "exp")?;
-    if now_secs >= exp {
-        return Err(AccessFailure::TokenExpired);
-    }
-    let iat = extract_u64(&pay, "iat").unwrap_or(0);
-    let auth_time = extract_u64(&pay, "auth_time").unwrap_or(iat);
-
-    let iss = match pay.get("iss") {
-        Some(JsonValue::String(value)) => Some(value.clone()),
-        None => None,
-        _ => return Err(AccessFailure::InvalidToken),
-    };
-    let aud = match pay.get("aud") {
-        Some(JsonValue::String(value)) => Some(value.clone()),
-        None => None,
-        _ => return Err(AccessFailure::InvalidToken),
-    };
-    let nbf = match pay.get("nbf") {
-        Some(value) => Some(as_u64(value)?),
-        None => None,
-    };
-    if nbf.is_some_and(|not_before| not_before > now_secs) {
-        return Err(AccessFailure::InvalidToken);
-    }
-    if expected_issuer.is_some_and(|expected| iss.as_deref() != Some(expected)) {
-        return Err(AccessFailure::InvalidToken);
-    }
-    if expected_audience.is_some_and(|expected| aud.as_deref() != Some(expected)) {
-        return Err(AccessFailure::InvalidToken);
-    }
-
-    let (tenant_id, roles) = crate::jwt_claims::parse_identity_claims(&pay)?;
-
-    Ok(TokenClaims {
-        sub,
-        purpose,
-        iat,
-        exp,
-        auth_time,
-        iss,
-        aud,
-        nbf,
-        tenant_id,
-        roles,
-    })
-}
-
-pub(crate) use crate::jwt_claims::{as_u64, extract_u64};
+pub(crate) use crate::jwt_policy::{parse_and_validate_header, validate_claims_json};
 
 /// Computes the HMAC tag for `alg` (`HS256`/`HS384`/`HS512`).
 ///
@@ -151,14 +29,35 @@ fn mac_for_alg(secret: &[u8], alg: &str, input: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Strict HS256/HS384/HS512 JWT issuer and verifier with key-id pinning.
-#[derive(Clone)]
+/// Strict HS256/HS384/HS512 JWT issuer and verifier with key-id pinning
+/// and zeroizing secret storage.
 pub struct TokenIssuer {
     key_id: String,
-    secret: Vec<u8>,
-    previous_secret: Option<(Vec<u8>, u64)>,
+    secret: SecretBox,
+    previous_secret: Option<(SecretBox, u64)>,
     expected_issuer: Option<String>,
     expected_audience: Option<String>,
+    leeway_secs: u64,
+    required_typ: Option<String>,
+    limits: JwtLimits,
+}
+
+impl Clone for TokenIssuer {
+    fn clone(&self) -> Self {
+        Self {
+            key_id: self.key_id.clone(),
+            secret: self.secret.with_exposed(SecretBox::from_slice),
+            previous_secret: self
+                .previous_secret
+                .as_ref()
+                .map(|(sec, exp)| (sec.with_exposed(SecretBox::from_slice), *exp)),
+            expected_issuer: self.expected_issuer.clone(),
+            expected_audience: self.expected_audience.clone(),
+            leeway_secs: self.leeway_secs,
+            required_typ: self.required_typ.clone(),
+            limits: self.limits,
+        }
+    }
 }
 
 impl core::fmt::Debug for TokenIssuer {
@@ -169,6 +68,9 @@ impl core::fmt::Debug for TokenIssuer {
             .field("previous_secret", &self.previous_secret.as_ref().map(|(_, exp)| exp))
             .field("expected_issuer", &self.expected_issuer)
             .field("expected_audience", &self.expected_audience)
+            .field("leeway_secs", &self.leeway_secs)
+            .field("required_typ", &self.required_typ)
+            .field("limits", &self.limits)
             .finish()
     }
 }
@@ -176,13 +78,69 @@ impl core::fmt::Debug for TokenIssuer {
 impl TokenIssuer {
  /// Creates a [`TokenIssuer`] bound to `key_id` and `secret`.
     pub fn new(key_id: impl Into<String>, secret: impl Into<Vec<u8>>) -> Self {
+        let mut raw = secret.into();
+        let boxed = SecretBox::from_slice(&raw);
+        raw.fill(0);
+        core::hint::black_box(&raw);
         Self {
             key_id: key_id.into(),
-            secret: secret.into(),
+            secret: boxed,
             previous_secret: None,
             expected_issuer: None,
             expected_audience: None,
+            leeway_secs: 0,
+            required_typ: None,
+            limits: JwtLimits::default(),
         }
+    }
+
+    /// Creates a [`TokenIssuer`] enforcing RFC 7518 §3.2 minimum HMAC key
+    /// lengths (`HS256` >= 32 B, `HS384` >= 48 B, `HS512` >= 64 B).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccessFailure::TokenAlgorithmRejected`] for unsupported algorithms
+    /// or [`AccessFailure::InvalidToken`] when `secret` is shorter than the floor.
+    pub fn new_strict(
+        key_id: impl Into<String>,
+        secret: &[u8],
+        alg: &str,
+    ) -> Result<Self, AccessFailure> {
+        let min_len = min_hmac_secret_len(alg).ok_or(AccessFailure::TokenAlgorithmRejected)?;
+        if secret.len() < min_len {
+            return Err(AccessFailure::InvalidToken);
+        }
+        Ok(Self {
+            key_id: key_id.into(),
+            secret: SecretBox::from_slice(secret),
+            previous_secret: None,
+            expected_issuer: None,
+            expected_audience: None,
+            leeway_secs: 0,
+            required_typ: None,
+            limits: JwtLimits::default(),
+        })
+    }
+
+    /// Configures clock skew leeway in seconds for `exp` and `nbf`.
+    #[must_use]
+    pub const fn with_leeway_secs(mut self, leeway_secs: u64) -> Self {
+        self.leeway_secs = leeway_secs;
+        self
+    }
+
+    /// Requires the JOSE `typ` header to match `required_typ` after RFC 8725 normalization.
+    #[must_use]
+    pub fn with_required_typ(mut self, required_typ: impl Into<String>) -> Self {
+        self.required_typ = Some(required_typ.into());
+        self
+    }
+
+    /// Overrides the pre-decode [`JwtLimits`] enforced during verification.
+    #[must_use]
+    pub const fn with_limits(mut self, limits: JwtLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Configures a previous secret valid until `grace_until_secs` (rotation window).
@@ -203,7 +161,11 @@ impl TokenIssuer {
     /// ```
     #[must_use]
     pub fn with_previous_secret(mut self, secret: impl Into<Vec<u8>>, grace_until_secs: u64) -> Self {
-        self.previous_secret = Some((secret.into(), grace_until_secs));
+        let mut raw = secret.into();
+        let boxed = SecretBox::from_slice(&raw);
+        raw.fill(0);
+        core::hint::black_box(&raw);
+        self.previous_secret = Some((boxed, grace_until_secs));
         self
     }
 
@@ -310,7 +272,9 @@ impl TokenIssuer {
         let mut signing_input = b64url_encode(hdr_json.as_bytes());
         signing_input.push('.');
         signing_input.push_str(&b64url_encode(pay_json.as_bytes()));
-        let sig = mac_for_alg(&self.secret, alg, signing_input.as_bytes());
+        let sig = self
+            .secret
+            .with_exposed(|sec| mac_for_alg(sec, alg, signing_input.as_bytes()));
         signing_input.push('.');
         signing_input.push_str(&b64url_encode(&sig));
         Ok(signing_input)
@@ -377,15 +341,22 @@ impl TokenIssuer {
         if parts.next().is_some() {
             return Err(AccessFailure::InvalidToken);
         }
-        let (_alg, kid) = parse_and_validate_header(hdr_b64, &[expected_alg])?;
+        self.limits.check_segments(token, hdr_b64, pay_b64)?;
+        let (_alg, kid) = parse_and_validate_header_with_typ(
+            hdr_b64,
+            &[expected_alg],
+            self.required_typ.as_deref(),
+        )?;
         if kid != self.key_id {
             return Err(AccessFailure::SignatureMismatch);
         }
         let sig_bytes = b64url_decode(sig_b64)?;
-        let signing_input = alloc::format!("{hdr_b64}.{pay_b64}");
-        let matches_secret = |secret: &[u8]| {
-            let expected_sig = mac_for_alg(secret, expected_alg, signing_input.as_bytes());
-            sig_bytes.len() == expected_sig.len() && ct_eq(&sig_bytes, &expected_sig)
+        let signing_input = &token[..hdr_b64.len() + 1 + pay_b64.len()];
+        let matches_secret = |secret: &SecretBox| {
+            secret.with_exposed(|sec| {
+                let expected_sig = mac_for_alg(sec, expected_alg, signing_input.as_bytes());
+                sig_bytes.len() == expected_sig.len() && ct_eq(&sig_bytes, &expected_sig)
+            })
         };
         let grace_valid = self
             .previous_secret
@@ -402,12 +373,14 @@ impl TokenIssuer {
         }
         let pay_bytes = b64url_decode(pay_b64)?;
         let pay_str = core::str::from_utf8(&pay_bytes).map_err(|_e| AccessFailure::InvalidToken)?;
-        validate_claims_json(
+        validate_claims_json_with_policy(
             pay_str,
             expected_purpose,
             now_secs,
             self.expected_issuer.as_deref(),
             self.expected_audience.as_deref(),
+            self.leeway_secs,
+            self.limits.audience_item_cap,
         )
     }
 }

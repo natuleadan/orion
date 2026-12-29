@@ -45,31 +45,9 @@ pub enum SessionState {
     Expired,
 }
 
-/// Traffic policy fixed when a session is constructed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PqSessionConfig {
-    /// Hard rejection deadline in monotonic milliseconds.
-    pub reject_after_ms: Option<u64>,
-}
-
-impl PqSessionConfig {
-    /// Creates a config without a hard rejection deadline.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { reject_after_ms: None }
-    }
-    /// Sets the hard rejection deadline.
-    #[must_use]
-    pub const fn with_reject_after(mut self, at_ms: u64) -> Self {
-        self.reject_after_ms = Some(at_ms);
-        self
-    }
-}
-impl Default for PqSessionConfig {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+#[path = "session_config.rs"]
+mod session_config;
+pub use session_config::PqSessionConfig;
 
 /// A directional, replay-protected AEAD session bound to hybrid keys.
 pub struct PqSession {
@@ -83,6 +61,7 @@ pub struct PqSession {
     epoch: u64,
     expires_at_ms: u64,
     reject_after_ms: Option<u64>,
+    rekey_after_records: Option<u64>,
     state: SessionState,
 }
 
@@ -173,6 +152,7 @@ impl PqSession {
             epoch: 0,
             expires_at_ms: clock.now_ms().saturating_add(lifetime_ms),
             reject_after_ms: config.reject_after_ms,
+            rekey_after_records: config.rekey_after_records,
             state: SessionState::Active,
         }
     }
@@ -231,7 +211,9 @@ impl PqSession {
     /// Returns [`WireError::SessionExpired`], [`WireError::RotationRequired`] or [`WireError::InvalidSessionState`].
     pub fn send(&mut self, plaintext: &[u8], clock: &dyn MonotonicClockPort) -> Result<Vec<u8>, WireError> {
         self.ensure_active(clock)?;
-        if self.tx_seq == u64::MAX {
+        if self.tx_seq == u64::MAX
+            || self.rekey_after_records.is_some_and(|cap| self.tx_seq >= cap)
+        {
             return Err(WireError::RotationRequired);
         }
         self.tx_seq = self.tx_seq.saturating_add(1);

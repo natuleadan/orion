@@ -223,6 +223,7 @@ impl<P: JwksProvider, V: JwksSignatureVerifier> AsymmetricJwtVerifier<P, V> {
         if parts.next().is_some() {
             return Err(AccessFailure::InvalidToken);
         }
+        crate::jwt_policy::JwtLimits::default().check_segments(token, hdr_b64, pay_b64)?;
         let (alg, kid) = parse_and_validate_header(
             hdr_b64,
             &[

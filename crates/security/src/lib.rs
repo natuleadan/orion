@@ -24,6 +24,7 @@ pub mod policies;
 #[cfg(feature = "alloc")]
 pub mod profiles;
 pub mod ssrf;
+pub mod url_norm;
 pub mod webhook;
 
 pub use error::SecurityError;
@@ -59,4 +60,5 @@ pub use policies::{
 #[cfg(feature = "alloc")]
 pub use profiles::{SsrfProfile, TrustedCidrs, VlanSsrfPolicy};
 pub use ssrf::{SsrfPolicy, fuzz_parse_ssrf};
+pub use url_norm::{normalize_host_ascii, punycode_decode_label, punycode_encode_label, remove_dot_segments};
 pub use webhook::{WEBHOOK_REPLAY_WINDOW_MS, WebhookIdCache, fuzz_parse_webhook, verify_webhook_signature};

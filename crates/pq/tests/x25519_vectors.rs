@@ -79,12 +79,30 @@ fn rfc_section_6_1_diffie_hellman() {
 #[test]
 fn all_zero_peer_is_rejected_fail_closed() {
     let secret = X25519SecretKey::from_bytes([0x42; 32]);
-    let zero = X25519PublicKey::from_bytes([0x00; 32]);
-    assert_eq!(
-        secret.agree(&zero),
-        Err(PqError::AllZeroSharedSecret),
-        "small-order input must fail closed"
-    );
+    let low_order_points = [
+        // 0
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        // 1
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        // Order-8 point (u = 325606250916557431795983626356110631294008115727848805560023387167927233504)
+        "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+        // Order-8 point (u = 39382357235489614581723060781553021112529911719440698176882885853963445705823)
+        "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+        // p - 1
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        // p (non-canonical 0)
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        // p + 1 (non-canonical 1)
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    ];
+    for hex_pt in low_order_points {
+        let peer = X25519PublicKey::from_bytes(decode::<32>(hex_pt));
+        assert_eq!(
+            secret.agree(&peer),
+            Err(PqError::AllZeroSharedSecret),
+            "low-order X25519 point {hex_pt} must fail closed"
+        );
+    }
 }
 
 #[test]

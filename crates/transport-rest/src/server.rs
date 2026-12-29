@@ -294,60 +294,21 @@ impl ReadPhaseTimeout {
     }
 }
 
-/// Validates and builds an internal TLS acceptor under `feature = "tls"`.
-///
-/// A `Tls13` minimum pins the acceptor to TLS 1.3; the default keeps rustls
-/// behavior byte-for-byte.
+/// Sovereign SNI and ALPN TLS acceptor builder under `feature = "tls"`.
+#[cfg(feature = "tls")]
+#[path = "server_tls.rs"]
+pub mod server_tls;
+#[cfg(feature = "tls")]
+pub use server_tls::{ServerTlsOptions, SniCertConfig, build_tls_acceptor_with_options};
+
+/// Builds a `tokio_rustls::TlsAcceptor` from sovereign PEM bytes and optional mTLS CA.
 ///
 /// # Errors
 ///
 /// Returns [`RestError::TlsConfigError`] if PEM certificates, keys, or client CA fail to parse.
 #[cfg(feature = "tls")]
 pub fn build_tls_acceptor(cfg: &ServerTlsConfig) -> Result<tokio_rustls::TlsAcceptor, RestError> {
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    use std::sync::Arc;
-
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cfg.cert_chain_pem)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_e| RestError::TlsConfigError)?;
-    let key = PrivateKeyDer::from_pem_slice(&cfg.private_key_pem)
-        .map_err(|_e| RestError::TlsConfigError)?;
-
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let wants_verifier = match cfg.min_tls_version {
-        TlsMinVersion::Tls12 => rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
-            .with_protocol_versions(tls_protocol_versions(TlsMinVersion::Tls12))
-            .map_err(|_err| RestError::TlsConfigError)?,
-        TlsMinVersion::Tls13 => rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
-            .with_protocol_versions(tls_protocol_versions(TlsMinVersion::Tls13))
-            .map_err(|_err| RestError::TlsConfigError)?,
-    };
-    let mut server_cfg = if let Some(ref ca_pem) = cfg.client_ca_pem {
-        let mut roots = rustls::RootCertStore::empty();
-        for ca in CertificateDer::pem_slice_iter(ca_pem) {
-            let der = ca.map_err(|_e| RestError::TlsConfigError)?;
-            roots.add(der).map_err(|_e| RestError::TlsConfigError)?;
-        }
-        let verifier =
-            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
-                .build()
-                .map_err(|_e| RestError::TlsConfigError)?;
-        wants_verifier
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(certs, key)
-            .map_err(|_e| RestError::TlsConfigError)?
-    } else {
-        wants_verifier
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|_e| RestError::TlsConfigError)?
-    };
-    // Early data stays off unless the configuration opted in
-    // explicitly (replayable by construction, never a default drift).
-    server_cfg.max_early_data_size = if cfg.enable_early_data { 64 * 1024 } else { 0 };
-    server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg)))
+    build_tls_acceptor_with_options(&ServerTlsOptions::new(cfg.clone()))
 }
 
 #[cfg(feature = "tls")]
@@ -356,21 +317,9 @@ pub mod pkcs12_source;
 #[cfg(feature = "tls")]
 pub use pkcs12_source::server_tls_config_from_pkcs12;
 
-/// Maps a sovereign minimum to rustls protocol versions.
-#[cfg(feature = "tls")]
-fn tls_protocol_versions(min: TlsMinVersion) -> &'static [&'static rustls::SupportedProtocolVersion] {
-    static TLS12_UP: [&rustls::SupportedProtocolVersion; 2] =
-        [&rustls::version::TLS12, &rustls::version::TLS13];
-    static TLS13_ONLY: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
-    match min {
-        TlsMinVersion::Tls12 => &TLS12_UP,
-        TlsMinVersion::Tls13 => &TLS13_ONLY,
-    }
-}
-
 #[cfg(all(test, feature = "tls"))]
 mod tests {
-    use super::tls_protocol_versions;
+    use super::server_tls::tls_protocol_versions;
     use super::TlsMinVersion;
 
     #[test]

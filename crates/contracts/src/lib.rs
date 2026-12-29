@@ -51,7 +51,7 @@ pub mod kv_port;
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub use kv_port::{ByteKvStore, KvConnectionPort};
 pub use build_info::BuildInfo;
-pub use secret::Secret;
+pub use secret::{Redacted, Secret};
 #[cfg(feature = "alloc")]
 pub use secret::SecretText;
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
@@ -62,6 +62,7 @@ pub mod build_info;
 pub mod secret;
 pub mod schema;
 pub mod types;
+pub mod uuid_seq;
 pub mod validation;
 
 #[cfg(any(test, feature = "test-util"))]
@@ -72,6 +73,7 @@ pub use inline_vec::InlineVec;
 #[cfg(feature = "slot-map")]
 pub use slot_map::{SlotKey, SlotMap};
 pub use decimal::RoundingMode;
+pub use uuid_seq::UuidV7Sequence;
 pub use audit::{SecurityAuditEvent, SecurityAuditKind};
 pub use context::{Clock, CorrelationId, EntropySource, MonotonicClockPort, ProjectionRole, ReadConsistency, TenantScope};
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
