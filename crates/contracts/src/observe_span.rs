@@ -10,6 +10,41 @@ use super::TraceContext;
 /// Maximum number of attributes stored on one [`FinishedSpan`].
 pub const FINISHED_SPAN_MAX_ATTRIBUTES: usize = 4;
 
+/// OTLP span kind (`0` unspecified through `5` consumer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+#[repr(u8)]
+pub enum SpanKind {
+    /// Unspecified (`0`).
+    #[default]
+    Unspecified = 0,
+    /// Internal operation (`1`).
+    Internal = 1,
+    /// Inbound server request (`2`).
+    Server = 2,
+    /// Outbound client request (`3`).
+    Client = 3,
+    /// Message producer (`4`).
+    Producer = 4,
+    /// Message consumer (`5`).
+    Consumer = 5,
+}
+
+impl SpanKind {
+    /// Returns the numeric OTLP span kind code (`0..=5`).
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Unspecified => 0,
+            Self::Internal => 1,
+            Self::Server => 2,
+            Self::Client => 3,
+            Self::Producer => 4,
+            Self::Consumer => 5,
+        }
+    }
+}
+
 /// Closed value of one [`FinishedSpanAttribute`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -18,6 +53,10 @@ pub enum FinishedSpanAttributeValue {
     Text(&'static str),
     /// Integer value.
     Integer(i64),
+    /// Boolean value.
+    Bool(bool),
+    /// IEEE 754 `f64` bit pattern.
+    FloatBits(u64),
 }
 
 /// One key-value attribute carried by a [`FinishedSpan`].
@@ -49,6 +88,10 @@ pub struct FinishedSpan {
     pub duration_ms: u64,
     /// Terminal HTTP-like status class of the span.
     pub status: u16,
+    /// OTLP span kind (defaults to [`SpanKind::Unspecified`]).
+    pub kind: SpanKind,
+    /// W3C trace flags octet (e.g., `0x01` sampled, `0x02` random).
+    pub trace_flags: u8,
     /// Closed attributes in insertion order; empty-key slots are unused.
     pub attributes: [FinishedSpanAttribute; FINISHED_SPAN_MAX_ATTRIBUTES],
 }
@@ -71,6 +114,8 @@ impl FinishedSpan {
             end_unix_nano,
             duration_ms: end_unix_nano.saturating_sub(start_unix_nano) / 1_000_000,
             status,
+            kind: SpanKind::Unspecified,
+            trace_flags: 0,
             attributes: [EMPTY_ATTRIBUTE; FINISHED_SPAN_MAX_ATTRIBUTES],
         }
     }
@@ -105,6 +150,20 @@ impl FinishedSpan {
     #[must_use]
     pub const fn with_parent_span_id(mut self, parent_span_id: [u8; 8]) -> Self {
         self.parent_span_id = Some(parent_span_id);
+        self
+    }
+
+    /// Sets the OTLP [`SpanKind`] on this finished span.
+    #[must_use]
+    pub const fn with_kind(mut self, kind: SpanKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    /// Sets the W3C trace flags octet on this finished span.
+    #[must_use]
+    pub const fn with_trace_flags(mut self, flags: u8) -> Self {
+        self.trace_flags = flags;
         self
     }
 

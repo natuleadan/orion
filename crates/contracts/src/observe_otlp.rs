@@ -19,7 +19,7 @@ use crate::LogSink;
 use crate::error::DomainError;
 
 use super::{
-    ExportOutcome, FinishedSpan, FinishedSpanAttributeValue, SpanExporter, TraceState,
+    ExportOutcome, FinishedSpan, FinishedSpanAttributeValue, SpanExporter, SpanKind, TraceState,
 };
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -142,7 +142,13 @@ fn render_batch_with_service(
         push_hex(&mut out, &span.context.span_id);
         out.push_str("\",\"name\":\"");
         push_escaped(&mut out, span.name);
-        out.push_str("\",\"startTimeUnixNano\":\"");
+        if span.kind == SpanKind::Unspecified {
+            out.push_str("\",\"startTimeUnixNano\":\"");
+        } else {
+            out.push_str("\",\"kind\":");
+            out.push(char::from(HEX[usize::from(span.kind.code())]));
+            out.push_str(",\"startTimeUnixNano\":\"");
+        }
         out.push_str(&span.start_unix_nano.to_string());
         out.push_str("\",\"endTimeUnixNano\":\"");
         out.push_str(&span.end_unix_nano.to_string());
@@ -165,13 +171,26 @@ fn render_batch_with_service(
             match attribute.value {
                 FinishedSpanAttributeValue::Text(text) => {
                     out.push_str("\"stringValue\":\"");
-                    push_escaped(&mut out, text);
+                    push_escaped_redacted(&mut out, attribute.key, text);
                     out.push('"');
                 }
                 FinishedSpanAttributeValue::Integer(value) => {
                     out.push_str("\"intValue\":\"");
                     out.push_str(&value.to_string());
                     out.push('"');
+                }
+                FinishedSpanAttributeValue::Bool(flag) => {
+                    out.push_str("\"boolValue\":");
+                    out.push_str(if flag { "true" } else { "false" });
+                }
+                FinishedSpanAttributeValue::FloatBits(bits) => {
+                    let val = f64::from_bits(bits);
+                    if val.is_finite() {
+                        out.push_str("\"doubleValue\":");
+                        out.push_str(&val.to_string());
+                    } else {
+                        out.push_str("\"stringValue\":\"non-finite\"");
+                    }
                 }
             }
             out.push_str("}}");
@@ -193,6 +212,42 @@ fn render_batch_with_service(
 /// Maps an HTTP-like status to an OTLP status code digit (`0` unset, `2` error).
 const fn status_code(status: u16) -> u8 {
     if status >= 400 { 2 } else { 0 }
+}
+
+pub(super) fn push_hex_lower(out: &mut String, bytes: &[u8]) {
+    push_hex(out, bytes);
+}
+
+pub(super) fn push_escaped_json(out: &mut String, value: &str) {
+    push_escaped(out, value);
+}
+
+pub(super) fn push_escaped_redacted(out: &mut String, key: &str, value: &str) {
+    let lower_key = key.to_ascii_lowercase();
+    if lower_key.contains("password")
+        || lower_key.contains("passwd")
+        || lower_key.contains("secret")
+        || lower_key.contains("token")
+        || lower_key.contains("authorization")
+        || lower_key.contains("api_key")
+        || lower_key.contains("api-key")
+        || lower_key.contains("apikey")
+        || lower_key.contains("cookie")
+        || lower_key.contains("credential")
+    {
+        out.push_str("[REDACTED]");
+        return;
+    }
+    let trimmed_lower = value.trim_start().to_ascii_lowercase();
+    if trimmed_lower.starts_with("bearer ")
+        || trimmed_lower.starts_with("basic ")
+        || trimmed_lower.contains(" bearer ")
+        || trimmed_lower.contains(" basic ")
+    {
+        out.push_str("[REDACTED]");
+        return;
+    }
+    push_escaped(out, value);
 }
 
 fn push_hex(out: &mut String, bytes: &[u8]) {
@@ -377,5 +432,22 @@ mod tests {
         let lines = captured.lock().expect("lock");
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("\"service.name\",\"value\":{\"stringValue\":\"billing\"}"));
+    }
+
+    #[test]
+    fn redacts_sensitive_span_attributes_and_renders_kind_bool_and_float() {
+        use super::{FinishedSpanAttributeValue, SpanKind};
+        let s = span(200, 2)
+            .with_kind(SpanKind::Server)
+            .with_attribute("authorization", FinishedSpanAttributeValue::Text("Bearer sk_live_canary_9876543210"))
+            .with_attribute("note", FinishedSpanAttributeValue::Text("Basic dXNlcjpwYXNz"))
+            .with_attribute("ok", FinishedSpanAttributeValue::Bool(true))
+            .with_attribute("ratio", FinishedSpanAttributeValue::FloatBits(1.5_f64.to_bits()));
+        let rendered = render_batch(&[s], None);
+        assert!(rendered.contains("\"kind\":2"), "server kind rendered: {rendered}");
+        assert!(rendered.contains("\"boolValue\":true"), "bool rendered: {rendered}");
+        assert!(rendered.contains("\"doubleValue\":1.5"), "double rendered: {rendered}");
+        assert!(!rendered.contains("sk_live_canary_9876543210"), "secret redacted: {rendered}");
+        assert!(!rendered.contains("dXNlcjpwYXNz"), "basic redacted: {rendered}");
     }
 }

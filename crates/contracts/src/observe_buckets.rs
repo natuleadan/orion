@@ -82,6 +82,84 @@ impl DurationBuckets {
         }
     }
 
+    /// Constructs `count` linearly spaced bounds: `start_ms + i * width_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] if `count == 0`, `count > MAX_DURATION_BUCKETS`,
+    /// `start_ms == 0`, `width_ms == 0`, or arithmetic overflows `u64`.
+    pub fn linear(start_ms: u64, width_ms: u64, count: usize) -> Result<Self, DomainError> {
+        if count == 0 || count > MAX_DURATION_BUCKETS || start_ms == 0 || width_ms == 0 {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "buckets_invalid",
+                "invalid linear duration bucket parameters",
+            ));
+        }
+        let mut raw = [0_u64; MAX_DURATION_BUCKETS];
+        let mut current = start_ms;
+        for (idx, slot) in raw.iter_mut().take(count).enumerate() {
+            if idx > 0 {
+                current = current.checked_add(width_ms).ok_or_else(|| {
+                    DomainError::new(ErrorKind::InvalidInput, "buckets_invalid", "bucket bound overflow")
+                })?;
+            }
+            *slot = current;
+        }
+        Self::new(&raw[..count])
+    }
+
+    /// Constructs `count` exponentially spaced bounds multiplied by `factor_num / factor_den`.
+    ///
+    /// Uses pure integer rational scaling so `#![no_std]` targets require no libm.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] if `count == 0`, `count > MAX_DURATION_BUCKETS`,
+    /// `start_ms == 0`, `factor_den == 0`, `factor_num <= factor_den`, or bounds fail to increase.
+    pub fn exponential(
+        start_ms: u64,
+        factor_num: u64,
+        factor_den: u64,
+        count: usize,
+    ) -> Result<Self, DomainError> {
+        if count == 0
+            || count > MAX_DURATION_BUCKETS
+            || start_ms == 0
+            || factor_den == 0
+            || factor_num <= factor_den
+        {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "buckets_invalid",
+                "invalid exponential duration bucket parameters",
+            ));
+        }
+        let mut raw = [0_u64; MAX_DURATION_BUCKETS];
+        let mut current = start_ms;
+        for (idx, slot) in raw.iter_mut().take(count).enumerate() {
+            if idx > 0 {
+                let scaled = u128::from(current)
+                    .checked_mul(u128::from(factor_num))
+                    .map(|p| p / u128::from(factor_den))
+                    .and_then(|q| u64::try_from(q).ok())
+                    .ok_or_else(|| {
+                        DomainError::new(ErrorKind::InvalidInput, "buckets_invalid", "bucket bound overflow")
+                    })?;
+                if scaled <= current {
+                    return Err(DomainError::new(
+                        ErrorKind::InvalidInput,
+                        "buckets_unordered",
+                        "exponential factor must strictly increase bounds",
+                    ));
+                }
+                current = scaled;
+            }
+            *slot = current;
+        }
+        Self::new(&raw[..count])
+    }
+
     /// Returns the number of validated buckets.
     #[must_use]
     pub const fn len(&self) -> usize {
@@ -200,5 +278,18 @@ mod tests {
         assert_eq!(classes.client_error, 1, "one 4xx");
         assert_eq!(classes.server_error, 1, "one 5xx");
         assert_eq!(metrics.snapshot_total().requests, 4, "other still counted");
+    }
+
+    #[test]
+    fn linear_and_exponential_builders_validate_and_generate_bounds() {
+        let lin = DurationBuckets::linear(10, 20, 4).expect("linear");
+        assert_eq!(lin.as_slice(), &[10, 30, 50, 70]);
+        assert!(DurationBuckets::linear(0, 10, 3).is_err());
+        assert!(DurationBuckets::linear(10, 0, 3).is_err());
+
+        let exp = DurationBuckets::exponential(5, 2, 1, 5).expect("exp");
+        assert_eq!(exp.as_slice(), &[5, 10, 20, 40, 80]);
+        assert!(DurationBuckets::exponential(5, 1, 1, 3).is_err());
+        assert!(DurationBuckets::exponential(5, 2, 0, 3).is_err());
     }
 }

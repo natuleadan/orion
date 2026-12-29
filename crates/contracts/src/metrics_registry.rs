@@ -29,9 +29,19 @@ use crate::error::{DomainError, ErrorKind};
 use crate::observe::{DurationBuckets, MAX_DURATION_BUCKETS};
 
 #[cfg(all(feature = "alloc", feature = "std"))]
+#[path = "metrics_float.rs"]
+mod float;
+#[cfg(all(feature = "alloc", feature = "std"))]
+#[path = "metrics_openmetrics.rs"]
+mod openmetrics;
+#[cfg(all(feature = "alloc", feature = "std"))]
 #[path = "metrics_registry_render.rs"]
 mod render;
 
+#[cfg(all(feature = "alloc", feature = "std"))]
+pub use float::{MetricFloatCounter, MetricFloatGauge};
+#[cfg(all(feature = "alloc", feature = "std"))]
+pub use openmetrics::CONTENT_TYPE_OPENMETRICS;
 use render::{validate_labels, validate_name};
 
 /// Maximum label series retained per metric name.
@@ -46,10 +56,19 @@ struct SeriesKey {
     labels: Vec<(String, String)>,
 }
 
-fn kind_tag(kind: &MetricKind) -> &'static str {
+fn exact_kind_tag(kind: &MetricKind) -> &'static str {
     match kind {
         MetricKind::Counter(_) => "counter",
+        MetricKind::FloatCounter(_) => "float_counter",
         MetricKind::Gauge(_) => "gauge",
+        MetricKind::FloatGauge(_) => "float_gauge",
+        MetricKind::Histogram(_) => "histogram",
+    }
+}
+fn kind_tag(kind: &MetricKind) -> &'static str {
+    match kind {
+        MetricKind::Counter(_) | MetricKind::FloatCounter(_) => "counter",
+        MetricKind::Gauge(_) | MetricKind::FloatGauge(_) => "gauge",
         MetricKind::Histogram(_) => "histogram",
     }
 }
@@ -190,10 +209,24 @@ impl MetricHistogram {
 
     /// Records one duration observation in microseconds without truncating sub-millisecond sums.
     pub fn record_us(&self, duration_us: u64) {
-        self.count.fetch_add(1, Ordering::Relaxed);
-        self.sum_us.fetch_add(duration_us, Ordering::Relaxed);
         let index = self.buckets.bucket_for_us(duration_us).unwrap_or(self.buckets.len());
-        self.counts[index].fetch_add(1, Ordering::Relaxed);
+        self.counts[index].fetch_add(1, Ordering::Release);
+        self.sum_us.fetch_add(duration_us, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Release);
+    }
+
+    /// Captures a single-pass bucket array copy so exported cumulative counts stay
+    /// non-decreasing and the `+Inf` bucket matches the sample total under concurrency.
+    pub(super) fn monotonic_snapshot(&self) -> ([u64; MAX_DURATION_BUCKETS + 1], u64, u64) {
+        let mut counts = [0_u64; MAX_DURATION_BUCKETS + 1];
+        let mut total = 0_u64;
+        for (idx, slot) in counts.iter_mut().take(self.buckets.len() + 1).enumerate() {
+            let val = self.counts[idx].load(Ordering::Acquire);
+            *slot = val;
+            total = total.saturating_add(val);
+        }
+        let sum = self.sum_us.load(Ordering::Acquire);
+        (counts, total, sum)
     }
 
     /// Records one duration observation from a [`core::time::Duration`].
@@ -228,7 +261,9 @@ impl core::fmt::Debug for MetricHistogram {
 
 enum MetricKind {
     Counter(Arc<MetricCounter>),
+    FloatCounter(Arc<MetricFloatCounter>),
     Gauge(Arc<MetricGauge>),
+    FloatGauge(Arc<MetricFloatGauge>),
     Histogram(Arc<MetricHistogram>),
 }
 
@@ -241,28 +276,21 @@ pub struct InstrumentCatalog {
 impl InstrumentCatalog {
     /// Creates an empty registry bounded by [`MAX_TOTAL_SERIES`].
     #[must_use]
-    pub fn new() -> Self {
-        Self::with_max_total_series(MAX_TOTAL_SERIES)
-    }
-
+    pub fn new() -> Self { Self::with_max_total_series(MAX_TOTAL_SERIES) }
     /// Creates an empty registry capped at `max_total_series` distinct series.
     #[must_use]
     pub fn with_max_total_series(max_total_series: usize) -> Self {
         Self { inner: Mutex::new(BTreeMap::new()), max_total_series, max_series_per_metric: MAX_SERIES_PER_METRIC }
     }
-
     /// Sets the per-metric series cap (default [`MAX_SERIES_PER_METRIC`], minimum 1).
     #[must_use]
     pub fn with_max_series_per_metric(mut self, max_series_per_metric: usize) -> Self {
         self.max_series_per_metric = max_series_per_metric.max(1);
         self
     }
-
     /// Returns the number of registered series across all metrics.
     #[must_use]
-    pub fn total_series(&self) -> usize {
-        self.inner.lock().map_or(0, |inner| inner.len())
-    }
+    pub fn total_series(&self) -> usize { self.inner.lock().map_or(0, |inner| inner.len()) }
 
     /// Creates or retrieves the counter named `name` with no labels.
     ///
@@ -298,7 +326,7 @@ impl InstrumentCatalog {
                 _ => Err(conflict()),
             };
         }
-        self.ensure_insertable(&inner, &key, "counter")?;
+        self.ensure_insertable(&inner, &key, "counter", "counter")?;
         let created = Arc::new(MetricCounter::new(String::from(name), String::from(help), key.labels.clone()));
         inner.insert(key, MetricKind::Counter(Arc::clone(&created)));
         Ok(created)
@@ -338,7 +366,7 @@ impl InstrumentCatalog {
                 _ => Err(conflict()),
             };
         }
-        self.ensure_insertable(&inner, &key, "gauge")?;
+        self.ensure_insertable(&inner, &key, "gauge", "gauge")?;
         let created = Arc::new(MetricGauge::new(String::from(name), String::from(help), key.labels.clone()));
         inner.insert(key, MetricKind::Gauge(Arc::clone(&created)));
         Ok(created)
@@ -377,6 +405,13 @@ impl InstrumentCatalog {
         labels: &[(&str, &str)],
         buckets: DurationBuckets,
     ) -> Result<Arc<MetricHistogram>, DomainError> {
+        if labels.iter().any(|(k, _)| *k == "le") {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "METRICS_INVALID_LABEL",
+                "histogram label 'le' is reserved",
+            ));
+        }
         let key = Self::prepare(name, labels)?;
         let mut inner = self.lock()?;
         if let Some(existing) = inner.get(&key) {
@@ -385,7 +420,7 @@ impl InstrumentCatalog {
                 _ => Err(conflict()),
             };
         }
-        self.ensure_insertable(&inner, &key, "histogram")?;
+        self.ensure_insertable(&inner, &key, "histogram", "histogram")?;
         let created = Arc::new(MetricHistogram::new(String::from(name), String::from(help), key.labels.clone(), buckets));
         inner.insert(key, MetricKind::Histogram(Arc::clone(&created)));
         Ok(created)
@@ -400,12 +435,14 @@ impl InstrumentCatalog {
         &self,
         inner: &BTreeMap<SeriesKey, MetricKind>,
         key: &SeriesKey,
-        kind: &str,
+        exact_kind: &str,
+        family_kind: &str,
     ) -> Result<(), DomainError> {
+        openmetrics::check_suffix_collision(inner, &key.name, family_kind)?;
         let mut series = 0_usize;
         for (existing_key, existing) in inner {
             if existing_key.name == key.name {
-                if kind_tag(existing) != kind {
+                if exact_kind_tag(existing) != exact_kind {
                     return Err(conflict());
                 }
                 series += 1;
@@ -451,24 +488,8 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<InstrumentCatalog>();
     assert_send_sync::<MetricCounter>();
+    assert_send_sync::<MetricFloatCounter>();
     assert_send_sync::<MetricGauge>();
+    assert_send_sync::<MetricFloatGauge>();
     assert_send_sync::<MetricHistogram>();
 };
-
-#[cfg(test)]
-mod catalog_cap_tests {
-    use super::InstrumentCatalog;
-
-    #[test]
-    fn per_metric_series_cap_is_caller_supplied() {
-        let catalog = InstrumentCatalog::new().with_max_series_per_metric(2);
-        catalog.counter_labeled("jobs_total", "jobs", &[("state", "open")]).expect("first series");
-        catalog.counter_labeled("jobs_total", "jobs", &[("state", "done")]).expect("second series");
-        let rejected = catalog.counter_labeled("jobs_total", "jobs", &[("state", "failed")]);
-        assert!(rejected.is_err(), "third series exceeds the chosen per-metric cap");
-        let roomy = InstrumentCatalog::new().with_max_series_per_metric(3);
-        roomy.counter_labeled("jobs_total", "jobs", &[("state", "open")]).expect("first");
-        roomy.counter_labeled("jobs_total", "jobs", &[("state", "done")]).expect("second");
-        roomy.counter_labeled("jobs_total", "jobs", &[("state", "failed")]).expect("third within raised cap");
-    }
-}

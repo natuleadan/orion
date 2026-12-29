@@ -67,15 +67,21 @@ pub use crate::access_log::{AccessLogSubjectMode, RedirectLogLevel};
 pub use crate::app_logger::AppLogger;
 pub use crate::file_log_sink::FileLogSink;
 #[cfg(feature = "outbound-http")]
+#[path = "otlp_http_config.rs"]
+mod otlp_http_config;
+#[cfg(feature = "outbound-http")]
 #[path = "otlp_http_sink.rs"]
 mod otlp_http_sink;
 #[cfg(feature = "outbound-http")]
-pub use otlp_http_sink::OtlpHttpSink;
+pub use otlp_http_config::{OtlpHttpConfig, OtlpSignal};
+#[cfg(feature = "outbound-http")]
+pub use otlp_http_sink::{OtlpHttpSink, TelemetryExportScope};
 pub use crate::health_probes::{
     CgroupMemoryIndicator, PoolHealthProbe, ProcessLivenessIndicator,
 };
 pub use crate::server_span::{
-    SpanRuntime, export_user_span, user_span, with_user_span, with_user_span_async,
+    SpanRuntime, SystemTraceEntropy, TRACE_FLAG_RANDOM, TRACE_FLAG_SAMPLED, TraceIdEntropy,
+    export_user_span, user_span, with_user_span, with_user_span_async,
 };
 pub use crate::trace_scope::{
     current_ambient_request_id, current_ambient_trace, with_ambient_trace,

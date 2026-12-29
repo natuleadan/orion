@@ -4,9 +4,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use std::sync::atomic::Ordering;
 
-use super::{MetricKind, InstrumentCatalog};
+use super::float::format_exposition_f64;
+use super::{InstrumentCatalog, MetricKind};
 use crate::error::{DomainError, ErrorKind};
 use crate::metrics_text::{format_seconds_ms, format_seconds_us};
 
@@ -64,6 +64,7 @@ pub(super) fn validate_labels(labels: &[(&str, &str)]) -> Result<Vec<(String, St
     let mut validated: Vec<(String, String)> = Vec::with_capacity(labels.len());
     for (name, value) in labels {
         let name_ok = !name.is_empty()
+            && !name.starts_with("__")
             && name.len() <= 128
             && name.bytes().enumerate().all(|(index, byte)| {
                 if index == 0 {
@@ -104,7 +105,9 @@ impl InstrumentCatalog {
         for (key, kind) in inner.iter() {
             let (name, help, tag) = match kind {
                 MetricKind::Counter(counter) => (&counter.name, &counter.help, "counter"),
+                MetricKind::FloatCounter(counter) => (&counter.name, &counter.help, "counter"),
                 MetricKind::Gauge(gauge) => (&gauge.name, &gauge.help, "gauge"),
+                MetricKind::FloatGauge(gauge) => (&gauge.name, &gauge.help, "gauge"),
                 MetricKind::Histogram(histogram) => (&histogram.name, &histogram.help, "histogram"),
             };
             let family = format!("{tag}:{name}");
@@ -116,14 +119,30 @@ impl InstrumentCatalog {
                 MetricKind::Counter(counter) => {
                     let _ = writeln!(out, "{name}{} {}", render_labels(&key.labels), counter.value());
                 }
+                MetricKind::FloatCounter(counter) => {
+                    let _ = writeln!(
+                        out,
+                        "{name}{} {}",
+                        render_labels(&key.labels),
+                        format_exposition_f64(counter.value())
+                    );
+                }
                 MetricKind::Gauge(gauge) => {
                     let _ = writeln!(out, "{name}{} {}", render_labels(&key.labels), gauge.value());
                 }
+                MetricKind::FloatGauge(gauge) => {
+                    let _ = writeln!(
+                        out,
+                        "{name}{} {}",
+                        render_labels(&key.labels),
+                        format_exposition_f64(gauge.value())
+                    );
+                }
                 MetricKind::Histogram(histogram) => {
+                    let (bucket_counts, total_count, sum_us) = histogram.monotonic_snapshot();
                     let mut cumulative = 0_u64;
                     for (index, bound) in histogram.buckets.as_slice().iter().enumerate() {
-                        cumulative = cumulative
-                            .saturating_add(histogram.counts[index].load(Ordering::Relaxed));
+                        cumulative = cumulative.saturating_add(bucket_counts[index]);
                         let _ = writeln!(
                             out,
                             "{}_bucket{} {cumulative}",
@@ -133,19 +152,23 @@ impl InstrumentCatalog {
                     }
                     let _ = writeln!(
                         out,
-                        "{}_bucket{} {}",
+                        "{}_bucket{} {total_count}",
                         histogram.name,
                         render_bucket_labels(None, &key.labels),
-                        histogram.count()
                     );
                     let _ = writeln!(
                         out,
                         "{}_sum{} {}",
                         histogram.name,
                         render_labels(&key.labels),
-                        format_seconds_us(histogram.sum_us.load(Ordering::Relaxed))
+                        format_seconds_us(sum_us)
                     );
-                    let _ = writeln!(out, "{}_count{} {}", histogram.name, render_labels(&key.labels), histogram.count());
+                    let _ = writeln!(
+                        out,
+                        "{}_count{} {total_count}",
+                        histogram.name,
+                        render_labels(&key.labels),
+                    );
                 }
             }
         }
@@ -153,7 +176,7 @@ impl InstrumentCatalog {
     }
 }
 
-fn render_labels(labels: &[(String, String)]) -> String {
+pub(super) fn render_labels(labels: &[(String, String)]) -> String {
     if labels.is_empty() {
         return String::new();
     }
@@ -171,7 +194,7 @@ fn render_labels(labels: &[(String, String)]) -> String {
     rendered
 }
 
-fn render_bucket_labels(bound_ms: Option<u64>, labels: &[(String, String)]) -> String {
+pub(super) fn render_bucket_labels(bound_ms: Option<u64>, labels: &[(String, String)]) -> String {
     let le = match bound_ms {
         Some(bound) => format!("le=\"{}\"", format_seconds_ms(bound)),
         None => String::from("le=\"+Inf\""),

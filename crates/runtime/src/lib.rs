@@ -50,7 +50,10 @@ pub mod jobs;
 pub mod job_store;
 pub mod kv;
 pub mod bounded_log_sink;
+pub mod contextual_log_sink;
+pub mod filtered_log_sink;
 pub mod log_rotate;
+pub mod ring_log_sink;
 pub mod pubsub_inmemory;
 pub mod stores;
 pub mod startup_metrics;
@@ -143,7 +146,10 @@ pub use watch_port::{
     pump_watch_to_live_config,
 };
 pub use bounded_log_sink::BoundedLogSink;
+pub use contextual_log_sink::ContextualLogSink;
+pub use filtered_log_sink::{LogFilterLevel, LogFilterRule, LogFilterSpec, PrefixFilterLogSink};
 pub use log_rotate::RotatingFileLogSink;
+pub use ring_log_sink::{MAX_RING_LOG_CAPACITY, RingLogSink};
 pub use multi_log_sink::MultiLogSink;
 pub use console_log_sink::ConsoleLogSink;
 pub use stream_ops::{Chunked, Distinct, StreamOpsExt};

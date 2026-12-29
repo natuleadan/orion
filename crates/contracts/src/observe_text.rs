@@ -59,60 +59,59 @@ pub(super) fn valid_baggage_value(value: &str) -> bool {
             .all(|byte| (0x21..=0x7e).contains(&byte) && !matches!(byte, b'"' | b',' | b';' | b'\\'))
 }
 
-/// Decodes one hexadecimal byte pair.
-pub(super) fn hex_byte(high: u8, low: u8) -> Option<u8> {
-    let h = hex_val(high)?;
-    let l = hex_val(low)?;
+/// Decodes one lowercase hexadecimal byte pair (W3C Trace Context Level 2).
+fn hex_byte_lower(high: u8, low: u8) -> Option<u8> {
+    let h = hex_val_lower(high)?;
+    let l = hex_val_lower(low)?;
     Some((h << 4) | l)
 }
 
-/// Decodes one hexadecimal nibble.
-pub(super) fn hex_val(byte: u8) -> Option<u8> {
+const fn hex_val_lower(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
 }
 
-/// Parses `version-trace_id-span_id-flags` into binary ids and the flags octet.
+/// Parses W3C Trace Context Level 2 `version-trace_id-span_id-flags[-extra]`.
+///
+/// Enforces strict lowercase hex, trims OWS (`SP`/`HTAB`), rejects `version == "ff"`,
+/// requires exact 55 bytes for `version == "00"`, and allows trailing `-<extra>`
+/// extensions for future versions `01..=fe`.
 pub(super) fn parse_traceparent_parts(header: &str) -> Option<([u8; 16], [u8; 8], u8)> {
-    let mut parts = header.split('-');
-    let version = parts.next()?;
-    let trace_hex = parts.next()?;
-    let span_hex = parts.next()?;
-    let flags_hex = parts.next()?;
-    if parts.next().is_some() {
+    let trimmed = header.trim_matches(|c| c == ' ' || c == '\t');
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 55 {
         return None;
     }
-    if version.len() != 2
-        || trace_hex.len() != 32
-        || span_hex.len() != 16
-        || flags_hex.len() != 2
-    {
+    if bytes[2] != b'-' || bytes[35] != b'-' || bytes[52] != b'-' {
         return None;
     }
-    if version == "ff"
-        || !trace_hex.bytes().all(|b| b.is_ascii_hexdigit())
-        || !span_hex.bytes().all(|b| b.is_ascii_hexdigit())
-        || !flags_hex.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    let version = hex_byte_lower(bytes[0], bytes[1])?;
+    if version == 0xff {
         return None;
     }
+    if version == 0x00 {
+        if bytes.len() != 55 {
+            return None;
+        }
+    } else if bytes.len() > 55 && (bytes[55] != b'-' || bytes.len() == 56) {
+        return None;
+    }
+
     let mut trace_id = [0_u8; 16];
-    for (i, chunk) in trace_hex.as_bytes().chunks(2).enumerate() {
-        trace_id[i] = hex_byte(chunk[0], chunk[1])?;
+    for (i, chunk) in bytes[3..35].as_chunks::<2>().0.iter().enumerate() {
+        trace_id[i] = hex_byte_lower(chunk[0], chunk[1])?;
     }
     let mut span_id = [0_u8; 8];
-    for (i, chunk) in span_hex.as_bytes().chunks(2).enumerate() {
-        span_id[i] = hex_byte(chunk[0], chunk[1])?;
+    for (i, chunk) in bytes[36..52].as_chunks::<2>().0.iter().enumerate() {
+        span_id[i] = hex_byte_lower(chunk[0], chunk[1])?;
     }
     if trace_id == [0_u8; 16] || span_id == [0_u8; 8] {
         return None;
     }
-    let flags_bytes = flags_hex.as_bytes();
-    let flags = hex_byte(flags_bytes[0], flags_bytes[1])?;
+    let flags = hex_byte_lower(bytes[53], bytes[54])?;
     Some((trace_id, span_id, flags))
 }
 
@@ -122,4 +121,36 @@ pub(super) const fn mix_u64(mut value: u64) -> u64 {
     value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     value ^ (value >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_traceparent_parts;
+
+    #[test]
+    fn enforces_w3c_level2_traceparent_grammar() {
+        let valid_v0 = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        assert!(parse_traceparent_parts(valid_v0).is_some());
+        assert!(parse_traceparent_parts(&alloc::format!(" \t{valid_v0}\t ")).is_some());
+        // Version 00 forbids trailing extensions.
+        assert!(parse_traceparent_parts(&alloc::format!("{valid_v0}-extra")).is_none());
+        // Future versions 01..=fe permit trailing `-<extra>`.
+        assert!(
+            parse_traceparent_parts("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-ext")
+                .is_some()
+        );
+        assert!(
+            parse_traceparent_parts("fe-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-02-ext")
+                .is_some()
+        );
+        // Version ff and uppercase hex are rejected.
+        assert!(
+            parse_traceparent_parts("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+                .is_none()
+        );
+        assert!(
+            parse_traceparent_parts("00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01")
+                .is_none()
+        );
+    }
 }

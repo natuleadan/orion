@@ -11,13 +11,28 @@ use crate::metrics::{RedSnapshot, StatusClass, StatusClassSnapshot};
 mod buckets;
 #[path = "observe_channel.rs"]
 mod channel;
+#[path = "observe_sampler.rs"]
+mod sampler;
 #[path = "observe_span.rs"]
 mod span;
+#[cfg(all(feature = "alloc", feature = "otel"))]
+#[path = "observe_span_rich.rs"]
+mod span_rich;
 #[cfg(all(feature = "alloc", feature = "otel"))]
 #[path = "observe_otlp.rs"]
 mod otlp;
 #[cfg(all(feature = "alloc", feature = "otel"))]
+#[path = "observe_otlp_logs.rs"]
+mod otlp_logs;
+#[cfg(all(feature = "alloc", feature = "otel"))]
 pub use otlp::OtlpJsonSpanExporter;
+#[cfg(all(feature = "alloc", feature = "otel"))]
+pub use otlp_logs::{OtlpLogRecord, OtlpSeverity, render_otlp_logs_json};
+#[cfg(all(feature = "alloc", feature = "otel"))]
+pub use span_rich::{
+    RichSpanAttrValue, RichSpanAttribute, RichSpanLimits, RichSpanRecord, SpanEvent, SpanLink,
+    truncate_utf8_floor,
+};
 #[path = "observe_text.rs"]
 mod text;
 
@@ -26,8 +41,13 @@ pub use channel::{
     FlushOutcome, PushOutcome, SPAN_CHANNEL_CAPACITY, SPAN_CHANNEL_DROPPED_TOTAL,
     SPAN_EXPORT_FAILURES_TOTAL, SpanBatchChannel,
 };
+pub use sampler::{
+    LeafSampler, ParentContext, ParentOrigin, ParentSampled, RATIO_SCALE_56, RatioRule,
+    SamplingDecision, TraceSampler,
+};
 pub use span::{
     FINISHED_SPAN_MAX_ATTRIBUTES, FinishedSpan, FinishedSpanAttribute, FinishedSpanAttributeValue,
+    SpanKind,
 };
 use text::{mix_u64, parse_traceparent_parts};
 

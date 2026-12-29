@@ -75,7 +75,7 @@ fn capture_links_parent_names_template_and_finish_exports() {
     let keys: Vec<&str> = span.attributes.iter().map(|attr| attr.key).collect();
     assert_eq!(
         keys,
-        vec!["http.method", "http.status_code", "http.route", ""],
+        vec!["http.request.method", "http.response.status_code", "http.route", ""],
         "closed attributes in order: {keys:?}"
     );
     assert!(

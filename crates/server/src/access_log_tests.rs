@@ -410,8 +410,8 @@ fn dispatched_request_exports_one_linked_server_span() {
             lines[0]
         );
         drop(lines);
-        assert_eq!(span.attributes[0].key, "http.method", "method attribute first");
-        assert_eq!(span.attributes[1].key, "http.status_code", "status attribute second");
+        assert_eq!(span.attributes[0].key, "http.request.method", "method attribute first");
+        assert_eq!(span.attributes[1].key, "http.response.status_code", "status attribute second");
     });
 }
 

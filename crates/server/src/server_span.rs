@@ -8,19 +8,25 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use orion_contracts::SampleRate;
 use orion_contracts::observe::{
     ExportOutcome, FinishedSpan, FinishedSpanAttributeValue, SPAN_CHANNEL_CAPACITY,
-    SpanBatchChannel, SpanExporter, TraceContext,
+    SpanBatchChannel, SpanExporter, SpanKind, TraceContext,
 };
 
 #[path = "server_span_export.rs"]
 mod export_impl;
+#[path = "server_span_ids.rs"]
+mod ids_impl;
+
+pub use ids_impl::{
+    SystemTraceEntropy, TRACE_FLAG_RANDOM, TRACE_FLAG_SAMPLED, TraceIdEntropy, mint_span_id,
+    mint_trace_id,
+};
+use ids_impl::unix_nano_now;
 
 use crate::http_server::HttpRequest;
-use orion_mux::http_util::fnv_digest;
 use orion_mux::mux::ProtocolMux;
 
 #[derive(Clone)]
@@ -38,6 +44,7 @@ pub struct SpanRuntime {
     sink: SpanSink,
     sample_rate: SampleRate,
     export_failures: Arc<std::sync::atomic::AtomicU64>,
+    entropy: Arc<dyn TraceIdEntropy>,
 }
 
 impl fmt::Debug for SpanRuntime {
@@ -54,6 +61,7 @@ impl SpanRuntime {
             sink: SpanSink::Direct(exporter),
             sample_rate,
             export_failures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            entropy: Arc::new(SystemTraceEntropy),
         }
     }
 
@@ -71,7 +79,15 @@ impl SpanRuntime {
             },
             sample_rate,
             export_failures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            entropy: Arc::new(SystemTraceEntropy),
         }
+    }
+
+    /// Overrides the entropy source used to mint trace and span IDs.
+    #[must_use]
+    pub fn with_entropy(mut self, entropy: Arc<dyn TraceIdEntropy>) -> Self {
+        self.entropy = entropy;
+        self
     }
 
     /// Wraps the consumer's span exporter sampling every span.
@@ -348,6 +364,7 @@ pub(crate) struct ServerSpanCapture {
     context: TraceContext,
     parent_span_id: Option<[u8; 8]>,
     sampled: bool,
+    trace_flags: u8,
     pub(crate) name: &'static str,
     pub(crate) route: Option<&'static str>,
     method: &'static str,
@@ -368,18 +385,22 @@ impl ServerSpanCapture {
             .and_then(|header| TraceContext::parse_traceparent_flags(header));
         let route = route_template(mux, &request.method, &request.path);
         let method = static_method(&request.method);
-        let derivation = next_derivation();
-        let trace_id = parent.map_or_else(|| derived_trace_id(request, derivation), |(ctx, _)| ctx.trace_id);
-        let span_id = derived_span_id(request, &trace_id, derivation);
-        let sampled = parent.map_or_else(
-            || runtime.sample_rate.should_sample_mixed(u64::from_le_bytes(span_id)),
-            |(_, flags)| (flags & 0x01) != 0,
-        );
+        let span_id = mint_span_id(runtime.entropy.as_ref());
+        let (trace_id, sampled, trace_flags) = if let Some((ctx, flags)) = parent {
+            let is_sampled = (flags & TRACE_FLAG_SAMPLED) != 0;
+            (ctx.trace_id, is_sampled, flags)
+        } else {
+            let tid = mint_trace_id(runtime.entropy.as_ref());
+            let is_sampled = runtime.sample_rate.should_sample_mixed(u64::from_le_bytes(span_id));
+            let flags = TRACE_FLAG_RANDOM | if is_sampled { TRACE_FLAG_SAMPLED } else { 0 };
+            (tid, is_sampled, flags)
+        };
         Self {
             runtime,
             context: TraceContext { trace_id, span_id },
             parent_span_id: parent.map(|(ctx, _)| ctx.span_id),
             sampled,
+            trace_flags,
             name: route.unwrap_or(method),
             route,
             method,
@@ -399,14 +420,14 @@ impl ServerSpanCapture {
         self.sampled
     }
 
-    /// Formats the W3C `traceparent` reflecting this server span and sampling flag.
+    /// Formats the W3C `traceparent` reflecting this server span and flags (`03`/`02` for minted roots).
     #[cfg(test)]
     pub(crate) fn traceparent(&self) -> String {
-        let flags = if self.sampled { "01" } else { "00" };
         format!(
-            "00-{}-{}-{flags}",
+            "00-{}-{}-{:02x}",
             crate::access_log::hex_bytes(&self.context.trace_id),
             crate::access_log::hex_bytes(&self.context.span_id),
+            self.trace_flags,
         )
     }
 
@@ -422,9 +443,11 @@ impl ServerSpanCapture {
             unix_nano_now(),
             status,
         )
-        .with_attribute("http.method", FinishedSpanAttributeValue::Text(self.method))
+        .with_kind(SpanKind::Server)
+        .with_trace_flags(self.trace_flags)
+        .with_attribute("http.request.method", FinishedSpanAttributeValue::Text(self.method))
         .with_attribute(
-            "http.status_code",
+            "http.response.status_code",
             FinishedSpanAttributeValue::Integer(i64::from(status)),
         );
         if let Some(parent) = self.parent_span_id {
@@ -459,42 +482,5 @@ pub(crate) fn static_method(method: &str) -> &'static str {
         "OPTIONS" => "OPTIONS",
         _ => "HTTP",
     }
-}
-
-static DERIVATION_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn next_derivation() -> u64 {
-    DERIVATION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-fn derived_trace_id(request: &HttpRequest, derivation: u64) -> [u8; 16] {
-    let first = fnv_digest(&request.method, &request.path, &derivation.to_le_bytes());
-    let request_id = request.headers.get("x-request-id").map_or("", String::as_str);
-    let second = fnv_digest(&request.path, &request.method, request_id.as_bytes());
-    let mut trace_id = [0_u8; 16];
-    trace_id[..8].copy_from_slice(&first.to_le_bytes());
-    trace_id[8..].copy_from_slice(&second.to_le_bytes());
-    if trace_id == [0_u8; 16] {
-        trace_id[0] = 1;
-    }
-    trace_id
-}
-
-fn derived_span_id(request: &HttpRequest, trace_id: &[u8; 16], derivation: u64) -> [u8; 8] {
-    let mut seed_material = [0_u8; 24];
-    seed_material[..16].copy_from_slice(trace_id);
-    seed_material[16..].copy_from_slice(&derivation.to_le_bytes());
-    let digest = fnv_digest(&request.method, &request.path, &seed_material);
-    let mut span_id = digest.to_le_bytes();
-    if span_id == [0_u8; 8] {
-        span_id[0] = 1;
-    }
-    span_id
-}
-
-fn unix_nano_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
 }
 
