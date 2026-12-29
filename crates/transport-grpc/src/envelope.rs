@@ -168,6 +168,7 @@ impl GrpcDeframer {
 
     #[cfg(not(feature = "compression"))]
     fn decode_compressed(&self, _payload: &[u8]) -> Result<Vec<u8>, GrpcStatus> {
+        let _ = self.limits.max_recv_message_bytes;
         Err(GrpcStatus::Unimplemented)
     }
 

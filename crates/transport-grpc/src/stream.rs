@@ -9,6 +9,7 @@ use orion_contracts::CancellationToken;
 #[cfg(feature = "outbound-grpc")]
 use orion_contracts::MonotonicClockPort;
 use orion_resilience::{TripGate, PairChoiceBalancer};
+#[cfg(feature = "outbound-grpc")]
 use crate::clock::SystemMonotonicClock;
 use crate::discovery_watch::MethodTimeouts;
 use crate::status::GrpcStatus;

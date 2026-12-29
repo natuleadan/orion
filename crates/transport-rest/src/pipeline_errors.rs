@@ -1,5 +1,6 @@
 //! Problem-details error responses for the HTTP pipeline.
 
+#[cfg(any(feature = "assets", feature = "crypto"))]
 use orion_contracts::record_http_error;
 
 use super::HttpPipeline;
@@ -15,6 +16,7 @@ impl HttpPipeline {
         response.body = RestError::RateLimited.to_problem_json_with(&context).into_bytes();
         response
     }
+    #[cfg(any(feature = "assets", feature = "crypto"))]
     pub(crate) fn error_response(error: &RestError) -> HttpResponse {
         record_http_error();
         let mut response = HttpResponse::new(error.status_code());

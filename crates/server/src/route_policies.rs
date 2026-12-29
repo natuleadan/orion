@@ -183,6 +183,7 @@ pub struct RoutePolicies {
     /// streaming or upgrade routes declared by the consumer).
     pub(crate) timeout_exempt_paths: Vec<String>,
     /// Bind listeners with `SO_REUSEPORT` so several processes can share one port (opt-in).
+    #[cfg_attr(not(all(feature = "resilience", feature = "rest")), expect(dead_code, reason = "only rest/tls listeners read reuse_port"))]
     pub(crate) reuse_port: bool,
     /// Optional custom handler for requests matching no route.
     #[cfg(feature = "rest")]

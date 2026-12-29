@@ -45,6 +45,8 @@ impl ProtocolMux {
         path: &str,
         headers: &BTreeMap<String, String>,
     ) -> Option<&'static str> {
+        #[cfg(not(feature = "grpc"))]
+        let _ = headers;
         #[cfg(feature = "grpc")]
         if method.eq_ignore_ascii_case("POST")
             && headers
@@ -82,6 +84,8 @@ impl ProtocolMux {
         headers: &BTreeMap<String, String>,
         version: crate::HttpTransportVersion,
     ) -> Option<Result<HttpAdapterResponse, DomainError>> {
+        #[cfg(not(feature = "grpc"))]
+        let _ = (method, body, headers, version);
         #[cfg(feature = "grpc")]
         if method.eq_ignore_ascii_case("POST")
             && headers
