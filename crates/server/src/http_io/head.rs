@@ -11,6 +11,145 @@ use crate::server_config::HttpVersionPolicy;
 
 use super::write::ResponseVersion;
 
+/// Byte-offset span for one validated header line inside a raw HTTP/1 head buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeaderSpan {
+    /// Start and end byte offsets of the header name slice inside the head buffer.
+    pub(crate) name: (usize, usize),
+    /// Start and end byte offsets of the trimmed header value slice inside the head buffer.
+    pub(crate) value: (usize, usize),
+}
+
+/// Zero-allocation borrowed view over a validated HTTP/1 request head.
+#[derive(Debug)]
+pub(crate) struct BorrowedHead<'a> {
+    raw: &'a str,
+    method: &'a str,
+    target: &'a str,
+    version: ResponseVersion,
+    spans: &'a [HeaderSpan],
+}
+
+#[cfg(test)]
+impl<'a> BorrowedHead<'a> {
+    /// Raw method token slice.
+    #[must_use]
+    pub(crate) const fn method(&self) -> &'a str {
+        self.method
+    }
+
+    /// Raw request target slice.
+    #[must_use]
+    pub(crate) const fn target(&self) -> &'a str {
+        self.target
+    }
+
+    /// Selected HTTP response version.
+    #[must_use]
+    pub(crate) const fn version(&self) -> ResponseVersion {
+        self.version
+    }
+
+    /// Looks up the first header matching `name_lower` (ASCII case-insensitive) without allocating.
+    #[must_use]
+    pub(crate) fn header(&self, name_lower: &str) -> Option<&'a str> {
+        self.spans.iter().find_map(|span| {
+            let key = &self.raw[span.name.0..span.name.1];
+            key.eq_ignore_ascii_case(name_lower)
+                .then_some(&self.raw[span.value.0..span.value.1])
+        })
+    }
+
+    /// Returns `true` when this borrowed head is a simple body-less `GET` eligible for fast-path checks.
+    #[must_use]
+    pub(crate) fn is_fast_get_candidate(&self) -> bool {
+        self.method.eq_ignore_ascii_case("GET")
+            && self.header("transfer-encoding").is_none()
+            && self.header("upgrade").is_none()
+            && self.header("origin").is_none()
+            && self.header("access-control-request-method").is_none()
+            && self.header("content-length").is_none_or(|v| v == "0")
+    }
+}
+
+impl BorrowedHead<'_> {
+
+    /// Materializes the borrowed head into an owned [`ParsedRequestHead`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] (`BadRequest`) on duplicate single-value headers or invalid targets.
+    pub(crate) fn materialize(&self) -> Result<ParsedRequestHead, DomainError> {
+        let mut headers: BTreeMap<String, String> = BTreeMap::new();
+        for span in self.spans {
+            let key = &self.raw[span.name.0..span.name.1];
+            let value = &self.raw[span.value.0..span.value.1];
+            let key_cow = if key.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(key.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(key)
+            };
+            insert_request_header(&mut headers, key_cow, value)?;
+        }
+        validate_request_headers(self.method, self.version, &headers)?;
+        let path = normalize_request_target(self.method, self.target)?;
+        Ok(ParsedRequestHead {
+            method: self.method.to_ascii_uppercase(),
+            path,
+            headers,
+            version: self.version,
+        })
+    }
+}
+
+/// Parses and validates an HTTP/1 head into reusable `spans` without heap allocations.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] on malformed request lines, invalid header syntax, or header cap overflow.
+pub(crate) fn parse_head_borrowed<'a>(
+    mut head: &'a str,
+    max_headers: Option<usize>,
+    version_policy: HttpVersionPolicy,
+    spans: &'a mut Vec<HeaderSpan>,
+) -> Result<BorrowedHead<'a>, DomainError> {
+    spans.clear();
+    while let Some(stripped) = head.strip_prefix("\r\n") {
+        head = stripped;
+    }
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().ok_or_else(|| bad_request("missing request line"))?;
+    let (method, target, version) = parse_request_line(request_line, version_policy)?;
+    let mut cursor = request_line.len().saturating_add(2);
+    let mut count = 0_usize;
+    for line in lines {
+        let line_start = cursor;
+        cursor = cursor.saturating_add(line.len()).saturating_add(2);
+        if line.is_empty() {
+            continue;
+        }
+        count += 1;
+        if max_headers.is_some_and(|limit| count > limit) {
+            return Err(headers_too_large("too many headers"));
+        }
+        let (key, value) = validate_header_line_slices(line)?;
+        let Some(colon) = line.find(':') else {
+            return Err(bad_request("invalid header line"));
+        };
+        let k_start = line_start;
+        let k_end = line_start.saturating_add(key.len());
+        let raw_val = &line[colon + 1..];
+        let trimmed_lead = raw_val.len().saturating_sub(raw_val.trim_start_matches([' ', '\t']).len());
+        let v_start = line_start.saturating_add(colon + 1).saturating_add(trimmed_lead);
+        let v_end = v_start.saturating_add(value.len());
+        spans.push(HeaderSpan {
+            name: (k_start, k_end),
+            value: (v_start, v_end),
+        });
+    }
+    Ok(BorrowedHead { raw: head, method, target, version, spans: spans.as_slice() })
+}
+
 /// Parsed and validated request head fields plus the selected response version.
 pub(super) struct ParsedRequestHead {
     /// Upper-cased request method token.
@@ -47,37 +186,13 @@ pub(super) fn expects_continue(headers: &BTreeMap<String, String>, version: Resp
 /// Returns a [`DomainError`] (`BadRequest`) on malformed syntax, and
 /// `HeadersTooLarge` when the header count cap is exceeded.
 pub(super) fn parse_head_lines(
-    mut head: &str,
+    head: &str,
     max_headers: Option<usize>,
     version_policy: HttpVersionPolicy,
 ) -> Result<ParsedRequestHead, DomainError> {
-    while let Some(stripped) = head.strip_prefix("\r\n") {
-        head = stripped;
-    }
-    let mut lines = head.split("\r\n");
-    let request_line = lines.next().ok_or_else(|| bad_request("missing request line"))?;
-    let (method, target, version) = parse_request_line(request_line, version_policy)?;
-    let mut headers: BTreeMap<String, String> = BTreeMap::new();
-    let mut count = 0_usize;
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        count += 1;
-        if max_headers.is_some_and(|limit| count > limit) {
-            return Err(headers_too_large("too many headers"));
-        }
-        let (key, value) = validate_header_line_borrowed(line)?;
-        insert_request_header(&mut headers, key, value)?;
-    }
-    validate_request_headers(method, version, &headers)?;
-    let path = normalize_request_target(method, target)?;
-    Ok(ParsedRequestHead {
-        method: method.to_ascii_uppercase(),
-        path,
-        headers,
-        version,
-    })
+    let mut spans = Vec::new();
+    let borrowed = parse_head_borrowed(head, max_headers, version_policy, &mut spans)?;
+    borrowed.materialize()
 }
 
 fn parse_request_line(
@@ -159,17 +274,8 @@ fn strip_http_scheme(target: &str) -> Option<&str> {
     None
 }
 
-/// Validates and normalizes one `name: value` header line.
-///
-/// # Errors
-///
-/// Returns [`DomainError`] (`BadRequest`) on an invalid name token or value byte.
-/// Validates one header line without allocating unless the name needs lower-casing.
-///
-/// # Errors
-///
-/// Returns [`DomainError`] (`BadRequest`) on an invalid name token or value byte.
-pub(crate) fn validate_header_line_borrowed(line: &str) -> Result<(Cow<'_, str>, &str), DomainError> {
+/// Validates one `name: value` header line without allocating.
+fn validate_header_line_slices(line: &str) -> Result<(&str, &str), DomainError> {
     let (name, value) = line.split_once(':').ok_or_else(|| bad_request("invalid header"))?;
     if name.is_empty() || !name.bytes().all(is_tchar) {
         return Err(bad_request("invalid header name"));
@@ -177,7 +283,16 @@ pub(crate) fn validate_header_line_borrowed(line: &str) -> Result<(Cow<'_, str>,
     if value.bytes().any(|byte| (byte < 0x20 && byte != b'\t') || byte == 0x7f) {
         return Err(bad_request("invalid header value"));
     }
-    let trimmed = value.trim_matches(|ch| ch == ' ' || ch == '\t');
+    Ok((name, value.trim_matches(|ch| ch == ' ' || ch == '\t')))
+}
+
+/// Validates one header line without allocating unless the name needs lower-casing.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] (`BadRequest`) on an invalid name token or value byte.
+pub(crate) fn validate_header_line_borrowed(line: &str) -> Result<(Cow<'_, str>, &str), DomainError> {
+    let (name, trimmed) = validate_header_line_slices(line)?;
     let key = if name.bytes().all(|byte| !byte.is_ascii_uppercase()) {
         Cow::Borrowed(name)
     } else {
@@ -297,5 +412,28 @@ mod duplicate_credential_tests {
             HttpVersionPolicy::Require11,
         );
         assert!(single.is_ok(), "single credential header and folded cookies stay valid");
+    }
+
+    #[test]
+    fn borrowed_head_reuses_spans_and_matches_materialized_fields() {
+        let mut spans = Vec::with_capacity(8);
+        let raw = "GET /healthz HTTP/1.1\r\nHost: api.test\r\nX-Trace: abc\r\n\r\n";
+        let borrowed = super::parse_head_borrowed(raw, None, HttpVersionPolicy::Require11, &mut spans)
+            .expect("valid borrowed head");
+        assert_eq!(borrowed.method(), "GET");
+        assert_eq!(borrowed.target(), "/healthz");
+        assert_eq!(borrowed.version(), super::ResponseVersion::Http11);
+        assert_eq!(borrowed.header("host"), Some("api.test"));
+        assert_eq!(borrowed.header("x-trace"), Some("abc"));
+        assert!(borrowed.is_fast_get_candidate(), "plain GET is fast candidate");
+        let parsed = borrowed.materialize().expect("materialize ok");
+        assert_eq!(parsed.method, "GET");
+        assert_eq!(parsed.path, "/healthz");
+        assert_eq!(parsed.headers.get("x-trace").map(String::as_str), Some("abc"));
+
+        let cors_raw = "GET /healthz HTTP/1.1\r\nHost: api.test\r\nOrigin: https://app.test\r\n\r\n";
+        let cors = super::parse_head_borrowed(cors_raw, None, HttpVersionPolicy::Require11, &mut spans)
+            .expect("valid cors head");
+        assert!(!cors.is_fast_get_candidate(), "CORS-shaped GET must not fast-path");
     }
 }

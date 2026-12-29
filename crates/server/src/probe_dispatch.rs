@@ -260,6 +260,7 @@ where
 /// still receives one captured entry; spans and correlation headers are not
 /// emitted for fast-path probes. Returns `None` when the full path must run.
 #[cfg(feature = "resilience")]
+#[expect(clippy::too_many_arguments, reason = "fast probe carries stream, targets, timing and connection seed")]
 pub(crate) async fn try_handle_fast_probe<S>(
     stream: &mut S,
     request: &HttpRequest,
@@ -268,6 +269,7 @@ pub(crate) async fn try_handle_fast_probe<S>(
     log_capture: Option<&LogCapture>,
     started: std::time::Instant,
     connection_started: std::time::Instant,
+    conn_seed: u64,
 ) -> Option<ConnectionDisposition>
 where
     S: tokio::io::AsyncWrite + Unpin,
@@ -286,11 +288,11 @@ where
     }
     let (status, body, _extra) = crate::http_probe::fast_get_probe_response(request, &targets.policies)?;
     let requested = crate::http_conn::compute_disposition(request, request_count, &targets.cancellation, targets.policies.http_limits.max_keepalive_requests);
-    let requested = crate::http_conn::apply_connection_lifetime(
-        requested,
-        connection_started.elapsed(),
-        targets.policies.connection_lifetime,
-    );
+    let requested = if targets.policies.connection_lifetime.is_expired_for(connection_started.elapsed(), conn_seed) {
+        ConnectionDisposition::Close
+    } else {
+        requested
+    };
     let rendered = cached_probe_response(
         status,
         body,
@@ -299,6 +301,124 @@ where
         requested,
     );
     let written = write_pre_rendered_probe(stream, &rendered, targets.policies.timeouts, requested).await;
+    if let Some(runtime) = &targets.policies.access_log {
+        runtime.emit_captured(
+            log_capture,
+            status,
+            elapsed_ms(started),
+            u64::try_from(body.len()).unwrap_or(u64::MAX),
+            None,
+        );
+    }
+    Some(if written.is_ok() { requested } else { ConnectionDisposition::Close })
+}
+
+/// Answers eligible fast-path exchanges (probes or declared `GET` redirects) directly on the connection.
+#[cfg(feature = "resilience")]
+#[expect(clippy::too_many_arguments, reason = "fast exchange carries stream, targets, timing, version, seed and scratch")]
+pub(crate) async fn try_handle_fast_exchange<S>(
+    stream: &mut S,
+    request: &HttpRequest,
+    targets: &ConnectionTargets,
+    request_count: usize,
+    log_capture: Option<&LogCapture>,
+    started: std::time::Instant,
+    connection_started: std::time::Instant,
+    conn_seed: u64,
+    response_version: crate::http_io::ResponseVersion,
+    head_scratch: &mut String,
+) -> Option<ConnectionDisposition>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    if response_version == crate::http_io::ResponseVersion::Http10 {
+        return None;
+    }
+    if let Some(disposition) = try_handle_fast_probe(
+        stream, request, targets, request_count, log_capture, started, connection_started, conn_seed,
+    )
+    .await
+    {
+        return Some(disposition);
+    }
+    #[cfg(feature = "rest")]
+    if let Some(disposition) = try_handle_fast_redirect(
+        stream, request, targets, request_count, log_capture, started, connection_started, conn_seed, head_scratch,
+    )
+    .await
+    {
+        return Some(disposition);
+    }
+    let _ = head_scratch;
+    None
+}
+
+/// Answers a declared `GET` redirect directly on the connection without spawning a dispatch task.
+#[cfg(all(feature = "resilience", feature = "rest"))]
+#[expect(clippy::too_many_arguments, reason = "fast redirect shares stream, targets, timing, seed and scratch")]
+async fn try_handle_fast_redirect<S>(
+    stream: &mut S,
+    request: &HttpRequest,
+    targets: &ConnectionTargets,
+    request_count: usize,
+    log_capture: Option<&LogCapture>,
+    started: std::time::Instant,
+    connection_started: std::time::Instant,
+    conn_seed: u64,
+    head_scratch: &mut String,
+) -> Option<ConnectionDisposition>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    if request.is_http2
+        || request.method != "GET"
+        || !request.body.is_empty()
+        || cors_shaped_request(&request.headers)
+        || request.headers.contains_key("transfer-encoding")
+        || request.headers.contains_key("upgrade")
+        || targets.hooks.is_some()
+        || targets.policies.security_headers.is_some()
+        || targets.policies.ip_filter.is_some()
+        || !targets.policies.rewrites.is_empty()
+        || targets.policies.writer.server_header.is_some()
+        || (targets.policies.https_policy == HttpsPolicy::Required
+            && targets.transport_security == crate::http_version::TransportSecurity::Plain)
+    {
+        return None;
+    }
+    let (status, extra, body) = targets.policies.redirects.response_for_method(&request.path, &request.method)?;
+    let requested = crate::http_conn::compute_disposition(
+        request,
+        request_count,
+        &targets.cancellation,
+        targets.policies.http_limits.max_keepalive_requests,
+    );
+    let requested = if targets.policies.connection_lifetime.is_expired_for(connection_started.elapsed(), conn_seed) {
+        ConnectionDisposition::Close
+    } else {
+        requested
+    };
+    let options = crate::http_io::ResponseWriteOptions {
+        suppress_default_security_headers: if targets.policies.writer.suppress_default_security_headers {
+            crate::http_io::write::SecurityHeaderDefaults::Suppressed
+        } else {
+            crate::http_io::write::SecurityHeaderDefaults::Enabled
+        },
+        security: targets.transport_security,
+        timeouts: targets.policies.timeouts,
+        disposition: requested,
+        version: crate::http_io::ResponseVersion::Http11,
+        header_case: targets.policies.header_case,
+        body_mode: crate::http_io::ResponseBodyMode::Normal,
+        omit_date: targets.policies.writer.no_default_date,
+        omit_default_content_type: targets.policies.writer.no_default_content_type,
+    };
+    let extra_map: BTreeMap<String, String> = extra.into_iter().collect();
+    let written = crate::http_io::write_response_with_version_scratch(
+        stream, status, &body, &extra_map, options, head_scratch,
+    )
+    .await;
+    crate::http_conn::trim_head_scratch(head_scratch);
     if let Some(runtime) = &targets.policies.access_log {
         runtime.emit_captured(
             log_capture,

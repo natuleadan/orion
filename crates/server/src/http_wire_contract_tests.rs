@@ -168,7 +168,7 @@ fn graceful_cancel_mid_request_closes_after_response() {
             invoker: Arc::new(probe),
             factory: Arc::new(Pipeline::new),
             admission: None,
-            policies: RoutePolicies::default(),
+            policies: std::sync::Arc::new(RoutePolicies::default()),
             cancellation: cancel,
             hooks: None,
             transport_security: crate::http_version::TransportSecurity::Plain,
@@ -260,7 +260,7 @@ fn targets_with(profile: DispatchProfile, invoker: Arc<dyn orion_contracts::Oper
         invoker,
         factory: Arc::new(Pipeline::new),
         admission: None,
-        policies: RoutePolicies { dispatch_profile: profile, ..RoutePolicies::default() },
+        policies: std::sync::Arc::new(RoutePolicies { dispatch_profile: profile, ..RoutePolicies::default() }),
         cancellation: orion_contracts::CancellationToken::new(),
         hooks: None,
         transport_security: crate::http_version::TransportSecurity::Plain,
@@ -393,7 +393,7 @@ fn connection_lifetime_cap_sends_close_and_ends_the_socket() {
     run(async {
         let probe = TaskIdProbe { seen: Arc::new(std::sync::Mutex::new(None)) };
         let mut targets = targets_with(DispatchProfile::Isolated, Arc::new(probe));
-        targets.policies.connection_lifetime = ConnectionLifetime::new().with_max_age_ms(0);
+        Arc::make_mut(&mut targets.policies).connection_lifetime = ConnectionLifetime::new().with_max_age_ms(0);
         let (mut client, server) = tokio::io::duplex(65_536);
         let server_task = tokio::spawn(async move {
             let peer: std::net::SocketAddr = "127.0.0.1:4325".parse().expect("peer");
@@ -440,8 +440,8 @@ fn connection_lifetime_cap_applies_to_fast_probe_path() {
     run(async {
         let probe = TaskIdProbe { seen: Arc::new(std::sync::Mutex::new(None)) };
         let mut targets = targets_with(DispatchProfile::Isolated, Arc::new(probe));
-        targets.policies.kube_probes = Some(Arc::new(crate::probe_state::KubeProbeState::new()));
-        targets.policies.connection_lifetime = ConnectionLifetime::new().with_max_age_ms(0);
+        Arc::make_mut(&mut targets.policies).kube_probes = Some(Arc::new(crate::probe_state::KubeProbeState::new()));
+        Arc::make_mut(&mut targets.policies).connection_lifetime = ConnectionLifetime::new().with_max_age_ms(0);
         let (mut client, server) = tokio::io::duplex(65_536);
         let server_task = tokio::spawn(async move {
             let peer: std::net::SocketAddr = "127.0.0.1:4326".parse().expect("peer");

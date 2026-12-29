@@ -282,7 +282,7 @@ impl orion_contracts::OperationInvoker for OkInvoker {
 #[tokio::test]
 async fn http10_response_uses_10_line_and_closes_even_with_a_second_request_queued() {
         let policies = RoutePolicies { http_limits: crate::server_config::HttpLimits::new().with_allow_http10(), ..RoutePolicies::default() };
-        let targets = ConnectionTargets { mux: Arc::new(orion_mux::mux::ProtocolMux::new()), invoker: Arc::new(OkInvoker), factory: Arc::new(Pipeline::new), admission: None, policies, cancellation: orion_contracts::CancellationToken::new(), hooks: None, transport_security: crate::http_version::TransportSecurity::Plain, peer_credentials: None };
+        let targets = ConnectionTargets { mux: Arc::new(orion_mux::mux::ProtocolMux::new()), invoker: Arc::new(OkInvoker), factory: Arc::new(Pipeline::new), admission: None, policies: std::sync::Arc::new(policies), cancellation: orion_contracts::CancellationToken::new(), hooks: None, transport_security: crate::http_version::TransportSecurity::Plain, peer_credentials: None };
         let (mut client, server) = tokio::io::duplex(8_192);
         let payload = b"GET /one HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\nGET /two HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         client.write_all(payload).await.expect("write");
@@ -301,7 +301,7 @@ async fn http10_response_uses_10_line_and_closes_even_with_a_second_request_queu
 
 #[tokio::test]
 async fn finish_connection_forces_close_for_http10_even_when_keepalive_requested() {
-        let targets = ConnectionTargets { mux: Arc::new(orion_mux::mux::ProtocolMux::new()), invoker: Arc::new(OkInvoker), factory: Arc::new(Pipeline::new), admission: None, policies: RoutePolicies::default(), cancellation: orion_contracts::CancellationToken::new(), hooks: None, transport_security: crate::http_version::TransportSecurity::Plain, peer_credentials: None };
+        let targets = ConnectionTargets { mux: Arc::new(orion_mux::mux::ProtocolMux::new()), invoker: Arc::new(OkInvoker), factory: Arc::new(Pipeline::new), admission: None, policies: std::sync::Arc::new(RoutePolicies::default()), cancellation: orion_contracts::CancellationToken::new(), hooks: None, transport_security: crate::http_version::TransportSecurity::Plain, peer_credentials: None };
         let (mut client, mut server) = tokio::io::duplex(4_096);
         let request = HttpRequest { method: String::from("GET"), path: String::from("/"), headers: BTreeMap::new(), body: Vec::new(), is_http2: false };
         let peer: std::net::SocketAddr = "127.0.0.1:4321".parse().expect("peer");
@@ -315,7 +315,7 @@ async fn finish_connection_forces_close_for_http10_even_when_keepalive_requested
 
 #[tokio::test]
 async fn finish_connection_honors_the_caller_request_id() {
-        let targets = ConnectionTargets { mux: Arc::new(orion_mux::mux::ProtocolMux::new()), invoker: Arc::new(OkInvoker), factory: Arc::new(Pipeline::new), admission: None, policies: RoutePolicies::default(), cancellation: orion_contracts::CancellationToken::new(), hooks: None, transport_security: TransportSecurity::Plain, peer_credentials: None };
+        let targets = ConnectionTargets { mux: Arc::new(orion_mux::mux::ProtocolMux::new()), invoker: Arc::new(OkInvoker), factory: Arc::new(Pipeline::new), admission: None, policies: std::sync::Arc::new(RoutePolicies::default()), cancellation: orion_contracts::CancellationToken::new(), hooks: None, transport_security: TransportSecurity::Plain, peer_credentials: None };
         let (mut client, mut server) = tokio::io::duplex(4_096);
         let request = HttpRequest { method: String::from("GET"), path: String::from("/"), headers: BTreeMap::new(), body: Vec::new(), is_http2: false };
         let peer: std::net::SocketAddr = "127.0.0.1:4321".parse().expect("peer");
@@ -331,7 +331,7 @@ async fn finish_connection_honors_the_caller_request_id() {
 async fn real_socket_open_and_close_advance_connection_counters() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral");
         let addr = listener.local_addr().expect("local addr");
-        let targets = ConnectionTargets { mux: Arc::new(orion_mux::mux::ProtocolMux::new()), invoker: Arc::new(OkInvoker), factory: Arc::new(Pipeline::new), admission: None, policies: RoutePolicies::default(), cancellation: orion_contracts::CancellationToken::new(), hooks: None, transport_security: TransportSecurity::Plain, peer_credentials: None };
+        let targets = ConnectionTargets { mux: Arc::new(orion_mux::mux::ProtocolMux::new()), invoker: Arc::new(OkInvoker), factory: Arc::new(Pipeline::new), admission: None, policies: std::sync::Arc::new(RoutePolicies::default()), cancellation: orion_contracts::CancellationToken::new(), hooks: None, transport_security: TransportSecurity::Plain, peer_credentials: None };
         let server_task = tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.expect("accept client");
             crate::http_dispatch::handle_connection(stream, peer, targets, crate::HttpTransportVersion::Http1).await;
@@ -413,7 +413,7 @@ async fn per_route_body_caps_stay_per_route_on_one_connection() {
         .route("/tight", "tight")
         .route("/roomy", "roomy");
     let factory = Arc::new(move || Pipeline::new().with_route_table(table.clone()));
-    let targets = ConnectionTargets { mux: Arc::new(orion_mux::mux::ProtocolMux::new()), invoker: Arc::new(EchoPayloadInvoker), factory, admission: None, policies: RoutePolicies::default(), cancellation: orion_contracts::CancellationToken::new(), hooks: None, transport_security: TransportSecurity::Plain, peer_credentials: None };
+    let targets = ConnectionTargets { mux: Arc::new(orion_mux::mux::ProtocolMux::new()), invoker: Arc::new(EchoPayloadInvoker), factory, admission: None, policies: std::sync::Arc::new(RoutePolicies::default()), cancellation: orion_contracts::CancellationToken::new(), hooks: None, transport_security: TransportSecurity::Plain, peer_credentials: None };
     let server_task = tokio::spawn(async move {
         let (stream, peer) = listener.accept().await.expect("accept client");
         crate::http_dispatch::handle_connection(stream, peer, targets, crate::HttpTransportVersion::Http1).await;
@@ -460,7 +460,7 @@ async fn toggling_factory_cap_is_reresolved_per_request_on_one_connection() {
             Pipeline::new().with_max_body_bytes(1_000)
         }
     });
-    let targets = ConnectionTargets { mux: Arc::new(orion_mux::mux::ProtocolMux::new()), invoker: Arc::new(EchoPayloadInvoker), factory, admission: None, policies: RoutePolicies::default(), cancellation: orion_contracts::CancellationToken::new(), hooks: None, transport_security: TransportSecurity::Plain, peer_credentials: None };
+    let targets = ConnectionTargets { mux: Arc::new(orion_mux::mux::ProtocolMux::new()), invoker: Arc::new(EchoPayloadInvoker), factory, admission: None, policies: std::sync::Arc::new(RoutePolicies::default()), cancellation: orion_contracts::CancellationToken::new(), hooks: None, transport_security: TransportSecurity::Plain, peer_credentials: None };
     let server_task = tokio::spawn(async move {
         let (stream, peer) = listener.accept().await.expect("accept client");
         crate::http_dispatch::handle_connection(stream, peer, targets, crate::HttpTransportVersion::Http1).await;

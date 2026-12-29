@@ -66,7 +66,7 @@ pub struct App {
     pub(crate) http_limits: crate::server_config::HttpLimits,
     pub(crate) dispatch_profile: crate::server_config::DispatchProfile,
     pub(crate) header_case: crate::server_config::HeaderCasePolicy,
-    pub(crate) connection_lifetime: crate::server_config::ConnectionLifetime,
+    pub(crate) connection_lifetime: crate::server_config::ConnectionLifetime, pub(crate) call_metadata_mode: crate::metadata_mode::CallMetadataMode,
     pub(crate) timeout_exempt_paths: Vec<String>, pub(crate) reuse_port: bool,
     pub(crate) h2_settings: crate::h2_settings::H2Settings,
     #[cfg(feature = "http3")]
@@ -151,7 +151,7 @@ impl App {
             #[cfg(not(all(feature = "resilience", feature = "toml-config")))]
             trusted_cidrs: orion_security::TrustedCidrs::default(),
             live_trusted_proxies: self.live_trusted_proxies.clone(), proxy_header: self.proxy_header.clone(), proxy_trust: self.proxy_trust,
-            timeouts: self.timeouts, http_limits: self.http_limits, writer: self.writer.clone(), get_only: self.get_only, max_ranges: self.max_ranges, default_layout: self.default_layout.clone(), dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,
+            timeouts: self.timeouts, http_limits: self.http_limits, writer: self.writer.clone(), get_only: self.get_only, max_ranges: self.max_ranges, default_layout: self.default_layout.clone(), dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime, call_metadata_mode: self.call_metadata_mode,
             timeout_exempt_paths: self.timeout_exempt_paths.clone(), reuse_port: self.reuse_port, h2_settings: self.h2_settings,
             #[cfg(feature = "rest-formats")] formats_policy: self.formats_policy.clone(), #[cfg(feature = "rest-formats")] sse_hub: self.sse_hub.clone(),
             kube_probes: self.kube_probes.clone(), load_shedder: self.load_shedder.clone(), streaming_invoker: self.streaming_invoker.clone(), #[cfg(feature = "rest")] redirects: self.redirects.clone(), #[cfg(feature = "rest")] rewrites: self.rewrites.clone(), #[cfg(feature = "rest")] not_found_handler: self.not_found_handler.clone(), #[cfg(feature = "rest")] method_not_allowed_handler: self.method_not_allowed_handler.clone(),

@@ -213,7 +213,7 @@ pub(crate) struct H2Service {
     invoker: Arc<dyn OperationInvoker>,
     factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
     admission: Option<ConnectionAdmission>,
-    policies: RoutePolicies,
+    policies: Arc<RoutePolicies>,
     cancellation: CancellationToken,
     hooks: Option<Arc<HookRegistry>>,
     transport_security: TransportSecurity,

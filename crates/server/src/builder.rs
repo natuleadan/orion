@@ -71,7 +71,7 @@ pub struct AppBuilder {
     uds_peer_policy: Option<orion_mux::peer_auth::UdsPeerPolicy>,
     timeouts: crate::server_config::ServerTimeouts, pub(crate) timeout_exempt_paths: Vec<String>, pub(crate) h2_settings: crate::h2_settings::H2Settings, pub(crate) reuse_port: bool,
     pub(crate) http_limits: crate::server_config::HttpLimits, pub(crate) dispatch_profile: crate::server_config::DispatchProfile, pub(crate) header_case: crate::server_config::HeaderCasePolicy,
-    pub(crate) connection_lifetime: crate::server_config::ConnectionLifetime,
+    pub(crate) connection_lifetime: crate::server_config::ConnectionLifetime, pub(crate) call_metadata_mode: crate::metadata_mode::CallMetadataMode,
     #[cfg(feature = "http3")]
     pub(crate) h3_tls: Option<(Vec<u8>, Vec<u8>)>,
     #[cfg(all(feature = "rest", feature = "tls"))]
@@ -122,7 +122,7 @@ impl Default for AppBuilder {
             cancellation: CancellationToken::new(), shutdown_drain_ms: crate::server_config::ServerTimeouts::default().shutdown_drain_ms, health_probe_timeout_ms: 0,
             timeouts: crate::server_config::ServerTimeouts::default(), timeout_exempt_paths: Vec::new(), h2_settings: crate::h2_settings::H2Settings::default(), reuse_port: false,
             http_limits: crate::server_config::HttpLimits::default(), dispatch_profile: crate::server_config::DispatchProfile::default(), header_case: crate::server_config::HeaderCasePolicy::default(),
-            connection_lifetime: crate::server_config::ConnectionLifetime::default(),
+            connection_lifetime: crate::server_config::ConnectionLifetime::default(), call_metadata_mode: crate::metadata_mode::CallMetadataMode::default(),
             #[cfg(feature = "http3")]
             h3_tls: None,
             #[cfg(all(feature = "rest", feature = "tls"))]
@@ -369,7 +369,7 @@ impl AppBuilder {
             metrics_registry: self.metrics_registry.clone(), metrics_opt_ins: self.metrics_opt_ins, response_compression: self.response_compression, response_encoders: self.response_encoders.clone(), request_decoders: self.request_decoders.clone(), compression_level: self.compression_level, accept_control: self.accept_control, tcp_accept_options: self.tcp_accept_options, slo_window: self.slo_window,
             cancellation: self.cancellation,
             shutdown_drain_ms: self.shutdown_drain_ms, health_probe_timeout_ms: self.health_probe_timeout_ms,
-            timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime,
+            timeouts: self.timeouts, http_limits: self.http_limits, dispatch_profile: self.dispatch_profile, header_case: self.header_case, connection_lifetime: self.connection_lifetime, call_metadata_mode: self.call_metadata_mode,
             timeout_exempt_paths: self.timeout_exempt_paths.clone(), reuse_port: self.reuse_port,
             h2_settings: self.h2_settings,
             #[cfg(feature = "http3")]

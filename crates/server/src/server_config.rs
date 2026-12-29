@@ -137,43 +137,7 @@ pub enum HeaderCasePolicy {
     Title,
 }
 
-/// Opt-in lifetime cap for a persistent HTTP/1.x connection.
-///
-/// # Examples
-///
-/// ```
-/// use orion_server::ConnectionLifetime;
-/// let lifetime = ConnectionLifetime::new().with_max_age_ms(60_000);
-/// assert_eq!(lifetime.max_age_ms, Some(60_000), "max age stored");
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
-#[non_exhaustive]
-pub struct ConnectionLifetime {
-    /// Maximum connection age in milliseconds; `None` disables the cap.
-    pub max_age_ms: Option<u64>,
-}
-
-impl ConnectionLifetime {
-    /// Creates a disabled lifetime cap.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { max_age_ms: None }
-    }
-
-    /// Enables the cap; zero closes the connection after its first response.
-    #[must_use]
-    pub const fn with_max_age_ms(mut self, max_age_ms: u64) -> Self {
-        self.max_age_ms = Some(max_age_ms);
-        self
-    }
-
-    /// Returns whether `elapsed` has reached the configured maximum age.
-    #[must_use]
-    pub fn is_expired(&self, elapsed: std::time::Duration) -> bool {
-        self.max_age_ms
-            .is_some_and(|max_age_ms| elapsed >= std::time::Duration::from_millis(max_age_ms))
-    }
-}
+pub use crate::connection_lifetime::ConnectionLifetime;
 
 /// HTTP/1 wire limits applied while reading requests (opt-in; defaults match the current bounds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

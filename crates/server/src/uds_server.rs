@@ -94,6 +94,7 @@ pub async fn serve_http_unix_with_drain_ms(
     if let Some(hooks) = &hooks {
         let _ready_emitted = hooks.emit_listener_ready_once_with_addr(&path.display().to_string());
     }
+    let policies = Arc::new(policies);
     let in_flight = orion_runtime::InFlightTracker::new();
     let mut tasks = tokio::task::JoinSet::new();
     loop {
@@ -134,7 +135,7 @@ pub async fn serve_http_unix_with_drain_ms(
                     invoker: Arc::clone(&invoker),
                     factory: Arc::clone(&factory),
                     admission: admission.clone(),
-                    policies: policies.clone(),
+                    policies: Arc::clone(&policies),
                     cancellation: cancellation.clone(),
                     hooks: hooks.clone(),
                     transport_security: crate::http_version::TransportSecurity::Plain,

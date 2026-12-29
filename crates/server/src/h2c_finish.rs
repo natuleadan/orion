@@ -149,7 +149,7 @@ mod tests {
             invoker: Arc::new(DummyInvoker),
             factory: Arc::new(Pipeline::new),
             admission: None,
-            policies: RoutePolicies::default(),
+            policies: std::sync::Arc::new(RoutePolicies::default()),
             cancellation: orion_contracts::CancellationToken::new(),
             hooks: None,
             transport_security: crate::http_version::TransportSecurity::Plain,

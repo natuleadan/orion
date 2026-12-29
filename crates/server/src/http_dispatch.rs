@@ -229,7 +229,11 @@ async fn dispatch_inner(
     if let Some(creds) = peer_credentials { ctx = ctx.with_peer_credentials(creds); }
     ctx = crate::state::attach_dispatch_extensions(ctx, crate::state::DispatchExtensions { app_state: policies.app_state.clone(), namespaced_state: policies.namespaced_state.clone(), json_codec: policies.json_codec.clone(), max_ranges: policies.max_ranges, default_layout: policies.default_layout.clone() }, policies.timeouts.request_ms);
     let cidrs = trusted_cidrs(policies);
-    let call = OperationCall { operation: format!("{} {}", request.method, request.path), payload: std::mem::take(&mut request.body), metadata: crate::extractors::populate_call_metadata(&request.path, &request.headers) };
+    let metadata = match policies.call_metadata_mode {
+        crate::metadata_mode::CallMetadataMode::Full => crate::extractors::populate_call_metadata(&request.path, &request.headers),
+        crate::metadata_mode::CallMetadataMode::Minimal => BTreeMap::new(),
+    };
+    let call = OperationCall { operation: format!("{} {}", request.method, request.path), payload: std::mem::take(&mut request.body), metadata };
     let ip = effective_client_ip_trusted(peer, request, &cidrs, crate::proxy_trust::proxy_header_name(policies), trusted_uds);
     let view = pipeline_view(&ctx, call, invoker, request, &ip, policies.app_state.as_ref());
     let mut pipeline = factory();

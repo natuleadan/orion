@@ -17,6 +17,9 @@ mod builder_timeouts;
 #[cfg(all(feature = "resilience", feature = "rest"))]
 mod builder_fallback;
 pub mod header_sanitize;
+mod connection_lifetime;
+pub mod metadata_mode;
+pub use metadata_mode::CallMetadataMode;
 #[cfg(feature = "toml-config")]
 pub mod config_reload;
 #[cfg(feature = "toml-config")]

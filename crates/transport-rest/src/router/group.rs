@@ -124,6 +124,10 @@ impl<H> super::Router<H> {
                 _ => None,
             };
             self.index.insert(idx, &method, first_exact.as_deref());
+            if let Some(mut key) = super::index::exact_static_key(&self.routes[idx].segments) {
+                if self.case_insensitive { key.make_ascii_lowercase(); }
+                self.index.insert_static_exact(idx, &method, key);
+            }
         }
     }
 

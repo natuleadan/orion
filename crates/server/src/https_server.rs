@@ -58,6 +58,7 @@ pub async fn serve_https_with_drain_ms(
     if let Some(ref registry) = hooks {
         let _ = registry.emit_listener_ready_once_with_addr(&addr.to_string());
     }
+    let policies = Arc::new(policies);
     let in_flight = orion_runtime::InFlightTracker::new();
     let mut tasks = tokio::task::JoinSet::new();
     loop {
@@ -81,7 +82,7 @@ pub async fn serve_https_with_drain_ms(
                     invoker: Arc::clone(&invoker),
                     factory: Arc::clone(&factory),
                     admission: admission.clone(),
-                    policies: policies.clone(),
+                    policies: Arc::clone(&policies),
                     cancellation: cancellation.clone(),
                     hooks: hooks.clone(),
                     transport_security: crate::http_version::TransportSecurity::Tls,

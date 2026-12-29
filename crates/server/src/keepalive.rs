@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 
 /// Largest head and body block one connection may buffer at once.
 const MAX_BUFFERED_BYTES: usize = 64 * 1024;
+/// Maximum idle capacity retained in the raw socket buffer after draining empty.
+const RAW_RETAIN_CAP: usize = 16 * 1024;
 
 /// Exact values of one parsed keep-alive request.
 ///
@@ -187,8 +189,16 @@ impl HttpKeepAliveBuffer {
         if self.read_offset == self.raw.len() {
             self.raw.clear();
             self.read_offset = 0;
+            self.trim_oversized_capacity();
         } else if self.read_offset >= self.raw.len().saturating_sub(self.read_offset) {
             self.compact_prefix();
+        }
+    }
+
+    /// Shrinks an idle raw buffer back to `RAW_RETAIN_CAP` after oversized payloads.
+    pub(crate) fn trim_oversized_capacity(&mut self) {
+        if self.raw.is_empty() && self.raw.capacity() > RAW_RETAIN_CAP {
+            self.raw.shrink_to(RAW_RETAIN_CAP);
         }
     }
 
@@ -394,5 +404,20 @@ mod tests {
         assert_eq!(pipeline.keepalive().view().params.get("id").map(String::as_str), Some("42"));
         let fresh = crate::pipeline::Pipeline::new();
         assert!(fresh.keepalive().is_view_empty(), "pipelines must not share buffers");
+    }
+
+    #[cfg(feature = "resilience")]
+    #[test]
+    fn oversized_raw_buffer_shrinks_after_draining_empty() {
+        let mut buffer = HttpKeepAliveBuffer::new();
+        buffer.raw_resize(256 * 1024);
+        assert!(buffer.capacity() >= 256 * 1024, "grew to hold large payload");
+        buffer.drain_raw(256 * 1024);
+        assert!(buffer.raw_buf().is_empty(), "buffer drained empty");
+        assert!(
+            buffer.capacity() <= RAW_RETAIN_CAP,
+            "idle capacity {} exceeded retain cap {RAW_RETAIN_CAP}",
+            buffer.capacity()
+        );
     }
 }

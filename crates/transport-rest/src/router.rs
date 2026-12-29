@@ -283,11 +283,14 @@ impl<H: Clone> Router<H> {
         }
         let opt_in = policy.trailing_slash_redirect;
         for (idx, entry, first_exact) in prepared {
+            let static_key = index::exact_static_key(&entry.segments).map(|mut key| {
+                if self.case_insensitive { key.make_ascii_lowercase(); }
+                key
+            });
             self.routes.push(entry);
-            if opt_in {
-                self.trailing_optins.push(idx);
-            }
+            if opt_in { self.trailing_optins.push(idx); }
             self.index.insert(idx, &upper, first_exact.as_deref());
+            if let Some(key) = static_key { self.index.insert_static_exact(idx, &upper, key); }
         }
     }
 
@@ -323,6 +326,15 @@ impl<H: Clone> Router<H> {
 }
 
 impl<H> Router<H> {
+    fn lookup_static_exact(&self, upper_method: &str, path: &str) -> Option<usize> {
+        if path.contains('?') || path.contains('%') || path.contains("//") { return None; }
+        let trimmed = path.trim_matches('/');
+        if self.case_insensitive && trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.index.exact_static(upper_method, &trimmed.to_ascii_lowercase());
+        }
+        self.index.exact_static(upper_method, trimmed)
+    }
+
  /// Matches `(method, path)` picking the highest-precedence route.
     pub fn match_route<'a>(&'a self, method: &str, path: &str) -> Option<RouteMatch<'a, H>> {
         self.match_route_checked(method, path).ok().flatten()
@@ -338,6 +350,10 @@ impl<H> Router<H> {
     /// Returns [`RestError::BadRequest`] on malformed percent escapes or non-UTF-8 captures.
     pub fn match_route_checked<'a>(&'a self, method: &str, path: &str) -> Result<Option<RouteMatch<'a, H>>, RestError> {
         let upper = method.to_ascii_uppercase();
+        if let Some(idx) = self.lookup_static_exact(&upper, path) {
+            let entry = &self.routes[idx];
+            return Ok(Some(RouteMatch { handler: &entry.handler, params: BTreeMap::new(), policy: &entry.policy, pattern: &entry.pattern, name: entry.name.as_deref() }));
+        }
         let req_segs = split_path(path);
         let Some(idx) = scan::scan_method(&self.routes, &self.index, &upper, &req_segs, &MatchOptions { insensitive: self.case_insensitive, constraints: &self.constraints })? else {
             return Ok(None);

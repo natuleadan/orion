@@ -126,7 +126,7 @@ async fn roundtrip_route(invoker: Arc<dyn OperationInvoker>, request: &[u8]) -> 
         invoker,
         factory: Arc::new(Pipeline::new),
         admission: None,
-        policies,
+        policies: Arc::new(policies),
         cancellation: CancellationToken::new(),
         hooks: None,
         transport_security: crate::http_version::TransportSecurity::Plain,

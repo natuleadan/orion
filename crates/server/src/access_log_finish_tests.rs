@@ -36,7 +36,7 @@ fn dispatch_populates_subject_and_builder_order_is_independent() {
     let runtime = builder.access_log.expect("access_log configured");
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
     rt.block_on(async {
-        let targets = crate::http_targets::ConnectionTargets { mux: Arc::new(ProtocolMux::new()), invoker: Arc::new(Echo), factory: Arc::new(|| crate::pipeline::Pipeline::new().with_auth(Box::new(FixedAuth))), admission: None, policies: crate::route_policies::RoutePolicies { access_log: Some(runtime), ..crate::route_policies::RoutePolicies::default() }, cancellation: CancellationToken::new(), hooks: None, transport_security: crate::http_version::TransportSecurity::Plain, peer_credentials: None };
+        let targets = crate::http_targets::ConnectionTargets { mux: Arc::new(ProtocolMux::new()), invoker: Arc::new(Echo), factory: Arc::new(|| crate::pipeline::Pipeline::new().with_auth(Box::new(FixedAuth))), admission: None, policies: std::sync::Arc::new(crate::route_policies::RoutePolicies { access_log: Some(runtime), ..crate::route_policies::RoutePolicies::default() }), cancellation: CancellationToken::new(), hooks: None, transport_security: crate::http_version::TransportSecurity::Plain, peer_credentials: None };
         let (mut client_side, mut server_side) = tokio::io::duplex(4_096);
         let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 12345));
         let req = crate::http_server::HttpRequest { method: String::from("GET"), path: String::from("/ok"), headers: std::collections::BTreeMap::new(), body: Vec::new(), is_http2: false };
@@ -65,7 +65,7 @@ fn finish_connection_logs_the_caller_request_id() {
             invoker: Arc::new(Echo),
             factory: Arc::new(Pipeline::new),
             admission: None,
-            policies: RoutePolicies { access_log: Some(runtime), ..RoutePolicies::default() },
+            policies: std::sync::Arc::new(RoutePolicies { access_log: Some(runtime), ..RoutePolicies::default() }),
             cancellation: CancellationToken::new(),
             hooks: None,
             transport_security: crate::http_version::TransportSecurity::Plain,
@@ -92,7 +92,7 @@ fn finish_connection_logs_the_generated_id_when_header_absent() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
     let mut response_text = String::new();
     rt.block_on(async {
-        let targets = ConnectionTargets { mux: Arc::new(ProtocolMux::new()), invoker: Arc::new(Echo), factory: Arc::new(Pipeline::new), admission: None, policies: RoutePolicies { access_log: Some(runtime), ..RoutePolicies::default() }, cancellation: CancellationToken::new(), hooks: None, transport_security: crate::http_version::TransportSecurity::Plain, peer_credentials: None };
+        let targets = ConnectionTargets { mux: Arc::new(ProtocolMux::new()), invoker: Arc::new(Echo), factory: Arc::new(Pipeline::new), admission: None, policies: std::sync::Arc::new(RoutePolicies { access_log: Some(runtime), ..RoutePolicies::default() }), cancellation: CancellationToken::new(), hooks: None, transport_security: crate::http_version::TransportSecurity::Plain, peer_credentials: None };
         let (mut client_side, mut server_side) = tokio::io::duplex(4_096);
         let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 12345));
         let req = crate::http_server::HttpRequest { method: String::from("GET"), path: String::from("/ok"), headers: BTreeMap::new(), body: Vec::new(), is_http2: false };

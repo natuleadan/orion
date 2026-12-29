@@ -307,10 +307,10 @@ fn untrusted_spoofed_identity_is_stripped_before_auth() {
                 Pipeline::new().with_auth(Box::new(DenyUnlessSpoofed))
             }),
             admission: None,
-            policies: RoutePolicies {
+            policies: std::sync::Arc::new(RoutePolicies {
                 trusted_proxies: Vec::new(),
                 ..RoutePolicies::default()
-            },
+            }),
             cancellation: CancellationToken::new(),
             hooks: None,
             transport_security: crate::http_version::TransportSecurity::Plain,
@@ -369,7 +369,7 @@ fn panicking_handler_yields_500_and_server_survives() {
             invoker: Arc::new(Boom),
             factory: Arc::new(Pipeline::new),
             admission: None,
-            policies: RoutePolicies::default(),
+            policies: std::sync::Arc::new(RoutePolicies::default()),
             cancellation: CancellationToken::new(),
             hooks: None,
             transport_security: crate::http_version::TransportSecurity::Plain,
@@ -428,7 +428,7 @@ fn trusted_proxy_still_rejects_crlf_and_duplicate_headers_merge() {
             invoker: Arc::new(crate::access_log_tests::Echo),
             factory: Arc::new(Pipeline::new),
             admission: None,
-            policies: RoutePolicies { trusted_proxies: vec![String::from("10.0.0.0/8")], trusted_cidrs: crate::proxy_trust::parse_trusted_cidrs(&[String::from("10.0.0.0/8")]), ..RoutePolicies::default() },
+            policies: std::sync::Arc::new(RoutePolicies { trusted_proxies: vec![String::from("10.0.0.0/8")], trusted_cidrs: crate::proxy_trust::parse_trusted_cidrs(&[String::from("10.0.0.0/8")]), ..RoutePolicies::default() }),
             cancellation: CancellationToken::new(),
             hooks: None,
             transport_security: crate::http_version::TransportSecurity::Plain,

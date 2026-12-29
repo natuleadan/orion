@@ -25,4 +25,14 @@ impl AppBuilder {
         self.breaker_observer = Some(observer);
         self
     }
+
+    /// Selects whether inbound HTTP headers populate `OperationCall::metadata`.
+    #[must_use]
+    pub const fn with_call_metadata_mode(
+        mut self,
+        mode: crate::metadata_mode::CallMetadataMode,
+    ) -> Self {
+        self.call_metadata_mode = mode;
+        self
+    }
 }

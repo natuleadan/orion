@@ -165,7 +165,7 @@ pub struct RoutePolicies {
     /// Reject every non-GET/HEAD method at dispatch (opt-in anti-DoS); max parsed `Range` elements (`0` = default); Unix socket file mode (`None` keeps `0o600`).
     pub(crate) get_only: bool, pub(crate) max_ranges: usize, pub(crate) default_layout: Option<String>,
     /// Per-request isolation profile, header casing policy, and connection lifetime cap.
-    pub(crate) dispatch_profile: crate::server_config::DispatchProfile, pub(crate) header_case: crate::server_config::HeaderCasePolicy, pub(crate) connection_lifetime: crate::server_config::ConnectionLifetime,
+    pub(crate) dispatch_profile: crate::server_config::DispatchProfile, pub(crate) header_case: crate::server_config::HeaderCasePolicy, pub(crate) connection_lifetime: crate::server_config::ConnectionLifetime, pub(crate) call_metadata_mode: crate::metadata_mode::CallMetadataMode,
     /// Explicit HTTP/2 frame, flow-control and keep-alive settings (`h2c` and TLS `h2`).
     pub(crate) h2_settings: crate::h2_settings::H2Settings,
     /// Shared live Server-Sent Events hub (`GET` streaming + replay + channel caps).

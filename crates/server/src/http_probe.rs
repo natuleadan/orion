@@ -10,7 +10,7 @@ mod probe_dispatch_impl;
 
 pub(crate) use probe_dispatch_impl::{cors_shaped_request, dispatch_probe_paths, is_probe_path};
 #[cfg(feature = "resilience")]
-pub(crate) use probe_dispatch_impl::{fast_get_probe_response, try_handle_fast_probe};
+pub(crate) use probe_dispatch_impl::{fast_get_probe_response, try_handle_fast_exchange};
 
 /// Reports draining while the application cancellation token is signalled.
 pub(crate) fn probe_state(cancellation: &CancellationToken) -> ProbeState {

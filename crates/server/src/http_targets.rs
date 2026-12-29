@@ -15,7 +15,7 @@ pub(crate) struct ConnectionTargets {
     pub(crate) invoker: Arc<dyn OperationInvoker>,
     pub(crate) factory: Arc<dyn Fn() -> Pipeline + Send + Sync>,
     pub(crate) admission: Option<crate::admission::ConnectionAdmission>,
-    pub(crate) policies: RoutePolicies,
+    pub(crate) policies: Arc<RoutePolicies>,
     pub(crate) cancellation: CancellationToken,
     pub(crate) hooks: Option<std::sync::Arc<orion_runtime::HookRegistry>>,
     pub(crate) transport_security: crate::http_version::TransportSecurity,
