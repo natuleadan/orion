@@ -6,7 +6,12 @@ use std::process::Command;
 
 const MAX_LINES: usize = 500;
 const SKIP_DIRS: &[&str] = &["target", ".git", "dist"];
-const CHECK_EXTS: &[&str] = &["rs", "md", "sh", "toml", "yml", "yaml"];
+const CHECK_EXTS: &[&str] = &["rs", "md", "sh", "toml", "yml", "yaml", "js", "css", "html"];
+const ASSET_PLACEHOLDERS: &[&str] = &[
+    "// UI helper",
+    "/* UI section */",
+    "/* UI layout rule */",
+];
 const FORBIDDEN_FILES: &[&str] = &[
     "package.json",
     "pnpm-lock.yaml",
@@ -93,6 +98,9 @@ fn walk(root: &Path, dir: &Path, errors: &mut Vec<String>, sources: &mut Vec<(st
         }
         if ext == "sh" {
             check_shell_syntax(&path, &rel.to_string(), errors);
+        }
+        if matches!(ext, "js" | "css" | "html") {
+            check_asset_placeholders(&rel.to_string(), &content, errors);
         }
     }
 }
@@ -183,6 +191,18 @@ fn check_md_hyphens(rel: &str, content: &str, errors: &mut Vec<String>) {
         if sanitized.contains(" - ") {
             errors.push(format!(
                 "{rel}:{} contains spaced hyphen ' - ' in prose",
+                idx + 1
+            ));
+        }
+    }
+}
+
+fn check_asset_placeholders(rel: &str, content: &str, errors: &mut Vec<String>) {
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if ASSET_PLACEHOLDERS.contains(&trimmed) {
+            errors.push(format!(
+                "{rel}:{} contains placeholder comment '{trimmed}'",
                 idx + 1
             ));
         }
@@ -283,6 +303,40 @@ mod tests {
         assert!(!check(&root), "raw arabic letter mark must fail hygiene");
         let _ = fs::write(src.join("lib.rs"), "pub fn ok() {}\n");
         assert!(check(&root), "clean ASCII source passes hygiene");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_oversized_web_assets() {
+        let root = temp_dir("oversized_assets");
+        let assets = root.join("crates").join("sample").join("src").join("assets");
+        let _ = fs::create_dir_all(&assets);
+        let long_js = "var x = 1;\n".repeat(501);
+        let _ = fs::write(assets.join("app.js"), long_js);
+        assert!(!check(&root), "oversized .js asset must fail hygiene");
+        let _ = fs::write(assets.join("app.js"), "var x = 1;\n");
+        let long_css = ".a { color: red; }\n".repeat(501);
+        let _ = fs::write(assets.join("style.css"), long_css);
+        assert!(!check(&root), "oversized .css asset must fail hygiene");
+        let _ = fs::write(assets.join("style.css"), ".a { color: red; }\n");
+        assert!(check(&root), "bounded web assets pass hygiene");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_placeholder_comments_in_web_assets() {
+        let root = temp_dir("asset_placeholders");
+        let assets = root.join("crates").join("sample").join("src").join("assets");
+        let _ = fs::create_dir_all(&assets);
+        let _ = fs::write(assets.join("app.js"), "  // UI helper\nfunction f() {}\n");
+        assert!(!check(&root), "JS placeholder comment must fail hygiene");
+        let _ = fs::write(assets.join("app.js"), "  /* UI section */\nfunction f() {}\n");
+        assert!(!check(&root), "JS section placeholder comment must fail hygiene");
+        let _ = fs::write(assets.join("app.js"), "function f() {}\n");
+        let _ = fs::write(assets.join("style.css"), "/* UI layout rule */\n.a {}\n");
+        assert!(!check(&root), "CSS placeholder comment must fail hygiene");
+        let _ = fs::write(assets.join("style.css"), ".a {}\n");
+        assert!(check(&root), "clean web assets pass hygiene");
         let _ = fs::remove_dir_all(&root);
     }
 }

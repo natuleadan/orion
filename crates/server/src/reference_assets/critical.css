@@ -76,7 +76,6 @@ body {
   margin-bottom: 0.4rem;
 }
 .tools { display: flex; align-items: center; gap: 0.3rem; }
-/* UI layout rule */
 .menu-trigger.drawer-btn { display: none; }
 
 /* --- menus: radio-style active state on data-theme / data-lang --------- */

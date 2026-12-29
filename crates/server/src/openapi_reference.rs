@@ -4,9 +4,27 @@ use orion_codec::json::{JsonValue, parse_json};
 
 const PAGE_HTML: &str = include_str!("reference_assets/page.html");
 const CRITICAL_CSS: &str = include_str!("reference_assets/critical.css");
-const COMPONENTS_CSS: &str = include_str!("reference_assets/components.css");
+const COMPONENTS_CSS: &str = concat!(
+    include_str!("reference_assets/components_content.css"),
+    "\n",
+    include_str!("reference_assets/components_dialog.css"),
+);
 const CRITICAL_JS: &str = include_str!("reference_assets/critical.js");
-const INTERACTIVE_JS: &str = include_str!("reference_assets/interactive.js");
+const INTERACTIVE_JS: &str = concat!(
+    include_str!("reference_assets/interactive_core.js"),
+    "\n",
+    include_str!("reference_assets/interactive_clients.js"),
+    "\n",
+    include_str!("reference_assets/interactive_dialog.js"),
+    "\n",
+    include_str!("reference_assets/interactive_request.js"),
+    "\n",
+    include_str!("reference_assets/interactive_render.js"),
+    "\n",
+    include_str!("reference_assets/interactive_nav.js"),
+    "\n",
+    include_str!("reference_assets/interactive_popovers.js"),
+);
 const NATIVE_STRINGS: &str = include_str!("reference_assets/strings.json");
 
 /// Minimal sovereign documentation page: no external assets, renders
