@@ -17,7 +17,7 @@ use orion_security::AllowedHosts;
 use crate::mcp::{JsonRpcErrorCode, McpOriginGuard, ToolPolicy};
 use self::mcp_session::{
     McpSessionStore, as_str, codec_failure, count_batch_entries, error_body, error_value,
-    fuzz_parse_mcp_impl, is_initialize, ok_body,
+    error_value_numeric, fuzz_parse_mcp_impl, is_initialize, ok_body,
 };
 use orion_mux::mux::{HttpAdapterResponse, HttpProtocolAdapter, MatchPriority};
 
@@ -369,8 +369,39 @@ impl McpAdapter {
         let method = obj.get("method").and_then(as_str).unwrap_or("");
         let params = obj.get("params").cloned().unwrap_or(JsonValue::Null);
 
+        if method == "initialize" {
+            let offered = match &params {
+                JsonValue::Object(map) => map.get("protocolVersion").and_then(as_str),
+                _ => None,
+            };
+            return match crate::mcp_protocol::negotiate_protocol_version(offered) {
+                Ok(ver) => {
+                    if notification {
+                        return None;
+                    }
+                    let mut doc = mcp_registry::render_initialize(&self.resources, &self.prompts);
+                    if let JsonValue::Object(ref mut map) = doc {
+                        map.insert(
+                            String::from("protocolVersion"),
+                            JsonValue::String(String::from(ver.as_str())),
+                        );
+                    }
+                    Some(ok_body(id, doc))
+                }
+                Err((code, msg)) => {
+                    if notification {
+                        return None;
+                    }
+                    Some(error_value_numeric(id, i64::from(code), msg))
+                }
+            };
+        }
+
         let result = match method {
-            "initialize" => Ok(mcp_registry::render_initialize(&self.resources, &self.prompts)),
+            "server/discover" => Ok(crate::mcp_protocol::render_server_discover(
+                "orion-mcp",
+                self.tools.len(),
+            )),
             "tools/list" => Ok(mcp_registry::render_tools(&self.tools, &self.schemas)),
             "tools/call" => mcp_registry::guarded(|| self.call_tool(&params)),
             "resources/list" => Ok(mcp_registry::render_resources(&self.resources)),

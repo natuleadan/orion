@@ -1,7 +1,9 @@
 #![doc = include_str!("../README.md")]
 
 pub mod clock;
+pub mod envelope;
 pub mod frame;
+pub mod lifecycle;
 #[cfg(feature = "wire-gateway")]
 pub mod gateway;
 #[cfg(feature = "wire-gateway")]
@@ -9,6 +11,7 @@ pub mod gateway_schema;
 pub mod proto;
 pub mod status;
 pub mod status_details;
+pub mod status_wire;
 pub mod stream;
 pub mod client_ext;
 pub mod grpc_health;
@@ -50,8 +53,14 @@ pub use ext_authz::{
 ))]
 pub use discovery_watch::{parse_etcd_range_addresses, parse_k8s_endpoint_slice_addresses};
 pub use proto::render_proto_package;
+pub use envelope::{EnvelopeLimits, GrpcDeframer, GrpcWireEncoding};
+pub use lifecycle::{CallLifecycle, RpcStreamStage, CancelReason, DeadlineRegistry, parse_grpc_timeout_ns};
 pub use status::{GrpcStatus, decode_status_details_bin, encode_status_details_bin};
 pub use status_details::{StatusDetails, decode_status_details, encode_status_details};
+pub use status_wire::{
+    decode_grpc_message, encode_grpc_message, parse_wire_grpc_status, resolve_grpc_response_status,
+    status_from_h2_reset, status_from_http_code,
+};
 #[cfg(feature = "reflection")]
 pub use stream::{GrpcReflectionRegistry, ServiceDescriptor};
 pub use grpc_health::{GrpcHealthService, GrpcHealthStatus, ServicingStatus};
@@ -62,7 +71,7 @@ pub use stream::{
     GrpcStreamMode, TraceparentInterceptor, parse_grpc_timeout_ms,
 };
 pub use grpc_resilience::GrpcResilience;
-pub use metadata::GrpcMetadata;
+pub use metadata::{GrpcMetadata, MetadataEntry};
 pub use grpc_health::HealthWatcher;
 pub use discovery::{DirectEndpointResolver, DnsEndpointResolver, EndpointResolver, ServiceRegistryPort};
 pub use typed::{

@@ -49,6 +49,26 @@ where
         }
     };
     let accept_encoding = incoming.headers.get("accept-encoding").cloned();
+    let phase = if incoming.headers.get("early-data").is_some_and(|v| v.trim() == "1") {
+        orion_transport_h3::HandshakePhase::EarlyData0Rtt
+    } else {
+        orion_transport_h3::HandshakePhase::Completed1Rtt
+    };
+    if orion_transport_h3::evaluate_zero_rtt(&incoming.method, phase)
+        == orion_transport_h3::EarlyDataDecision::RejectTooEarly425
+    {
+        let err = DomainError::new(
+            ErrorKind::InvalidInput,
+            "H3_TOO_EARLY_0RTT",
+            "non-idempotent request rejected on 0-RTT early data",
+        );
+        state.policies.record_http_outcome(425, started);
+        emit_pre_dispatch_rejection(state.hooks.as_ref(), Some(&req_id), 425, &err);
+        let resp_len = error_body_correlated(&err, &req_id, ts_ms).len();
+        emit_pre_dispatch_log(&state.policies, Some(&req_probe), &req_id, 425, started, resp_len, err.code());
+        send_h3_problem(stream, 425, &err, &req_id, ts_ms, state, crate::http_io::ResponseBodyMode::for_method(&req_probe.method)).await;
+        return None;
+    }
     let mut http_request = HttpRequest {
         method: incoming.method,
         path: incoming.path,

@@ -280,10 +280,8 @@ fn validate_close_payload(payload: &[u8]) -> Result<(), WssError> {
     }
     if payload.len() >= 2 {
         let code = u16::from_be_bytes([payload[0], payload[1]]);
-        let forbidden = code < 1000
-            || matches!(code, 1004 | 1005 | 1006 | 1015)
-            || (1016..3000).contains(&code);
-        if forbidden {
+        let allowed = matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999);
+        if !allowed {
             return Err(WssError::ProtocolError);
         }
         if core::str::from_utf8(&payload[2..]).is_err() {
@@ -416,4 +414,42 @@ pub fn fuzz_parse_wss(data: &[u8]) {
     let _ = server.decode(data);
     let client = WssFrameCodec::new(WssRole::Client, 65_536);
     let _ = client.decode(data);
+}
+
+#[cfg(test)]
+mod close_code_tests {
+    use super::{WssError, WssFrame, WssFrameCodec, WssOpcode, WssRole};
+
+    fn decode_close(payload: &[u8]) -> Result<WssFrame, WssError> {
+        let server = WssFrameCodec::new(WssRole::Server, 1024);
+        let client = WssFrameCodec::new(WssRole::Client, 1024);
+        let wire = server.encode(
+            &WssFrame {
+                fin: true,
+                opcode: WssOpcode::Close,
+                payload: payload.to_vec(),
+            },
+            None,
+        );
+        client.decode(&wire).map(|(frame, _)| frame)
+    }
+
+    #[test]
+    fn close_code_allowlist_rejects_reserved_and_out_of_range() {
+        for bad in [0_u16, 999, 1004, 1005, 1006, 1015, 2999, 5000, 65_535] {
+            let bytes = bad.to_be_bytes();
+            assert_eq!(decode_close(&bytes), Err(WssError::ProtocolError));
+        }
+        assert_eq!(decode_close(&[0x03]), Err(WssError::ProtocolError));
+        assert_eq!(
+            decode_close(&[0x03, 0xe8, 0xff, 0xfe]),
+            Err(WssError::InvalidPayloadData)
+        );
+        for good in [1000_u16, 1001, 1002, 1003, 1007, 1011, 3000, 4999] {
+            let mut payload = good.to_be_bytes().to_vec();
+            payload.extend_from_slice(b"bye");
+            assert!(decode_close(&payload).is_ok());
+        }
+        assert!(decode_close(&[]).is_ok());
+    }
 }

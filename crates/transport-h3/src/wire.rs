@@ -150,6 +150,13 @@ fn build_h3_response(
     status: u16,
     headers: &BTreeMap<String, String>,
 ) -> Result<(Response<()>, bool), DomainError> {
+    if status == 101 {
+        return Err(DomainError::new(
+            ErrorKind::InvalidInput,
+            "ORION_H3_STATUS_101",
+            "status 101 Switching Protocols is forbidden in HTTP/3",
+        ));
+    }
     let forbids_body = status_forbids_body(status);
     let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut builder = Response::builder().status(status_code);

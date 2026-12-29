@@ -194,14 +194,7 @@ pub(super) fn ok_body(id: JsonValue, result: JsonValue) -> JsonValue {
     JsonValue::Object(obj)
 }
 
-pub(super) fn error_value(id: JsonValue, code: JsonRpcErrorCode, message: &str) -> JsonValue {
-    let numeric = match code {
-        JsonRpcErrorCode::ParseError => -32_700,
-        JsonRpcErrorCode::InvalidRequest => -32_600,
-        JsonRpcErrorCode::MethodNotFound => -32_601,
-        JsonRpcErrorCode::InvalidParams => -32_602,
-        JsonRpcErrorCode::InternalError => -32_603,
-    };
+pub(super) fn error_value_numeric(id: JsonValue, numeric: i64, message: &str) -> JsonValue {
     let mut err = BTreeMap::new();
     err.insert(String::from("code"), JsonValue::Integer(numeric));
     err.insert(String::from("message"), JsonValue::String(String::from(message)));
@@ -210,6 +203,17 @@ pub(super) fn error_value(id: JsonValue, code: JsonRpcErrorCode, message: &str) 
     obj.insert(String::from("id"), id);
     obj.insert(String::from("error"), JsonValue::Object(err));
     JsonValue::Object(obj)
+}
+
+pub(super) fn error_value(id: JsonValue, code: JsonRpcErrorCode, message: &str) -> JsonValue {
+    let numeric = match code {
+        JsonRpcErrorCode::ParseError => -32_700,
+        JsonRpcErrorCode::InvalidRequest => -32_600,
+        JsonRpcErrorCode::MethodNotFound => -32_601,
+        JsonRpcErrorCode::InvalidParams => -32_602,
+        JsonRpcErrorCode::InternalError => -32_603,
+    };
+    error_value_numeric(id, numeric, message)
 }
 
 pub(super) fn error_body(id: JsonValue, code: JsonRpcErrorCode, message: &str) -> Vec<u8> {

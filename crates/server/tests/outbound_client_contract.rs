@@ -107,9 +107,10 @@ fn send_descriptor_does_not_retry_post_by_default() {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     accepts_server.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.set_nonblocking(false);
                     let mut received = Vec::new();
                     let mut chunk = [0_u8; 512];
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                     while let Ok(n) = stream.read(&mut chunk) {
                         if n == 0 { break; }
                         received.extend_from_slice(&chunk[..n]);

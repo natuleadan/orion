@@ -8,6 +8,10 @@ pub mod bidi_session;
 pub mod mcp;
 #[cfg(feature = "mcp")]
 pub mod mcp_adapter;
+#[cfg(feature = "mcp")]
+pub mod mcp_protocol;
+#[cfg(feature = "mcp-stdio")]
+pub mod mcp_stdio;
 #[cfg(any(feature = "wss", feature = "grpc"))]
 pub mod wire_session;
 
@@ -24,6 +28,13 @@ pub use mcp::{
 pub use mcp_adapter::{
     EchoToolHandler, McpAdapter, McpPrompt, McpResource, McpResult, ToolHandler, fuzz_parse_mcp,
 };
+#[cfg(feature = "mcp")]
+pub use mcp_protocol::{
+    ERROR_UNSUPPORTED_PROTOCOL_VERSION, McpProtocolVersion, negotiate_protocol_version,
+    render_server_discover,
+};
+#[cfg(feature = "mcp-stdio")]
+pub use mcp_stdio::{DEFAULT_MAX_STDIO_LINE_BYTES, serve_stdio_ndjson};
 #[cfg(any(feature = "wss", feature = "grpc"))]
 pub use wire_session::{DecodesWireFrames, WireSession, WireSignal};
 #[cfg(feature = "grpc")]

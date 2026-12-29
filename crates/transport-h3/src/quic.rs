@@ -9,7 +9,19 @@ use orion_contracts::{DomainError, ErrorKind};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
-use crate::BindAddressUdp;
+use crate::{BindAddressUdp, MigrationPolicy};
+
+/// Policy governing TLS 1.3 / QUIC `0-RTT` early-data acceptance on a QUIC endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ZeroRttPolicy {
+    /// Reject all `0-RTT` early data (safe default).
+    #[default]
+    Disabled,
+    /// Accept `0-RTT` early data at TLS layer; HTTP/3 handlers must reject non-idempotent
+    /// methods (`POST`, `PUT`, `PATCH`, `DELETE`) with `425 Too Early`.
+    IdempotentOnly,
+}
 
 /// Marker descriptor for the active HTTP/3 QUIC stack (`quinn` + `h3` + `h3-quinn`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +47,10 @@ pub struct QuicEndpointConfig {
     pub idle_timeout_ms: u64,
     /// Maximum concurrent bidirectional HTTP/3 streams per connection.
     pub max_concurrent_bidi_streams: u32,
+    /// Peer address migration policy wired into `quinn::ServerConfig::migration`.
+    pub migration_policy: MigrationPolicy,
+    /// `0-RTT` early-data policy (`Disabled` by default).
+    pub zero_rtt: ZeroRttPolicy,
 }
 
 impl Default for QuicEndpointConfig {
@@ -46,6 +62,8 @@ impl Default for QuicEndpointConfig {
             alpn: b"h3",
             idle_timeout_ms: 30_000,
             max_concurrent_bidi_streams: 128,
+            migration_policy: MigrationPolicy::Allow,
+            zero_rtt: ZeroRttPolicy::Disabled,
         }
     }
 }
@@ -121,8 +139,10 @@ impl QuicEndpointConfig {
                     "QUIC certificate and key mismatch",
                 )
             })?;
-        // 0-RTT stays disabled explicitly (see transport-rest TLS wiring).
-        tls_cfg.max_early_data_size = 0;
+        tls_cfg.max_early_data_size = match self.zero_rtt {
+            ZeroRttPolicy::Disabled => 0,
+            ZeroRttPolicy::IdempotentOnly => u32::MAX,
+        };
         tls_cfg.alpn_protocols = vec![self.alpn.to_vec()];
         let quic_tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg).map_err(|_e| {
             DomainError::new(
@@ -132,6 +152,7 @@ impl QuicEndpointConfig {
             )
         })?;
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
+        server_cfg.migration(self.migration_policy == MigrationPolicy::Allow);
         server_cfg.transport_config(Arc::new(self.build_transport_config()?));
         Ok(server_cfg)
     }

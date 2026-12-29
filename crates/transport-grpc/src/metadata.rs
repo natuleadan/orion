@@ -12,14 +12,54 @@ fn valid_key(key: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// Reserved HTTP/2 or gRPC transport header names forbidden in custom user metadata.
+fn is_reserved_metadata_key(key: &str) -> bool {
+    key.starts_with("grpc-")
+        || key.starts_with(':')
+        || matches!(
+            key,
+            "te" | "host"
+                | "connection"
+                | "content-type"
+                | "content-length"
+                | "transfer-encoding"
+                | "upgrade"
+                | "keep-alive"
+                | "proxy-connection"
+        )
+}
+
+fn valid_ascii_text_value(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.first().is_some_and(|&b| b == b' ' || b == b'\t')
+        || bytes.last().is_some_and(|&b| b == b' ' || b == b'\t')
+    {
+        return false;
+    }
+    bytes.iter().all(|&b| (0x20..=0x7e).contains(&b))
+}
+
+/// Ordered multi-value entry stored in [`GrpcMetadata`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MetadataEntry {
+    /// ASCII text metadata pair.
+    Text(String, String),
+    /// Binary (`-bin`) metadata pair.
+    Binary(String, Vec<u8>),
+}
+
 /// Call metadata split by wire kind: text headers and binary (`-bin`) headers.
 ///
-/// Binary values travel base64-encoded on the wire (HTTP/2 metadata rules)
+/// Preserves ordered multi-value entries alongside fast single-key accessors.
+/// Binary values travel unpadded Base64-encoded on the wire (tolerant of padded input)
 /// and size-checked against the frame layer limit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GrpcMetadata {
     text: BTreeMap<String, String>,
-    binary: BTreeMap<String, Vec<u8>>, max_bin_metadata_bytes: usize,
+    binary: BTreeMap<String, Vec<u8>>,
+    ordered: Vec<MetadataEntry>,
+    max_bin_metadata_bytes: usize,
 }
 
 impl GrpcMetadata {
@@ -36,7 +76,91 @@ impl GrpcMetadata {
         self
     }
 
+    /// Appends a text entry preserving wire order and multi-value duplicates.
+    ///
+    /// Rejects reserved transport headers (`grpc-*`, `:pseudo`, `te`, `host`, etc.),
+    /// leading/trailing OWS, and non-printable ASCII bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrpcStatus::InvalidArgument`] on invalid key or value.
+    pub fn append_text(&mut self, key: &str, value: impl Into<String>) -> Result<(), GrpcStatus> {
+        let key = normalize_key(key)?;
+        if key.ends_with("-bin") || is_reserved_metadata_key(&key) {
+            return Err(GrpcStatus::InvalidArgument);
+        }
+        let val = value.into();
+        if !valid_ascii_text_value(&val) {
+            return Err(GrpcStatus::InvalidArgument);
+        }
+        self.text.insert(key.clone(), val.clone());
+        self.ordered.push(MetadataEntry::Text(key, val));
+        Ok(())
+    }
+
+    /// Appends a binary (`-bin`) entry preserving wire order and multi-value duplicates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrpcStatus::InvalidArgument`] for invalid keys or
+    /// [`GrpcStatus::ResourceExhausted`] when the value exceeds the binary metadata cap.
+    pub fn append_binary(&mut self, key: &str, value: Vec<u8>) -> Result<(), GrpcStatus> {
+        let key = normalize_key(key)?;
+        if !key.ends_with("-bin") || is_reserved_metadata_key(&key) {
+            return Err(GrpcStatus::InvalidArgument);
+        }
+        let cap = if self.max_bin_metadata_bytes == 0 {
+            MAX_BIN_METADATA_BYTES
+        } else {
+            self.max_bin_metadata_bytes
+        };
+        if value.len() > cap.saturating_mul(3) / 4 {
+            return Err(GrpcStatus::ResourceExhausted);
+        }
+        self.binary.insert(key.clone(), value.clone());
+        self.ordered.push(MetadataEntry::Binary(key, value));
+        Ok(())
+    }
+
+    /// Returns all text values recorded for `key` in insertion order.
+    #[must_use]
+    pub fn get_all_text(&self, key: &str) -> Vec<&str> {
+        let Ok(norm) = normalize_key(key) else {
+            return Vec::new();
+        };
+        self.ordered
+            .iter()
+            .filter_map(|entry| match entry {
+                MetadataEntry::Text(k, v) if k == &norm => Some(v.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns all binary values recorded for `key` in insertion order.
+    #[must_use]
+    pub fn get_all_binary(&self, key: &str) -> Vec<&[u8]> {
+        let Ok(norm) = normalize_key(key) else {
+            return Vec::new();
+        };
+        self.ordered
+            .iter()
+            .filter_map(|entry| match entry {
+                MetadataEntry::Binary(k, v) if k == &norm => Some(v.as_slice()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns the ordered slice of appended metadata entries.
+    #[must_use]
+    pub fn ordered_entries(&self) -> &[MetadataEntry] {
+        &self.ordered
+    }
+
     /// Inserts a text entry; keys must be valid tokens without the `-bin` suffix.
+    ///
+    /// Replaces any prior entries for `key` in both the map view and ordered log.
     ///
     /// # Errors
     ///
@@ -46,11 +170,18 @@ impl GrpcMetadata {
         if key.ends_with("-bin") {
             return Err(GrpcStatus::InvalidArgument);
         }
-        self.text.insert(key, value.into());
+        let val = value.into();
+        self.ordered
+            .retain(|entry| !matches!(entry, MetadataEntry::Text(k, _) if k == &key));
+        self.ordered
+            .push(MetadataEntry::Text(key.clone(), val.clone()));
+        self.text.insert(key, val);
         Ok(())
     }
 
     /// Inserts a binary entry; keys must be valid tokens ending in `-bin`.
+    ///
+    /// Replaces any prior entries for `key` in both the map view and ordered log.
     ///
     /// # Errors
     ///
@@ -65,6 +196,10 @@ impl GrpcMetadata {
         if value.len() > cap.saturating_mul(3) / 4 {
             return Err(GrpcStatus::ResourceExhausted);
         }
+        self.ordered
+            .retain(|entry| !matches!(entry, MetadataEntry::Binary(k, _) if k == &key));
+        self.ordered
+            .push(MetadataEntry::Binary(key.clone(), value.clone()));
         self.binary.insert(key, value);
         Ok(())
     }
@@ -95,21 +230,21 @@ impl GrpcMetadata {
         self.text.clone()
     }
 
-    /// Encodes all entries as header pairs (binary values base64-encoded).
+    /// Encodes all entries in insertion order as header pairs (binary values
+    /// emitted as unpadded Base64 per the gRPC HTTP/2 wire specification).
     #[must_use]
     pub fn encode_headers(&self) -> Vec<(String, Vec<u8>)> {
-        let mut out: Vec<(String, Vec<u8>)> = self
-            .text
+        self.ordered
             .iter()
-            .map(|(key, value)| (key.clone(), value.as_bytes().to_vec()))
-            .collect();
-        for (key, value) in &self.binary {
-            out.push((key.clone(), base64_encode(value).into_bytes()));
-        }
-        out
+            .map(|entry| match entry {
+                MetadataEntry::Text(key, value) => (key.clone(), value.as_bytes().to_vec()),
+                MetadataEntry::Binary(key, value) => (key.clone(), base64_encode(value).into_bytes()),
+            })
+            .collect()
     }
 
-    /// Decodes header pairs back into typed metadata.
+    /// Decodes header pairs back into typed metadata preserving multi-value entries
+    /// and wire order.
     ///
     /// # Errors
     ///
@@ -124,10 +259,15 @@ impl GrpcMetadata {
             if key.ends_with("-bin") {
                 let text = core::str::from_utf8(value).map_err(|_error| GrpcStatus::InvalidArgument)?;
                 let decoded = base64_decode(text.trim()).ok_or(GrpcStatus::InvalidArgument)?;
+                out.ordered
+                    .push(MetadataEntry::Binary(key.clone(), decoded.clone()));
                 out.binary.insert(key, decoded);
             } else {
                 let text = core::str::from_utf8(value).map_err(|_error| GrpcStatus::InvalidArgument)?;
-                out.text.insert(key, String::from(text));
+                let val = String::from(text);
+                out.ordered
+                    .push(MetadataEntry::Text(key.clone(), val.clone()));
+                out.text.insert(key, val);
             }
         }
         Ok(out)
@@ -154,16 +294,12 @@ fn base64_encode(bytes: &[u8]) -> String {
         let triple = (b0 << 16) | (b1 << 8) | b2;
         out.push(char::from(B64_ALPHABET[usize::try_from((triple >> 18) & 63).unwrap_or(0)]));
         out.push(char::from(B64_ALPHABET[usize::try_from((triple >> 12) & 63).unwrap_or(0)]));
-        out.push(if chunk.len() > 1 {
-            char::from(B64_ALPHABET[usize::try_from((triple >> 6) & 63).unwrap_or(0)])
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            char::from(B64_ALPHABET[usize::try_from(triple & 63).unwrap_or(0)])
-        } else {
-            '='
-        });
+        if chunk.len() > 1 {
+            out.push(char::from(B64_ALPHABET[usize::try_from((triple >> 6) & 63).unwrap_or(0)]));
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(B64_ALPHABET[usize::try_from(triple & 63).unwrap_or(0)]));
+        }
     }
     out
 }
@@ -181,45 +317,57 @@ fn base64_value(byte: u8) -> Option<u32> {
 
 fn base64_decode(text: &str) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    // Strip at most two valid trailing `=` pad bytes; reject len % 4 == 1.
+    let unpadded = if let Some(stripped) = bytes.strip_suffix(b"==") {
+        if !bytes.len().is_multiple_of(4) {
+            return None;
+        }
+        stripped
+    } else if let Some(stripped) = bytes.strip_suffix(b"=") {
+        if !bytes.len().is_multiple_of(4) {
+            return None;
+        }
+        stripped
+    } else {
+        bytes
+    };
+    let rem = unpadded.len() % 4;
+    if rem == 1 {
         return None;
     }
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    let chunk_count = bytes.len() / 4;
-    for (chunk_index, chunk) in bytes.chunks(4).enumerate() {
-        let mut values = [0_u32; 4];
-        let mut padding = 0_usize;
-        for (i, &byte) in chunk.iter().enumerate() {
-            if byte == b'=' {
-                if i < 2 {
-                    return None;
-                }
-                padding += 1;
-                values[i] = 0;
-            } else {
-                if padding > 0 {
-                    return None;
-                }
-                values[i] = base64_value(byte)?;
-            }
-        }
-        if padding > 2 || (padding > 0 && chunk_index + 1 != chunk_count) {
-            return None;
-        }
-        if padding == 2 && values[1] & 0x0F != 0 {
-            return None;
-        }
-        if padding == 1 && values[2] & 0x03 != 0 {
-            return None;
-        }
-        let triple = (values[0] << 18) | (values[1] << 12) | (values[2] << 6) | values[3];
+    let mut out = Vec::with_capacity((unpadded.len() * 3) / 4);
+    let full_len = unpadded.len() - rem;
+    for chunk in unpadded[..full_len].as_chunks::<4>().0 {
+        let v0 = base64_value(chunk[0])?;
+        let v1 = base64_value(chunk[1])?;
+        let v2 = base64_value(chunk[2])?;
+        let v3 = base64_value(chunk[3])?;
+        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
         out.push(u8::try_from((triple >> 16) & 0xFF).ok()?);
-        if padding < 2 {
-            out.push(u8::try_from((triple >> 8) & 0xFF).ok()?);
+        out.push(u8::try_from((triple >> 8) & 0xFF).ok()?);
+        out.push(u8::try_from(triple & 0xFF).ok()?);
+    }
+    let tail = &unpadded[full_len..];
+    if rem == 2 {
+        let v0 = base64_value(tail[0])?;
+        let v1 = base64_value(tail[1])?;
+        if (v1 & 0x0F) != 0 {
+            return None;
         }
-        if padding < 1 {
-            out.push(u8::try_from(triple & 0xFF).ok()?);
+        out.push(u8::try_from(((v0 << 2) | (v1 >> 4)) & 0xFF).ok()?);
+    } else if rem == 3 {
+        let v0 = base64_value(tail[0])?;
+        let v1 = base64_value(tail[1])?;
+        let v2 = base64_value(tail[2])?;
+        if (v2 & 0x03) != 0 {
+            return None;
         }
+        let triple = (v0 << 12) | (v1 << 6) | v2;
+        out.push(u8::try_from((triple >> 10) & 0xFF).ok()?);
+        out.push(u8::try_from((triple >> 2) & 0xFF).ok()?);
     }
     Some(out)
 }
@@ -271,5 +419,35 @@ mod tests {
             GrpcMetadata::decode_headers(&[("x-bin", b"!!!not-base64!!!")]),
             Err(GrpcStatus::InvalidArgument)
         );
+    }
+
+    #[test]
+    fn multi_value_round_trip_reserved_keys_ows_and_unpadded_base64() {
+        let mut meta = GrpcMetadata::new();
+        meta.append_text("x-tag", "one").expect("append 1");
+        meta.append_text("x-tag", "two").expect("append 2");
+        meta.append_binary("x-blob-bin", vec![1]).expect("bin 1");
+        meta.append_binary("x-blob-bin", vec![2, 3]).expect("bin 2");
+
+        let wire = meta.encode_headers();
+        assert_eq!(wire.len(), 4);
+        assert_eq!(wire[0].0, "x-tag");
+        assert_eq!(wire[1].0, "x-tag");
+        // Unpadded base64 must not end with '='
+        assert!(!wire[2].1.ends_with(b"="));
+        assert!(!wire[3].1.ends_with(b"="));
+
+        let refs: Vec<(&str, &[u8])> = wire.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+        let decoded = GrpcMetadata::decode_headers(&refs).expect("round-trip");
+        assert_eq!(decoded.get_all_text("x-tag"), vec!["one", "two"]);
+        assert_eq!(decoded.get_all_binary("x-blob-bin"), vec![&[1_u8][..], &[2_u8, 3][..]]);
+        assert_eq!(decoded.ordered_entries().len(), 4);
+
+        // Reserved keys & leading/trailing OWS rejected
+        assert_eq!(meta.append_text("grpc-timeout", "1S"), Err(GrpcStatus::InvalidArgument));
+        assert_eq!(meta.append_text(":status", "200"), Err(GrpcStatus::InvalidArgument));
+        assert_eq!(meta.append_text("te", "trailers"), Err(GrpcStatus::InvalidArgument));
+        assert_eq!(meta.append_text("x-ows", " leading"), Err(GrpcStatus::InvalidArgument));
+        assert_eq!(meta.append_text("x-ows", "trailing "), Err(GrpcStatus::InvalidArgument));
     }
 }

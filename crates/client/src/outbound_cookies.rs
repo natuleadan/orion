@@ -1,101 +1,185 @@
-//! Bounded outbound cookie store for the pinned HTTP client.
+//! Bounded RFC 6265 / RFC 6265bis outbound cookie store for the pinned HTTP client.
 //!
-//! Deliberate limitations, seated in the design: there is no public
-//! suffix list (no new core dependency), so a `Domain` attribute
-//! must be an IP literal, `localhost`, or contain a dot and must
-//! name the issuing host or a parent suffix of it; `Expires`
-//! attributes are ignored (only `Max-Age` bounds lifetime); path
-//! matching follows RFC 6265. Clocks are always injected by the
-//! caller (`now_ms`) so behaviour is deterministic in tests.
+//! Deliberate boundary: there is no embedded public suffix list (no new core
+//! dependency), so a `Domain` attribute must be an IP literal, `localhost`, or
+//! contain a dot and must name the issuing host or a parent suffix of it.
+//! Supports `Max-Age` (takes precedence) and `Expires` (RFC 6265 §5.1.1),
+//! `__Secure-` / `__Host-` cookie prefixes, 4096-byte cookie size caps,
+//! protection against `http://` overwriting or evicting `Secure` cookies,
+//! `inserted_order` preservation across updates, and RFC 6265 §5.4 sorting.
 
+#[path = "outbound_cookies_date.rs"]
+mod date;
+#[path = "outbound_cookies_ops.rs"]
+mod ops;
+
+use std::cmp::Reverse;
 use std::sync::Mutex;
 
-/// Maximum distinct cookie domains retained. Sized for a bounded
-/// store: with [`MAX_COOKIES_PER_HOST`] the worst case holds
-/// 256 x 32 entries (low thousands of records, a few MiB at most).
+/// Maximum distinct cookie domains retained.
 pub const MAX_COOKIE_HOSTS: usize = 256;
 /// Maximum cookies retained per domain (see [`MAX_COOKIE_HOSTS`]).
 pub const MAX_COOKIES_PER_HOST: usize = 32;
+/// Maximum combined `name.len() + value.len()` per cookie (RFC 6265bis).
+pub const MAX_COOKIE_BYTES: usize = 4_096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CookieRecord {
-    name: String,
-    value: String,
-    domain: String,
-    host_only: bool,
-    path: String,
-    secure: bool,
-    expires_at_ms: Option<u64>,
+pub(super) struct CookieRecord {
+    pub(super) name: String,
+    pub(super) value: String,
+    pub(super) domain: String,
+    pub(super) host_only: bool,
+    pub(super) path: String,
+    pub(super) secure: bool,
+    pub(super) expires_at_ms: Option<u64>,
+    pub(super) inserted_order: u64,
+}
+
+#[derive(Debug, Default)]
+struct CookieJarState {
+    records: Vec<CookieRecord>,
+    next_seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WriteOrigin {
+    SecureScheme,
+    InsecureScheme,
 }
 
 /// Thread-safe bounded cookie jar shared by client clones.
 #[derive(Debug, Default)]
 pub struct OutboundCookieStore {
-    records: Mutex<Vec<CookieRecord>>, max_hosts: usize, max_per_host: usize,
+    state: Mutex<CookieJarState>,
+    max_hosts: usize,
+    max_per_host: usize,
 }
 
 impl OutboundCookieStore {
-    /// Creates an empty store.
+    /// Creates an empty store with default caps.
     #[must_use]
     pub fn new() -> Self {
-        Self { records: Mutex::new(Vec::new()), max_hosts: MAX_COOKIE_HOSTS, max_per_host: MAX_COOKIES_PER_HOST }
+        Self {
+            state: Mutex::new(CookieJarState::default()),
+            max_hosts: MAX_COOKIE_HOSTS,
+            max_per_host: MAX_COOKIES_PER_HOST,
+        }
     }
 
     /// Creates a store with caller-chosen host/cookie caps (minimum 1 each).
     #[must_use]
-    pub fn new_with_limits(max_hosts: usize, max_per_host: usize) -> Self { Self { records: Mutex::new(Vec::new()), max_hosts: max_hosts.max(1), max_per_host: max_per_host.max(1) } }
-
-    /// Stores every `Set-Cookie` value received from `host` at
-    /// `request_path`, expiring entries at `now_ms + Max-Age`. A
-    /// `Domain` attribute naming neither the issuing host nor a
-    /// parent suffix of it is ignored (no cookie planting).
-    pub fn store_from_headers(&self, host: &str, request_path: &str, scheme: &str, set_cookie_values: &[String], now_ms: u64) {
-        let Ok(mut records) = self.records.lock() else { return };
-        records.retain(|record| record.expires_at_ms.is_none_or(|expiry| expiry > now_ms));
-        let over_https = scheme.eq_ignore_ascii_case("https");
-        for raw in set_cookie_values {
-            let Some(record) = parse_set_cookie(raw, host, request_path, now_ms) else { continue };
-            if record.secure && !over_https {
-                continue;
-            }
-            records.retain(|existing| !(existing.name == record.name && existing.domain == record.domain && existing.path == record.path));
-            records.push(record);
+    pub fn new_with_limits(max_hosts: usize, max_per_host: usize) -> Self {
+        Self {
+            state: Mutex::new(CookieJarState::default()),
+            max_hosts: max_hosts.max(1),
+            max_per_host: max_per_host.max(1),
         }
-        evict(&mut records, if self.max_hosts == 0 { MAX_COOKIE_HOSTS } else { self.max_hosts }, if self.max_per_host == 0 { MAX_COOKIES_PER_HOST } else { self.max_per_host });
     }
 
-    /// Returns the `Cookie` header value for a request to `host`
-    /// at `path`, or `None` when no stored cookie applies.
-    #[must_use]
-    pub fn cookie_header_for(&self, host: &str, path: &str, scheme: &str, now_ms: u64) -> Option<String> {
-        let https = scheme.eq_ignore_ascii_case("https");
-        let Ok(mut records) = self.records.lock() else { return None };
-        records.retain(|record| record.expires_at_ms.is_none_or(|expiry| expiry > now_ms));
-        let host = host.to_ascii_lowercase();
-        let mut pairs: Vec<String> = Vec::new();
-        for record in records.iter() {
-            if record.secure && !https {
+    /// Records all accepted `Set-Cookie` headers returned by `host` for `request_path`.
+    pub fn store_from_headers(
+        &self,
+        host: &str,
+        request_path: &str,
+        scheme: &str,
+        set_cookie_values: &[String],
+        now_ms: u64,
+    ) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        ops::purge_expired(&mut state.records, now_ms);
+        let origin = if scheme.eq_ignore_ascii_case("https") {
+            WriteOrigin::SecureScheme
+        } else {
+            WriteOrigin::InsecureScheme
+        };
+        let max_hosts = self.effective_max_hosts();
+        let max_per_host = self.effective_max_per_host();
+        for raw in set_cookie_values {
+            let Some(mut record) = ops::parse_set_cookie(raw, host, request_path, now_ms) else {
                 continue;
-            }
-            if !path_matches(&record.path, path) {
-                continue;
-            }
-            let domain_matches = if record.host_only {
-                host == record.domain
-            } else {
-                host == record.domain || host.ends_with(&format!(".{}", record.domain))
             };
-            if domain_matches {
-                pairs.push(format!("{}={}", record.name, record.value));
+            if !ops::prefix_rules_satisfied(&record, origin) {
+                continue;
+            }
+            if record.secure && origin == WriteOrigin::InsecureScheme {
+                continue;
+            }
+            if origin == WriteOrigin::InsecureScheme
+                && ops::shadows_secure(&state.records, &record)
+            {
+                continue;
+            }
+            let is_expired = record.expires_at_ms.is_some_and(|exp| exp <= now_ms);
+            let existing_pos = state.records.iter().position(|existing| {
+                existing.name == record.name
+                    && existing.domain == record.domain
+                    && existing.path == record.path
+            });
+            if is_expired {
+                if let Some(pos) = existing_pos
+                    && (origin == WriteOrigin::SecureScheme || !state.records[pos].secure)
+                {
+                    let _ = state.records.remove(pos);
+                }
+                continue;
+            }
+            if let Some(pos) = existing_pos {
+                if origin == WriteOrigin::InsecureScheme && state.records[pos].secure {
+                    continue;
+                }
+                record.inserted_order = state.records[pos].inserted_order;
+                state.records[pos] = record;
+            } else {
+                state.next_seq = state.next_seq.saturating_add(1);
+                record.inserted_order = state.next_seq;
+                state.records.push(record);
+                ops::evict(&mut state.records, max_hosts, max_per_host, now_ms, origin);
             }
         }
-        (!pairs.is_empty()).then(|| pairs.join("; "))
+    }
+
+    /// Returns the `Cookie` header value for a request to `host` at `path`,
+    /// sorted by longest path first and oldest creation sequence second.
+    #[must_use]
+    pub fn cookie_header_for(
+        &self,
+        host: &str,
+        path: &str,
+        scheme: &str,
+        now_ms: u64,
+    ) -> Option<String> {
+        let https = scheme.eq_ignore_ascii_case("https");
+        let Ok(mut state) = self.state.lock() else {
+            return None;
+        };
+        ops::purge_expired(&mut state.records, now_ms);
+        let host = host.to_ascii_lowercase();
+        let mut matched: Vec<&CookieRecord> = state
+            .records
+            .iter()
+            .filter(|record| {
+                (!record.secure || https)
+                    && ops::path_matches(&record.path, path)
+                    && ops::domain_matches_host(record, &host)
+            })
+            .collect();
+        if matched.is_empty() {
+            return None;
+        }
+        matched.sort_by_key(|record| (Reverse(record.path.len()), record.inserted_order));
+        let pairs: Vec<String> = matched
+            .into_iter()
+            .map(|record| format!("{}={}", record.name, record.value))
+            .collect();
+        Some(pairs.join("; "))
     }
 
     /// Returns the number of stored cookies (for tests/diagnostics).
     #[must_use]
     pub fn len(&self) -> usize {
-        self.records.lock().map_or(0, |records| records.len())
+        self.state.lock().map_or(0, |state| state.records.len())
     }
 
     /// Returns `true` when no cookies are stored.
@@ -103,119 +187,23 @@ impl OutboundCookieStore {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-}
 
-fn evict(records: &mut Vec<CookieRecord>, max_hosts: usize, max_per_host: usize) {
-    // Per-host cap first: drop the oldest entries of over-full hosts.
-    let mut hosts: Vec<String> = Vec::new();
-    for record in records.iter() {
-        if !hosts.contains(&record.domain) {
-            hosts.push(record.domain.clone());
+    const fn effective_max_hosts(&self) -> usize {
+        if self.max_hosts == 0 {
+            MAX_COOKIE_HOSTS
+        } else {
+            self.max_hosts
         }
     }
-    for host in &hosts {
-        let mut count = records.iter().filter(|record| &record.domain == host).count();
-        let mut index = 0;
-        while count > max_per_host && index < records.len() {
-            if &records[index].domain == host {
-                records.remove(index);
-                count -= 1;
-            } else {
-                index += 1;
-            }
+
+    const fn effective_max_per_host(&self) -> usize {
+        if self.max_per_host == 0 {
+            MAX_COOKIES_PER_HOST
+        } else {
+            self.max_per_host
         }
     }
-    // Global host cap: drop records of the oldest remaining hosts.
-    let mut remaining_hosts: Vec<String> = Vec::new();
-    for record in records.iter() {
-        if !remaining_hosts.contains(&record.domain) {
-            remaining_hosts.push(record.domain.clone());
-        }
-    }
-    while remaining_hosts.len() > max_hosts {
-        let oldest = remaining_hosts.remove(0);
-        records.retain(|record| record.domain != oldest);
-    }
 }
-
-fn parse_set_cookie(raw: &str, request_host: &str, request_path: &str, now_ms: u64) -> Option<CookieRecord> {
-    let mut segments = raw.split(';');
-    let pair = segments.next()?.trim();
-    let (name, value) = pair.split_once('=')?;
-    let name = name.trim();
-    if name.is_empty() {
-        return None;
-    }
-    let host = request_host.to_ascii_lowercase();
-    let mut domain = host.clone();
-    let mut host_only = true;
-    let mut path = default_path(request_path);
-    let mut secure = false;
-    let mut max_age_ms: Option<u64> = None;
-    for segment in segments {
-        let segment = segment.trim();
-        let (attr_name, attr_value) = match segment.split_once('=') {
-            Some((key, value)) => (key.trim(), Some(value.trim())),
-            None => (segment, None),
-        };
-        if attr_name.eq_ignore_ascii_case("domain") {
-            let candidate = attr_value.unwrap_or("").trim_start_matches('.').to_ascii_lowercase();
-            if candidate.is_empty() || !domain_acceptable(&candidate) || !(candidate == host || host.ends_with(&format!(".{candidate}"))) {
-                return None;
-            }
-            domain = candidate;
-            host_only = false;
-        } else if attr_name.eq_ignore_ascii_case("path") {
-            if let Some(value) = attr_value
-                && value.starts_with('/')
-            {
-                path = String::from(value);
-            }
-        } else if attr_name.eq_ignore_ascii_case("max-age") {
-            if let Some(value) = attr_value
-                && let Ok(seconds) = value.parse::<i64>()
-            {
-                max_age_ms = Some(if seconds <= 0 { 0 } else { u64::try_from(seconds).unwrap_or(u64::MAX).saturating_mul(1_000) });
-            }
-        } else if attr_name.eq_ignore_ascii_case("secure") {
-            secure = true;
-        }
-    }
-    Some(CookieRecord {
-        name: String::from(name),
-        value: String::from(value.trim()),
-        domain,
-        host_only,
-        path,
-        secure,
-        expires_at_ms: max_age_ms.map(|delta| now_ms.saturating_add(delta)),
-    })
-}
-
-fn domain_acceptable(domain: &str) -> bool {
-    domain == "localhost"
-        || domain.contains('.')
-        || domain.parse::<std::net::IpAddr>().is_ok()
-}
-
-fn default_path(request_path: &str) -> String {
-    match request_path.rfind('/') {
-        Some(0) | None => String::from("/"),
-        Some(index) => String::from(&request_path[..index]),
-    }
-}
-
-/// RFC 6265 path matching: equal, cookie-path is a prefix ending
-/// in `/`, or the next request-path character after the prefix
-/// is `/`.
-fn path_matches(cookie_path: &str, request_path: &str) -> bool {
-    if request_path == cookie_path {
-        return true;
-    }
-    request_path.starts_with(cookie_path)
-        && (cookie_path.ends_with('/') || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/'))
-}
-
 
 /// Options for programmatic cookie storage via [`OutboundCookieStore::set`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -231,32 +219,42 @@ pub struct CookieSetOptions {
 }
 
 impl OutboundCookieStore {
-    /// Stores a cookie programmatically, applying the same domain
-    /// rules as received `Set-Cookie` values. Returns `false` when
-    /// the domain is not the host or a parent suffix of it.
-    pub fn set(&self, host: &str, request_path: &str, name: &str, value: &str, options: &CookieSetOptions, now_ms: u64) -> bool {
-        if name.is_empty()
-            || name.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'(' | b')' | b'<' | b'>' | b'@' | b',' | b';' | b':' | b'\\' | b'"' | b'/' | b'[' | b']' | b'?' | b'=' | b'{' | b'}'))
-            || value.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';')
-        {
+    /// Stores a cookie programmatically, applying the same domain and prefix
+    /// rules as received `Set-Cookie` values.
+    pub fn set(
+        &self,
+        host: &str,
+        request_path: &str,
+        name: &str,
+        value: &str,
+        options: &CookieSetOptions,
+        now_ms: u64,
+    ) -> bool {
+        if !ops::valid_cookie_name_value(name, value) {
             return false;
         }
         let host = host.to_ascii_lowercase();
         let (domain, host_only) = match &options.domain {
             Some(candidate) => {
                 let candidate = candidate.trim_start_matches('.').to_ascii_lowercase();
-                if !domain_acceptable(&candidate) || !(candidate == host || host.ends_with(&format!(".{candidate}"))) {
+                if !ops::domain_acceptable(&candidate)
+                    || !(candidate == host || host.ends_with(&format!(".{candidate}")))
+                {
                     return false;
                 }
                 (candidate, false)
             }
             None => (host, true),
         };
-        let path = options.path.clone().filter(|path| path.starts_with('/')).unwrap_or_else(|| default_path(request_path));
-        let expires_at_ms = options.max_age_secs.map(|secs| now_ms.saturating_add(secs.saturating_mul(1_000)));
-        let Ok(mut records) = self.records.lock() else { return false };
-        records.retain(|record| record.name != name || record.domain != domain || record.path != path);
-        records.push(CookieRecord {
+        let path = options
+            .path
+            .clone()
+            .filter(|p| p.starts_with('/'))
+            .unwrap_or_else(|| ops::default_path(request_path));
+        let expires_at_ms = options
+            .max_age_secs
+            .map(|secs| now_ms.saturating_add(secs.saturating_mul(1_000)));
+        let mut record = CookieRecord {
             name: String::from(name),
             value: String::from(value),
             domain,
@@ -264,8 +262,42 @@ impl OutboundCookieStore {
             path,
             secure: options.secure,
             expires_at_ms,
-        });
-        evict(&mut records, if self.max_hosts == 0 { MAX_COOKIE_HOSTS } else { self.max_hosts }, if self.max_per_host == 0 { MAX_COOKIES_PER_HOST } else { self.max_per_host });
+            inserted_order: 0,
+        };
+        let origin = if options.secure {
+            WriteOrigin::SecureScheme
+        } else {
+            WriteOrigin::InsecureScheme
+        };
+        if !ops::prefix_rules_satisfied(&record, origin) {
+            return false;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if origin == WriteOrigin::InsecureScheme && ops::shadows_secure(&state.records, &record) {
+            return false;
+        }
+        if let Some(pos) = state.records.iter().position(|r| {
+            r.name == record.name && r.domain == record.domain && r.path == record.path
+        }) {
+            if origin == WriteOrigin::InsecureScheme && state.records[pos].secure {
+                return false;
+            }
+            record.inserted_order = state.records[pos].inserted_order;
+            state.records[pos] = record;
+        } else {
+            state.next_seq = state.next_seq.saturating_add(1);
+            record.inserted_order = state.next_seq;
+            state.records.push(record);
+            ops::evict(
+                &mut state.records,
+                self.effective_max_hosts(),
+                self.effective_max_per_host(),
+                now_ms,
+                origin,
+            );
+        }
         true
     }
 }
@@ -294,15 +326,23 @@ mod tests {
     }
 
     #[test]
-    fn secure_and_expired_cookies_are_withheld() {
-        let store = OutboundCookieStore::new();
-        store.store_from_headers("example.com", "/", "https", &["sec=1; Secure".to_string()], 1_000);
-        store.store_from_headers("example.com", "/", "http", &["old=1; Max-Age=10".to_string()], 1_000);
-        assert_eq!(store.cookie_header_for("example.com", "/", "http", 2_000).as_deref(), Some("old=1"));
+    fn expires_prefix_rules_sorting_and_secure_protection() {
+        let store = OutboundCookieStore::new_with_limits(4, 2);
+        store.store_from_headers("example.com", "/", "http", &["__Secure-tok=1; Secure".to_string()], 1_000);
+        store.store_from_headers("example.com", "/", "https", &["__Host-sid=1; Secure; Domain=example.com; Path=/".to_string()], 1_000);
+        assert!(store.is_empty());
+
+        store.store_from_headers("example.com", "/", "https", &["__Host-ok=1; Secure; Path=/".to_string()], 1_000);
+        store.store_from_headers("example.com", "/", "http", &["__Host-ok=evil; Path=/".to_string()], 1_500);
+        assert_eq!(store.cookie_header_for("example.com", "/", "https", 2_000).as_deref(), Some("__Host-ok=1"));
+
+        store.store_from_headers("example.com", "/app", "https", &["exp=1; Expires=Thu, 01 Jan 2026 00:00:00 GMT; Path=/app".to_string()], 1_000);
         assert_eq!(
-            store.cookie_header_for("example.com", "/", "https", 20_000).as_deref(),
-            Some("sec=1"),
-            "expired cookie withheld, secure cookie sent over https"
+            store.cookie_header_for("example.com", "/app/x", "https", 2_000).as_deref(),
+            Some("exp=1; __Host-ok=1"),
+            "longer path sorts first"
         );
+        store.store_from_headers("example.com", "/app", "https", &["exp=gone; Max-Age=0; Path=/app".to_string()], 2_000);
+        assert_eq!(store.len(), 1);
     }
 }

@@ -20,6 +20,7 @@ json5 = ["json"]
 toml = ["alloc"]
 openapi = ["json"]
 sse-decode = ["alloc"]
+jsonrpc = ["json"]
 compression = ["alloc", "dep:miniz_oxide"]
 
 [dependencies]
@@ -27,7 +28,7 @@ natuleadan-orion-contracts = { path = "../contracts", default-features = false }
 miniz_oxide = { version = "=0.9.1", optional = true, default-features = false, features = ["with-alloc"] }
 
 [dev-dependencies]
-natuleadan-orion-codec = { path = ".", features = ["toml", "openapi", "sse-decode", "compression"] }
+natuleadan-orion-codec = { path = ".", features = ["toml", "openapi", "sse-decode", "jsonrpc", "compression"] }
 natuleadan-orion-contracts = { path = "../contracts", features = ["test-util"] }
 
 [lints]

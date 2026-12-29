@@ -157,7 +157,12 @@ pub fn parse_h1_upgrade_request(
                     has_v13 = true;
                 }
             }
-            "sec-websocket-key" => key = Some(val),
+            "sec-websocket-key" => {
+                if key.is_some() {
+                    return Err(WssError::ProtocolError);
+                }
+                key = Some(val);
+            }
             "origin" => origin = Some(val),
             "sec-websocket-protocol" => offered_proto = Some(val),
             _ => {}
@@ -169,6 +174,9 @@ pub fn parse_h1_upgrade_request(
     }
     policy.validate_origin(origin)?;
     let key_str = key.ok_or(WssError::ProtocolError)?;
+    if key_str.len() != 24 {
+        return Err(WssError::ProtocolError);
+    }
     let decoded_key = decode_base64(key_str).map_err(|_e| WssError::ProtocolError)?;
     if decoded_key.len() != 16 {
         return Err(WssError::ProtocolError);
@@ -201,4 +209,37 @@ pub fn parse_h2_connect_request(
         status: 200,
         subprotocol: policy.negotiate_subprotocol(offered_subprotocol),
     })
+}
+
+#[cfg(test)]
+mod handshake_hardening_tests {
+    use super::{HandshakePolicy, parse_h1_upgrade_request};
+    use crate::codec::WssError;
+
+    #[test]
+    fn rejects_duplicate_and_non_canonical_websocket_key() {
+        let policy = HandshakePolicy::default();
+        let dup = "GET /ws HTTP/1.1\r\n\
+            Host: example.com\r\n\
+            Upgrade: websocket\r\n\
+            Connection: Upgrade\r\n\
+            Sec-WebSocket-Version: 13\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        assert_eq!(
+            parse_h1_upgrade_request(dup, &policy),
+            Err(WssError::ProtocolError)
+        );
+
+        let short_key = "GET /ws HTTP/1.1\r\n\
+            Host: example.com\r\n\
+            Upgrade: websocket\r\n\
+            Connection: Upgrade\r\n\
+            Sec-WebSocket-Version: 13\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ\r\n\r\n";
+        assert_eq!(
+            parse_h1_upgrade_request(short_key, &policy),
+            Err(WssError::ProtocolError)
+        );
+    }
 }

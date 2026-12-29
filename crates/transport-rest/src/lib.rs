@@ -6,6 +6,7 @@ pub mod assets;
 #[cfg(feature = "crypto")]
 pub mod presign;
 pub mod error;
+pub mod h1_codec;
 pub mod http_types;
 pub mod media_consts;
 #[cfg(feature = "multipart")]
@@ -56,6 +57,7 @@ pub use asset_response::{AssetDelivery, asset_etag};
 #[cfg(feature = "assets")]
 pub use contracts_bridge::PortAssetStore;
 pub use error::{RestError, RestErrorTranslator};
+pub use h1_codec::{H1DecodeError, H1Decoder, H1Limits, H1RequestHead, H1Step, fuzz_parse_h1_stream};
 pub use extract::{
     cookie_value, fuzz_parse_rest, parse_byte_range, query_is_safe, reject_smuggling,
     require_host, sanitize_asset_key,

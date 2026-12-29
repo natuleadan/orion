@@ -1,11 +1,29 @@
 #![doc = include_str!("../README.md")]
 
+pub mod packet;
+pub mod qpack;
+pub mod qpack_static;
+pub mod settings;
 #[cfg(feature = "http3")]
 pub mod client;
 #[cfg(feature = "http3")]
 pub mod quic;
 #[cfg(feature = "http3")]
 pub mod wire;
+
+pub use packet::{
+    MIN_INITIAL_DATAGRAM_BYTES, PacketHeader, PacketKind, QUIC_VERSION_1, parse_packet_header,
+    validate_initial_packet,
+};
+pub use qpack::{decode_qpack_static, encode_qpack_static, validate_h3_headers};
+pub use qpack_static::{
+    QPACK_STATIC_TABLE, find_static_exact, find_static_name, static_entry,
+};
+pub use settings::{
+    H3_SETTING_DATAGRAM, H3_SETTING_EXTENDED_CONNECT, H3_SETTING_MAX_FIELD_SECTION,
+    H3_SETTING_QPACK_BLOCKED, H3_SETTING_QPACK_CAPACITY, H3_SETTINGS_FRAME_ID, H3Datagram,
+    H3Settings, is_forbidden_h2_frame_type,
+};
 
 use std::net::SocketAddr;
 
@@ -438,7 +456,7 @@ pub fn decode_quic_varint(input: &[u8]) -> Result<(u64, usize), DomainError> {
     Ok((val, len))
 }
 
-/// Shared offline fuzzing entrypoint for HTTP/3 frame headers, varints, `0-RTT`, and QPACK bounds.
+/// Shared offline fuzzing entrypoint for HTTP/3 frame headers, varints, `0-RTT`, QPACK, and QUIC packets.
 pub fn fuzz_parse_h3(data: &[u8]) {
     if let Ok((frame_type, used)) = decode_quic_varint(data)
         && let Ok((payload_len, _)) = decode_quic_varint(&data[used..])
@@ -448,4 +466,8 @@ pub fn fuzz_parse_h3(data: &[u8]) {
         let _ = evaluate_zero_rtt_response(method, HandshakePhase::EarlyData0Rtt);
     }
     let _ = QpackGuard::default().decode_and_check_headers(data);
+    let _ = H3Settings::decode_payload(data);
+    let _ = H3Datagram::unpack(data);
+    let _ = decode_qpack_static(data, QpackGuard::default().max_field_section_size);
+    let _ = parse_packet_header(data);
 }

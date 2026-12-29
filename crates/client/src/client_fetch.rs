@@ -4,6 +4,8 @@
 mod defaults_impl;
 #[path = "client_decode.rs"]
 mod decode_impl;
+#[path = "outbound_redirect.rs"]
+mod redirect_impl;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;

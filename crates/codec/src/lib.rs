@@ -43,6 +43,8 @@ pub mod openapi_params;
 pub mod projection;
 #[cfg(feature = "sse-decode")]
 pub mod sse;
+#[cfg(feature = "jsonrpc")]
+pub mod jsonrpc;
 #[cfg(feature = "toml")]
 pub mod toml;
 #[cfg(feature = "toml")]
