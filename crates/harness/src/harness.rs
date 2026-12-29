@@ -14,15 +14,15 @@ use tokio::task::JoinHandle;
 #[path = "harness_determinism.rs"]
 mod harness_determinism;
 #[path = "harness_faults.rs"]
-mod harness_faults;
+pub(crate) mod harness_faults;
 #[path = "harness_contract.rs"]
 mod harness_contract;
 #[path = "harness_temp.rs"]
 mod harness_temp;
 
 pub use harness_contract::ContractExpectation;
-pub use harness_determinism::{HarnessClock, HarnessEntropy};
-pub use harness_faults::{FaultInjectingPort, HarnessFault};
+pub use harness_determinism::{HarnessClock, HarnessEntropy, ManualTimerPort};
+pub use harness_faults::{FaultAction, FaultInjectingPort, FaultSchedule, HarnessFault};
 pub use harness_temp::TempDir;
 
 const MAX_MESH_EVENTS: usize = 1_024;

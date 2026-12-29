@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use orion_contracts::{Clock, EntropySource, Timestamp};
+use orion_contracts::{AsyncTimerPort, BoxFuture, Clock, EntropySource, MonotonicClockPort, Timestamp};
 
 use super::TestHarness;
 
@@ -48,6 +48,41 @@ impl Clock for HarnessClock {
 
     fn now_millis(&self) -> i64 {
         self.now_ms()
+    }
+}
+
+impl MonotonicClockPort for ManualTimerPort {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.clock.now_ms()).unwrap_or(0)
+    }
+}
+
+/// Deterministic [`AsyncTimerPort`] and [`MonotonicClockPort`] backed by [`HarnessClock`].
+#[derive(Debug, Clone)]
+pub struct ManualTimerPort {
+    clock: HarnessClock,
+}
+
+impl ManualTimerPort {
+    /// Creates a manual timer backed by `clock`.
+    #[must_use]
+    pub const fn new(clock: HarnessClock) -> Self {
+        Self { clock }
+    }
+
+    /// Returns a reference to the backing [`HarnessClock`].
+    #[must_use]
+    pub const fn clock(&self) -> &HarnessClock {
+        &self.clock
+    }
+}
+
+impl AsyncTimerPort for ManualTimerPort {
+    fn sleep_ms(&self, duration_ms: u64) -> BoxFuture<'_, ()> {
+        let clock = self.clock.clone();
+        Box::pin(async move {
+            clock.advance(duration_ms);
+        })
     }
 }
 
@@ -145,6 +180,14 @@ mod tests {
         harness.advance_ms(750);
         assert_eq!(harness.now_ms(), 11_000);
         assert_eq!(source.now_ms(), 10_000, "source clock is not mutated");
+
+        let neg = ManualTimerPort::new(HarnessClock::new(-50));
+        assert_eq!(MonotonicClockPort::now_ms(&neg), 0, "negative base saturates to 0");
+        let timer = ManualTimerPort::new(HarnessClock::new(100));
+        let rt = tokio::runtime::Builder::new_current_thread().build().expect("rt");
+        rt.block_on(timer.sleep_ms(250));
+        assert_eq!(timer.clock().now_ms(), 350);
+        assert_eq!(MonotonicClockPort::now_ms(&timer), 350);
     }
 
     #[test]

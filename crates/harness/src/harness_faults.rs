@@ -9,6 +9,81 @@ use orion_contracts::{
 
 use super::TestHarness;
 
+/// Single deterministic fault action produced by a [`FaultSchedule`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum FaultAction {
+    /// Allow the operation to succeed normally.
+    #[default]
+    Pass,
+    /// Fail with `ErrorKind::Unavailable` (connection cut).
+    Cut,
+    /// Fail with `ErrorKind::Timeout`.
+    Timeout,
+    /// Truncate response payload to at most `keep` bytes.
+    Truncate {
+        /// Maximum surviving bytes.
+        keep: usize,
+    },
+    /// Panic to test unwind boundaries.
+    Panic,
+}
+
+/// Scripted or seeded deterministic fault sequence shared across harness ports.
+#[derive(Debug, Clone)]
+pub struct FaultSchedule {
+    actions: Vec<FaultAction>,
+    seed_state: Option<(u64, u8, u8)>,
+    cursor: usize,
+}
+
+impl FaultSchedule {
+    /// Creates a scripted schedule replaying `actions` in order (then `Pass`).
+    #[must_use]
+    pub const fn from_actions(actions: Vec<FaultAction>) -> Self {
+        Self {
+            actions,
+            seed_state: None,
+            cursor: 0,
+        }
+    }
+
+    /// Creates a deterministic seeded schedule injecting `Cut` (`cut_pct`%) and
+    /// `Truncate` (`truncate_pct`%) faults reproducibly from `seed`.
+    #[must_use]
+    pub const fn from_seed(seed: u64, cut_pct: u8, truncate_pct: u8) -> Self {
+        Self {
+            actions: Vec::new(),
+            seed_state: Some((seed, cut_pct, truncate_pct)),
+            cursor: 0,
+        }
+    }
+
+    /// Advances the schedule and returns the next deterministic [`FaultAction`].
+    pub fn next_action(&mut self) -> FaultAction {
+        if let Some((ref mut state, cut_pct, trunc_pct)) = self.seed_state {
+            *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            let roll = u8::try_from(z % 100).unwrap_or(0);
+            if roll < cut_pct {
+                return FaultAction::Cut;
+            }
+            if roll < cut_pct.saturating_add(trunc_pct) {
+                return FaultAction::Truncate {
+                    keep: usize::try_from((z >> 8) % 16).unwrap_or(0),
+                };
+            }
+            return FaultAction::Pass;
+        }
+        let action = self.actions.get(self.cursor).copied().unwrap_or(FaultAction::Pass);
+        self.cursor = self.cursor.saturating_add(1);
+        action
+    }
+}
+
 /// Fault applied by a harness port at a deterministic call index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]

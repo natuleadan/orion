@@ -5,6 +5,44 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 
+#[cfg(feature = "alloc")]
+#[path = "test_util_coverage.rs"]
+mod test_util_coverage;
+#[cfg(feature = "alloc")]
+#[path = "test_util_diff.rs"]
+mod test_util_diff;
+#[cfg(feature = "alloc")]
+#[path = "test_util_schedule.rs"]
+mod test_util_schedule;
+#[cfg(feature = "alloc")]
+#[path = "test_util_shrink.rs"]
+mod test_util_shrink;
+#[cfg(feature = "alloc")]
+#[path = "test_util_tape.rs"]
+mod test_util_tape;
+
+#[cfg(feature = "alloc")]
+pub use test_util_coverage::{
+    BranchObligation, CheckOutcome, CoverageTracker, CoverageViolation, OpSelector,
+};
+#[cfg(feature = "alloc")]
+pub use test_util_diff::{
+    DiffConfig, DiffVerdict, InconclusiveCause, MutantCheck, assert_mutation_suite,
+    evaluate_mutant, run_differential,
+};
+#[cfg(feature = "alloc")]
+pub use test_util_schedule::{
+    ExecutionTrace, ExplorationVerdict, ExplorerLimits, ResourceOp, TraceOutcome, WorkerEvent,
+    forced_switches, search_conflict_pruned, search_exhaustive, trim_interleaving,
+};
+#[cfg(feature = "alloc")]
+pub use test_util_shrink::{MinimizationReport, ProbeOutcome, SequenceMinimizer};
+#[cfg(feature = "alloc")]
+pub use test_util_tape::{
+    ChoiceStream, FailureTag, SeedArtifact, SeedArtifactError, SegmentMark, SequenceMismatch,
+    StreamBehavior,
+};
+
 use alloc::string::String;
 use alloc::vec::Vec;
 

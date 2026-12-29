@@ -202,8 +202,8 @@ fn run_integration_and_corpus_gate(root: &Path) -> bool {
         return false;
     };
     let corpus_count = workspace::discover_corpus_dirs(&members).len();
-    if corpus_count < 11 {
-        println!("FAIL integration and architecture tests: expected >= 11 corpus dirs, found {corpus_count}");
+    if corpus_count < 14 {
+        println!("FAIL integration and architecture tests: expected >= 14 corpus dirs, found {corpus_count}");
         return false;
     }
     let lint_still_ok = lint_check::check_inner(root).is_ok();
