@@ -7,9 +7,29 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+#[cfg(feature = "cbor-native")]
+pub mod cbor_float16;
+#[cfg(feature = "cbor-native")]
+pub mod cbor_native;
 #[cfg(feature = "alloc")]
 pub mod content_codec;
+#[cfg(feature = "alloc")]
+pub mod csv_scan;
+#[cfg(feature = "diff")]
+pub mod diff;
+#[cfg(feature = "enc")]
+pub mod enc;
 pub mod error;
+#[cfg(feature = "lz4")]
+pub mod lz4;
+#[cfg(feature = "msgpack-native")]
+pub mod msgpack_native;
+#[cfg(feature = "protobuf")]
+pub mod proto_wire;
+#[cfg(feature = "snappy")]
+pub mod snappy;
+#[cfg(feature = "xml")]
+pub mod xml_scan;
 pub mod depth_limits;
 #[cfg(feature = "json")]
 pub mod json;
@@ -46,18 +66,67 @@ pub mod sse;
 #[cfg(feature = "jsonrpc")]
 pub mod jsonrpc;
 #[cfg(feature = "toml")]
+pub mod config_origin;
+#[cfg(feature = "toml")]
+pub mod dotenv;
+#[cfg(feature = "toml")]
 pub mod toml;
 #[cfg(feature = "toml")]
 pub mod toml_config;
+#[cfg(feature = "toml")]
+pub mod toml_extended;
 pub mod compression_level;
 #[cfg(feature = "compression")]
 pub mod compression;
 #[cfg(feature = "compression")]
 mod compression_stream;
 
+#[cfg(feature = "cbor-native")]
+pub use cbor_native::{
+    CborError, CborLimits, CborStreamDecoder, CborValue, decode_cbor_native,
+    encode_cbor_deterministic, encode_cbor_native,
+};
 #[cfg(feature = "alloc")]
 pub use content_codec::{CodecEntry, CodecValue, sanitize_csv_cell, select as select_content_codec};
+#[cfg(feature = "alloc")]
+pub use csv_scan::{CsvEvent, CsvLimits, CsvScanError, CsvScanner};
+#[cfg(feature = "diff")]
+pub use diff::{DiffOp, MAX_DIFF_LINES, diff_lines, format_unified};
+#[cfg(feature = "enc")]
+pub use enc::{
+    Base32Alphabet, EncError, UriPercentProfile, decode_base32, encode_base32, percent_decode,
+    percent_encode,
+};
 pub use error::CodecError;
+#[cfg(feature = "lz4")]
+pub use lz4::{
+    DEFAULT_MAX_LZ4_OUT, Lz4Error, lz4_compress_block, lz4_compress_frame, lz4_decompress_block,
+    lz4_decompress_frame, xxh32,
+};
+#[cfg(feature = "msgpack-native")]
+pub use msgpack_native::{
+    MsgPackError, MsgPackFramer, MsgPackLimits, MsgPackTimestamp, MsgPackValue,
+    decode_msgpack_native, encode_msgpack_native, fuzz_parse_msgpack_native,
+};
+#[cfg(feature = "protobuf")]
+pub use proto_wire::{
+    MAX_PROTO_FIELD_NUMBER, ProtoLimits, ProtoReader, ProtoWireError, ProtoWireType, ProtoWriter,
+    UnknownFields, decode_varint, encode_varint, fuzz_parse_proto_wire, zigzag_decode_i32,
+    zigzag_decode_i64, zigzag_encode_i32, zigzag_encode_i64,
+};
+#[cfg(feature = "snappy")]
+pub use snappy::{
+    DEFAULT_MAX_SNAPPY_OUT, SnappyError, snappy_compress_block, snappy_compress_frame,
+    snappy_decompress_block, snappy_decompress_frame, snappy_masked_crc32c,
+};
+#[cfg(feature = "toml")]
+pub use config_origin::{ConfigIssue, ConfigOrigin, ConfigReport};
+#[cfg(feature = "toml")]
+pub use dotenv::{DotEnvEntry, DotEnvLimits, parse_dotenv};
+#[cfg(feature = "toml")]
+pub use toml_extended::{TomlExtendedValue, parse_toml_extended};
+#[cfg(feature = "xml")]
+pub use xml_scan::{DoctypePolicy, XmlLimits, XmlScanError, XmlScanner, XmlToken};
 #[cfg(feature = "json")]
 pub use cbor::{decode_cbor, decode_cbor_with_limits, encode_cbor, encode_cbor_with_limits};
 #[cfg(feature = "json")]

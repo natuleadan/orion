@@ -2,8 +2,10 @@
 
 mod deploy;
 pub mod ddl;
+pub mod manifest;
 mod render;
 mod render_extra;
+pub mod schema_diff;
 
 pub use render_extra::{TEMPLATE_SPECS, TemplateSpec};
 pub mod templates;
@@ -19,6 +21,11 @@ pub use deploy::{
     HpaSpec, K8sManifestOptions, ResourceRequirements, render_dockerfile, render_dockerfile_with_manifest_path,
     render_k8s_cronjob, render_k8s_manifests, render_k8s_manifests_with_options,
 };
+pub use manifest::{
+    RegenCheckReport, RegenDrift, RegenDriftKind, RegenManifestEntry, check_regenerated_dir,
+    sha256_hex,
+};
+pub use schema_diff::{SchemaChange, SchemaChangeKind, SchemaDiffReport, diff_openapi_paths};
 pub use render::{render_domain, render_domain_with_limit, render_domain_with_templates};
 pub use templates::TemplateSet;
 pub use ddl::{DdlColumn, DdlTable, parse_ddl, render_ddl_entity};

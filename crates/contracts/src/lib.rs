@@ -20,6 +20,10 @@ mod decimal_parse;
 mod decimal_alloc;
 #[cfg(feature = "slot-map")]
 pub mod slot_map;
+#[cfg(feature = "semver")]
+pub mod semver;
+#[cfg(feature = "semver")]
+pub mod semver_req;
 pub mod error;
 #[cfg(feature = "alloc")]
 pub mod inline_vec;
@@ -72,6 +76,10 @@ pub mod test_util;
 pub use inline_vec::InlineVec;
 #[cfg(feature = "slot-map")]
 pub use slot_map::{SlotKey, SlotMap};
+#[cfg(feature = "semver")]
+pub use semver::{SemVer, SemVerError};
+#[cfg(feature = "semver")]
+pub use semver_req::{MAX_SEMVER_COMPARATORS, SemVerComparator, SemVerOp, SemVerReq};
 pub use decimal::RoundingMode;
 pub use uuid_seq::UuidV7Sequence;
 pub use audit::{SecurityAuditEvent, SecurityAuditKind};
