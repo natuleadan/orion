@@ -3,6 +3,7 @@
 #[path = "telemetry_gate.rs"]
 mod telemetry_gate;
 pub use telemetry_gate::TelemetryGate;
+#[cfg(feature = "resilience")]
 pub(crate) use telemetry_gate::TelemetryOptIns;
 
 use std::collections::BTreeMap;
@@ -147,7 +148,7 @@ pub struct RoutePolicies {
     /// Scheme selection for 401 challenges at finish sites (see enum).
     pub(crate) auth_challenge_mode: AuthChallengeMode,
     /// Request-id derivation mode applied at ingress (see enum).
-    pub(crate) request_id_mode: RequestIdMode, pub(crate) request_id_header: Option<String>, pub(crate) request_id_generator: Option<crate::request_hooks::RequestIdGenerator>, pub(crate) response_time_header_mode: orion_contracts::ResponseTimeHeaderMode,
+    pub(crate) request_id_mode: RequestIdMode, pub(crate) request_id_header: Option<String>, #[cfg(feature = "resilience")] pub(crate) request_id_generator: Option<crate::request_hooks::RequestIdGenerator>, pub(crate) response_time_header_mode: orion_contracts::ResponseTimeHeaderMode,
     /// Minimum response size worth gzipping (default 512 when unset).
     pub(crate) gzip_threshold_bytes: Option<usize>, pub(crate) response_encoders: CodingEncoders, pub(crate) request_decoders: crate::http_gunzip::RequestDecoders, // Access-log runtime and span exporter emitted after dispatched responses.
     #[cfg(feature = "resilience")]
@@ -165,7 +166,7 @@ pub struct RoutePolicies {
     /// Reject every non-GET/HEAD method at dispatch (opt-in anti-DoS); max parsed `Range` elements (`0` = default); Unix socket file mode (`None` keeps `0o600`).
     pub(crate) get_only: bool, pub(crate) max_ranges: usize, pub(crate) default_layout: Option<String>,
     /// Per-request isolation profile, header casing policy, and connection lifetime cap.
-    pub(crate) dispatch_profile: crate::server_config::DispatchProfile, pub(crate) header_case: crate::server_config::HeaderCasePolicy, pub(crate) connection_lifetime: crate::server_config::ConnectionLifetime, pub(crate) call_metadata_mode: crate::metadata_mode::CallMetadataMode, pub(crate) closing_behavior: crate::server_config::ClosingBehavior, pub(crate) after_response: Option<crate::after_response::AfterResponseRunner>, pub(crate) method_override: crate::pipeline::method_override::MethodOverrideMode, pub(crate) timing_allow_origin: crate::server_timing::TimingAllowOriginPolicy,
+    pub(crate) dispatch_profile: crate::server_config::DispatchProfile, pub(crate) header_case: crate::server_config::HeaderCasePolicy, pub(crate) connection_lifetime: crate::server_config::ConnectionLifetime, pub(crate) call_metadata_mode: crate::metadata_mode::CallMetadataMode, pub(crate) closing_behavior: crate::server_config::ClosingBehavior, #[cfg(feature = "resilience")] pub(crate) after_response: Option<crate::after_response::AfterResponseRunner>, #[cfg(feature = "resilience")] pub(crate) method_override: crate::pipeline::method_override::MethodOverrideMode, pub(crate) timing_allow_origin: crate::server_timing::TimingAllowOriginPolicy,
     /// Explicit HTTP/2 frame, flow-control and keep-alive settings (`h2c` and TLS `h2`).
     pub(crate) h2_settings: crate::h2_settings::H2Settings,
     /// Shared live Server-Sent Events hub (`GET` streaming + replay + channel caps).
@@ -207,11 +208,11 @@ impl RoutePolicies {
     /// Overrides the inbound/outbound request-id header name (default `"x-request-id"`).
     #[must_use] pub fn with_request_id_header(mut self, header: impl Into<String>) -> Self { self.request_id_header = Some(header.into().to_ascii_lowercase()); self }
     /// Installs an opt-in custom request-id generator factory (strictly ASCII-validated at ingress).
-    #[must_use] pub fn with_request_id_generator(mut self, generator: crate::request_hooks::RequestIdGenerator) -> Self { self.request_id_generator = Some(generator); self }
+    #[cfg(feature = "resilience")] #[must_use] pub fn with_request_id_generator(mut self, generator: crate::request_hooks::RequestIdGenerator) -> Self { self.request_id_generator = Some(generator); self }
     /// Installs an opt-in bounded post-flush `after_response` hook runner.
-    #[must_use] pub fn with_after_response(mut self, runner: crate::after_response::AfterResponseRunner) -> Self { self.after_response = Some(runner); self }
+    #[cfg(feature = "resilience")] #[must_use] pub fn with_after_response(mut self, runner: crate::after_response::AfterResponseRunner) -> Self { self.after_response = Some(runner); self }
     /// Selects opt-in HTTP method override mode (`Disabled` by default).
-    #[must_use] pub const fn with_method_override(mut self, mode: crate::pipeline::method_override::MethodOverrideMode) -> Self { self.method_override = mode; self }
+    #[cfg(feature = "resilience")] #[must_use] pub const fn with_method_override(mut self, mode: crate::pipeline::method_override::MethodOverrideMode) -> Self { self.method_override = mode; self }
     /// Selects opt-in `Timing-Allow-Origin` response header policy (`Off` by default).
     #[must_use] pub fn with_timing_allow_origin(mut self, policy: crate::server_timing::TimingAllowOriginPolicy) -> Self { self.timing_allow_origin = policy; self }
 

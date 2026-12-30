@@ -395,7 +395,7 @@ where
     if let Some(creds) = &targets.peer_credentials {
         ctx = ctx.with_peer_credentials(*creds);
     }
-    ctx = crate::state::attach_dispatch_extensions(ctx, crate::state::DispatchExtensions { app_state: targets.policies.app_state.clone(), namespaced_state: targets.policies.namespaced_state.clone(), json_codec: targets.policies.json_codec.clone(), max_ranges: targets.policies.max_ranges, default_layout: targets.policies.default_layout.clone(), durable_scope: None }, targets.policies.timeouts.request_ms);
+    ctx = crate::state::attach_dispatch_extensions(ctx, crate::state::DispatchExtensions { app_state: targets.policies.app_state.clone(), namespaced_state: targets.policies.namespaced_state.clone(), json_codec: targets.policies.json_codec.clone(), max_ranges: targets.policies.max_ranges, default_layout: targets.policies.default_layout.clone(), #[cfg(feature = "resilience")] durable_scope: None }, targets.policies.timeouts.request_ms);
     let call = OperationCall {
         operation: format!("{} {}", request.method, request.path),
         payload: request.body.clone(),

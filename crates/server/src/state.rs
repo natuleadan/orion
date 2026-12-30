@@ -347,20 +347,21 @@ pub struct DispatchExtensions {
     /// Default template layout applied when a view call passes none.
     pub default_layout: Option<String>,
     /// Resolved durable scope attachment from [`crate::durable_scope::DurableScopeStrategy`].
-    pub durable_scope: Option<Arc<crate::durable_scope::DurableScopeAttachment>>,
+    #[cfg(feature = "resilience")] pub durable_scope: Option<Arc<crate::durable_scope::DurableScopeAttachment>>,
 }
 
 impl core::fmt::Debug for DispatchExtensions {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter
-            .debug_struct("DispatchExtensions")
+        let mut debug = formatter.debug_struct("DispatchExtensions");
+        debug
             .field("app_state", &self.app_state.is_some())
             .field("namespaced_state", &self.namespaced_state.is_some())
             .field("json_codec", &self.json_codec.as_ref().map(|codec| codec.name()))
             .field("max_ranges", &self.max_ranges)
-            .field("default_layout", &self.default_layout.is_some())
-            .field("durable_scope", &self.durable_scope.is_some())
-            .finish_non_exhaustive()
+            .field("default_layout", &self.default_layout.is_some());
+        #[cfg(feature = "resilience")]
+        debug.field("durable_scope", &self.durable_scope.is_some());
+        debug.finish_non_exhaustive()
     }
 }
 
@@ -390,10 +391,10 @@ impl DispatchExtensions {
     /// Returns `true` when neither extension is installed.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.app_state.is_none()
-            && self.namespaced_state.is_none()
-            && self.json_codec.is_none()
-            && self.durable_scope.is_none()
+        let base = self.app_state.is_none() && self.namespaced_state.is_none() && self.json_codec.is_none();
+        #[cfg(feature = "resilience")]
+        let base = base && self.durable_scope.is_none();
+        base
     }
 
     /// Wraps these extensions for attachment to a call context (erased at

@@ -1,9 +1,12 @@
 //! Single builder behind every file download response.
 
+#[cfg(feature = "rest")]
 use std::collections::BTreeMap;
 
+#[cfg(feature = "rest")]
 use orion_contracts::{DomainError, ErrorKind, OperationOutput};
 
+#[cfg(feature = "rest")]
 use super::output;
 
 /// Single builder behind every file download response: bytes in

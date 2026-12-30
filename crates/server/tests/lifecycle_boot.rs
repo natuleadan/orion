@@ -311,7 +311,7 @@ impl orion_server::RouteGuard for DenyAllGuard {
 
 #[test] fn start_modes_and_lifecycle_hooks() {
  assert!(StartMode::Serve.serves() && !StartMode::Serve.works(), "serve owns listener only");
- assert!(StartMode::WorkOnly.works() && !StartMode::WorkOnly.serves(), "work only runs worker"); assert!(StartMode::All.serves() && StartMode::All.works(), "all does both"); assert_eq!(ALL_HOOKS.len(), 19, "canonical hook set size");
+ assert!(StartMode::WorkOnly.works() && !StartMode::WorkOnly.serves(), "work only runs worker"); assert!(StartMode::All.serves() && StartMode::All.works(), "all does both"); assert_eq!(ALL_HOOKS.len(), 20, "canonical hook set size");
 }
 
 #[test] fn breaker_observer_timeout_classes_and_waves() {

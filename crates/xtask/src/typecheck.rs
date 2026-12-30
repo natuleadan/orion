@@ -398,7 +398,7 @@ mod tests {
     #[test]
     fn server_declared_features_are_all_discovered_for_single_flag_checks() {
         let features = declared_features(include_str!("../../server/Cargo.toml"));
-        assert_eq!(features.len(), 27, "every non-default server feature is discovered");
+        assert_eq!(features.len(), 28, "every non-default server feature is discovered");
         assert!(features.contains(&"profiling".to_owned()));
         assert!(features.contains(&"socket-keepalive".to_owned()));
         assert!(!features.contains(&"default".to_owned()));

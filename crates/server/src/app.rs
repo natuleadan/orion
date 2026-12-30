@@ -478,7 +478,7 @@ impl App {
             );
             let ctx = crate::state::attach_dispatch_extensions(
                 ctx,
-                crate::state::DispatchExtensions { app_state: self.state_bag.clone(), namespaced_state: self.shared_state_store.clone(), json_codec: self.json_codec.clone(), max_ranges: self.route_policies().max_ranges, default_layout: self.route_policies().default_layout, durable_scope: None },
+                crate::state::DispatchExtensions { app_state: self.state_bag.clone(), namespaced_state: self.shared_state_store.clone(), json_codec: self.json_codec.clone(), max_ranges: self.route_policies().max_ranges, default_layout: self.route_policies().default_layout, #[cfg(feature = "resilience")] durable_scope: None },
                 0,
             );
             let call = OperationCall { operation: String::from("work.tick"), payload: Vec::new(), metadata: std::collections::BTreeMap::new() };

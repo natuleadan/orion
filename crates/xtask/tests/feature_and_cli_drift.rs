@@ -53,6 +53,7 @@ fn server_features_are_covered_by_profiles_or_auxiliary_inventory() {
         "outbound-grpc",
         "profiling",
         "reuse-port",
+        "rpc-batch",
         "serverless",
         "socket-keepalive",
         "test-util",

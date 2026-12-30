@@ -2,6 +2,7 @@
 
 use tokio::task::JoinHandle;
 
+#[cfg(feature = "resilience")]
 use std::sync::Arc;
 
 pub(crate) type ReloadTask = Vec<JoinHandle<Result<(), orion_contracts::DomainError>>>;

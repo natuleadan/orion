@@ -100,8 +100,8 @@ pub mod after_response;
 pub use after_response::{AfterResponseEvent, AfterResponseHookFn, AfterResponseRunner};
 pub mod cookie_jar;
 pub use cookie_jar::CookieJar;
-pub mod interceptor_combinators;
-pub use interceptor_combinators::{ExceptInterceptor, InterceptScope};
+#[cfg(feature = "resilience")] pub mod interceptor_combinators;
+#[cfg(feature = "resilience")] pub use interceptor_combinators::{ExceptInterceptor, InterceptScope};
 pub mod language_detect;
 pub use language_detect::{DetectedLanguage, LanguagePolicy, LanguageSource, VaryPolicy};
 pub mod server_timing;
@@ -435,16 +435,16 @@ pub mod wss_hooks;
 pub use wss_hooks::{
     WsErrorHandler, WssConnectHandler, WssDisconnectHandler, WssDisconnectReason, WssSessionError,
 };
-pub mod app_standalone;
-pub use app_standalone::StandaloneApp;
+#[cfg(feature = "resilience")] pub mod app_standalone;
+#[cfg(feature = "resilience")] pub use app_standalone::StandaloneApp;
 pub mod executor_lag;
 pub use executor_lag::{ExecutorLagIndicator, ExecutorLagMonitor};
 #[cfg(feature = "outbound-http")]
 pub mod http_health_indicator;
 #[cfg(feature = "outbound-http")]
 pub use http_health_indicator::{HealthProbeMethod, HttpHealthIndicator};
-pub mod request_id;
-pub use request_id::{RequestIdGenerator, normalize_request_id_with_policy};
+#[cfg(feature = "resilience")] pub mod request_id;
+#[cfg(feature = "resilience")] pub use request_id::{RequestIdGenerator, normalize_request_id_with_policy};
 #[cfg(feature = "serverless")]
 pub mod serverless_context;
 #[cfg(feature = "serverless")]

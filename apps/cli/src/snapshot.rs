@@ -31,7 +31,7 @@ impl InspectionSnapshot {
     ///
     /// # Errors
     ///
-    /// Returns [`SnapshotBootDiagnostic`] when a cycle or missing dependency exists.
+    /// Returns `SnapshotBootDiagnostic` when a cycle or missing dependency exists.
     pub fn diagnose_modules(&self) -> Result<Vec<String>, SnapshotBootDiagnostic> {
         use std::collections::{BTreeMap, BTreeSet};
         let nodes: BTreeMap<&str, &[String]> =

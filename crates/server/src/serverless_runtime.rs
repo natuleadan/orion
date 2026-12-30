@@ -3,7 +3,7 @@
 //! Drives a runtime invocation endpoint (`ORION_SERVERLESS_RUNTIME_API` or a
 //! custom [`ServerlessRuntimeConfig`]) directly over async Tokio HTTP/1.1:
 //! poll `/next`, map the structured HTTP proxy event onto
-//! [`ServerlessRequest`], dispatch through the modelled `handle` path, and
+//! `ServerlessRequest`, dispatch through the modelled `handle` path, and
 //! post the response or invocation error back. No external runtime SDK enters
 //! the framework.
 //!
@@ -117,7 +117,7 @@ impl ServerlessApp {
     /// for at most `max_invocations` against `runtime_api`.
     ///
     /// Each iteration fetches the next invocation event, maps a structured
-    /// HTTP proxy event onto [`ServerlessRequest`] (any other payload is
+    /// HTTP proxy event onto `ServerlessRequest` (any other payload is
     /// delivered as a direct `POST /` invocation with the raw body), dispatches
     /// it through [`ServerlessApp::handle`], and posts the response back. Event
     /// mapping failures are reported through the invocation error endpoint

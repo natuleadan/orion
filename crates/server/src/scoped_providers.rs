@@ -366,7 +366,7 @@ impl ScopedProviderRegistry {
         Ok(Arc::clone(value).downcast::<T>().ok())
     }
 
-    /// Resolves a durable-scoped provider `T` using the [`DurableScopeAttachment`]
+    /// Resolves a durable-scoped provider `T` using the `DurableScopeAttachment`
     /// attached to `ctx` by a [`crate::durable_scope::DurableScopeStrategy`],
     /// returning `Ok(None)` when no durable scope is active on `ctx`.
     ///

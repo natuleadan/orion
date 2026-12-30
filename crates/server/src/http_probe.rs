@@ -8,7 +8,9 @@ use orion_mux::mux::ProbeState;
 #[path = "probe_dispatch.rs"]
 mod probe_dispatch_impl;
 
-pub(crate) use probe_dispatch_impl::{cors_shaped_request, dispatch_probe_paths, is_probe_path};
+pub(crate) use probe_dispatch_impl::is_probe_path;
+#[cfg(feature = "resilience")]
+pub(crate) use probe_dispatch_impl::{cors_shaped_request, dispatch_probe_paths};
 #[cfg(feature = "resilience")]
 pub(crate) use probe_dispatch_impl::{fast_get_probe_response, try_handle_fast_exchange};
 

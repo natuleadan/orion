@@ -58,8 +58,8 @@ fn call_context_body_is_immutable_and_has_no_persistence() {
         .collect();
     assert_eq!(
         fields.len(),
-        13,
-        "CallContext must declare exactly thirteen immutable fields (including subject, roles, principal, peer credentials, locals snapshot, typed extension store, deadline, and extension slot)"
+        14,
+        "CallContext must declare exactly fourteen immutable fields (including subject, roles, principal, peer credentials, locals snapshot, typed extension store, deadline, extension slot, and transport_kind)"
     );
     assert!(
         body.contains("principal"),
