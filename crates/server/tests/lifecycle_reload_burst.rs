@@ -1,5 +1,6 @@
+//! Integration tests.
+
 #![cfg(feature = "resilience")]
-#![allow(missing_docs, reason = "integration test")]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

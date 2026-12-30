@@ -7,7 +7,8 @@ pub use orion_pq::slh_dsa::{
 };
 pub use orion_pq::xwing::MlKem768XWing;
 pub use orion_pq::{
-    MlDsa44, MlDsa65, MlDsa87, PqError, X25519PublicKey, X25519SecretKey, wipe_bytes,
+    Ed25519, MlDsa44, MlDsa44Ed25519, MlDsa65, MlDsa65Ed25519, MlDsa87, PqError, X25519PublicKey,
+    X25519SecretKey, wipe_bytes,
 };
 
 /// Builds a traffic session only after the peer's handshake signature verifies.

@@ -15,7 +15,8 @@ name = "orion_auth"
 default = ["alloc"]
 alloc = ["natuleadan-orion-contracts/alloc", "natuleadan-orion-crypto/alloc", "natuleadan-orion-codec/alloc"]
 std = ["alloc", "natuleadan-orion-contracts/std", "natuleadan-orion-crypto/std", "natuleadan-orion-codec/std"]
-pq = ["dep:natuleadan-orion-pq"]
+pq = ["dep:natuleadan-orion-pq", "natuleadan-orion-pq/ml-dsa"]
+pq-hybrid-sig = ["pq", "natuleadan-orion-pq/hybrid-sig"]
 argon2 = ["dep:argon2"]
 
 [dependencies]

@@ -5,7 +5,9 @@
 
 use orion_pq::fake::CounterEntropy;
 use orion_pq::slh_dsa::{
-    SlhDsaSha2_192s, SlhDsaSha2_256f, SlhDsaShake128f, SlhDsaShake192s, SlhDsaShake256f,
+    SlhDsaSha2_128f, SlhDsaSha2_128s, SlhDsaSha2_192f, SlhDsaSha2_192s, SlhDsaSha2_256f,
+    SlhDsaSha2_256s, SlhDsaShake128f, SlhDsaShake128s, SlhDsaShake192f, SlhDsaShake192s,
+    SlhDsaShake256f, SlhDsaShake256s,
 };
 use orion_pq::traits::PqSignature;
 
@@ -74,11 +76,18 @@ macro_rules! siggen {
     };
 }
 
+siggen!(sha2_128f, "SLH-DSA-SHA2-128f", SlhDsaSha2_128f, 14);
+siggen!(sha2_128s, "SLH-DSA-SHA2-128s", SlhDsaSha2_128s, 14);
+siggen!(sha2_192f, "SLH-DSA-SHA2-192f", SlhDsaSha2_192f, 14);
 siggen!(sha2_192s, "SLH-DSA-SHA2-192s", SlhDsaSha2_192s, 14);
 siggen!(sha2_256f, "SLH-DSA-SHA2-256f", SlhDsaSha2_256f, 20);
+siggen!(sha2_256s, "SLH-DSA-SHA2-256s", SlhDsaSha2_256s, 14);
+siggen!(shake_128f, "SLH-DSA-SHAKE-128f", SlhDsaShake128f, 20);
+siggen!(shake_128s, "SLH-DSA-SHAKE-128s", SlhDsaShake128s, 14);
+siggen!(shake_192f, "SLH-DSA-SHAKE-192f", SlhDsaShake192f, 14);
 siggen!(shake_192s, "SLH-DSA-SHAKE-192s", SlhDsaShake192s, 14);
 siggen!(shake_256f, "SLH-DSA-SHAKE-256f", SlhDsaShake256f, 20);
-siggen!(shake_128f, "SLH-DSA-SHAKE-128f", SlhDsaShake128f, 20);
+siggen!(shake_256s, "SLH-DSA-SHAKE-256s", SlhDsaShake256s, 14);
 
 #[test]
 #[ignore = "slow: maximum-size message on a bounded stack"]

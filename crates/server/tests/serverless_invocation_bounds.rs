@@ -1,7 +1,6 @@
 //! Bounded invocation limits and header validation for the serverless polling loop.
 
 #![cfg(feature = "serverless")]
-#![allow(missing_docs, reason = "integration test")]
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};

@@ -1,5 +1,6 @@
+//! Integration tests.
+
 #![cfg(feature = "tls")]
-#![allow(missing_docs, reason = "integration test")]
 
 use orion_transport_rest::body_signature::{BodySigner, RsaBodySigner};
 use orion_transport_rest::RestError;

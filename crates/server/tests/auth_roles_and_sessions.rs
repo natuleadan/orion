@@ -1,5 +1,6 @@
+//! Integration tests.
+
 #![cfg(feature = "auth")]
-#![allow(missing_docs, reason = "integration test")]
 
 use orion_auth::{
     AccessFailure, VolatileSessionStore, RoleHierarchy, SessionCookieBuilder, SessionId,

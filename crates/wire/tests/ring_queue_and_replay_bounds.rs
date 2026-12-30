@@ -1,5 +1,6 @@
+//! Integration tests.
+
 #![cfg(feature = "alloc")]
-#![allow(missing_docs, reason = "integration test")]
 
 use orion_contracts::{MonotonicClockPort, Priority};
 use orion_wire::{BoundedRingQueue, QueueOverflowPolicy, ReplayWindow64, WireError};

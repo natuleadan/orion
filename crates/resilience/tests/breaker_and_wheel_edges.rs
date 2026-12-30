@@ -1,4 +1,4 @@
-#![allow(missing_docs, reason = "integration test")]
+//! Integration tests.
 
 use orion_resilience::{TripPhase, CallOutcome, TripGate, DeadlineWheel};
 

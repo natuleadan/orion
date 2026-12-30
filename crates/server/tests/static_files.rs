@@ -1,5 +1,6 @@
+//! Integration tests.
+
 #![cfg(all(feature = "resilience", feature = "rest"))]
-#![allow(missing_docs, reason = "integration test")]
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -25,5 +25,5 @@ Technical operating rules for this Rust repository.
 
 - Set Git Author and Committer identically to the repository maintainer account using a GitHub noreply email.
 - Format commits per `CONTRIBUTING.md` (`type(scope): description` plus labeled bullets; the hook and CI validate). Contribution rights and the no-attribution-guarantee terms live there too.
-- External dependencies must pass the 3-day publish-age cooldown gate in `cargo xtask validate` (ad hoc `--config`; plain `cargo build` is not gated); run `cargo xtask notices` after dependency edits and keep `.env.example` restricted to non-secret placeholders.
+- External dependencies must pass the 3-day publish-age cooldown gate in `cargo xtask validate` (`registry.global-min-publish-age = "3 days"` in `.cargo/config.toml`; the gate reasserts the setting); run `cargo xtask notices` after dependency edits and keep `.env.example` restricted to non-secret placeholders.
 - Code and documentation are released under the Apache License 2.0 (`Copyright (c) 2026 Natuleadan`).

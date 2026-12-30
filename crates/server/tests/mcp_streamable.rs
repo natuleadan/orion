@@ -1,7 +1,5 @@
 //! Streamable MCP transport: GET SSE drain over the session-guarded adapter.
 
-#![allow(missing_docs, reason = "integration test")]
-
 use std::collections::BTreeMap;
 
 use orion_adapters::{EchoToolHandler, McpAdapter, McpOriginGuard, ToolAccess, ToolPolicy}; use orion_mux::{HttpProtocolAdapter, MatchPriority};

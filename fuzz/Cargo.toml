@@ -25,7 +25,7 @@ natuleadan-orion-transport-h3 = { path = "../crates/transport-h3", features = ["
 natuleadan-orion-transport-rest = { path = "../crates/transport-rest", features = ["assets", "crypto", "multipart", "sse"] }
 natuleadan-orion-transport-wss = { path = "../crates/transport-wss" }
 natuleadan-orion-wire = { path = "../crates/wire", features = ["alloc", "hmac", "pq"] }
-natuleadan-orion-pq = { path = "../crates/pq" }
+natuleadan-orion-pq = { path = "../crates/pq", default-features = false, features = ["alloc", "x25519", "ml-kem", "ml-dsa", "slh-dsa", "xwing"] }
 
 [[bin]]
 name = "fuzz_json_parser"
@@ -126,6 +126,10 @@ path = "fuzz_targets/fuzz_slh_verify.rs"
 [[bin]]
 name = "fuzz_hybrid_hello"
 path = "fuzz_targets/fuzz_hybrid_hello.rs"
+
+[[bin]]
+name = "fuzz_x25519_exchange"
+path = "fuzz_targets/fuzz_x25519_exchange.rs"
 
 [lints.rust]
 unsafe_code = "forbid"

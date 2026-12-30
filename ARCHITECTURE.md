@@ -72,7 +72,7 @@ This repository is a Cargo workspace monorepo:
 │   ├── gen/
 │   ├── lint-fixture/             # Workspace-excluded lint-check fixture crate
 │   └── xtask/                    # Sovereign automation and 8-gate validation engine
-├── fuzz/                         # Excluded fuzzing workspace (25 active targets)
+├── fuzz/                         # Excluded fuzzing workspace (26 active targets)
 ├── Cargo.toml                    # Root workspace manifest with [workspace.lints]
 └── Cargo.lock                    # Single committed lockfile
 ```
@@ -86,6 +86,7 @@ This repository is a Cargo workspace monorepo:
 - **Declared MSRV**: `[workspace.package]` sets `rust-version = "1.88"` across all workspace crates; CI runs unpinned latest stable only, so 1.88 is not continuously build-verified (see README §4).
 - **Immutable Safety & Clippy Policy**: `[workspace.lints]` forbids `unsafe_code` (`unsafe_code = "forbid"`) and enforces strict Rust/Clippy rules (see the root `Cargo.toml` `[workspace.lints]` and `clippy.toml` with `max-fn-params-bools = 0`; `architecture.rs` string-locks the required entries in both files and byte-mirrors `lints/`).
 - **CI Execution & Tripwires**: `lint` runs clippy **and** rustdoc (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`) **and** the fixture-based `lint-check`; `architecture.rs` verifies that `Cargo.toml` and `clippy.toml` lint settings are never removed or weakened.
+- **Reproducible Verification Recipe**: pin the toolchain (`rustc --version`), run `cargo xtask validate`, and verify supply-chain integrity with `cargo vet check --locked` and `cargo audit --deny warnings`. Build outputs can be normalized with `CARGO_INCREMENTAL=0` and `--remap-path-prefix`.
 
 ## Public API Contracts
 

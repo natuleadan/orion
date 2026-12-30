@@ -75,6 +75,7 @@ impl X25519SecretKey {
     ///
     /// Decapsulation paths that must never fail use this primitive and
     /// derive an implicit-rejection secret when the result is all zero.
+    #[cfg(feature = "xwing")]
     #[must_use]
     pub(crate) fn agree_raw(&self, peer: &X25519PublicKey) -> [u8; 32] {
         self.operate(&peer.0).0

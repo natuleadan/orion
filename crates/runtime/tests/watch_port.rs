@@ -1,7 +1,5 @@
 //! Watch port: bounded receivers, removal, overflow, and `LiveConfig` pump.
 
-#![allow(missing_docs, reason = "integration test")]
-
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU32, Ordering},

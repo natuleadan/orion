@@ -1,4 +1,4 @@
-#![allow(missing_docs, reason = "integration test")]
+//! Integration tests.
 
 use std::sync::Arc;
 use std::sync::mpsc;

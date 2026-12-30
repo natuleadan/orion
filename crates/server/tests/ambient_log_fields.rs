@@ -1,5 +1,6 @@
+//! Integration tests.
+
 #![cfg(feature = "resilience")]
-#![allow(missing_docs, reason = "integration test")]
 
 use std::sync::{Arc, Mutex};
 

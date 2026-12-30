@@ -1,7 +1,6 @@
 //! Typed skip rules: segment-boundary matching and Authn/CSRF decomposition.
 
 #![cfg(all(feature = "resilience", feature = "rest"))]
-#![allow(missing_docs, reason = "integration test")]
 
 use std::collections::BTreeMap;
 use std::future::Future;

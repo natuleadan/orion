@@ -32,6 +32,7 @@ impl Field {
     pub(crate) const ONE: Self = Self([1, 0, 0, 0, 0]);
 
     /// Wraps an integer below `2^64` split into 51-bit limbs.
+    #[cfg(any(test, feature = "x25519"))]
     pub(crate) const fn from_u64(value: u64) -> Self {
         Self([value & MASK51, value >> 51, 0, 0, 0])
     }
@@ -115,6 +116,42 @@ impl Field {
             result = result.square();
             let limb = P_MINUS_TWO[i / 64];
             let bit = (limb >> (i % 64)) & 1;
+            let stepped = result.mul(&self);
+            result = select_u64_bit(bit, result, stepped);
+        }
+        result
+    }
+
+    /// Field negation (`-self mod p`).
+    #[cfg(feature = "ed25519")]
+    pub(crate) fn neg(self) -> Self {
+        Self::ZERO.sub(&self)
+    }
+
+    /// Constant-time check for equality with zero.
+    #[cfg(feature = "ed25519")]
+    pub(crate) fn is_zero(self) -> bool {
+        let bytes = self.to_le_bytes();
+        let mut acc = 0_u8;
+        for byte in bytes {
+            acc |= byte;
+        }
+        acc == 0
+    }
+
+    /// Raises `self` to `(p - 5) / 8` in constant time for Edwards square roots.
+    #[cfg(feature = "ed25519")]
+    pub(crate) fn pow_p_minus_5_div_8(self) -> Self {
+        const EXP: [u64; 4] = [
+            0xffff_ffff_ffff_fffd,
+            0xffff_ffff_ffff_ffff,
+            0xffff_ffff_ffff_ffff,
+            0x0fff_ffff_ffff_ffff,
+        ];
+        let mut result = Self::ONE;
+        for i in (0..252).rev() {
+            result = result.square();
+            let bit = (EXP[i / 64] >> (i % 64)) & 1;
             let stepped = result.mul(&self);
             result = select_u64_bit(bit, result, stepped);
         }

@@ -3,7 +3,9 @@
 //! Only raw hex fields are versioned; invalid signatures must be rejected.
 
 use orion_pq::slh_dsa::{
-    SlhDsaSha2_192s, SlhDsaSha2_256f, SlhDsaShake128f, SlhDsaShake192s, SlhDsaShake256f,
+    SlhDsaSha2_128f, SlhDsaSha2_128s, SlhDsaSha2_192f, SlhDsaSha2_192s, SlhDsaSha2_256f,
+    SlhDsaSha2_256s, SlhDsaShake128f, SlhDsaShake128s, SlhDsaShake192f, SlhDsaShake192s,
+    SlhDsaShake256f, SlhDsaShake256s,
 };
 
 const CORPUS: &str = include_str!("corpus/acvp/slh_sigver.txt");
@@ -54,6 +56,21 @@ macro_rules! sigver {
     };
 }
 
+mod sha2_128f {
+    use super::*;
+    sigver!("SLH-DSA-SHA2-128f", SlhDsaSha2_128f);
+}
+
+mod sha2_128s {
+    use super::*;
+    sigver!("SLH-DSA-SHA2-128s", SlhDsaSha2_128s);
+}
+
+mod sha2_192f {
+    use super::*;
+    sigver!("SLH-DSA-SHA2-192f", SlhDsaSha2_192f);
+}
+
 mod sha2_192s {
     use super::*;
     sigver!("SLH-DSA-SHA2-192s", SlhDsaSha2_192s);
@@ -62,6 +79,26 @@ mod sha2_192s {
 mod sha2_256f {
     use super::*;
     sigver!("SLH-DSA-SHA2-256f", SlhDsaSha2_256f);
+}
+
+mod sha2_256s {
+    use super::*;
+    sigver!("SLH-DSA-SHA2-256s", SlhDsaSha2_256s);
+}
+
+mod shake_128f {
+    use super::*;
+    sigver!("SLH-DSA-SHAKE-128f", SlhDsaShake128f);
+}
+
+mod shake_128s {
+    use super::*;
+    sigver!("SLH-DSA-SHAKE-128s", SlhDsaShake128s);
+}
+
+mod shake_192f {
+    use super::*;
+    sigver!("SLH-DSA-SHAKE-192f", SlhDsaShake192f);
 }
 
 mod shake_192s {
@@ -74,7 +111,7 @@ mod shake_256f {
     sigver!("SLH-DSA-SHAKE-256f", SlhDsaShake256f);
 }
 
-mod shake_128f {
+mod shake_256s {
     use super::*;
-    sigver!("SLH-DSA-SHAKE-128f", SlhDsaShake128f);
+    sigver!("SLH-DSA-SHAKE-256s", SlhDsaShake256s);
 }

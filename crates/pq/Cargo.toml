@@ -16,13 +16,21 @@ default = ["alloc"]
 alloc = []
 std = ["alloc"]
 test-util = []
+x25519 = ["dep:natuleadan-orion-crypto"]
+ml-kem = ["dep:natuleadan-orion-crypto"]
+ml-dsa = []
+slh-dsa = ["dep:natuleadan-orion-crypto"]
+xwing = ["x25519", "ml-kem"]
+ed25519 = ["dep:natuleadan-orion-crypto"]
+hybrid-sig = ["ml-dsa", "ed25519"]
+all-algorithms = ["x25519", "ml-kem", "ml-dsa", "slh-dsa", "xwing", "ed25519", "hybrid-sig"]
 
 [dependencies]
-natuleadan-orion-crypto = { path = "../crypto", default-features = false }
+natuleadan-orion-crypto = { path = "../crypto", default-features = false, optional = true }
 
 [dev-dependencies]
 natuleadan-orion-contracts = { path = "../contracts", features = ["test-util"] }
-natuleadan-orion-pq = { path = ".", features = ["std", "test-util"] }
+natuleadan-orion-pq = { path = ".", features = ["std", "test-util", "all-algorithms"] }
 
 [[bench]]
 name = "pq_bench"

@@ -1,5 +1,6 @@
+//! Integration tests.
+
 #![cfg(feature = "resilience")]
-#![allow(missing_docs, reason = "integration test")]
 
 use orion_mux::{DetectedProtocol, GoAwayFrame, IncrementalSniffer, RapidResetGuard}; use orion_server::ConnectionAdmission;
 

@@ -1,7 +1,5 @@
 //! Form-url-encoded array folding and total value cap contracts.
 
-#![allow(missing_docs, reason = "integration test")]
-
 use orion_transport_rest::{
     DuplicateParamPolicy, MAX_FORM_VALUES, RestError, parse_form_urlencoded,
 };

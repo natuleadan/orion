@@ -1,7 +1,5 @@
 //! Local template overrides replace built-in domain files by name.
 
-#![allow(missing_docs, reason = "integration test")]
-
 use orion_gen::{DomainSpec, TemplateSet, render_domain, render_domain_with_templates};
 
 #[test]

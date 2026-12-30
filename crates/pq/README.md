@@ -37,15 +37,24 @@ natuleadan-orion-pq = { git = "https://github.com/natuleadan/orion", branch = "d
 
 Pin `rev = "<commit-sha>"` instead of `branch = "dev"` for reproducible builds; no backward compatibility is promised between versions (repository README §7).
 
-The snippet above enables every feature for illustration; trim it to the features you need (see the feature table below).
+The snippet above enables the common build features; algorithm features are opt-in and must be added explicitly (see the feature table below).
 
 Library import path stays `orion_pq` regardless of the package name.
 
 ## Features
 
+- `default` — Only `alloc`; every algorithm feature below is opt-in.
 - `alloc` — Allocating (`alloc`) build of this `no_std` crate.
 - `std` — Standard-library build (implies `alloc`).
 - `test-util` — deterministic PRNG, shrinker, and `seed_from_env` utilities.
+- `x25519` — RFC 7748 X25519 key agreement.
+- `ml-kem` — FIPS 203 ML-KEM-512/768/1024 key encapsulation.
+- `ml-dsa` — FIPS 204 ML-DSA-44/65/87 digital signatures.
+- `slh-dsa` — FIPS 205 SLH-DSA across all 12 parameter sets.
+- `xwing` — X-Wing hybrid KEM (`x25519` + `ml-kem`).
+- `ed25519` — RFC 8032 strict SUF-CMA Ed25519 digital signatures.
+- `hybrid-sig` — Domain-separated composite `ML-DSA-44/65 + Ed25519` signatures (`ml-dsa` + `ed25519`).
+- `all-algorithms` — Enables every algorithm feature above.
 
 ## When to use it
 

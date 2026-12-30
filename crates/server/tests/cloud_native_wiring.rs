@@ -1,5 +1,6 @@
+//! Integration tests.
+
 #![cfg(all(feature = "resilience", feature = "toml-config", feature = "rest"))]
-#![allow(missing_docs, reason = "integration test")]
 
 use std::net::SocketAddr;
 use std::sync::Arc;

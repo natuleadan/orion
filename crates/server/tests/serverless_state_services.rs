@@ -2,7 +2,6 @@
 //! managed-service lifecycle over the serverless bridge.
 
 #![cfg(all(feature = "serverless", feature = "rest"))]
-#![allow(missing_docs, reason = "integration test")]
 
 use std::sync::Arc;
 

@@ -358,8 +358,8 @@ fn fuzz_targets_and_corpora_are_in_sync() {
     let fuzz_lib = fs::read_to_string(root.join("fuzz/src/lib.rs")).expect("fuzz/src/lib.rs");
     let fuzz_toml = fs::read_to_string(root.join("fuzz/Cargo.toml")).expect("fuzz/Cargo.toml");
     assert!(
-        fuzz_lib.contains("EXPECTED_TARGET_COUNT: usize = 25"),
-        "fuzz/src/lib.rs must declare 25 active targets"
+        fuzz_lib.contains("EXPECTED_TARGET_COUNT: usize = 26"),
+        "fuzz/src/lib.rs must declare 26 active targets"
     );
     let expected = [
         ("fuzz_json_parser", "crates/codec/tests/corpus/json"),
@@ -387,12 +387,13 @@ fn fuzz_targets_and_corpora_are_in_sync() {
         ("fuzz_xwing_decap", "crates/pq/tests/corpus/xwing_decap"),
         ("fuzz_slh_verify", "crates/pq/tests/corpus/slh_verify"),
         ("fuzz_hybrid_hello", "crates/wire/tests/corpus/hybrid_hello"),
+        ("fuzz_x25519_exchange", "crates/pq/tests/corpus/x25519_exchange"),
     ];
-    assert_eq!(expected.len(), 25, "tripwire must enumerate 25 pairs");
+    assert_eq!(expected.len(), 26, "tripwire must enumerate 26 pairs");
     assert_eq!(
         fuzz_lib.matches("\"fuzz_").count(),
-        25,
-        "ACTIVE_TARGETS must declare 25 unique names"
+        26,
+        "ACTIVE_TARGETS must declare 26 unique names"
     );
     let bin_names: Vec<&str> = fuzz_toml
         .lines()
@@ -403,11 +404,11 @@ fn fuzz_targets_and_corpora_are_in_sync() {
         })
         .filter(|name| name.starts_with("fuzz_"))
         .collect();
-    assert_eq!(bin_names.len(), 25, "fuzz/Cargo.toml must declare 25 bins");
+    assert_eq!(bin_names.len(), 26, "fuzz/Cargo.toml must declare 26 bins");
     let mut unique_bins = bin_names.clone();
     unique_bins.sort_unstable();
     unique_bins.dedup();
-    assert_eq!(unique_bins.len(), 25, "fuzz bin names must be unique");
+    assert_eq!(unique_bins.len(), 26, "fuzz bin names must be unique");
     for (bin, corpus_rel) in expected {
         assert!(fuzz_lib.contains(bin), "fuzz/src/lib.rs missing {bin}");
         assert!(fuzz_toml.contains(bin), "fuzz/Cargo.toml missing {bin}");

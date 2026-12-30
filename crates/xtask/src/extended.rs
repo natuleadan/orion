@@ -30,11 +30,12 @@ const BENCH_RUNS: usize = 3;
 const BENCH_UPPER_PERCENT: u64 = 120;
 const BENCH_LOWER_PERCENT: u64 = 80;
 /// Frozen-seed corpus targets and the minimum input length each one needs.
-const FUZZ_INPUT_LENGTHS: [(&str, usize); 4] = [
+const FUZZ_INPUT_LENGTHS: [(&str, usize); 5] = [
     ("fuzz_dsa_decode", 64),
     ("fuzz_mlkem_decap", 3488),
     ("fuzz_xwing_decap", 1152),
     ("fuzz_slh_verify", 17120),
+    ("fuzz_x25519_exchange", 64),
 ];
 
 /// Runs every slow extended check together for scheduled CI.
@@ -92,18 +93,18 @@ pub(crate) fn miri(root: &Path) -> bool {
     )
 }
 
-/// Checks advisories, bans and licenses over the full lockfile, then a root-only vet filter.
+/// Checks advisories, bans, licenses and cargo-vet over the full lockfile.
 pub(crate) fn supply(root: &Path) -> bool {
     println!(
-        "NOTE supply: cargo vet is scoped to the root graph via include(is_root(true)); \
-         no third-party audit is claimed. cargo deny and cargo audit cover the full lockfile"
+        "NOTE supply: cargo deny, cargo audit and cargo vet cover the full lockfile \
+         (baseline exemptions; no imported peer audits)"
     );
     run(
         "supply",
         &[
             Step { cmd: "cargo", args: &["deny", "check"], envs: &[] },
-            Step { cmd: "cargo", args: &["audit"], envs: &[] },
-            Step { cmd: "cargo", args: &["vet", "check", "--locked", "--filter-graph=include(is_root(true))"], envs: &[] },
+            Step { cmd: "cargo", args: &["audit", "--deny", "warnings"], envs: &[] },
+            Step { cmd: "cargo", args: &["vet", "check", "--locked"], envs: &[] },
         ],
         root,
     )
@@ -285,7 +286,8 @@ impl SplitMix {
 }
 
 fn frozen_corpus(root: &Path, target: &str, length: usize) -> Option<PathBuf> {
-    let source = root.join("crates/pq/tests/corpus").join(target).join("seeds.txt");
+    let corpus_dir = target.strip_prefix("fuzz_").unwrap_or(target);
+    let source = root.join("crates/pq/tests/corpus").join(corpus_dir).join("seeds.txt");
     let seeds = fs::read_to_string(source).ok()?;
     let directory = root.join("target/fuzz-corpus").join(target);
     fs::create_dir_all(&directory).ok()?;

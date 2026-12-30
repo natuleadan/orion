@@ -1,5 +1,6 @@
+//! Integration tests.
+
 #![cfg(all(feature = "resilience", feature = "outbound-http"))]
-#![allow(missing_docs, reason = "integration test")]
 
 use std::io::{Read as _, Write as _};
 use std::sync::{

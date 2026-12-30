@@ -18,9 +18,9 @@ Orion is a sovereign, protocol-agnostic universal framework and modular runtime 
 
 ### What is inside
 
-Orion implements a hexagonal multi-crate microkernel (`natuleadan-orion-{contracts,crypto,codec,wire,pq,auth,security,resilience,runtime,data,embedded,transport-rest,transport-wss,transport-grpc,transport-h3,mux,client,adapters,server,harness,gen}`, `xtask`, `natuleadan-orion-cli` — directory names under `crates/` are the short forms; library import names remain `orion_*`) governed by eight native validation gates and a 3-day dependency cooldown (applied ad hoc by `cargo xtask validate`; plain `cargo` builds are not gated; offline corpus replay runs separately in scheduled jobs, see §8).
+Orion implements a hexagonal multi-crate microkernel (`natuleadan-orion-{contracts,crypto,codec,wire,pq,auth,security,resilience,runtime,data,embedded,transport-rest,transport-wss,transport-grpc,transport-h3,mux,client,adapters,server,harness,gen}`, `xtask`, `natuleadan-orion-cli` — directory names under `crates/` are the short forms; library import names remain `orion_*`) governed by eight native validation gates and a 3-day dependency cooldown (configured in `.cargo/config.toml` as `registry.global-min-publish-age = "3 days"` and enforced by the `cooldown` gate of `cargo xtask validate`; offline corpus replay runs separately in scheduled jobs, see §8).
 
-> **Current scope:** core contracts, `#![no_std]` cores (11 crates — contracts, crypto, codec, wire, pq, auth, security, resilience, data, embedded, transport-wss — counted in `typecheck.rs`; see §8), runtime lifecycle, REST/WSS/gRPC/`http3` (QUIC) transports, `wire-gateway`, `ProtocolMux`, `natuleadan-orion-gen`, `apps/cli`, `natuleadan-orion-data`, and 25 active `fuzz/` targets.
+> **Current scope:** core contracts, `#![no_std]` cores (11 crates — contracts, crypto, codec, wire, pq, auth, security, resilience, data, embedded, transport-wss — counted in `typecheck.rs`; see §8), runtime lifecycle, REST/WSS/gRPC/`http3` (QUIC) transports, `wire-gateway`, `ProtocolMux`, `natuleadan-orion-gen`, `apps/cli`, `natuleadan-orion-data`, and 26 active `fuzz/` targets.
 
 ## 2. Why Orion?
 
@@ -36,7 +36,7 @@ Traditional service frameworks lock teams into heavy web-only runtimes, verbose 
 - **Layered modular architecture**: Clean domain modules with strictly unidirectional dependencies.
 - **Protocol-agnostic service abstraction**: Uniform domain contracts adaptable to REST, WSS, gRPC, HTTP/3, serial/embedded, and IoT transports.
 - **Pure Cargo automation via `xtask`**: Native commands (`cargo xtask validate`, `cargo xtask notices`, `cargo xtask release`) with zero script bloat.
-- **Supply-chain hardening**: `cargo xtask validate` passes `--config 'resolver.min-publish-age="3 days"'` ad hoc and requires the dependency-update configuration to declare `default-days: 3`; separate CI jobs run `cargo audit` (`.github/workflows/security.yml`, which uploads raw `cargo metadata` JSON — **no SBOM is generated**) and `cargo xtask supply` (`extended.yml` only).
+- **Supply-chain hardening**: `.cargo/config.toml` sets `registry.global-min-publish-age = "3 days"`, `cargo xtask validate` reasserts the same value with `--config 'registry.global-min-publish-age="3 days"'`, and the gate requires the dependency-update configuration to declare `default-days: 3`; `.github/workflows/security.yml` runs `cargo audit --deny warnings`, `cargo vet check --locked` (full lockfile with 122 baseline exemptions and no imported peer audits), and uploads raw `cargo metadata` JSON (**no SBOM is generated**); `cargo xtask supply` runs in `extended.yml`.
 - **No formatter in hooks or CI**: `cargo fmt` is not run by `.githooks/` or any workflow, so formatting is manual and rustfmt compliance is not gated.
 
 ## 4. Quick Start
@@ -129,7 +129,7 @@ This is the intended shape for hand-written domain modules. No workspace crate i
 `crypto` — primitives: AEAD, hashing, signatures, password hashing.
 `codec` — JSON/TOML, compression, OpenAPI types, SSE decoding.
 `wire` — binary framing, TLV records, bounded reassembly.
-`pq` — post-quantum hybrids (ML-KEM/ML-DSA trait surface).
+`pq` — sovereign post-quantum & classical hybrids (per-algorithm features: X25519, ML-KEM, ML-DSA, SLH-DSA, X-Wing, Ed25519, composite `ML-DSA + Ed25519`).
 `auth` — identities, sessions, cookies.
 `security` — CSRF, CORS, security headers, rate-limit policies.
 `resilience` — retry, circuit breakers, bulkheads, rate limiters.
@@ -158,7 +158,7 @@ Internal (no per-crate README): `xtask` — the validation engine behind the gat
 ├── .github/                 # Issue templates, dependabot config, and CI workflows
 ├── apps/cli/                # Operational CLI (see below)
 ├── crates/                  # Hexagonal microkernel crates and transport adapters
-├── fuzz/                    # Excluded fuzzing workspace (25 targets; see below)
+├── fuzz/                    # Excluded fuzzing workspace (26 targets; see below)
 ├── .env.example             # Environment contract template (copy to git-ignored .env)
 ├── Cargo.toml               # Workspace manifest (rust-version = "1.88", [workspace.lints])
 ├── Cargo.lock               # Single committed lockfile
@@ -176,7 +176,7 @@ Internal (no per-crate README): `xtask` — the validation engine behind the gat
 └── ThirdPartyNotices.txt    # Automated third-party license inventory
 ```
 
-The `orion` CLI (`apps/cli/`) provides `start` (dry-run plan), `routes`, `openapi`, `proto`, `graph`, `doctor`, `metrics`, `version`, `model`, `docker|kube|cronjob` generators, `gen`, and `regen`. Fuzz targets compile in `extended.yml`; bounded replay covers 4 PQ targets only via `cargo xtask fuzz` in scheduled slow jobs — fuzz replay is not part of `validate`.
+The `orion` CLI (`apps/cli/`) provides `start` (dry-run plan), `routes`, `openapi`, `proto`, `graph`, `doctor`, `metrics`, `version`, `model`, `docker|kube|cronjob` generators, `gen`, and `regen`. Fuzz targets compile in `extended.yml`; bounded replay covers 5 PQ targets only via `cargo xtask fuzz` in scheduled slow jobs — fuzz replay is not part of `validate`.
 
 | Gate (counted in `TOTAL PASS=8`) | Command (via `cargo xtask validate`) | Purpose |
 | :--- | :--- | :--- |
@@ -184,7 +184,7 @@ The `orion` CLI (`apps/cli/`) provides `start` (dry-run plan), `routes`, `openap
 | `typecheck` | `cargo check --workspace --all-targets`; adapters `wss`-only check; 11 `no_std` crates on wasm32/riscv32/thumbv7em; 13-cell feature matrix; PQ absent/present in `cargo tree` | Host + cross-target type verification |
 | `unit tests` | `cargo test --workspace --lib` + `cargo test --workspace --doc` | Library tests and doc examples |
 | `integration and architecture tests` | requires ≥11 `tests/corpus` dirs and a passing lint-check, then `cargo test --workspace --test '*' --all-features` | Integration flows and `crates/xtask/tests/architecture.rs` tripwires |
-| `cooldown` | `.github/dependabot.yml` contains `default-days: 3`, then `cargo --config 'resolver.min-publish-age="3 days"' check --workspace` | 3-day publish-age cooldown (ad hoc `--config`, see §3) |
+| `cooldown` | `.github/dependabot.yml` contains `default-days: 3`, then `cargo --config 'registry.global-min-publish-age="3 days"' check --workspace` | 3-day publish-age cooldown (repository configuration plus gate reassertion, see §3) |
 | `hygiene` | `cargo xtask hygiene` (internal) | ≤500-line files, no absolute home-directory paths/personal domains/CJK, no JS artifacts, `sh -n` syntax (`hygiene.rs`) |
 | `notices` | `cargo xtask notices --check` (internal) | `ThirdPartyNotices.txt` parity with `cargo metadata --locked --all-features` |
 | `release` | `cargo xtask release --check` (internal) | Workspace version equals tag/commit-derived expected version and `## <version>` exists in `CHANGELOG.md` |

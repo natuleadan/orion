@@ -1,5 +1,6 @@
+//! Integration tests.
+
 #![cfg(feature = "cache")]
-#![allow(missing_docs, reason = "integration test")]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

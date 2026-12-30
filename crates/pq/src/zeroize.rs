@@ -6,6 +6,7 @@
 //! discard it; no `unsafe` is required under `unsafe_code = forbid`.
 
 use core::hint::black_box;
+#[cfg(any(test, feature = "ml-kem", feature = "ml-dsa", feature = "slh-dsa", feature = "ed25519"))]
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{Ordering, compiler_fence};
 
@@ -29,14 +30,17 @@ pub fn wipe_bytes(buf: &mut [u8]) {
 }
 
 /// Fixed-size buffer that is overwritten with zero on drop.
+#[cfg(any(test, feature = "ml-kem", feature = "ml-dsa", feature = "slh-dsa", feature = "ed25519"))]
 pub(crate) struct Zeroing<T: Wipe>(pub T);
 
 /// Internal contract for the arrays the guard can wipe.
+#[cfg(any(test, feature = "ml-kem", feature = "ml-dsa", feature = "slh-dsa", feature = "ed25519"))]
 pub(crate) trait Wipe {
     /// Overwrites the whole buffer with zero through an optimizer barrier.
     fn wipe(&mut self);
 }
 
+#[cfg(any(test, feature = "ml-kem", feature = "ml-dsa", feature = "slh-dsa", feature = "ed25519"))]
 impl<const N: usize> Wipe for [u8; N] {
     fn wipe(&mut self) {
         self.fill(0);
@@ -45,6 +49,7 @@ impl<const N: usize> Wipe for [u8; N] {
     }
 }
 
+#[cfg(any(test, feature = "ml-kem", feature = "ml-dsa", feature = "slh-dsa", feature = "ed25519"))]
 impl<const N: usize> Wipe for [i32; N] {
     fn wipe(&mut self) {
         self.fill(0);
@@ -53,6 +58,16 @@ impl<const N: usize> Wipe for [i32; N] {
     }
 }
 
+#[cfg(feature = "ed25519")]
+impl<const N: usize> Wipe for [u64; N] {
+    fn wipe(&mut self) {
+        self.fill(0);
+        let _ = black_box(&*self);
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+#[cfg(feature = "ml-dsa")]
 impl Wipe for crate::dsa_poly::DsaPoly {
     fn wipe(&mut self) {
         *self = crate::dsa_poly::DsaPoly::zero();
@@ -61,6 +76,7 @@ impl Wipe for crate::dsa_poly::DsaPoly {
     }
 }
 
+#[cfg(feature = "ml-dsa")]
 impl Wipe for crate::dsa_poly::NttDsaPoly {
     fn wipe(&mut self) {
         *self = crate::dsa_poly::NttDsaPoly::zero();
@@ -69,6 +85,7 @@ impl Wipe for crate::dsa_poly::NttDsaPoly {
     }
 }
 
+#[cfg(any(test, feature = "ml-kem", feature = "ml-dsa", feature = "slh-dsa", feature = "ed25519"))]
 impl<T: Wipe, const N: usize> Wipe for [T; N] {
     fn wipe(&mut self) {
         for slot in self.iter_mut() {
@@ -77,12 +94,14 @@ impl<T: Wipe, const N: usize> Wipe for [T; N] {
     }
 }
 
+#[cfg(any(test, feature = "ml-kem", feature = "ml-dsa", feature = "slh-dsa", feature = "ed25519"))]
 impl<T: Wipe> Drop for Zeroing<T> {
     fn drop(&mut self) {
         self.0.wipe();
     }
 }
 
+#[cfg(any(test, feature = "ml-kem", feature = "ml-dsa", feature = "slh-dsa", feature = "ed25519"))]
 impl<T: Wipe> Deref for Zeroing<T> {
     type Target = T;
 
@@ -91,6 +110,7 @@ impl<T: Wipe> Deref for Zeroing<T> {
     }
 }
 
+#[cfg(any(test, feature = "ml-kem", feature = "ml-dsa", feature = "slh-dsa", feature = "ed25519"))]
 impl<T: Wipe> DerefMut for Zeroing<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0

@@ -1,7 +1,5 @@
 //! Pipeline idempotency: bounded-wait replay and participation gating.
 
-#![allow(missing_docs, reason = "integration test")]
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};

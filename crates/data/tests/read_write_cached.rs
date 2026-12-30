@@ -1,4 +1,4 @@
-#![allow(missing_docs, reason = "integration test")]
+//! Integration tests.
 
 use std::collections::BTreeMap;
 use std::future::Future;

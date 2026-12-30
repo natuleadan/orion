@@ -1,6 +1,5 @@
 //! REST surface completions: matched-route introspection, content
 #![cfg(all(feature = "serverless", feature = "rest"))]
-#![allow(missing_docs, reason = "integration test")]
 //! negotiation accessors, multipart single-file access, and the
 //! structured `Reply` cookie/header/file helpers.
 

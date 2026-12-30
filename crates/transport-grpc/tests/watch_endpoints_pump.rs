@@ -1,7 +1,5 @@
 //! Watch port feeding the dynamic endpoint watcher.
 
-#![allow(missing_docs, reason = "integration test")]
-
 use orion_runtime::{InMemoryWatchSource, WatchSourcePort};
 use orion_transport_grpc::discovery_watch::DynamicEndpointWatcher;
 use orion_transport_grpc::{EndpointResolver, GrpcStatus};

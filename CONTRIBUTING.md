@@ -21,12 +21,14 @@ Validation checklist before opening a PR:
 
 ## Commit Message Specification
 
-Every commit is validated locally by `.githooks/commit-msg` (which also checks that `user.email` ends with `@users.noreply.github.com`; author/committer equality is not checked) and, for pull requests only, in CI by the `Conventional Commits` job (`cargo xtask commit-check --range`). Direct pushes to `dev` are not commit-checked in CI, and `- **Label**:` bullets must not include trailers such as `Co-authored-by:`:
+Every commit is validated locally by `.githooks/commit-msg` and again before pushing by `.githooks/pre-push` (`cargo xtask commit-check --range`); CI runs the `Conventional Commits` job for pull requests and for pushes to `dev` and `main`. The validator requires the exact maintainer identity `Leonardo Jara <268038834+leojara95@users.noreply.github.com>` in both author and committer fields, an ASCII English message, and `- **Label**:` bullets whose labels have one to four words starting with an uppercase letter; trailers such as `Co-authored-by:` are forbidden. Push only from the local `dev` branch with `git push origin dev`: `.githooks/pre-push` rejects any local or remote ref other than `refs/heads/dev` and runs the validation suite after the commit check.
 
 - **Header**: `type(scope): description` (lowercase English, 3 to 6 words, no trailing period).
 - **Allowed types**: `feat`, `fix`, `upgrade`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`, `ci`, `revert`. Note: `build` is not allowed, the `(scope)` is mandatory, and breaking-change `!` syntax is not supported. The description must be lowercase ASCII (no uppercase letters), 3 to 6 words, no trailing period; the full header is at most 100 characters (`validate_header` in `crates/xtask/src/commit.rs`).
 - **Allowed scopes**: `core`, `api`, `cli`, `domain`, `math`, `tools`, `ui`, `config`, `docs`, `ci`, `workflow`, `hooks`, `release`, `license`, `deps`, `security`.
-- **Body**: A single blank line followed by at least 3 consecutive `- **Label**: text` bullets (3 to 10 words each, no blank lines between bullets).
+- **Body**: A single blank line followed by at least 3 consecutive `- **Label**: text` bullets (3 to 10 words each, no blank lines between bullets). Labels are 1 to 4 ASCII words starting with an uppercase letter and may contain letters, digits, spaces, and hyphens.
+
+Automated dependency pull requests must be retitled and edited to this format before merge; the validator does not exempt bot commits.
 
 Example:
 

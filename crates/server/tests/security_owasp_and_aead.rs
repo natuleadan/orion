@@ -1,4 +1,4 @@
-#![allow(missing_docs, reason = "integration test")]
+//! Integration tests.
 
 use orion_crypto::{AadBuilder, AeadCipher, SecretBytes};
 use orion_security::{

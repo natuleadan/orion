@@ -1,4 +1,4 @@
-#![allow(missing_docs, reason = "integration test")]
+//! Integration tests.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};

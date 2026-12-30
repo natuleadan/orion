@@ -18,7 +18,7 @@ std = ["alloc", "natuleadan-orion-contracts/std"]
 framing-cobs = []
 framing-crc = []
 hmac = ["dep:natuleadan-orion-crypto", "natuleadan-orion-crypto/alloc"]
-pq = ["dep:natuleadan-orion-pq", "dep:natuleadan-orion-crypto", "natuleadan-orion-crypto/alloc", "alloc"]
+pq = ["dep:natuleadan-orion-pq", "natuleadan-orion-pq/xwing", "dep:natuleadan-orion-crypto", "natuleadan-orion-crypto/alloc", "alloc"]
 
 [dependencies]
 natuleadan-orion-contracts = { path = "../contracts", default-features = false }

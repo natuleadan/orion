@@ -2,7 +2,6 @@
 //! TLS fixtures are imported from the shared test helpers.
 
 #![cfg(all(feature = "resilience", feature = "rest", feature = "tls", feature = "h2c"))]
-#![allow(missing_docs, reason = "integration test")]
 
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpListener};

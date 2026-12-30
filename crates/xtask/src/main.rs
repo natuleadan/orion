@@ -185,7 +185,7 @@ fn run_cooldown_gate(root: &Path) -> bool {
             cmd: "cargo",
             args: &[
                 "--config",
-                "resolver.min-publish-age=\"3 days\"",
+                "registry.global-min-publish-age=\"3 days\"",
                 "check",
                 "--locked",
                 "--workspace",
