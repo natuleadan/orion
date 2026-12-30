@@ -40,6 +40,7 @@ test-util = ["natuleadan-orion-contracts/test-util"]
 socket-keepalive = ["dep:socket2"]
 reuse-port = ["dep:socket2"]
 profiling = []
+rpc-batch = ["natuleadan-orion-codec/jsonl"]
 
 [dependencies]
 natuleadan-orion-contracts = { path = "../contracts", features = ["std"] }
@@ -84,7 +85,7 @@ natuleadan-orion-client = { path = "../client" }
 natuleadan-orion-mux = { path = "../mux" }
 natuleadan-orion-adapters = { path = "../adapters" }
 natuleadan-orion-harness = { path = "../harness" }
-natuleadan-orion-server = { path = ".", features = ["rest", "wss", "grpc", "http3", "h2c", "wire-gateway", "udp", "mcp", "uds", "outbound-http", "outbound-sse", "outbound-wss", "outbound-grpc", "data", "crypto", "auth", "resilience", "tls", "toml-config", "openapi", "rest-formats", "test-util", "serverless"] }
+natuleadan-orion-server = { path = ".", features = ["rest", "wss", "grpc", "http3", "h2c", "wire-gateway", "udp", "mcp", "uds", "outbound-http", "outbound-sse", "outbound-wss", "outbound-grpc", "data", "crypto", "auth", "resilience", "tls", "toml-config", "openapi", "rest-formats", "test-util", "serverless", "rpc-batch"] }
 
 [lints]
 workspace = true

@@ -53,6 +53,17 @@ impl HarnessModulePlan {
         self
     }
 
+    /// Replaces an already-registered module's dependencies (fails on [`Self::assemble`] if unregistered).
+    #[must_use]
+    pub fn override_module(mut self, name: &'static str, deps: Vec<&'static str>) -> Self {
+        if let Err(err) = self.wiring.replace_module(name, deps)
+            && self.error.is_none()
+        {
+            self.error = Some(runtime_err(&err));
+        }
+        self
+    }
+
     /// Registers a lazy singleton provider, rejecting duplicates on [`Self::assemble`].
     #[must_use]
     pub fn register_singleton<T, F>(mut self, deps: Vec<TypeId>, factory: F) -> Self
@@ -115,6 +126,43 @@ impl HarnessModulePlan {
             self.error = Some(runtime_err(&err));
         }
         self
+    }
+
+    /// Dry-run validates module boot order, explicit module `allowlist`, and DI graph
+    /// without invoking any eager provider factory or spawning a [`TestHarness`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] on graph/DI violation or if any module is outside `allowlist`.
+    pub fn assemble_preview(
+        self,
+        allowlist: &[&'static str],
+    ) -> Result<ModuleAssemblyPreview, DomainError> {
+        if let Some(err) = self.error {
+            return Err(err);
+        }
+        let boot_order = self
+            .wiring
+            .preview_boot_order()
+            .map_err(|e| runtime_err(&e))?;
+        for module in &boot_order {
+            if !allowlist.contains(module) {
+                return Err(DomainError::with_owned_message(
+                    ErrorKind::InvalidInput,
+                    "TEST_MODULE_ALLOWLIST_VIOLATION",
+                    format!("module '{module}' is not permitted by preview allowlist"),
+                ));
+            }
+        }
+        let providers = self
+            .catalog
+            .validate_graph()
+            .map_err(|e| runtime_err(&e))?;
+        Ok(ModuleAssemblyPreview {
+            boot_order,
+            provider_count: providers.len(),
+            eager_provider_count: self.catalog.eager_provider_count(),
+        })
     }
 
     /// Validates the topological module boot order, checks DI scopes, builds eager
@@ -210,5 +258,56 @@ impl BuiltHarnessModule {
     /// Gracefully drains tracked harness tasks; dropping the module also aborts remaining tasks.
     pub async fn shutdown(self) {
         self.harness.shutdown().await;
+    }
+}
+
+/// Dry-run summary returned by [`HarnessModulePlan::assemble_preview`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ModuleAssemblyPreview {
+    /// Validated topological boot order.
+    pub boot_order: Vec<&'static str>,
+    /// Total validated DI providers in the graph.
+    pub provider_count: usize,
+    /// Number of eager singletons that would be built on full assembly.
+    pub eager_provider_count: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HarnessModulePlan;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn override_module_and_assemble_preview_validate_without_invoking_factories() {
+        let built = Arc::new(AtomicUsize::new(0));
+        let b_c = Arc::clone(&built);
+        let preview = HarnessModulePlan::new()
+            .add_module("db", vec![])
+            .add_module("api", vec!["db"])
+            .override_module("api", vec![])
+            .register_eager::<u32, _>(vec![], move || {
+                b_c.fetch_add(1, Ordering::Relaxed);
+                7
+            })
+            .assemble_preview(&["db", "api"])
+            .expect("preview passes");
+        assert_eq!(preview.provider_count, 1);
+        assert_eq!(preview.eager_provider_count, 1);
+        assert_eq!(built.load(Ordering::Relaxed), 0, "dry-run must not invoke eager factory");
+
+        let denied = HarnessModulePlan::new()
+            .add_module("db", vec![])
+            .add_module("secret", vec![])
+            .assemble_preview(&["db"])
+            .expect_err("disallowed module rejected");
+        assert_eq!(denied.code(), "TEST_MODULE_ALLOWLIST_VIOLATION");
+
+        let missing = HarnessModulePlan::new()
+            .override_module("ghost", vec![])
+            .assemble_preview(&[])
+            .expect_err("unregistered override fails");
+        assert_eq!(missing.code(), "TEST_MODULE_COMPILE_ERROR");
     }
 }

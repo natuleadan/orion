@@ -43,6 +43,9 @@ impl Pipeline {
     /// Attaches request-scoped providers resolved once per call correlation.
     #[must_use]
     pub fn with_request_scope(mut self, registry: Arc<crate::scoped_providers::ScopedProviderRegistry>) -> Self { self.request_scope = Some(registry); self }
+    /// Installs an opt-in [`crate::durable_scope::DurableScopeStrategy`] resolving `(DurableScopeId, payload)` per request.
+    #[must_use]
+    pub fn with_durable_scope_strategy(mut self, strategy: Arc<dyn crate::durable_scope::DurableScopeStrategy>) -> Self { self.durable_scope_strategy = Some(strategy); self }
     pub(crate) fn with_request_scope_opt(mut self, registry: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>) -> Self { if let Some(registry) = registry { self.request_scope = Some(registry); } self }
     /// Installs a consumer rate-limit key resolver for this pipeline.
     #[must_use]

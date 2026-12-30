@@ -346,6 +346,8 @@ pub struct DispatchExtensions {
     pub max_ranges: usize,
     /// Default template layout applied when a view call passes none.
     pub default_layout: Option<String>,
+    /// Resolved durable scope attachment from [`crate::durable_scope::DurableScopeStrategy`].
+    pub durable_scope: Option<Arc<crate::durable_scope::DurableScopeAttachment>>,
 }
 
 impl core::fmt::Debug for DispatchExtensions {
@@ -357,6 +359,7 @@ impl core::fmt::Debug for DispatchExtensions {
             .field("json_codec", &self.json_codec.as_ref().map(|codec| codec.name()))
             .field("max_ranges", &self.max_ranges)
             .field("default_layout", &self.default_layout.is_some())
+            .field("durable_scope", &self.durable_scope.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -387,7 +390,10 @@ impl DispatchExtensions {
     /// Returns `true` when neither extension is installed.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.app_state.is_none() && self.namespaced_state.is_none() && self.json_codec.is_none()
+        self.app_state.is_none()
+            && self.namespaced_state.is_none()
+            && self.json_codec.is_none()
+            && self.durable_scope.is_none()
     }
 
     /// Wraps these extensions for attachment to a call context (erased at

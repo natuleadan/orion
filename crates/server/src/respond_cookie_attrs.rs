@@ -114,7 +114,7 @@ impl CookieAttrs {
         self
     }
 
-    pub(super) fn render_suffix(&self) -> String {
+    pub(crate) fn render_suffix(&self) -> String {
         let mut out = format!("; Path={}", sanitize_cookie_path(&self.path));
         if let Some(domain) = &self.domain {
             out.push_str("; Domain=");
@@ -230,7 +230,10 @@ fn sanitize_cookie_token(value: &str) -> String {
 }
 
 fn sanitize_cookie_path(value: &str) -> String {
-    let cleaned: String = value.chars().map(|ch| if matches!(ch, ';' | '\r' | '\n') { '_' } else { ch }).collect();
+    let cleaned: String = value
+        .chars()
+        .map(|ch| if ch.is_control() || ch == ';' { '_' } else { ch })
+        .collect();
     if cleaned.starts_with('/') { cleaned } else { String::from("/") }
 }
 

@@ -42,3 +42,37 @@ pub(crate) async fn maybe_yield_keepalive(request_count: usize) {
         tokio::task::yield_now().await;
     }
 }
+
+/// Rejects a new request on an open keep-alive socket with `503` when `ClosingBehavior::Reject503` is active.
+pub(crate) async fn maybe_reject_closing_503<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    targets: &crate::http_targets::ConnectionTargets,
+    log_capture: Option<&crate::access_log::LogCapture>,
+    started: std::time::Instant,
+    response_version: ResponseVersion,
+) -> Option<crate::http_io::ConnectionDisposition> {
+    if !(targets.cancellation.is_cancelled()
+        && targets.policies.closing_behavior == crate::server_config::ClosingBehavior::Reject503)
+    {
+        return None;
+    }
+    let err = orion_contracts::DomainError::new(
+        orion_contracts::ErrorKind::Unavailable,
+        "SERVER_CLOSING",
+        "server is shutting down",
+    );
+    crate::request_hooks::emit_pre_dispatch_rejection(targets.hooks.as_ref(), None, 503, &err);
+    crate::access_log::reject_observed_with_version(
+        stream,
+        targets.policies.access_log.as_ref(),
+        log_capture,
+        started,
+        503,
+        &err,
+        targets.transport_security,
+        response_version,
+        targets.policies.telemetry_gate,
+    )
+    .await;
+    Some(crate::http_io::ConnectionDisposition::Close)
+}

@@ -61,6 +61,8 @@ pub(crate) fn request_id_from_mode(request: &HttpRequest, mode: crate::route_pol
     }
 }
 
+pub use crate::request_id::{RequestIdGenerator, normalize_request_id_with_policy};
+
 /// Normalizes the request id once at ingress: in Strict mode the effective
 /// id (accepted verbatim or minted) is written back to the
 /// `x-request-id` header so every later site reads the same value.
@@ -95,6 +97,21 @@ pub(crate) fn request_id_from(request: &HttpRequest) -> String {
     }
     let digest = fnv_digest(&request.method, &request.path, &request.body);
     format!("req-{digest:016x}")
+}
+
+/// Emits [`LifecycleEvent::RequestAborted`] when a peer disconnects mid-request.
+pub(crate) fn emit_request_aborted(
+    hooks: Option<&std::sync::Arc<HookRegistry>>,
+    request_id: Option<&str>,
+) {
+    let Some(registry) = hooks else {
+        return;
+    };
+    let mut ev = HookEvent::new(LifecycleEvent::RequestAborted).with_status_code(499);
+    if let Some(id) = request_id.filter(|id| !id.is_empty()) {
+        ev = ev.with_request_id(id);
+    }
+    registry.emit_event(&ev);
 }
 
 /// Emits request lifecycle hooks around a pre-dispatch rejection.

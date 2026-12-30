@@ -72,6 +72,27 @@ impl SseClient {
  #[must_use]
  pub const fn with_reconnect_stale_timeout_ms(mut self, ms: u64) -> Self { self.reconnect_stale_timeout_ms = ms; self }
 
+    /// Validates and installs a `keepalive_ms < stale_timeout_ms` heartbeat contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] (`InvalidInput`) when `keepalive_ms == 0` or `keepalive_ms >= stale_timeout_ms`.
+    pub fn try_with_keepalive_contract(
+        mut self,
+        keepalive_ms: u64,
+        stale_timeout_ms: u64,
+    ) -> Result<Self, DomainError> {
+        if keepalive_ms == 0 || keepalive_ms >= stale_timeout_ms {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "SSE_KEEPALIVE_CONTRACT_INVALID",
+                "sse keepalive_ms must be > 0 and strictly less than stale_timeout_ms",
+            ));
+        }
+        self.reconnect_stale_timeout_ms = stale_timeout_ms;
+        Ok(self)
+    }
+
  /// Returns `true` while the reconnect policy still allows an attempt.
  ///
  /// # Examples
@@ -260,6 +281,7 @@ impl SseClient {
         let _ = stream.set_write_timeout(Some(timeout));
         let resume = self
             .last_event_id()
+            .filter(|id| !id.is_empty() && !id.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')))
             .map(|id| format!("Last-Event-ID: {id}\r\n"))
             .unwrap_or_default();
         let path = if tail.is_empty() { "/" } else { tail };

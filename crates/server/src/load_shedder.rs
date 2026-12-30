@@ -31,8 +31,10 @@ pub struct PressureShedderGate {
     base_threshold_milli: u32,
     cpu_milli: CpuSampler,
     memory_ceiling: Option<(u32, MemorySampler)>,
+    lag_ceiling: Option<(u32, u64, Arc<crate::executor_lag::ExecutorLagMonitor>)>,
     memory_sheds: AtomicU64,
     cpu_sheds: AtomicU64,
+    lag_sheds: AtomicU64,
 }
 
 impl core::fmt::Debug for PressureShedderGate {
@@ -50,8 +52,10 @@ impl PressureShedderGate {
             base_threshold_milli: cpu_threshold_milli.clamp(100, 1_000),
             cpu_milli,
             memory_ceiling: None,
+            lag_ceiling: None,
             memory_sheds: AtomicU64::new(0),
             cpu_sheds: AtomicU64::new(0),
+            lag_sheds: AtomicU64::new(0),
         }
     }
 
@@ -65,6 +69,25 @@ impl PressureShedderGate {
     #[must_use]
     pub fn cpu_shed_count(&self) -> u64 {
         self.cpu_sheds.load(Ordering::Relaxed)
+    }
+
+    /// Number of requests shed specifically due to Tokio executor event-loop lag.
+    #[must_use]
+    pub fn lag_shed_count(&self) -> u64 {
+        self.lag_sheds.load(Ordering::Relaxed)
+    }
+
+    /// Wires an opt-in [`crate::executor_lag::ExecutorLagMonitor`] into this shedder,
+    /// shedding traffic with `503 LOAD_SHEDDED` when lag pressure reaches `lag_threshold_milli`.
+    #[must_use]
+    pub fn with_executor_lag_pressure(
+        mut self,
+        lag_threshold_milli: u32,
+        max_lag_ms: u64,
+        monitor: Arc<crate::executor_lag::ExecutorLagMonitor>,
+    ) -> Self {
+        self.lag_ceiling = Some((lag_threshold_milli.clamp(100, 1_000), max_lag_ms.max(1), monitor));
+        self
     }
 
     /// Configures an opt-in memory-pressure ceiling (`100..=1000` thousandths).
@@ -122,6 +145,20 @@ impl PressureShedderGate {
                     ErrorKind::Unavailable,
                     "LOAD_SHEDDED",
                     "node memory pressure: request shed before dispatch",
+                ));
+            }
+        }
+        if let Some((lag_base, max_lag_ms, monitor)) = &self.lag_ceiling {
+            let lag_threshold = match priority {
+                ShedPriority::High => lag_base.saturating_add(100).min(1_000),
+                _ => *lag_base,
+            };
+            if monitor.pressure_milli(*max_lag_ms) >= lag_threshold {
+                self.lag_sheds.fetch_add(1, Ordering::Relaxed);
+                return Err(DomainError::new(
+                    ErrorKind::Unavailable,
+                    "LOAD_SHEDDED",
+                    "executor lag pressure: request shed before dispatch",
                 ));
             }
         }

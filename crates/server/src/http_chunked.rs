@@ -147,6 +147,33 @@ fn is_quoted_pair_byte(byte: u8) -> bool {
     byte == b'\t' || byte == b' ' || (0x21..=0x7e).contains(&byte) || byte >= 0x80
 }
 
+/// Returns `true` for RFC 9110 header names forbidden in HTTP chunked trailers.
+#[must_use]
+pub(crate) fn is_forbidden_trailer_name(name: &str) -> bool {
+    matches!(
+        name,
+        "content-length"
+            | "transfer-encoding"
+            | "host"
+            | "connection"
+            | "upgrade"
+            | "trailer"
+            | "content-encoding"
+            | "content-type"
+            | "content-range"
+            | "content-disposition"
+            | "authorization"
+            | "proxy-authorization"
+            | "set-cookie"
+            | "range"
+            | "if-match"
+            | "if-none-match"
+            | "if-modified-since"
+            | "if-unmodified-since"
+            | "if-range"
+    )
+}
+
 /// Decodes a `Transfer-Encoding: chunked` body from `buffer` and `stream`.
 ///
 /// Leaves any pipelined subsequent request bytes untouched in `buffer`.
@@ -190,28 +217,7 @@ pub(crate) async fn decode_chunked_body_with_limits<S: tokio::io::AsyncRead + Un
                     let trailer = std::str::from_utf8(&buffer.raw_buf()[..trailer_len])
                         .map_err(|_err| bad_request("invalid trailer header"))?;
                     let (key, _value) = validate_header_line_borrowed(trailer)?;
-                    let forbidden = matches!(
-                        key.as_ref(),
-                        "content-length"
-                            | "transfer-encoding"
-                            | "host"
-                            | "connection"
-                            | "upgrade"
-                            | "trailer"
-                            | "content-encoding"
-                            | "content-type"
-                            | "content-range"
-                            | "content-disposition"
-                            | "authorization"
-                            | "proxy-authorization"
-                            | "set-cookie"
-                            | "range"
-                            | "if-match"
-                            | "if-none-match"
-                            | "if-modified-since"
-                            | "if-unmodified-since"
-                            | "if-range"
-                    );
+                    let forbidden = is_forbidden_trailer_name(key.as_ref());
                     buffer.drain_raw(trailer_len + 2);
                     trailer_lines += 1;
                     if trailer_lines > limits.max_trailers {

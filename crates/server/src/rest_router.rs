@@ -146,7 +146,7 @@ pub struct RestRouterInvoker {
     binders: Arc<BTreeMap<String, crate::binder::NamedSourceFn>>,
     bind_validator: Option<crate::binder::ValueMapValidatorFn>,
     hooks: Option<Arc<orion_runtime::HookRegistry>>,
-    domain_routes: Vec<(String, RestRouterInvoker)>,
+    domain_routes: Vec<(String, RestRouterInvoker)>, pub(crate) expose_head: crate::rest_router_head::ExposeHeadRoutes,
 }
 
 impl Default for RestRouterInvoker {
@@ -159,7 +159,7 @@ impl Default for RestRouterInvoker {
             binders: Arc::new(BTreeMap::new()),
             bind_validator: None,
             hooks: None,
-            domain_routes: Vec::new(),
+            domain_routes: Vec::new(), expose_head: crate::rest_router_head::ExposeHeadRoutes::Enabled,
         }
     }
 }
@@ -227,6 +227,7 @@ impl RestRouterInvoker {
 mod verbs;
 #[path = "rest_router_registration.rs"]
 mod ext;
+pub use ext::MountOptions;
 #[path = "rest_router_chain.rs"]
 mod chain_impl;
 pub use chain_impl::PathRegistrar;
@@ -347,6 +348,9 @@ impl RestRouterInvoker {
             }
             match self.router.resolve(method, path) {
                 RouteResolution::HeadFallback => {
+                    if self.expose_head == crate::rest_router_head::ExposeHeadRoutes::Disabled {
+                        return Ok(OperationOutput { status: 405, payload: Vec::new(), metadata: BTreeMap::from([(String::from("allow"), String::from("GET"))]) });
+                    }
                     if let Some(matched) = self.router.match_route("GET", path) {
                         let (headers, query) = extract_headers_and_query(&call.metadata, raw_query);
                         let req = RestRequest {

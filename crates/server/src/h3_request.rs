@@ -76,7 +76,7 @@ where
         body: incoming.body,
         is_http2: true,
     };
-    let req_id = crate::request_hooks::normalize_request_id(&mut http_request, state.policies.request_id_mode);
+    let req_id = crate::request_id::normalize_request_id_with_policy(&mut http_request, &state.policies);
     if let Err(error) = sanitize_inbound(&mut http_request, peer, &state.policies) {
         let status = error.kind().http_status();
         state.policies.record_http_outcome(status, started);

@@ -116,68 +116,49 @@ impl Pipeline {
         declared_over || actual_over
     }
 
-    /// True only when every configured-behavior surface is at its default
-    /// and CSRF verification would be a no-op for this request.
-    ///
-    /// Invariants for the fields not consulted here: `lifecycle_hooks`,
-    /// `access_refused_flag` and `subject_slot` are only written by guard
-    /// denial emission and subject propagation, both unreachable while
-    /// `guard`/`named_guards`/`auth` stay unset (checked below);
-    /// `keepalive` is never read on the invoke path.
+    /// Computes the [`super::ActiveStages`] bitmask reflecting every configured optional stage.
+    #[must_use]
+    pub fn compute_active_stages(&self) -> super::ActiveStages {
+        use super::ActiveStages;
+        let mut mask = ActiveStages::empty();
+        if self.allowed_hosts.is_some()
+            || self.allowed_origins.is_some()
+            || self.strict_rpc_content_type.is_some()
+            || self.cors_origin_predicate.is_some()
+        {
+            mask.set(ActiveStages::EDGE_POLICY);
+        }
+        if !self.skip_paths.is_empty() || !self.skip_rules.is_empty() { mask.set(ActiveStages::SKIP_RULES); }
+        if self.max_response_bytes.is_some() { mask.set(ActiveStages::RESPONSE_CAP); }
+        if self.uniform_quota.is_some() { mask.set(ActiveStages::UNIFORM_QUOTA); }
+        if self.pre_gcra.is_some() { mask.set(ActiveStages::PRE_GCRA); }
+        if self.post_rate.is_some() || self.token_bucket.is_some() || self.window_limiter.is_some() { mask.set(ActiveStages::POST_QUOTAS); }
+        if self.auth.is_some() { mask.set(ActiveStages::AUTH); }
+        if self.has_guard_participant() || self.has_named_guard_participants() || self.has_error_recoverer_participants() || self.has_body_checker_participant() || self.has_interceptor_participants() { mask.set(ActiveStages::PARTICIPANTS); }
+        if !self.error_renderers.is_empty() { mask.set(ActiveStages::ERROR_RENDERERS); }
+        if self.json_codec.is_some() { mask.set(ActiveStages::JSON_CODEC); }
+        if self.idempotency.is_some() { mask.set(ActiveStages::IDEMPOTENCY); }
+        if self.breaker.is_some() || self.breaker_probe.is_some() || !self.route_breakers.is_empty() || self.bulkhead.is_some() || self.breaker_observer.is_some() || self.shedder.is_some() || self.bruteforce.is_some() || self.retry.is_some() || self.timeout_ms.is_some() { mask.set(ActiveStages::RESILIENCE); }
+        if self.request_scope.is_some() || self.durable_scope_strategy.is_some() { mask.set(ActiveStages::SCOPES); }
+        if self.rate_key_resolver.is_some() || self.rate_key_path_resolver.is_some() { mask.set(ActiveStages::RATE_KEY_RESOLVER); }
+        if self.route_table.is_some() { mask.set(ActiveStages::ROUTE_TABLE); }
+        if !self.features.is_empty() || self.feature_checker.is_some() { mask.set(ActiveStages::FEATURES); }
+        if self.chain.is_some() || !self.chain_valid { mask.set(ActiveStages::STAGE_CHAIN); }
+        if !self.hooks.is_empty() || !self.call_layers.is_empty() { mask.set(ActiveStages::HOOKS_AND_LAYERS); }
+        if self.csrf_cookie_mode.is_some() || self.csrf_signing_key.is_some() { mask.set(ActiveStages::CSRF_PROTECTION); }
+        if self.dynamic_etag { mask.set(ActiveStages::DYNAMIC_ETAG); }
+        if !matches!(self.failure_policy, FailurePolicy::FailClosed) { mask.set(ActiveStages::FAIL_OPEN); }
+        #[cfg(feature = "resilience")]
+        if self.error_chain.route_status().is_some() || self.error_chain.group_status().is_some() || self.error_chain.global_status().is_some() || self.error_chain.default_status().is_some() { mask.set(ActiveStages::ERROR_CHAIN); }
+        if self.stage_tracer.is_some() { mask.set(ActiveStages::STAGE_TRACER); }
+        mask
+    }
+
     fn minimal_eligible(&self, req: &PipelineRequest<'_>) -> bool {
         let csrf_bites = (req.headers().contains_key("cookie") || req.headers().contains_key("origin"))
             && !matches!(req.method(), "GET" | "HEAD" | "OPTIONS");
-        #[cfg(feature = "resilience")]
-        let error_chain_clear = self.error_chain.route_status().is_none()
-            && self.error_chain.group_status().is_none()
-            && self.error_chain.global_status().is_none()
-            && self.error_chain.default_status().is_none();
-        #[cfg(not(feature = "resilience"))]
-        let error_chain_clear = true;
-        !csrf_bites
-            && self.allowed_hosts.is_none()
-            && self.allowed_origins.is_none()
-            && self.skip_paths.is_empty()
-            && self.skip_rules.is_empty()
-            && self.max_response_bytes.is_none()
-            && self.uniform_quota.is_none()
-            && self.pre_gcra.is_none()
-            && self.post_rate.is_none()
-            && self.token_bucket.is_none()
-            && self.window_limiter.is_none()
-            && self.auth.is_none()
-            && !self.has_guard_participant()
-            && !self.has_named_guard_participants()
-            && !self.has_error_recoverer_participants()
-            && self.error_renderer.is_none()
-            && !self.has_body_checker_participant()
-            && self.json_codec.is_none()
-            && self.idempotency.is_none()
-            && self.breaker.is_none()
-            && self.breaker_probe.is_none()
-            && self.chain_valid
-            && self.route_breakers.is_empty()
-            && self.bulkhead.is_none()
-            && self.breaker_observer.is_none()
-            && self.shedder.is_none()
-            && self.bruteforce.is_none()
-            && self.retry.is_none()
-            && self.timeout_ms.is_none()
-            && self.request_scope.is_none()
-            && self.rate_key_resolver.is_none()
-            && self.rate_key_path_resolver.is_none()
-            && self.route_table.is_none()
-            && self.features.is_empty()
-            && self.feature_checker.is_none()
-            && self.chain.is_none()
-            && self.hooks.is_empty()
-            && self.call_layers.is_empty()
-            && !self.has_interceptor_participants()
-            && self.csrf_cookie_mode.is_none()
-            && self.csrf_signing_key.is_none()
-            && !self.dynamic_etag
-            && matches!(self.failure_policy, FailurePolicy::FailClosed)
-            && error_chain_clear
+        let stages = self.frozen_stages.unwrap_or_else(|| self.compute_active_stages());
+        !csrf_bites && stages.is_minimal_compatible()
     }
 }
 

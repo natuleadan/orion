@@ -55,7 +55,7 @@ impl Pipeline {
             let rv = route
                 .as_ref()
                 .map(|(pattern, policy)| (pattern.as_ref(), policy));
-            if let Some(preflight) = Self::handle_preflight(req, rv)? {
+            if let Some(preflight) = self.handle_preflight(req, rv)? {
                 return Ok((canonical, skip, route, Some(preflight)));
             }
         }

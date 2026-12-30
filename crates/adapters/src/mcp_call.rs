@@ -46,9 +46,16 @@ impl McpAdapter {
             .get(name)
             .or(self.handler.as_ref())
             .ok_or((JsonRpcErrorCode::InternalError, "no tool handler"))?;
-        let value = handler
-            .call(name, arguments)
-            .map_err(|_err| (JsonRpcErrorCode::InternalError, "tool failed"))?;
+        let value = handler.call(name, arguments).map_err(|err| {
+            match err.rpc_class() {
+                orion_contracts::RpcErrorClass::Domain => {
+                    (JsonRpcErrorCode::InvalidParams, "tool domain error")
+                }
+                orion_contracts::RpcErrorClass::Internal | _ => {
+                    (JsonRpcErrorCode::InternalError, "tool failed")
+                }
+            }
+        })?;
         let text = to_json_string(&value).unwrap_or_default();
         let mut content = BTreeMap::new();
         content.insert(String::from("type"), JsonValue::String(String::from("text")));

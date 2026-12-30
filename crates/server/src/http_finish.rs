@@ -80,7 +80,7 @@ pub(crate) async fn finish_connection<S>(
     head_scratch: &mut String,
 ) -> ConnectionDisposition
 where
-    S: tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let transport_security = targets.transport_security;
     let policies = Arc::clone(&targets.policies);
@@ -138,7 +138,27 @@ where
             let _ = tokio::time::timeout(std::time::Duration::from_millis(timeouts.write_chunk_ms.max(1)), stream.write_all(head.as_bytes())).await;
         }
     }
-    let response = Box::pin(dispatch_isolated(targets, request, peer, &request_id, subject_slot.clone(), query_credential_slot.clone())).await;
+    let hooks_ref = targets.hooks.clone();
+    let req_cancel = targets.cancellation.child();
+    let mut dispatch_targets = targets;
+    dispatch_targets.cancellation = req_cancel.clone();
+    let dispatch_fut = Box::pin(dispatch_isolated(dispatch_targets, request, peer, &request_id, subject_slot.clone(), query_credential_slot.clone()));
+    let response = if requested == ConnectionDisposition::Close {
+        tokio::select! {
+            biased;
+            res = dispatch_fut => res,
+            () = crate::http_abort::wait_peer_disconnect(stream) => {
+                crate::http_abort::notify_peer_aborted(&req_cancel, hooks_ref.as_ref(), Some(&request_id));
+                let logging = ExchangeLogging { access_log: policies.access_log.as_ref(), log_capture, span_capture };
+                let metrics = RouteMetrics { template: route_template, method: request_method, record_status, record_duration, path_has_template, gate: policies.telemetry_gate };
+                logging.record(499, started, 0, Some("REQUEST_ABORTED"));
+                record_route_outcome(metrics, 499, 499, started);
+                return ConnectionDisposition::Close;
+            }
+        }
+    } else {
+        dispatch_fut.await
+    };
     if let (Some(captured), Some(slot)) = (&mut log_capture, &subject_slot) && let Ok(mut guard) = slot.lock() {
         captured.subject = guard.take();
     }
@@ -192,6 +212,9 @@ where
                 crate::http_dispatch::mark_cache_control_private(&mut extra);
             }
             crate::http_dispatch::merge_security_headers(&mut extra, sec_headers);
+            if let Some(tao) = policies.timing_allow_origin.header_value() {
+                extra.entry(String::from("timing-allow-origin")).or_insert(tao);
+            }
             if let Some(server) = &policies.writer.server_header {
                 extra.entry(String::from("server")).or_insert_with(|| server.clone());
             }
@@ -230,6 +253,9 @@ where
                 started,
                 sec_headers,
             );
+            if let Some(tao) = policies.timing_allow_origin.header_value() {
+                headers.entry(String::from("timing-allow-origin")).or_insert(tao);
+            }
             if let Some(server) = &policies.writer.server_header {
                 headers.entry(String::from("server")).or_insert_with(|| server.clone());
             }
@@ -247,5 +273,16 @@ where
     let recorded = recorded_status(status, if write_failed { WriteOutcome::Failed } else { WriteOutcome::Completed });
     logging.record(recorded, started, outcome_response_bytes, outcome_error_code.as_deref());
     record_route_outcome(metrics, status, recorded, started);
+    if let Some(runner) = &policies.after_response {
+        runner.dispatch(crate::after_response::AfterResponseEvent {
+            request_id,
+            method: String::from(request_method),
+            path: String::from(route_template.unwrap_or("")),
+            status: recorded,
+            elapsed_ms: elapsed_ms(started),
+            response_bytes: outcome_response_bytes,
+            error_code: outcome_error_code,
+        });
+    }
     actual
 }

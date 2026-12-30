@@ -1,7 +1,7 @@
 //! Live WebSocket socket loop bridging RFC 6455 connections to `WssGateway`.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orion_contracts::{CancellationToken, DomainError};
 use orion_transport_wss::{WssError, WssFrame, WssFrameCodec, WssOpcode, WssRole};
@@ -9,6 +9,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::http_server::{HttpRequest, wait_cancelled};
 use crate::wss_gateway::WssGateway;
+use crate::wss_hooks::{
+    WsErrorHandler, WssDisconnectHandler, WssDisconnectReason, WssSessionError,
+    invoke_error_handler, invoke_on_connect, invoke_on_disconnect,
+};
 
 pub(crate) const DEFAULT_MAX_WSS_FRAME_BYTES: usize = 64 * 1024;
 
@@ -73,12 +77,69 @@ pub type WssMessageHandler =
 struct LiveSessionGuard {
     gateway: Arc<WssGateway>,
     client_id: String,
+    on_disconnect: Option<WssDisconnectHandler>,
+    reason: WssDisconnectReason,
 }
 
 impl Drop for LiveSessionGuard {
     fn drop(&mut self) {
         self.gateway.unregister_live(&self.client_id);
+        invoke_on_disconnect(self.on_disconnect.as_ref(), &self.client_id, self.reason);
     }
+}
+
+#[derive(Clone, Copy)]
+enum WriteOutcome {
+    Ok,
+    Timeout,
+    IoError,
+}
+
+async fn write_frame_bounded<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+    timeout: Duration,
+) -> WriteOutcome {
+    let write_and_flush = async {
+        stream.write_all(bytes).await?;
+        stream.flush().await
+    };
+    match tokio::time::timeout(timeout, write_and_flush).await {
+        Ok(Ok(())) => WriteOutcome::Ok,
+        Ok(Err(_)) => WriteOutcome::IoError,
+        Err(_) => WriteOutcome::Timeout,
+    }
+}
+
+fn write_failure_reason(
+    outcome: WriteOutcome,
+    ctx: &FrameDispatchCtx<'_>,
+) -> Option<WssDisconnectReason> {
+    match outcome {
+        WriteOutcome::Ok => None,
+        WriteOutcome::Timeout => {
+            let _ = invoke_error_handler(
+                ctx.error_handler,
+                ctx.client_id,
+                &WssSessionError::WriteTimeout,
+            );
+            Some(WssDisconnectReason::WriteTimeout)
+        }
+        WriteOutcome::IoError => {
+            let _ = invoke_error_handler(ctx.error_handler, ctx.client_id, &WssSessionError::Io);
+            Some(WssDisconnectReason::IoError)
+        }
+    }
+}
+
+async fn close_and_shutdown_bounded<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+    timeout: Duration,
+) {
+    let _ = tokio::time::timeout(timeout, stream.write_all(bytes)).await;
+    let _ = tokio::time::timeout(timeout, stream.flush()).await;
+    let _ = tokio::time::timeout(timeout, stream.shutdown()).await;
 }
 
 pub(crate) fn unix_now_ms() -> u64 {
@@ -146,35 +207,52 @@ fn close_frame_bytes(codec: &WssFrameCodec, code: u16, reason: &[u8]) -> Vec<u8>
 }
 
 enum SessionAction {
-    Continue,
-    Terminate,
+    Continue { decoded_any: bool },
+    Terminate(WssDisconnectReason),
+}
+
+struct FrameDispatchCtx<'a> {
+    codec: &'a WssFrameCodec,
+    gateway: &'a WssGateway,
+    client_id: &'a str,
+    on_message: Option<&'a WssMessageHandler>,
+    async_dispatcher: Option<&'a crate::wss_async_handler::WssAsyncDispatcher>,
+    error_handler: Option<&'a WsErrorHandler>,
+    write_timeout: Duration,
 }
 
 async fn process_decoded_buffer<S: tokio::io::AsyncWrite + Unpin>(
     stream: &mut S,
-    codec: &WssFrameCodec,
     buf: &mut Vec<u8>,
-    gateway: &WssGateway,
-    client_id: &str,
-    on_message: Option<&WssMessageHandler>,
+    ctx: &FrameDispatchCtx<'_>,
 ) -> SessionAction {
+    let mut decoded_any = false;
     loop {
-        match codec.decode(buf) {
+        match ctx.codec.decode(buf) {
             Ok((frame, consumed)) => {
+                decoded_any = true;
                 buf.drain(..consumed);
                 let payload_len = u64::try_from(frame.payload.len()).unwrap_or(u64::MAX);
-                if gateway
-                    .admit_client_frame(client_id, payload_len, unix_now_ms())
+                if ctx
+                    .gateway
+                    .admit_client_frame(ctx.client_id, payload_len, unix_now_ms())
                     .is_err()
                 {
-                    let bytes = close_frame_bytes(codec, 1008, b"quota exceeded");
-                    let _ = stream.write_all(&bytes).await;
-                    let _ = stream.flush().await;
-                    return SessionAction::Terminate;
+                    let bytes = invoke_error_handler(
+                        ctx.error_handler,
+                        ctx.client_id,
+                        &WssSessionError::QuotaExceeded,
+                    )
+                    .map_or_else(
+                        || close_frame_bytes(ctx.codec, 1008, b"quota exceeded"),
+                        |override_frame| ctx.codec.encode(&override_frame, None),
+                    );
+                    close_and_shutdown_bounded(stream, &bytes, ctx.write_timeout).await;
+                    return SessionAction::Terminate(WssDisconnectReason::QuotaExceeded);
                 }
                 match frame.opcode {
                     WssOpcode::Ping => {
-                        let pong = codec.encode(
+                        let pong = ctx.codec.encode(
                             &WssFrame {
                                 fin: true,
                                 opcode: WssOpcode::Pong,
@@ -182,49 +260,46 @@ async fn process_decoded_buffer<S: tokio::io::AsyncWrite + Unpin>(
                             },
                             None,
                         );
-                        if stream.write_all(&pong).await.is_err() || stream.flush().await.is_err() {
-                            return SessionAction::Terminate;
+                        let outcome = write_frame_bounded(stream, &pong, ctx.write_timeout).await;
+                        if let Some(reason) = write_failure_reason(outcome, ctx) {
+                            return SessionAction::Terminate(reason);
                         }
                     }
                     WssOpcode::Pong => {
-                        gateway.observe_pong(client_id, unix_now_ms());
+                        ctx.gateway.observe_pong(ctx.client_id, unix_now_ms());
                     }
                     WssOpcode::Close => {
-                        let ack = close_frame_bytes(codec, 1000, b"");
-                        let _ = stream.write_all(&ack).await;
-                        let _ = stream.flush().await;
-                        let _ = stream.shutdown().await;
-                        return SessionAction::Terminate;
+                        let ack = close_frame_bytes(ctx.codec, 1000, b"");
+                        close_and_shutdown_bounded(stream, &ack, ctx.write_timeout).await;
+                        return SessionAction::Terminate(WssDisconnectReason::Normal);
                     }
                     WssOpcode::Text | WssOpcode::Binary | WssOpcode::Continuation => {
-                        if let Some(handler) = on_message
-                            && let Ok(Some(reply)) = std::panic::catch_unwind(
-                                std::panic::AssertUnwindSafe(|| {
-                                    handler(client_id, frame.opcode, &frame.payload)
-                                }),
-                            )
+                        if let Some(reason) =
+                            dispatch_data_frame(stream, frame.opcode, frame.payload, ctx).await
                         {
-                            let encoded = codec.encode(&reply, None);
-                            if stream.write_all(&encoded).await.is_err()
-                                || stream.flush().await.is_err()
-                            {
-                                return SessionAction::Terminate;
-                            }
+                            return SessionAction::Terminate(reason);
                         }
                     }
                 }
             }
-            Err(WssError::Incomplete) => return SessionAction::Continue,
+            Err(WssError::Incomplete) => return SessionAction::Continue { decoded_any },
             Err(err) => {
                 let code = match err {
                     WssError::InvalidPayloadData => 1007,
                     WssError::MessageTooBig => 1009,
                     WssError::ProtocolError | WssError::Incomplete | _ => 1002,
                 };
-                let bytes = close_frame_bytes(codec, code, b"protocol error");
-                let _ = stream.write_all(&bytes).await;
-                let _ = stream.flush().await;
-                return SessionAction::Terminate;
+                let bytes = invoke_error_handler(
+                    ctx.error_handler,
+                    ctx.client_id,
+                    &WssSessionError::Decode(err),
+                )
+                .map_or_else(
+                    || close_frame_bytes(ctx.codec, code, b"protocol error"),
+                    |f| ctx.codec.encode(&f, None),
+                );
+                close_and_shutdown_bounded(stream, &bytes, ctx.write_timeout).await;
+                return SessionAction::Terminate(WssDisconnectReason::ProtocolError);
             }
         }
     }
@@ -241,60 +316,183 @@ pub(crate) async fn run_wss_session<S>(
 {
     let mut rx = gateway.register_live(&client_id);
     let on_message = gateway.on_message();
-    let _guard = LiveSessionGuard {
+    let error_handler = gateway.error_handler();
+    let write_timeout = gateway.write_timeout();
+    let incomplete_timeout = gateway.incomplete_frame_timeout();
+    let async_dispatcher = gateway.async_handler().and_then(|(handler, config)| {
+        gateway.live_sender(&client_id).map(|out_tx| {
+            crate::wss_async_handler::WssAsyncDispatcher::spawn(
+                client_id.clone(),
+                handler,
+                config,
+                out_tx,
+                gateway.max_frame_bytes(),
+                &cancellation,
+            )
+        })
+    });
+    let mut guard = LiveSessionGuard {
         gateway: Arc::clone(&gateway),
         client_id: client_id.clone(),
+        on_disconnect: gateway.on_disconnect(),
+        reason: WssDisconnectReason::ServerShutdown,
     };
+    invoke_on_connect(gateway.on_connect().as_ref(), &client_id);
     let codec = WssFrameCodec::new(WssRole::Server, gateway.max_frame_bytes());
+    let dispatch_ctx = FrameDispatchCtx {
+        codec: &codec,
+        gateway: gateway.as_ref(),
+        client_id: &client_id,
+        on_message: on_message.as_ref(),
+        async_dispatcher: async_dispatcher.as_ref(),
+        error_handler: error_handler.as_ref(),
+        write_timeout,
+    };
     let mut read_buf = Vec::new();
     let mut tmp = [0_u8; 4_096];
+    let mut incomplete_since: Option<tokio::time::Instant> = None;
 
     loop {
         tokio::select! {
             read_res = stream.read(&mut tmp) => {
                 match read_res {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => {
+                        guard.reason = WssDisconnectReason::PeerClosed;
+                        break;
+                    }
+                    Err(_) => {
+                        guard.reason = WssDisconnectReason::IoError;
+                        break;
+                    }
                     Ok(read) => {
                         read_buf.extend_from_slice(&tmp[..read]);
-                        if matches!(
-                            process_decoded_buffer(
-                                stream,
-                                &codec,
-                                &mut read_buf,
-                                gateway.as_ref(),
-                                &client_id,
-                                on_message.as_ref(),
-                            ).await,
-                            SessionAction::Terminate
-                        ) {
-                            break;
+                        match process_decoded_buffer(stream, &mut read_buf, &dispatch_ctx).await {
+                            SessionAction::Continue { decoded_any } => {
+                                if read_buf.is_empty() {
+                                    incomplete_since = None;
+                                } else if decoded_any || incomplete_since.is_none() {
+                                    incomplete_since = Some(tokio::time::Instant::now());
+                                }
+                            }
+                            SessionAction::Terminate(reason) => {
+                                guard.reason = reason;
+                                break;
+                            }
                         }
                     }
                 }
             }
+            () = async {
+                match incomplete_since {
+                    Some(started) => tokio::time::sleep_until(started + incomplete_timeout).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                handle_incomplete_timeout(stream, &dispatch_ctx).await;
+                guard.reason = WssDisconnectReason::IncompleteFrameTimeout;
+                break;
+            }
             outbound = rx.recv() => {
-                match outbound {
-                    Some(WssOutbound::RawFrame(bytes)) => {
-                        if stream.write_all(&bytes).await.is_err() || stream.flush().await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(WssOutbound::Close(bytes)) => {
-                        let _ = stream.write_all(&bytes).await;
-                        let _ = stream.flush().await;
-                        let _ = stream.shutdown().await;
-                        break;
-                    }
-                    None => break,
+                if let Some(reason) = handle_outbound_msg(stream, outbound, &dispatch_ctx).await {
+                    guard.reason = reason;
+                    break;
                 }
             }
             () = wait_cancelled(&cancellation) => {
                 let bytes = close_frame_bytes(&codec, 1001, b"going away");
-                let _ = stream.write_all(&bytes).await;
-                let _ = stream.flush().await;
-                let _ = stream.shutdown().await;
+                close_and_shutdown_bounded(stream, &bytes, write_timeout).await;
+                guard.reason = WssDisconnectReason::ServerShutdown;
                 break;
             }
         }
+    }
+}
+
+async fn dispatch_data_frame<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    opcode: WssOpcode,
+    payload: Vec<u8>,
+    ctx: &FrameDispatchCtx<'_>,
+) -> Option<WssDisconnectReason> {
+    if let Some(dispatcher) = ctx.async_dispatcher {
+        if let Err(close_code) = dispatcher.try_submit(opcode, payload) {
+            let bytes = invoke_error_handler(
+                ctx.error_handler,
+                ctx.client_id,
+                &WssSessionError::Overloaded,
+            )
+            .map_or_else(
+                || close_frame_bytes(ctx.codec, close_code, b"overloaded"),
+                |f| ctx.codec.encode(&f, None),
+            );
+            close_and_shutdown_bounded(stream, &bytes, ctx.write_timeout).await;
+            return Some(WssDisconnectReason::Overloaded);
+        }
+    } else if let Some(handler) = ctx.on_message {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handler(ctx.client_id, opcode, &payload)
+        })) {
+            Ok(Some(reply)) => {
+                let encoded = ctx.codec.encode(&reply, None);
+                let outcome = write_frame_bounded(stream, &encoded, ctx.write_timeout).await;
+                if let Some(reason) = write_failure_reason(outcome, ctx) {
+                    return Some(reason);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                if let Some(override_frame) = invoke_error_handler(
+                    ctx.error_handler,
+                    ctx.client_id,
+                    &WssSessionError::HandlerPanic,
+                ) {
+                    let is_close = override_frame.opcode == WssOpcode::Close;
+                    let encoded = ctx.codec.encode(&override_frame, None);
+                    if is_close {
+                        close_and_shutdown_bounded(stream, &encoded, ctx.write_timeout).await;
+                        return Some(WssDisconnectReason::Normal);
+                    }
+                    let outcome = write_frame_bounded(stream, &encoded, ctx.write_timeout).await;
+                    if let Some(reason) = write_failure_reason(outcome, ctx) {
+                        return Some(reason);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn handle_incomplete_timeout<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    ctx: &FrameDispatchCtx<'_>,
+) {
+    let bytes = invoke_error_handler(
+        ctx.error_handler,
+        ctx.client_id,
+        &WssSessionError::IncompleteFrameTimeout,
+    )
+    .map_or_else(
+        || close_frame_bytes(ctx.codec, 1008, b"incomplete frame timeout"),
+        |f| ctx.codec.encode(&f, None),
+    );
+    close_and_shutdown_bounded(stream, &bytes, ctx.write_timeout).await;
+}
+
+async fn handle_outbound_msg<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S,
+    outbound: Option<WssOutbound>,
+    ctx: &FrameDispatchCtx<'_>,
+) -> Option<WssDisconnectReason> {
+    match outbound {
+        Some(WssOutbound::RawFrame(bytes)) => {
+            let outcome = write_frame_bounded(stream, &bytes, ctx.write_timeout).await;
+            write_failure_reason(outcome, ctx)
+        }
+        Some(WssOutbound::Close(bytes)) => {
+            close_and_shutdown_bounded(stream, &bytes, ctx.write_timeout).await;
+            Some(WssDisconnectReason::Normal)
+        }
+        None => Some(WssDisconnectReason::ServerShutdown),
     }
 }

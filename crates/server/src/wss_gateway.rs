@@ -18,6 +18,8 @@ const MAX_OUTBOX_FRAMES: usize = 64;
 const KEEPALIVE_INTERVAL_MS: u64 = 23_000;
 const KEEPALIVE_TIMEOUT_MS: u64 = 60_000;
 const KEEPALIVE_TICK_MS: u64 = 250;
+const DEFAULT_WSS_WRITE_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_WSS_INCOMPLETE_FRAME_TIMEOUT_MS: u64 = 10_000;
 
 /// Rendered production upgrade response with raw HTTP wire bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +39,13 @@ pub struct WssGateway {
     outbox: Mutex<VecDeque<(String, Vec<u8>)>>,
     live: Mutex<BTreeMap<String, tokio::sync::mpsc::Sender<WssOutbound>>>,
     default_room: Option<String>,
-    on_message: Option<WssMessageHandler>, max_outbox_frames: usize, keepalive_interval_ms: u64, keepalive_timeout_ms: u64, max_frame_bytes: usize,
+    on_message: Option<WssMessageHandler>,
+    async_handler: Option<(crate::wss_async_handler::WssAsyncMessageHandler, crate::wss_async_handler::WssAsyncHandlerConfig)>,
+    on_connect: Option<crate::wss_hooks::WssConnectHandler>,
+    on_disconnect: Option<crate::wss_hooks::WssDisconnectHandler>,
+    error_handler: Option<crate::wss_hooks::WsErrorHandler>,
+    max_outbox_frames: usize, keepalive_interval_ms: u64, keepalive_timeout_ms: u64, max_frame_bytes: usize,
+    write_timeout_ms: u64, incomplete_frame_timeout_ms: u64,
     allow_anonymous_upgrade: bool,
 }
 
@@ -50,7 +58,7 @@ impl WssGateway {
     /// Creates a gateway over a shared room hub with an explicit origin policy.
     #[must_use]
     pub fn new(policy: HandshakePolicy, hub: Arc<Mutex<RoomHub>>) -> Self {
-        Self { policy, hub, outbox: Mutex::new(VecDeque::new()), live: Mutex::new(BTreeMap::new()), default_room: None, on_message: None, max_outbox_frames: MAX_OUTBOX_FRAMES, keepalive_interval_ms: KEEPALIVE_INTERVAL_MS, keepalive_timeout_ms: KEEPALIVE_TIMEOUT_MS, max_frame_bytes: crate::wss_session::DEFAULT_MAX_WSS_FRAME_BYTES, allow_anonymous_upgrade: false }
+        Self { policy, hub, outbox: Mutex::new(VecDeque::new()), live: Mutex::new(BTreeMap::new()), default_room: None, on_message: None, async_handler: None, on_connect: None, on_disconnect: None, error_handler: None, max_outbox_frames: MAX_OUTBOX_FRAMES, keepalive_interval_ms: KEEPALIVE_INTERVAL_MS, keepalive_timeout_ms: KEEPALIVE_TIMEOUT_MS, max_frame_bytes: crate::wss_session::DEFAULT_MAX_WSS_FRAME_BYTES, write_timeout_ms: DEFAULT_WSS_WRITE_TIMEOUT_MS, incomplete_frame_timeout_ms: DEFAULT_WSS_INCOMPLETE_FRAME_TIMEOUT_MS, allow_anonymous_upgrade: false }
     }
 
     /// Opts in to anonymous upgrades when an `AuthRouter` is configured.
@@ -76,6 +84,40 @@ impl WssGateway {
     #[must_use] pub fn with_keepalive_timeout_ms(mut self, ms: u64) -> Self { self.keepalive_timeout_ms = ms; self }
     /// Sets the maximum frame bytes for live sessions (default 64 KiB).
     #[must_use] pub fn with_max_frame_bytes(mut self, bytes: usize) -> Self { self.max_frame_bytes = bytes; self }
+    /// Sets the per-frame socket write/flush timeout in milliseconds (default 10s, floor 1ms).
+    #[must_use] pub fn with_write_timeout_ms(mut self, ms: u64) -> Self { self.write_timeout_ms = ms.max(1); self }
+    /// Sets the incomplete-frame deadline in milliseconds (default 10s, floor 1ms).
+    #[must_use] pub fn with_incomplete_frame_timeout_ms(mut self, ms: u64) -> Self { self.incomplete_frame_timeout_ms = ms.max(1); self }
+
+    /// Installs an opt-in callback invoked once when a live session connects.
+    #[must_use]
+    pub fn with_on_connect<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        self.on_connect = Some(Arc::new(handler));
+        self
+    }
+
+    /// Installs an opt-in callback invoked once when a live session disconnects.
+    #[must_use]
+    pub fn with_on_disconnect<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(&str, crate::wss_hooks::WssDisconnectReason) + Send + Sync + 'static,
+    {
+        self.on_disconnect = Some(Arc::new(handler));
+        self
+    }
+
+    /// Installs an opt-in structured error handler that may supply an override close/error frame.
+    #[must_use]
+    pub fn with_error_handler<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(&str, &crate::wss_hooks::WssSessionError) -> Option<WssFrame> + Send + Sync + 'static,
+    {
+        self.error_handler = Some(Arc::new(handler));
+        self
+    }
 
     /// Attaches an inbound message callback for live WebSocket sessions.
     #[must_use]
@@ -85,6 +127,27 @@ impl WssGateway {
     {
         self.on_message = Some(Arc::new(handler));
         self
+    }
+
+    /// Attaches an opt-in bounded asynchronous message handler with read backpressure.
+    #[must_use]
+    pub fn with_async_message_handler(
+        mut self,
+        handler: crate::wss_async_handler::WssAsyncMessageHandler,
+        config: crate::wss_async_handler::WssAsyncHandlerConfig,
+    ) -> Self {
+        self.async_handler = Some((handler, config));
+        self
+    }
+
+    pub(crate) fn async_handler(
+        &self,
+    ) -> Option<(crate::wss_async_handler::WssAsyncMessageHandler, crate::wss_async_handler::WssAsyncHandlerConfig)> {
+        self.async_handler.as_ref().map(|(h, c)| (Arc::clone(h), *c))
+    }
+
+    pub(crate) fn live_sender(&self, client_id: &str) -> Option<tokio::sync::mpsc::Sender<WssOutbound>> {
+        self.live.lock().ok().and_then(|map| map.get(client_id).cloned())
     }
 
     /// Joins `client_id` to `room` in the shared hub.
@@ -237,6 +300,46 @@ impl WssGateway {
         self.push_frames(&frames);
     }
 
+    /// Sends a proactive non-close reconnect advisory frame to every active session without evicting them.
+    ///
+    /// Returns the number of targeted active sessions (returns `0` if `payload` exceeds `max_frame_bytes`).
+    #[must_use]
+    pub fn signal_reconnect(&self, payload: &[u8]) -> usize {
+        if payload.len() > self.max_frame_bytes {
+            return 0;
+        }
+        let targets = match self.hub.lock() {
+            Ok(hub) => hub.active_client_ids(),
+            Err(_) => Vec::new(),
+        };
+        if targets.is_empty() {
+            return 0;
+        }
+        let codec = orion_transport_wss::WssFrameCodec::new(
+            orion_transport_wss::WssRole::Server,
+            self.max_frame_bytes,
+        );
+        let opcode = if std::str::from_utf8(payload).is_ok() {
+            orion_transport_wss::WssOpcode::Text
+        } else {
+            orion_transport_wss::WssOpcode::Binary
+        };
+        let wire = codec.encode(
+            &orion_transport_wss::WssFrame {
+                fin: true,
+                opcode,
+                payload: payload.to_vec(),
+            },
+            None,
+        );
+        let frames: Vec<(String, Vec<u8>)> = targets
+            .iter()
+            .map(|cid| (cid.clone(), wire.clone()))
+            .collect();
+        self.push_frames(&frames);
+        targets.len()
+    }
+
     /// Emits `1001 Going Away` frames for every active session.
     pub fn shutdown_drain(&self) {
         let frames = match self.hub.lock() {
@@ -297,6 +400,26 @@ impl WssGateway {
         })?;
         hub.admit_client_frame(client_id, byte_len, now_ms)
             .map_err(DomainError::from)
+    }
+
+    pub(crate) fn write_timeout(&self) -> Duration {
+        Duration::from_millis(self.write_timeout_ms.max(1))
+    }
+
+    pub(crate) fn incomplete_frame_timeout(&self) -> Duration {
+        Duration::from_millis(self.incomplete_frame_timeout_ms.max(1))
+    }
+
+    pub(crate) fn on_connect(&self) -> Option<crate::wss_hooks::WssConnectHandler> {
+        self.on_connect.clone()
+    }
+
+    pub(crate) fn on_disconnect(&self) -> Option<crate::wss_hooks::WssDisconnectHandler> {
+        self.on_disconnect.clone()
+    }
+
+    pub(crate) fn error_handler(&self) -> Option<crate::wss_hooks::WsErrorHandler> {
+        self.error_handler.clone()
     }
 
     /// Records a `Pong` received by the consumer for `client_id`.

@@ -191,7 +191,7 @@ where
 }
 
 #[cfg(feature = "rest-formats")]
-async fn try_handle_live_sse<S: tokio::io::AsyncWrite + Unpin>(
+async fn try_handle_live_sse<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     stream: &mut S,
     request: &HttpRequest,
     req_id: &str,
@@ -433,13 +433,15 @@ where
         .as_ref()
         .map(|_| capture_log_fields(&request));
 
+    if let Some(disp) = helpers_impl::maybe_reject_closing_503(stream, targets, log_capture.as_ref(), started, response_version).await { return disp; }
+
     if let Some(disposition) =
         crate::http_probe::try_handle_fast_exchange(stream, &request, targets, request_count, log_capture.as_ref(), started, state.connection_started, state.conn_seed, response_version, &mut state.head_scratch).await
     {
         return disposition;
     }
 
-    let req_id = crate::request_hooks::normalize_request_id(&mut request, targets.policies.request_id_mode);
+    let req_id = crate::request_id::normalize_request_id_with_policy(&mut request, &targets.policies);
     let Ok(request_guard) = admit_and_sanitize(stream, &mut request, &req_id, log_capture.as_ref(), started, peer, targets, state.keepalive_buffer.last_http10()).await else {
         return ConnectionDisposition::Close;
     };

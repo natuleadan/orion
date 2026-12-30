@@ -227,7 +227,7 @@ async fn dispatch_inner(
     };
     let mut ctx = CallContext::new(TenantScope::Global, correlation, cancellation.child(), ReadConsistency::Primary, ProjectionRole::Public);
     if let Some(creds) = peer_credentials { ctx = ctx.with_peer_credentials(creds); }
-    ctx = crate::state::attach_dispatch_extensions(ctx, crate::state::DispatchExtensions { app_state: policies.app_state.clone(), namespaced_state: policies.namespaced_state.clone(), json_codec: policies.json_codec.clone(), max_ranges: policies.max_ranges, default_layout: policies.default_layout.clone() }, policies.timeouts.request_ms);
+    ctx = crate::state::attach_dispatch_extensions(ctx, crate::state::DispatchExtensions { app_state: policies.app_state.clone(), namespaced_state: policies.namespaced_state.clone(), json_codec: policies.json_codec.clone(), max_ranges: policies.max_ranges, default_layout: policies.default_layout.clone(), durable_scope: None }, policies.timeouts.request_ms);
     let cidrs = trusted_cidrs(policies);
     let metadata = match policies.call_metadata_mode {
         crate::metadata_mode::CallMetadataMode::Full => crate::extractors::populate_call_metadata(&request.path, &request.headers),

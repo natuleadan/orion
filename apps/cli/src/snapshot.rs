@@ -11,6 +11,83 @@ pub struct InspectionSnapshot {
     pub modules: Vec<ModuleNode>,
 }
 
+/// Diagnostic result when a CLI module snapshot fails topological ordering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotBootDiagnostic {
+    /// Modules resolved before the failure.
+    pub loaded_modules: Vec<String>,
+    /// Modules still pending when the failure occurred.
+    pub pending_modules: Vec<String>,
+    /// Dependent module that declared the failing edge.
+    pub culprit_from: String,
+    /// Missing target or cycle-closing module.
+    pub culprit_to: String,
+    /// Failure classification (`"cycle"` or `"missing_dependency"`).
+    pub kind: &'static str,
+}
+
+impl InspectionSnapshot {
+    /// Computes topological module order or returns the partial graph with culprit edge.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnapshotBootDiagnostic`] when a cycle or missing dependency exists.
+    pub fn diagnose_modules(&self) -> Result<Vec<String>, SnapshotBootDiagnostic> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let nodes: BTreeMap<&str, &[String]> =
+            self.modules.iter().map(|m| (m.name.as_str(), m.deps.as_slice())).collect();
+        let mut active = BTreeSet::new();
+        let mut resolved = BTreeSet::new();
+        let mut order = Vec::new();
+        for name in nodes.keys().copied() {
+            if let Err((kind, from, to)) =
+                visit_snapshot(name, None, &nodes, &mut active, &mut resolved, &mut order)
+            {
+                let pending_modules = nodes
+                    .keys()
+                    .copied()
+                    .filter(|n| !resolved.contains(*n))
+                    .map(String::from)
+                    .collect();
+                return Err(SnapshotBootDiagnostic {
+                    loaded_modules: order,
+                    pending_modules,
+                    culprit_from: String::from(from),
+                    culprit_to: String::from(to),
+                    kind,
+                });
+            }
+        }
+        Ok(order)
+    }
+}
+
+fn visit_snapshot<'a>(
+    node: &'a str,
+    parent: Option<&'a str>,
+    nodes: &std::collections::BTreeMap<&'a str, &'a [String]>,
+    active: &mut std::collections::BTreeSet<&'a str>,
+    resolved: &mut std::collections::BTreeSet<&'a str>,
+    order: &mut Vec<String>,
+) -> Result<(), (&'static str, &'a str, &'a str)> {
+    if resolved.contains(node) {
+        return Ok(());
+    }
+    if !active.insert(node) {
+        return Err(("cycle", parent.unwrap_or(node), node));
+    }
+    let Some(deps) = nodes.get(node) else {
+        return Err(("missing_dependency", parent.unwrap_or(node), node));
+    };
+    for dep in *deps {
+        visit_snapshot(dep.as_str(), Some(node), nodes, active, resolved, order)?;
+    }
+    active.remove(node);
+    resolved.insert(node);
+    order.push(String::from(node));
+    Ok(())
+}
+
 /// Returns the default operational [`InspectionSnapshot`] representing Orion's built-in
 /// control probes and hexagonal crate topology.
 #[must_use]

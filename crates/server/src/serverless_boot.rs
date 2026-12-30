@@ -9,7 +9,7 @@ use super::ServerlessApp;
 impl ServerlessApp {
     /// Boots startup hooks and managed services exactly once (first modelled request).
     /// A failed boot is not cached: the next request retries.
-    pub(super) async fn boot_services_once(&self) -> Result<(), String> {
+    pub(crate) async fn boot_services_once(&self) -> Result<(), String> {
         if self.services.is_none() && self.hooks.is_none() {
             return Ok(());
         }

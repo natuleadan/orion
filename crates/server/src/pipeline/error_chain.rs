@@ -60,6 +60,37 @@ impl Pipeline {
     }
 }
 
+/// Renders a terminal error through a parent←child cascade of renderers,
+/// clearing any stale normal-payload `Content-Length` or `Content-Type` headers
+/// when unreplaced and enforcing `max_resp`.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] (`PayloadTooLarge`) if the rendered payload exceeds `max_resp`.
+pub(crate) fn render_error_cascade(
+    renderers: &[super::ErrorRendererFn],
+    ctx: &orion_contracts::CallContext,
+    error: &DomainError,
+    max_resp: Option<u64>,
+) -> Result<Option<OperationOutput>, DomainError> {
+    for renderer in renderers.iter().rev() {
+        if let Some(mut output) = renderer(ctx, error) {
+            output
+                .metadata
+                .retain(|k, _| !k.eq_ignore_ascii_case("content-length"));
+            if max_resp.is_some_and(|cap| u64::try_from(output.payload.len()).unwrap_or(u64::MAX) > cap) {
+                return Err(DomainError::new(
+                    orion_contracts::ErrorKind::PayloadTooLarge,
+                    "RESPONSE_CEILING_EXCEEDED",
+                    "response exceeded MaxResponseBytes",
+                ));
+            }
+            return Ok(Some(output));
+        }
+    }
+    Ok(None)
+}
+
 /// Renders the shared RFC 9457 shape at an overridden status.
 ///
 /// Redaction keys on the error kind, never on the override: a 5xx kind

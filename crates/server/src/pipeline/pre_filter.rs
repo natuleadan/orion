@@ -67,6 +67,14 @@ impl Pipeline {
             }
             self.stages.push(PipelineStage::Ingress);
             validate_edge_request(req, self.allowed_hosts.as_ref(), self.allowed_origins.as_deref())?;
+            if let Some(ref policy) = self.strict_rpc_content_type {
+                let ct = req
+                    .headers()
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| v.as_str());
+                policy.verify(req.method(), ct).map_err(DomainError::from)?;
+            }
         }
         if self.allows("security") {
             if let Some(output) = self.run_stage_hooks("security", req.ctx(), executed_hooks)? {

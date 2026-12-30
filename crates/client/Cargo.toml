@@ -13,6 +13,8 @@ name = "orion_client"
 
 [features]
 default = []
+batch = ["natuleadan-orion-codec/jsonl"]
+outbound-links = []
 outbound-http = ["dep:hyper"]
 outbound-sse = ["natuleadan-orion-codec/sse-decode"]
 outbound-wss = ["dep:natuleadan-orion-transport-wss", "natuleadan-orion-transport-wss/outbound-wss"]

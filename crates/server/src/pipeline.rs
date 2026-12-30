@@ -26,7 +26,15 @@ mod idempotency_claim;
 mod quotas;
 pub use quotas::{QuotaRefundPolicy, RateLimitHeaderMode};
 pub(crate) mod quota_headers;
-mod error_chain;
+pub mod active_stages;
+pub use active_stages::{ActiveStages, FrozenPipeline};
+pub mod guards_combinators;
+pub use guards_combinators::{AllGuard, AnyGuard, ExceptGuard, GuardExemption};
+pub mod method_override;
+pub use method_override::{MethodOverrideMode, MethodOverrideTarget, resolve_method_override};
+pub mod stage_tracer;
+pub use stage_tracer::{StageTraceEvent, StageTracer};
+pub(crate) mod error_chain;
 mod dispatch_budget;
 mod entry;
 mod invoke;
@@ -55,6 +63,8 @@ pub use auth_hook::AuthHook;
 
 /// Shared live feature-flag evaluator used by route gates.
 type FeatureChecker = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// Opt-in dynamic CORS origin predicate evaluated for multi-tenant custom domains.
+type CorsOriginPredicate = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// Whether panics caught by the pipeline boundary are reported to a log sink (no stable codes leak).
 #[derive(Clone)]
 #[non_exhaustive]
@@ -113,7 +123,7 @@ pub struct Pipeline {
     error_chain: crate::request_hooks::ErrorRecoveryChain,
     window_limiter: Option<Shared<SlidingWindowLimiter>>, auth: Option<Box<dyn AuthHook>>,
     participants: Vec<Participant>,
-    error_renderer: Option<ErrorRendererFn>, json_codec: Option<Arc<dyn orion_codec::JsonCodec>>, default_layout: Option<String>,
+    error_renderers: Vec<ErrorRendererFn>, json_codec: Option<Arc<dyn orion_codec::JsonCodec>>, default_layout: Option<String>,
     idempotency: Option<Shared<IdempotencyGuard>>, idempotency_key_max_bytes: usize,
     breaker: Option<Shared<TripGate>>, route_breakers: std::collections::BTreeMap<String, Shared<TripGate>>, bulkhead: Option<Shared<Bulkhead>>, breaker_probe: Option<quota_headers::BreakerProbeGuard>,
     breaker_observer: Option<Arc<dyn orion_resilience::BreakerObserver>>,
@@ -122,7 +132,7 @@ pub struct Pipeline {
     retry: Option<RetryPolicy>,
     retry_predicate: Option<orion_resilience::RetryPredicateFn>,
     failure_policy: FailurePolicy,
-    timeout_ms: Option<u64>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, rate_key_resolver: Option<crate::shared::RateKeyResolver>, rate_key_path_resolver: Option<crate::shared::RateKeyPathResolver>, app_state: Option<Arc<crate::state::AppState>>,
+    timeout_ms: Option<u64>, request_scope: Option<Arc<crate::scoped_providers::ScopedProviderRegistry>>, durable_scope_strategy: Option<Arc<dyn crate::durable_scope::DurableScopeStrategy>>, rate_key_resolver: Option<crate::shared::RateKeyResolver>, rate_key_path_resolver: Option<crate::shared::RateKeyPathResolver>, app_state: Option<Arc<crate::state::AppState>>,
     pub(crate) route_table: Option<RouteTable>,
     features: BTreeSet<String>,
     feature_checker: Option<FeatureChecker>,
@@ -137,6 +147,10 @@ pub struct Pipeline {
     keepalive: HttpKeepAliveBuffer,
     csrf_cookie_mode: Option<orion_security::CsrfCookieMode>, csrf_signing_key: Option<[u8; 32]>, csrf_unsigned_opt_out: bool, csrf_token_ttl_secs: u64, csrf_same_site: orion_security::CsrfSameSite, subject_slot: Option<Arc<std::sync::Mutex<Option<String>>>>, query_credential_slot: Option<Arc<std::sync::atomic::AtomicBool>>, identity_transport: CredentialTransport, panic_reporting: PanicReporting, auth_challenge_mode: crate::route_policies::AuthChallengeMode,
     dynamic_etag: bool, outcome_metrics: bool, bypass_unmatched_requests: BypassUnmatchedRequests,
+    stage_tracer: Option<Arc<dyn stage_tracer::StageTracer>>,
+    frozen_stages: Option<active_stages::ActiveStages>,
+    strict_rpc_content_type: Option<orion_security::StrictRpcContentType>,
+    cors_origin_predicate: Option<CorsOriginPredicate>,
 }
 impl Default for Pipeline {
     fn default() -> Self {
@@ -151,17 +165,21 @@ impl Default for Pipeline {
             window_limiter: None,
             auth: None,
             participants: Vec::new(),
-            error_renderer: None, json_codec: None, default_layout: None,
+            error_renderers: Vec::new(), json_codec: None, default_layout: None,
             idempotency: None, idempotency_key_max_bytes: crate::idempotency::MAX_KEY_BYTES, breaker: None, breaker_probe: None,
             route_breakers: std::collections::BTreeMap::new(), breaker_observer: None,
             bulkhead: None, shedder: None, bruteforce: None, retry: None, retry_predicate: None,
             failure_policy: FailurePolicy::FailClosed,
-            timeout_ms: None, request_scope: None, rate_key_resolver: None, rate_key_path_resolver: None, app_state: None,
+            timeout_ms: None, request_scope: None, durable_scope_strategy: None, rate_key_resolver: None, rate_key_path_resolver: None, app_state: None,
             route_table: None, features: BTreeSet::new(), feature_checker: None, chain: None, chain_valid: true,
             hooks: Vec::new(), lifecycle_hooks: None, access_refused_flag: None, stages: Vec::new(), call_layers: Vec::new(), csp_nonce_entropy: None,
             keepalive: HttpKeepAliveBuffer::new(),
             csrf_cookie_mode: None, csrf_signing_key: None, csrf_unsigned_opt_out: false, csrf_token_ttl_secs: orion_security::CSRF_TOKEN_TTL_SECS, csrf_same_site: orion_security::CsrfSameSite::Strict, subject_slot: None, query_credential_slot: None, identity_transport: CredentialTransport::Header, panic_reporting: PanicReporting::Silent, auth_challenge_mode: crate::route_policies::AuthChallengeMode::PresentedBasicOnly,
             dynamic_etag: false, bypass_unmatched_requests: BypassUnmatchedRequests::Off, outcome_metrics: false,
+            stage_tracer: None,
+            frozen_stages: None,
+            strict_rpc_content_type: None,
+            cors_origin_predicate: None,
         }
     }
 }
@@ -283,7 +301,44 @@ impl Pipeline {
     pub fn with_error_recoverer(mut self, recoverer: Arc<dyn crate::interceptor::ErrorRecoverer>) -> Self { self.register_participant(Participant::ErrorRecoverer(recoverer)); self }
     /// Installs a whole-response error renderer consulted after error recoverers.
     #[must_use]
-    pub fn with_error_renderer(mut self, renderer: ErrorRendererFn) -> Self { self.error_renderer = Some(renderer); self }
+    pub fn with_error_renderer(mut self, renderer: ErrorRendererFn) -> Self { self.error_renderers.push(renderer); self }
+
+    /// Installs an opt-in dynamic CORS origin predicate for multi-tenant custom domains.
+    ///
+    /// Validated origins are echoed verbatim (never `*`) alongside `Vary: Origin`.
+    #[must_use]
+    pub fn with_cors_origin_predicate<F>(mut self, predicate: F) -> Self
+    where
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
+        self.cors_origin_predicate = Some(Arc::new(predicate));
+        self
+    }
+
+    /// Installs an opt-in pre-context `Content-Type` gate rejecting simple-request RPC mutations (`415`).
+    #[must_use]
+    pub fn with_strict_rpc_content_type(
+        mut self,
+        policy: orion_security::StrictRpcContentType,
+    ) -> Self {
+        self.strict_rpc_content_type = Some(policy);
+        self
+    }
+
+    /// Installs an opt-in per-stage timing tracer on this pipeline.
+    #[must_use]
+    pub fn with_stage_tracer(mut self, tracer: Arc<dyn stage_tracer::StageTracer>) -> Self {
+        self.stage_tracer = Some(tracer);
+        self
+    }
+
+    /// Precomputes and seals the AOT [`ActiveStages`] bitmask into a [`FrozenPipeline`].
+    #[must_use]
+    pub fn freeze(mut self) -> active_stages::FrozenPipeline {
+        let mask = self.compute_active_stages();
+        self.frozen_stages = Some(mask);
+        active_stages::FrozenPipeline::new(self, mask)
+    }
     /// Installs a pluggable body validator run before the handler (opt-in).
     #[must_use]
     pub fn with_body_checker(mut self, validator: Arc<dyn crate::interceptor::BodyChecker>) -> Self { self.register_participant(Participant::BodyChecker(validator)); self }

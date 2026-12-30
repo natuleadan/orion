@@ -366,6 +366,23 @@ impl ScopedProviderRegistry {
         Ok(Arc::clone(value).downcast::<T>().ok())
     }
 
+    /// Resolves a durable-scoped provider `T` using the [`DurableScopeAttachment`]
+    /// attached to `ctx` by a [`crate::durable_scope::DurableScopeStrategy`],
+    /// returning `Ok(None)` when no durable scope is active on `ctx`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] if the durable scope capacity limit is reached.
+    pub fn get_active_durable<T: Send + Sync + 'static>(
+        &self,
+        ctx: &CallContext,
+    ) -> Result<Option<Arc<T>>, DomainError> {
+        let Some(attached) = crate::durable_scope::active_durable_scope(ctx) else {
+            return Ok(None);
+        };
+        self.get_durable::<T>(attached.id(), ctx)
+    }
+
     /// Evicts a durable scope group and all cached instances bound to it.
     #[must_use]
     pub fn evict_durable(&self, group: &DurableScopeId) -> bool {

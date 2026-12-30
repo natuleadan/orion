@@ -47,8 +47,20 @@ pub(super) fn is_safe_http_method(method: &str) -> bool {
 }
 
 impl Pipeline {
+    fn origin_allowed_by_predicate(&self, origin: &str) -> bool {
+        self.cors_origin_predicate.as_ref().is_some_and(|pred| {
+            !origin.is_empty()
+                && origin != "*"
+                && !origin.eq_ignore_ascii_case("null")
+                && !orion_security::has_crlf_or_nul(origin)
+                && !orion_security::contains_bidi_control(origin)
+                && pred(origin)
+        })
+    }
+
     /// Short-circuits CORS preflight requests (`Origin` + `Access-Control-Request-Method`).
-    pub(super)fn handle_preflight(
+    pub(super) fn handle_preflight(
+        &self,
         req: &PipelineRequest<'_>,
         route: Option<(&str, &RoutePolicy)>,
     ) -> Result<Option<OperationOutput>, DomainError> {
@@ -71,10 +83,10 @@ impl Pipeline {
         let Some(origin) = req.headers().get("origin").map(String::as_str) else {
             return Err(denied(ErrorKind::MethodNotAllowed));
         };
-        let orion_security::CorsOutcome::Allowed { origin: validated, .. } =
-            cors.evaluate_origin_rules("OPTIONS", Some(origin), &[])
-        else {
-            return Err(denied(ErrorKind::Forbidden));
+        let validated = match cors.evaluate_origin_rules("OPTIONS", Some(origin), &[]) {
+            orion_security::CorsOutcome::Allowed { origin: v, .. } => v,
+            _ if self.origin_allowed_by_predicate(origin) => String::from(origin),
+            _ => return Err(denied(ErrorKind::Forbidden)),
         };
         if !cors.allows_method(req_method) {
             return Err(denied(ErrorKind::Forbidden));
@@ -109,20 +121,59 @@ impl Pipeline {
             metadata,
         }))
     }
-    /// Adds a weak validator over the payload when opted in, answering 304 on a match.
+    /// Adds or reuses a validator over `GET`/`HEAD`/`QUERY` payloads, answering `304` on match
+    /// while excluding `text/event-stream` and stripping forbidden `304` headers (RFC 9110).
     pub(super) fn apply_dynamic_etag(&self, req: &PipelineRequest<'_>, output: &mut OperationOutput) {
-        if !self.dynamic_etag || output.status != 200 || output.metadata.keys().any(|name| name.eq_ignore_ascii_case("etag")) {
+        if !self.dynamic_etag || output.status != 200 {
             return;
         }
-        if !req.method().eq_ignore_ascii_case("GET") && !req.method().eq_ignore_ascii_case("HEAD") {
+        let method = req.method();
+        if !method.eq_ignore_ascii_case("GET")
+            && !method.eq_ignore_ascii_case("HEAD")
+            && !method.eq_ignore_ascii_case("QUERY")
+        {
             return;
         }
-        let etag = weak_etag_for(&output.payload);
-        let matched = req.headers().iter().find(|(name, _)| name.eq_ignore_ascii_case("if-none-match")).is_some_and(|(_, value)| if_none_match_matches(value, &etag));
-        output.metadata.insert(String::from("etag"), etag);
+        let is_sse = output.metadata.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-type")
+                && value
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("text/event-stream")
+        });
+        if is_sse {
+            return;
+        }
+        let existing = output
+            .metadata
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
+            .map(|(_, value)| value.clone());
+        let etag = if let Some(tag) = existing {
+            tag
+        } else if method.eq_ignore_ascii_case("HEAD") && output.payload.is_empty() {
+            return;
+        } else {
+            let computed = weak_etag_for(&output.payload);
+            output.metadata.insert(String::from("etag"), computed.clone());
+            computed
+        };
+        let matched = req
+            .headers()
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("if-none-match"))
+            .is_some_and(|(_, value)| if_none_match_matches(value, &etag));
         if matched {
             output.status = 304;
             output.payload.clear();
+            output.metadata.retain(|name, _| {
+                !name.eq_ignore_ascii_case("content-type")
+                    && !name.eq_ignore_ascii_case("content-length")
+                    && !name.eq_ignore_ascii_case("content-encoding")
+                    && !name.eq_ignore_ascii_case("set-cookie")
+            });
         }
     }
     /// Attaches route CORS/CSP headers and optional CSRF cookie issuance/rotation.
@@ -139,6 +190,11 @@ impl Pipeline {
                 match cors.evaluate_origin_rules(req.method(), Some(origin), &[]) {
                     orion_security::CorsOutcome::Allowed { origin: validated, .. } => {
                         for (name, value) in cors.response_headers(&validated) {
+                            output.metadata.insert(String::from(name), value);
+                        }
+                    }
+                    _ if self.origin_allowed_by_predicate(origin) => {
+                        for (name, value) in cors.response_headers(origin) {
                             output.metadata.insert(String::from(name), value);
                         }
                     }
@@ -254,12 +310,153 @@ fn weak_etag_for(payload: &[u8]) -> String {
     out
 }
 
-#[cfg(feature = "rest")]
 fn if_none_match_matches(header: &str, etag: &str) -> bool {
-    orion_transport_rest::router::etag_matches(Some(header), etag)
+    let target = strip_weak_prefix(etag.trim());
+    if target.is_empty() {
+        return false;
+    }
+    for token in header.split(',') {
+        let candidate = token.trim();
+        if candidate == "*" || strip_weak_prefix(candidate) == target {
+            return true;
+        }
+    }
+    false
 }
 
-#[cfg(not(feature = "rest"))]
-fn if_none_match_matches(_header: &str, _etag: &str) -> bool {
-    false
+fn strip_weak_prefix(tag: &str) -> &str {
+    tag.strip_prefix("W/")
+        .or_else(|| tag.strip_prefix("w/"))
+        .unwrap_or(tag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orion_contracts::{
+        BoxFuture, CallContext, CancellationToken, CorrelationId, OperationCall, OperationInvoker,
+        ProjectionRole, ReadConsistency, TenantScope, Uuid,
+    };
+
+    struct NoopInvoker;
+
+    impl OperationInvoker for NoopInvoker {
+        fn invoke<'a>(
+            &'a self,
+            _ctx: &'a CallContext,
+            _call: OperationCall,
+        ) -> BoxFuture<'a, Result<OperationOutput, DomainError>> {
+            Box::pin(async {
+                Ok(OperationOutput {
+                    status: 200,
+                    payload: Vec::new(),
+                    metadata: BTreeMap::new(),
+                })
+            })
+        }
+    }
+
+    fn make_ctx() -> CallContext {
+        CallContext::new(
+            TenantScope::Global,
+            CorrelationId::new(Uuid::from_bytes([7; 16])),
+            CancellationToken::new(),
+            ReadConsistency::Primary,
+            ProjectionRole::Public,
+        )
+    }
+
+    fn make_call(method: &str) -> OperationCall {
+        OperationCall {
+            operation: format!("{method} /items"),
+            payload: Vec::new(),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn dynamic_etag_skips_event_stream_and_covers_query() {
+        let mut pipeline = Pipeline::new();
+        pipeline.dynamic_etag = true;
+        let ctx = make_ctx();
+        let headers = BTreeMap::new();
+        let invoker = NoopInvoker;
+
+        let sse_call = make_call("GET");
+        let sse_req = PipelineRequest::new(&ctx, &sse_call, &invoker, &headers, "GET", "/items");
+        let mut sse_out = OperationOutput {
+            status: 200,
+            payload: b"data: ping\n\n".to_vec(),
+            metadata: BTreeMap::new(),
+        };
+        sse_out.metadata.insert(
+            String::from("content-type"),
+            String::from("text/event-stream; charset=utf-8"),
+        );
+        pipeline.apply_dynamic_etag(&sse_req, &mut sse_out);
+        assert!(!sse_out.metadata.contains_key("etag"));
+
+        let query_call = make_call("QUERY");
+        let query_req = PipelineRequest::new(&ctx, &query_call, &invoker, &headers, "QUERY", "/items");
+        let mut query_out = OperationOutput {
+            status: 200,
+            payload: b"{\"ok\":true}".to_vec(),
+            metadata: BTreeMap::new(),
+        };
+        pipeline.apply_dynamic_etag(&query_req, &mut query_out);
+        assert!(query_out.metadata.contains_key("etag"));
+
+        let head_call = make_call("HEAD");
+        let head_req = PipelineRequest::new(&ctx, &head_call, &invoker, &headers, "HEAD", "/items");
+        let mut head_out = OperationOutput {
+            status: 200,
+            payload: Vec::new(),
+            metadata: BTreeMap::new(),
+        };
+        pipeline.apply_dynamic_etag(&head_req, &mut head_out);
+        assert!(!head_out.metadata.contains_key("etag"), "empty HEAD must not synthesize bogus ETag");
+    }
+
+    #[test]
+    fn dynamic_etag_respects_existing_etag_and_strips_forbidden_304_headers() {
+        let mut pipeline = Pipeline::new();
+        pipeline.dynamic_etag = true;
+        let ctx = make_ctx();
+        let call = make_call("GET");
+        let invoker = NoopInvoker;
+        let mut headers = BTreeMap::new();
+        headers.insert(String::from("if-none-match"), String::from("\"v42\""));
+        let req = PipelineRequest::new(&ctx, &call, &invoker, &headers, "GET", "/items");
+
+        let mut out = OperationOutput {
+            status: 200,
+            payload: b"payload".to_vec(),
+            metadata: BTreeMap::new(),
+        };
+        out.metadata.insert(String::from("etag"), String::from("\"v42\""));
+        out.metadata
+            .insert(String::from("content-type"), String::from("application/json"));
+        out.metadata
+            .insert(String::from("content-length"), String::from("7"));
+        out.metadata
+            .insert(String::from("content-encoding"), String::from("gzip"));
+        out.metadata
+            .insert(String::from("set-cookie"), String::from("sid=1"));
+        out.metadata
+            .insert(String::from("cache-control"), String::from("max-age=60"));
+
+        pipeline.apply_dynamic_etag(&req, &mut out);
+
+        assert_eq!(out.status, 304);
+        assert_eq!(out.payload.len(), 0);
+        assert_eq!(out.metadata.get("etag").map(String::as_str), Some("\"v42\""));
+        assert_eq!(
+            out.metadata.get("cache-control").map(String::as_str),
+            Some("max-age=60")
+        );
+        assert!(!out.metadata.contains_key("content-type"));
+        assert!(!out.metadata.contains_key("content-length"));
+        assert!(!out.metadata.contains_key("content-encoding"));
+        assert!(!out.metadata.contains_key("set-cookie"));
+    }
 }

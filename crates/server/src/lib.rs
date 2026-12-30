@@ -51,7 +51,16 @@ pub(crate) mod http_drain;
 #[cfg(feature = "resilience")]
 pub(crate) mod http_dispatch;
 #[cfg(feature = "resilience")]
+pub(crate) mod http_abort;
+#[cfg(feature = "resilience")]
 pub(crate) mod http_stream;
+#[cfg(feature = "resilience")]
+pub(crate) mod http_stream_trailers;
+#[cfg(feature = "rest")]
+pub mod rest_router_head;
+#[cfg(feature = "rest")]
+pub use rest_router_head::ExposeHeadRoutes;
+pub use server_config::ClosingBehavior;
 pub mod h2_settings;
 #[cfg(feature = "resilience")]
 pub(crate) mod http_targets;
@@ -85,6 +94,36 @@ mod http_adapters;
 #[cfg(feature = "rest")]
 pub mod binder;
 pub mod state;
+#[cfg(feature = "resilience")]
+pub mod after_response;
+#[cfg(feature = "resilience")]
+pub use after_response::{AfterResponseEvent, AfterResponseHookFn, AfterResponseRunner};
+pub mod cookie_jar;
+pub use cookie_jar::CookieJar;
+pub mod interceptor_combinators;
+pub use interceptor_combinators::{ExceptInterceptor, InterceptScope};
+pub mod language_detect;
+pub use language_detect::{DetectedLanguage, LanguagePolicy, LanguageSource, VaryPolicy};
+pub mod server_timing;
+pub use server_timing::{MAX_SERVER_TIMING_ENTRIES, ServerTimingMetric, ServerTimingRecorder, TimingAllowOriginPolicy};
+#[cfg(feature = "wss")]
+pub mod wss_cork;
+#[cfg(feature = "wss")]
+pub use wss_cork::{DEFAULT_CORK_MAX_BYTES, DEFAULT_CORK_MAX_FRAMES, WssCork, validate_wss_json_frame};
+#[cfg(feature = "resilience")]
+pub mod scoped_group;
+#[cfg(feature = "resilience")]
+pub use scoped_group::{HookScope, ScopeDedupKey, ScopedGroup, ScopedGroupInvoker, ScopedHookFn, ScopedNotFoundFn, ScopedRouteFn};
+#[cfg(feature = "rest")]
+pub use rest_router::MountOptions;
+#[cfg(feature = "wss")]
+pub mod wss_async_handler;
+#[cfg(feature = "wss")]
+pub use wss_async_handler::{WssAsyncHandlerConfig, WssAsyncMessageHandler, WssOverflowCloseCode};
+#[cfg(feature = "resilience")]
+pub use durable_scope::{DurableScopeAttachment, DurableScopeStrategy, active_durable_scope};
+#[cfg(feature = "rest-formats")]
+pub use sse_hub::SlowSubscriberPolicy;
 #[cfg(feature = "rest")]
 pub mod templates;
 pub mod probe_state;
@@ -386,3 +425,33 @@ pub use orion_mux::mux_guard::{GoAwayFrame, RapidResetGuard};
 pub use orion_mux::mux_udp::{UdpEchoAdapter, UdpGuardedAdapter};
 pub use orion_mux::net_consts::{NET_TCP, NET_TCP4, NET_TCP6, NET_UDP, NET_UDP4, NET_UDP6, NET_UNIX};
 pub use orion_runtime::audit_bridge::AuditBridge;
+#[cfg(feature = "rpc-batch")]
+pub mod rpc_batch;
+#[cfg(feature = "rpc-batch")]
+pub use rpc_batch::{RpcBatchConfig, RpcBatchDispatcher, RpcBatchItemOutcome, batch_http_status};
+#[cfg(feature = "wss")]
+pub mod wss_hooks;
+#[cfg(feature = "wss")]
+pub use wss_hooks::{
+    WsErrorHandler, WssConnectHandler, WssDisconnectHandler, WssDisconnectReason, WssSessionError,
+};
+pub mod app_standalone;
+pub use app_standalone::StandaloneApp;
+pub mod executor_lag;
+pub use executor_lag::{ExecutorLagIndicator, ExecutorLagMonitor};
+#[cfg(feature = "outbound-http")]
+pub mod http_health_indicator;
+#[cfg(feature = "outbound-http")]
+pub use http_health_indicator::{HealthProbeMethod, HttpHealthIndicator};
+pub mod request_id;
+pub use request_id::{RequestIdGenerator, normalize_request_id_with_policy};
+#[cfg(feature = "serverless")]
+pub mod serverless_context;
+#[cfg(feature = "serverless")]
+pub(crate) mod serverless_lambda_codec;
+#[cfg(feature = "serverless")]
+pub mod serverless_stream;
+#[cfg(feature = "serverless")]
+pub use serverless_context::{ExecutionContext, InvocationBindings};
+#[cfg(feature = "serverless")]
+pub use serverless_stream::ServerlessStreamResponse;

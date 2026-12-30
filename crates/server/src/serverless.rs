@@ -262,7 +262,7 @@ impl ServerlessApp {
         let accept_encoding = http_request.headers.get("accept-encoding").cloned();
         let policies = &self.policies;
         let peer: SocketAddr = "127.0.0.1:0".parse().expect("loopback peer parses");
-        let request_id = crate::request_hooks::normalize_request_id(&mut http_request, self.policies.request_id_mode);
+        let request_id = crate::request_id::normalize_request_id_with_policy(&mut http_request, &self.policies);
         if (self.services.is_some() || self.hooks.is_some()) && self.boot_services_once().await.is_err() {
             let error = DomainError::new(ErrorKind::Unavailable, "SVC_BOOT_FAILED", "managed service boot failed");
             let log_capture = policies.access_log.as_ref().map(|_| capture_log_fields(&http_request));
@@ -402,6 +402,13 @@ impl ServerlessApp {
                 )
             }
         }
+    }
+
+    /// Returns the configured streaming operation invoker, when installed.
+    pub(crate) fn streaming_invoker(
+        &self,
+    ) -> Option<Arc<dyn orion_contracts::StreamingOperationInvoker>> {
+        self.policies.streaming_invoker.as_ref().map(|slot| Arc::clone(&slot.0))
     }
 
     fn reject_early(

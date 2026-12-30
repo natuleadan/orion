@@ -4,6 +4,7 @@
 
 #[path = "rest_router_mount.rs"]
 mod mount_impl;
+pub use mount_impl::MountOptions;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

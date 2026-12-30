@@ -35,4 +35,14 @@ impl AppBuilder {
         self.call_metadata_mode = mode;
         self
     }
+
+    /// Selects whether new requests on open keep-alive sockets return `503` once shutdown starts.
+    #[must_use]
+    pub const fn with_closing_behavior(
+        mut self,
+        behavior: crate::server_config::ClosingBehavior,
+    ) -> Self {
+        self.closing_behavior = behavior;
+        self
+    }
 }

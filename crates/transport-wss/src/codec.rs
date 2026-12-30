@@ -34,6 +34,8 @@ impl fmt::Display for WssError {
     }
 }
 
+impl core::error::Error for WssError {}
+
 impl From<WssError> for DomainError {
     fn from(err: WssError) -> Self {
         let (kind, code, msg) = match err {

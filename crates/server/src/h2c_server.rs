@@ -425,7 +425,7 @@ impl H2Service {
             body,
             is_http2: true,
         };
-        let req_id = crate::request_hooks::normalize_request_id(&mut http_request, self.policies.request_id_mode);
+        let req_id = crate::request_id::normalize_request_id_with_policy(&mut http_request, &self.policies);
         if let Err(error) = crate::http_dispatch::sanitize_inbound(&mut http_request, self.peer, &self.policies) {
             let status = error.kind().http_status();
             self.policies.record_http_outcome(status, started);

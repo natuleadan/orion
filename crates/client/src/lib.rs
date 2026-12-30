@@ -5,6 +5,19 @@ pub mod client;
 pub mod client_interceptors;
 pub(crate) mod client_fetch;
 pub mod client_fetch_io;
+pub mod endpoint_client;
+pub use endpoint_client::endpoint_request_descriptor;
+#[cfg(feature = "batch")]
+pub mod batch;
+#[cfg(feature = "batch")]
+pub use batch::{BatchCoalescer, BatchCoalescerConfig, BatchTransportFn};
+#[cfg(feature = "outbound-links")]
+pub mod links;
+#[cfg(feature = "outbound-links")]
+pub use links::{
+    DedupeLink, LinkChain, NextLink, OutboundCall, OutboundCallKind, OutboundLink, RetryLink,
+    RetryLinkConfig, SplitLink, TransportLinkFn,
+};
 pub mod outbound_cookies;
 pub mod request_descriptor;
 pub use orion_runtime::dns_guard;

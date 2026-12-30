@@ -139,6 +139,17 @@ pub enum HeaderCasePolicy {
 
 pub use crate::connection_lifetime::ConnectionLifetime;
 
+/// Behavior for new requests arriving on open keep-alive sockets after shutdown begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ClosingBehavior {
+    /// Serve the already-read request and close the connection afterward (default).
+    #[default]
+    DrainGracefully,
+    /// Reject new requests on open keep-alive sockets with `503 Service Unavailable` and `Connection: close`.
+    Reject503,
+}
+
 /// HTTP/1 wire limits applied while reading requests (opt-in; defaults match the current bounds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpLimits {

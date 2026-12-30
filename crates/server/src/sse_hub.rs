@@ -22,19 +22,30 @@ pub enum HeartbeatPolicy {
 }
 
 impl HeartbeatPolicy {
-    fn normalized(self) -> Self {
+    const fn normalized(self) -> Self {
         match self {
             Self::Enabled(0) => Self::Disabled,
             other => other,
         }
     }
 
-    pub(crate) fn interval_ms(self) -> Option<u64> {
+    pub(crate) const fn interval_ms(self) -> Option<u64> {
         match self.normalized() {
             Self::Enabled(ms) => Some(ms),
             Self::Disabled => None,
         }
     }
+}
+
+/// Policy applied when an SSE subscriber exceeds its queue or byte budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum SlowSubscriberPolicy {
+    /// Drop the newest event for that slow subscriber while keeping its stream open.
+    #[default]
+    DropNewest,
+    /// Disconnect the slow subscriber cleanly by closing its channel sender.
+    Disconnect,
 }
 
 /// Configuration for [`SseHub`] replay retention, channel cap and keep-alive cadence.
@@ -54,6 +65,12 @@ pub struct SseHubConfig {
     pub retry_ms: Option<u64>,
     /// Bounded subscriber inbox capacity per active stream.
     pub subscriber_buffer: usize,
+    /// Optional per-subscriber pending byte budget (`None` disables byte capping).
+    pub max_pending_bytes: Option<usize>,
+    /// Policy when a subscriber hits `subscriber_buffer` or `max_pending_bytes`.
+    pub slow_subscriber_policy: SlowSubscriberPolicy,
+    /// Optional maximum lifetime for any single SSE stream in milliseconds (`None` = unbounded).
+    pub max_stream_duration_ms: Option<u64>,
 }
 
 impl Default for SseHubConfig {
@@ -65,11 +82,46 @@ impl Default for SseHubConfig {
             heartbeat: HeartbeatPolicy::Enabled(23_000),
             retry_ms: None,
             subscriber_buffer: 64,
+            max_pending_bytes: None,
+            slow_subscriber_policy: SlowSubscriberPolicy::DropNewest,
+            max_stream_duration_ms: None,
         }
     }
 }
 
 impl SseHubConfig {
+    /// Sets an opt-in maximum lifetime per SSE stream (`0` disables the cap).
+    #[must_use]
+    pub const fn with_max_stream_duration_ms(mut self, ms: u64) -> Self {
+        self.max_stream_duration_ms = if ms == 0 { None } else { Some(ms) };
+        self
+    }
+
+    /// Validates that server keep-alive cadence is strictly below the client `stale_timeout_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] (`InvalidInput`) if heartbeat is disabled (`0`) or `>= stale_timeout_ms`.
+    pub const fn validate_against_stale_timeout(
+        &self,
+        stale_timeout_ms: u64,
+    ) -> Result<(), DomainError> {
+        let Some(interval) = self.heartbeat.interval_ms() else {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "SSE_KEEPALIVE_CONTRACT_INVALID",
+                "sse keepalive must be enabled and strictly less than stale_timeout_ms",
+            ));
+        };
+        if interval >= stale_timeout_ms {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "SSE_KEEPALIVE_CONTRACT_INVALID",
+                "sse keepalive_ms must be strictly less than stale_timeout_ms",
+            ));
+        }
+        Ok(())
+    }
     /// Sets the maximum concurrent live SSE subscriptions.
     #[must_use]
     pub const fn with_max_channels(mut self, max_channels: usize) -> Self {
@@ -114,6 +166,20 @@ impl SseHubConfig {
         self.subscriber_buffer = subscriber_buffer;
         self
     }
+
+    /// Sets an opt-in per-subscriber pending byte budget (`max_pending_bytes`).
+    #[must_use]
+    pub const fn with_max_pending_bytes(mut self, max_pending_bytes: usize) -> Self {
+        self.max_pending_bytes = Some(max_pending_bytes);
+        self
+    }
+
+    /// Selects the slow-subscriber overflow policy (`DropNewest` or `Disconnect`).
+    #[must_use]
+    pub const fn with_slow_subscriber_policy(mut self, policy: SlowSubscriberPolicy) -> Self {
+        self.slow_subscriber_policy = policy;
+        self
+    }
 }
 
 /// RAII lease releasing an active SSE channel slot when the stream finishes or drops.
@@ -131,9 +197,21 @@ impl Drop for SseChannelLease {
 pub(crate) struct SseSubscription {
     pub(crate) replay_frames: Vec<String>,
     pub(crate) receiver: mpsc::Receiver<String>,
+    pending_bytes: Arc<AtomicUsize>,
     pub(crate) heartbeat: HeartbeatPolicy,
     pub(crate) retry_ms: Option<u64>,
+    pub(crate) max_stream_duration_ms: Option<u64>,
+    pub(crate) stream_cancel: orion_contracts::CancellationToken,
     pub(crate) _lease: SseChannelLease,
+}
+
+impl SseSubscription {
+    /// Pops the next live frame and releases its pending byte budget.
+    pub(crate) async fn recv_frame(&mut self) -> Option<String> {
+        let frame = self.receiver.recv().await?;
+        self.pending_bytes.fetch_sub(frame.len(), Ordering::AcqRel);
+        Some(frame)
+    }
 }
 
 /// Rejection emitted when opening a live SSE channel fails before streaming starts.
@@ -143,13 +221,45 @@ pub(crate) struct SseSubscribeRejection {
     pub(crate) error: DomainError,
 }
 
+struct SubscriberSlot {
+    tx: mpsc::Sender<String>,
+    pending_bytes: Arc<AtomicUsize>,
+}
+
+impl SubscriberSlot {
+    fn try_reserve_bytes(&self, bytes: usize, cap: Option<usize>) -> bool {
+        let Some(limit) = cap else {
+            self.pending_bytes.fetch_add(bytes, Ordering::AcqRel);
+            return true;
+        };
+        let mut current = self.pending_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > limit {
+                return false;
+            }
+            match self.pending_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
 struct ChannelState {
     tenant: String,
     next_seq: u64,
     guard: SseReplayGuard,
     retained: VecDeque<(u64, String)>,
     retained_cap: usize,
-    subscribers: Vec<mpsc::Sender<String>>,
+    subscribers: Vec<SubscriberSlot>,
 }
 
 /// Thread-safe SSE channel hub shared between HTTP serving and producer tasks.
@@ -248,9 +358,24 @@ impl SseHub {
             let _ = ch.retained.pop_front();
         }
         ch.retained.push_back((seq, frame.clone()));
-        ch.subscribers.retain(|tx| match tx.try_send(frame.clone()) {
-            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => true,
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        let byte_cap = self.config.max_pending_bytes;
+        let slow_policy = self.config.slow_subscriber_policy;
+        let frame_len = frame.len();
+        ch.subscribers.retain(|slot| {
+            if !slot.try_reserve_bytes(frame_len, byte_cap) {
+                return slow_policy == SlowSubscriberPolicy::DropNewest;
+            }
+            match slot.tx.try_send(frame.clone()) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    slot.pending_bytes.fetch_sub(frame_len, Ordering::AcqRel);
+                    slow_policy == SlowSubscriberPolicy::DropNewest
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    slot.pending_bytes.fetch_sub(frame_len, Ordering::AcqRel);
+                    false
+                }
+            }
         });
         Ok(seq)
     }
@@ -337,48 +462,21 @@ impl SseHub {
             Vec::new()
         };
         let (tx, rx) = mpsc::channel(self.config.subscriber_buffer.max(1));
-        ch.subscribers.push(tx);
+        let pending_bytes = Arc::new(AtomicUsize::new(0));
+        ch.subscribers.push(SubscriberSlot { tx, pending_bytes: Arc::clone(&pending_bytes) });
         Ok(SseSubscription {
             replay_frames,
             receiver: rx,
+            pending_bytes,
             heartbeat: self.config.heartbeat.normalized(),
             retry_ms: self.config.retry_ms,
+            max_stream_duration_ms: self.config.max_stream_duration_ms,
+            stream_cancel: orion_contracts::CancellationToken::new(),
             _lease: lease,
         })
     }
 }
 
 #[cfg(test)]
-mod heartbeat_tests {
-    use super::{HeartbeatPolicy, SseHub, SseHubConfig};
-
-    #[test]
-    fn heartbeat_policy_mapping_and_normalization() {
-        assert_eq!(SseHubConfig::default().heartbeat, HeartbeatPolicy::Enabled(23_000));
-        assert_eq!(SseHubConfig::default().keepalive_ms, 23_000);
-        let disabled = SseHubConfig::default().with_keepalive_ms(0);
-        assert_eq!(disabled.heartbeat, HeartbeatPolicy::Disabled, "zero interval disables instead of busy-looping");
-        let zero = SseHubConfig::default().with_heartbeat_policy(HeartbeatPolicy::Enabled(0));
-        assert_eq!(zero.heartbeat, HeartbeatPolicy::Disabled);
-        assert_eq!(zero.keepalive_ms, 0);
-        let short = SseHubConfig::default().with_heartbeat_policy(HeartbeatPolicy::Enabled(10));
-        assert_eq!(short.keepalive_ms, 10);
-        let legacy = SseHubConfig::default().with_keepalive_ms(250);
-        assert_eq!(legacy.heartbeat, HeartbeatPolicy::Enabled(250));
-    }
-
-    #[test]
-    fn subscription_carries_heartbeat_and_retry_policy() {
-        let hub = SseHub::new(
-            SseHubConfig::default()
-                .with_heartbeat_policy(HeartbeatPolicy::Disabled)
-                .with_retry_ms(1_500),
-        );
-        hub.register_channel("/events/orders", "tenant-a");
-        let subscription = hub
-            .subscribe("/events/orders", None)
-            .expect("subscribe");
-        assert_eq!(subscription.heartbeat, HeartbeatPolicy::Disabled);
-        assert_eq!(subscription.retry_ms, Some(1_500));
-    }
-}
+#[path = "sse_hub_tests.rs"]
+mod heartbeat_tests;

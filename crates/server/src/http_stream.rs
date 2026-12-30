@@ -67,6 +67,8 @@ struct ChunkedSocketSink<'a, S> {
     head: Option<StreamedOperationHead>,
     head_sent: Arc<AtomicBool>,
     finished: bool,
+    declared_trailers: std::collections::BTreeSet<String>,
+    pending_trailers: Option<BTreeMap<String, String>>,
     body_mode: ResponseBodyMode,
     version: ResponseVersion,
     header_case: HeaderCasePolicy,
@@ -104,6 +106,8 @@ impl<'a, S: AsyncWrite + Unpin + Send> ChunkedSocketSink<'a, S> {
             head: None,
             head_sent,
             finished: false,
+            declared_trailers: std::collections::BTreeSet::new(),
+            pending_trailers: None,
             body_mode,
             version,
             header_case,
@@ -146,8 +150,34 @@ impl<'a, S: AsyncWrite + Unpin + Send> ChunkedSocketSink<'a, S> {
 
 impl<S: AsyncWrite + Unpin + Send> ResponseChunkSink for ChunkedSocketSink<'_, S> {
     fn begin(&mut self, head: StreamedOperationHead) -> BoxFuture<'_, Result<(), DomainError>> {
-        self.head = Some(head);
-        Box::pin(async { Ok(()) })
+        let declared = crate::http_stream_trailers::parse_declared_trailers(&head.metadata, 32);
+        match declared {
+            Ok(allowed) => {
+                self.declared_trailers = allowed;
+                self.head = Some(head);
+                Box::pin(async { Ok(()) })
+            }
+            Err(err) => Box::pin(async move { Err(err) }),
+        }
+    }
+
+    fn write_trailers(
+        &mut self,
+        trailers: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<(), DomainError>> {
+        let check = crate::http_stream_trailers::format_chunked_trailers(
+            &self.declared_trailers,
+            &trailers,
+            32,
+            8 * 1024,
+        );
+        match check {
+            Ok(_) => {
+                self.pending_trailers = Some(trailers);
+                Box::pin(async { Ok(()) })
+            }
+            Err(err) => Box::pin(async move { Err(err) }),
+        }
     }
 
     fn write_chunk<'a>(&'a mut self, chunk: &'a [u8]) -> BoxFuture<'a, Result<(), DomainError>> {
@@ -220,7 +250,16 @@ impl<S: AsyncWrite + Unpin + Send> ResponseChunkSink for ChunkedSocketSink<'_, S
             let head_only = matches!(self.body_mode, ResponseBodyMode::HeadOnly);
             if self.head_sent.load(Ordering::Acquire) {
                 if !head_only && matches!(self.version, ResponseVersion::Http11) {
-                    tokio::time::timeout(budget, self.stream.write_all(b"0\r\n\r\n"))
+                    let wire = match self.pending_trailers.take() {
+                        Some(trailers) => crate::http_stream_trailers::format_chunked_trailers(
+                            &self.declared_trailers,
+                            &trailers,
+                            32,
+                            8 * 1024,
+                        )?,
+                        None => b"0\r\n\r\n".to_vec(),
+                    };
+                    tokio::time::timeout(budget, self.stream.write_all(&wire))
                         .await
                         .map_err(|_e| DomainError::new(ErrorKind::Timeout, "HTTP_WRITE_TIMEOUT", "write terminator timeout"))?
                         .map_err(|_e| DomainError::new(ErrorKind::Unavailable, "HTTP_WRITE_FAILED", "write terminator failed"))?;
@@ -356,7 +395,7 @@ where
     if let Some(creds) = &targets.peer_credentials {
         ctx = ctx.with_peer_credentials(*creds);
     }
-    ctx = crate::state::attach_dispatch_extensions(ctx, crate::state::DispatchExtensions { app_state: targets.policies.app_state.clone(), namespaced_state: targets.policies.namespaced_state.clone(), json_codec: targets.policies.json_codec.clone(), max_ranges: targets.policies.max_ranges, default_layout: targets.policies.default_layout.clone() }, targets.policies.timeouts.request_ms);
+    ctx = crate::state::attach_dispatch_extensions(ctx, crate::state::DispatchExtensions { app_state: targets.policies.app_state.clone(), namespaced_state: targets.policies.namespaced_state.clone(), json_codec: targets.policies.json_codec.clone(), max_ranges: targets.policies.max_ranges, default_layout: targets.policies.default_layout.clone(), durable_scope: None }, targets.policies.timeouts.request_ms);
     let call = OperationCall {
         operation: format!("{} {}", request.method, request.path),
         payload: request.body.clone(),
