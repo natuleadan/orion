@@ -37,6 +37,10 @@ Library import path stays `orion_crypto` regardless of the package name.
 
 - `alloc` — Allocating (`alloc`) build of this `no_std` crate.
 - `std` — Standard-library build (implies `alloc`).
+- `blake2b` — RFC 7693 `BLAKE2b` hash and keyed MAC (`1..=64` bytes).
+- `pbkdf2` — RFC 8018 PBKDF2-HMAC-SHA256 and PBKDF2-HMAC-SHA512.
+- `stream-aead` — Chunked streaming AEAD (`StreamEncryptor`/`StreamDecryptor`) with rekeying and truncation protection.
+- `committing-aead` — Key-committing `CommittingXChaCha20Poly1305` preventing multi-key collisions.
 
 ## When to use it
 

@@ -15,6 +15,10 @@ name = "orion_crypto"
 default = ["alloc"]
 alloc = []
 std = ["alloc"]
+blake2b = []
+pbkdf2 = []
+stream-aead = []
+committing-aead = []
 
 [lints]
 workspace = true

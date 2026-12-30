@@ -54,6 +54,7 @@ Library import path stays `orion_pq` regardless of the package name.
 - `xwing` — X-Wing hybrid KEM (`x25519` + `ml-kem`).
 - `ed25519` — RFC 8032 strict SUF-CMA Ed25519 digital signatures.
 - `hybrid-sig` — Domain-separated composite `ML-DSA-44/65 + Ed25519` signatures (`ml-dsa` + `ed25519`).
+- `hpke` — RFC 9180 HPKE Base Mode over `DHKEM(X25519, HKDF-SHA256)` and hybrid PQ `X-Wing`.
 - `all-algorithms` — Enables every algorithm feature above.
 
 ## When to use it

@@ -23,7 +23,8 @@ slh-dsa = ["dep:natuleadan-orion-crypto"]
 xwing = ["x25519", "ml-kem"]
 ed25519 = ["dep:natuleadan-orion-crypto"]
 hybrid-sig = ["ml-dsa", "ed25519"]
-all-algorithms = ["x25519", "ml-kem", "ml-dsa", "slh-dsa", "xwing", "ed25519", "hybrid-sig"]
+hpke = ["xwing", "dep:natuleadan-orion-crypto"]
+all-algorithms = ["x25519", "ml-kem", "ml-dsa", "slh-dsa", "xwing", "ed25519", "hybrid-sig", "hpke"]
 
 [dependencies]
 natuleadan-orion-crypto = { path = "../crypto", default-features = false, optional = true }

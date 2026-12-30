@@ -34,6 +34,8 @@ pub mod fake;
 mod field;
 #[cfg(feature = "ml-dsa")]
 pub mod fuzz_api;
+#[cfg(feature = "hpke")]
+pub mod hpke;
 #[cfg(feature = "hybrid-sig")]
 pub mod hybrid_sig;
 #[cfg(feature = "ml-kem")]
@@ -84,6 +86,8 @@ pub use ed25519::Ed25519;
 pub use error::PqError;
 #[cfg(feature = "ml-dsa")]
 pub use fuzz_api::dsa_fuzz_parse;
+#[cfg(feature = "hpke")]
+pub use hpke::{HPKE_TAG_LEN, HpkeReceiver, HpkeSender, HpkeX25519, HpkeXWing};
 #[cfg(feature = "hybrid-sig")]
 pub use hybrid_sig::{MlDsa44Ed25519, MlDsa65Ed25519};
 #[cfg(feature = "ml-dsa")]
