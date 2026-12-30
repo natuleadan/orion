@@ -1,5 +1,9 @@
 //! 7 pipeline stages, 19 lifecycle hooks, DI scopes, `OrionPlugin`, and topological rollback.
 
+#[path = "lifecycle_diagnostic.rs"]
+mod diagnostic;
+pub use diagnostic::{BootFailureKind, CulpritEdge, PartialBootGraph};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -87,6 +91,8 @@ pub enum LifecycleEvent {
     },
     /// Handling raised a fault at the pipeline boundary.
     RequestFaulted,
+    /// The peer disconnected mid-request before a response could be written.
+    RequestAborted,
     /// The per-request scope was released, whatever the outcome was.
     RequestClosed,
 
@@ -218,6 +224,23 @@ impl ModuleGraph {
         Ok(())
     }
 
+    /// Replaces an existing registered module's dependency list, failing if unregistered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::ProviderNotFound`] when `name` is not registered.
+    pub fn replace_module(
+        &mut self,
+        name: &'static str,
+        deps: Vec<&'static str>,
+    ) -> Result<(), RuntimeError> {
+        if !self.nodes.contains_key(name) {
+            return Err(RuntimeError::ProviderNotFound);
+        }
+        self.nodes.insert(name, deps);
+        Ok(())
+    }
+
  /// Conditionally registers a module (`declare_conditional`).
     pub fn declare_conditional(
         &mut self,
@@ -256,13 +279,13 @@ impl ModuleGraph {
         }
     }
 
- /// Computes topological startup waves and detects dependency cycles or missing modules.
- ///
- /// # Errors
- ///
- /// Returns [`RuntimeError::DiCycleDetected`] if a cycle exists, or
- /// [`RuntimeError::ProviderNotFound`] if a declared dependency was not registered.
-    pub fn boot_order(&mut self) -> Result<Vec<&'static str>, RuntimeError> {
+    /// Computes topological startup order without mutating `started` state (dry-run preview).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::DiCycleDetected`] if a cycle exists, or
+    /// [`RuntimeError::ProviderNotFound`] if a declared dependency was not registered.
+    pub fn preview_boot_order(&self) -> Result<Vec<&'static str>, RuntimeError> {
         let mut temp = BTreeSet::new();
         let mut perm = BTreeSet::new();
         let mut order = Vec::new();
@@ -270,6 +293,17 @@ impl ModuleGraph {
         for k in keys {
             self.visit(k, &mut temp, &mut perm, &mut order)?;
         }
+        Ok(order)
+    }
+
+ /// Computes topological startup waves and detects dependency cycles or missing modules.
+ ///
+ /// # Errors
+ ///
+ /// Returns [`RuntimeError::DiCycleDetected`] if a cycle exists, or
+ /// [`RuntimeError::ProviderNotFound`] if a declared dependency was not registered.
+    pub fn boot_order(&mut self) -> Result<Vec<&'static str>, RuntimeError> {
+        let order = self.preview_boot_order()?;
         self.started.clone_from(&order);
         Ok(order)
     }

@@ -51,7 +51,7 @@ pub const SHUTDOWN_HOOKS: [LifecycleEvent; 4] = [
 /// announcer and carries no timing meaning of its own. Named-route
 /// declarations ride `RouteDeclared`'s sibling `RouteNamed`, whose
 /// payload travels on the event (template, name, method).
-pub const ALL_HOOKS: [LifecycleEvent; 19] = [
+pub const ALL_HOOKS: [LifecycleEvent; 20] = [
     LifecycleEvent::ModuleConfigured,
     LifecycleEvent::ModulesAsyncInitialized,
     LifecycleEvent::ModuleInitialized,
@@ -59,6 +59,7 @@ pub const ALL_HOOKS: [LifecycleEvent; 19] = [
     LifecycleEvent::ListenerReady,
     LifecycleEvent::RequestOpened,
     LifecycleEvent::RequestFaulted,
+    LifecycleEvent::RequestAborted,
     LifecycleEvent::AccessRefused { guard: GuardRef::Named(String::new()) },
     LifecycleEvent::RequestClosed,
     LifecycleEvent::PreShutdown,

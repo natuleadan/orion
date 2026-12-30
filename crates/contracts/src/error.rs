@@ -150,6 +150,31 @@ impl ErrorKind {
             Self::Internal => 500,
         }
     }
+
+    /// Returns `true` when this error kind is transient and safe to retry for streams.
+    #[must_use]
+    pub const fn is_retryable_stream_error(self) -> bool {
+        matches!(self, Self::Unavailable | Self::Timeout | Self::RequestTimeout | Self::RateLimited)
+    }
+
+    /// Classifies this error kind for RPC wire sanitization (`Domain` vs `Internal`).
+    #[must_use]
+    pub const fn rpc_class(self) -> RpcErrorClass {
+        match self {
+            Self::Internal | Self::Unavailable | Self::Timeout | Self::Cancelled => RpcErrorClass::Internal,
+            _ => RpcErrorClass::Domain,
+        }
+    }
+}
+
+/// Wire sanitization class distinguishing caller-safe domain faults from internal faults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RpcErrorClass {
+    /// Caller-facing domain or input fault whose code and message may cross the wire.
+    Domain,
+    /// Server/internal fault whose detail must be scrubbed to a generic message on the wire.
+    Internal,
 }
 
 /// Owned or static error message without heap requirement in `core` mode.
@@ -233,8 +258,33 @@ impl DomainError {
     }
 
  /// Returns the error classification.
+    #[must_use]
     pub const fn kind(&self) -> ErrorKind {
         self.kind
+    }
+
+    /// Returns `true` when this error kind represents a transient stream/transport fault
+    /// safe to retry under backoff (`Unavailable`, `Timeout`, `RequestTimeout`, `RateLimited`).
+    #[must_use]
+    pub const fn is_retryable_stream_error(&self) -> bool {
+        self.kind.is_retryable_stream_error()
+    }
+
+    /// Returns the RPC wire sanitization class for this error.
+    #[must_use]
+    pub const fn rpc_class(&self) -> RpcErrorClass {
+        self.kind.rpc_class()
+    }
+
+    /// Returns `(class, code, message)` sanitized for RPC wire responses.
+    ///
+    /// Internal faults always scrub to `("INTERNAL_ERROR", "internal error")`.
+    #[must_use]
+    pub fn rpc_sanitized(&self) -> (RpcErrorClass, &'static str, &str) {
+        match self.rpc_class() {
+            RpcErrorClass::Internal => (RpcErrorClass::Internal, "INTERNAL_ERROR", "internal error"),
+            RpcErrorClass::Domain => (RpcErrorClass::Domain, self.code, self.message.as_str()),
+        }
     }
 
  /// Returns the stable machine-readable error code.

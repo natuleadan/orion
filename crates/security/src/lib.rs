@@ -10,6 +10,10 @@ pub mod canonical;
 #[cfg(feature = "cidr-table")]
 pub mod cidr;
 #[cfg(feature = "alloc")]
+pub mod cookie_signing;
+#[cfg(feature = "alloc")]
+pub use cookie_signing::{KeyRotationStatus, SignedCookieKeyring, VerifiedCookie};
+#[cfg(feature = "alloc")]
 pub mod csp_nonce;
 #[cfg(feature = "alloc")]
 pub mod csrf_rules;
@@ -40,8 +44,9 @@ pub use cidr::{CidrError, IpNet, IpPrefixTable, Ipv4Net, Ipv4PrefixTable, Ipv6Ne
 pub use csp_nonce::{nonce_from_entropy, render_with_nonce};
 #[cfg(feature = "alloc")]
 pub use csrf_rules::{
-    CsrfBody, CsrfCookieMode, CsrfRoute, CsrfSameSite, generate_csrf_token, is_exempt_path,
-    issue_csrf_cookie_with_attrs, issue_csrf_cookie_with_max_age, issue_csrf_cookie_with_mode, verify_csrf_request,
+    CsrfBody, CsrfCookieMode, CsrfRoute, CsrfSameSite, StrictRpcContentType, generate_csrf_token,
+    is_exempt_path, issue_csrf_cookie_with_attrs, issue_csrf_cookie_with_max_age,
+    issue_csrf_cookie_with_mode, verify_csrf_request,
 };
 #[cfg(feature = "alloc")]
 pub use csrf_signing::{
@@ -49,8 +54,8 @@ pub use csrf_signing::{
 };
 pub use log::{
     LogValue, escape_json_string, escape_log_value, escape_log_value_bounded,
-    format_structured_log, redact_pii, redact_pii_with_min_digits, format_typed_log,
-    format_typed_log_json,
+    format_structured_log, redact_pii, redact_pii_with_min_digits, redact_secrets, redact_url,
+    format_typed_log, format_typed_log_json,
 };
 pub use outbound::HeaderSanitize;
 pub use policies::{

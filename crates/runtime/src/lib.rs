@@ -36,6 +36,8 @@ pub mod error;
 #[cfg(feature = "events")]
 pub mod events;
 #[cfg(feature = "events")]
+pub mod message_router;
+#[cfg(feature = "events")]
 pub mod typed_topic;
 pub mod hooks;
 #[cfg(feature = "work")]
@@ -58,6 +60,7 @@ pub mod pubsub_inmemory;
 pub mod stores;
 pub mod startup_metrics;
 pub mod typed_bus;
+pub mod typed_req_reply;
 pub mod typed_kv;
 pub mod lifecycle;
 pub mod services;
@@ -103,7 +106,11 @@ pub use orion_contracts::{
     red_snapshot,
 };
 #[cfg(feature = "events")]
-pub use events::{BusEvent, TopicBus, SlowConsumerPolicy, SubscriptionId};
+pub use events::{BusEvent, SlowConsumerPolicy, SubscriptionId, TopicBus, matches_topic_pattern};
+#[cfg(feature = "events")]
+pub use message_router::{
+    EventPatternHandler, MessagePatternHandler, MessagePatternRouter, RpcErrorMapper,
+};
 pub use hooks::{
     ALL_HOOKS, DynamicModuleLoader, HookEvent, HookFailure, HookFault, HookRegistry,
     IsolationReport, PRE_READY_STARTUP_HOOKS, ExtensionCatalog, STARTUP_HOOKS,
@@ -120,8 +127,8 @@ pub use job_store::{InMemoryJobStore, JobStorePort};
 pub use kv::{InMemoryKvConnection, KvRateLimitAdapter};
 pub use pubsub_inmemory::InMemoryPubSub;
 pub use typed_bus::{
-    BytesCodec, EventCodec, PayloadValidator, TypedConsumer, TypedMessage, TypedProducer,
-    TypedPushWorker, TypedRequestReply,
+    BytesCodec, EventCodec, PayloadValidator, TypedBusHook, TypedConsumer, TypedMessage,
+    TypedProducer, TypedPushWorker, TypedRequestReply,
 };
 pub use typed_kv::TypedKv;
 #[cfg(feature = "cache")]
@@ -129,7 +136,7 @@ pub use kv::KvCacheAdapter;
 pub use stores::{InMemoryIdempotencyStore, InMemoryRateLimitStore, SingleNodeLock};
 pub use startup_metrics::{StartupCostReport, measure_startup_costs};
 pub use lifecycle::{
-    GuardRef, LifecycleEvent, ModuleCondition, ModuleGraph, OrionPlugin, PipelineStage, ExtensionFault,
+    BootFailureKind, CulpritEdge, GuardRef, LifecycleEvent, ModuleCondition, ModuleGraph, OrionPlugin, PartialBootGraph, PipelineStage, ExtensionFault,
     ProviderInventoryEntry, ProviderVitalEntry, RequestId, ProviderCatalog, MAX_REQUEST_CACHE, Scope,
 };
 pub use pipeline_chain::{

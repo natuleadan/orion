@@ -5,6 +5,8 @@ pub mod adapters;
 pub mod assets;
 #[cfg(feature = "crypto")]
 pub mod presign;
+pub mod content_type_parser;
+pub use content_type_parser::{ContentTypeParserEntry, ContentTypeParserFn, ContentTypeParserRegistry};
 pub mod error;
 pub mod h1_codec;
 pub mod http_types;
@@ -115,7 +117,7 @@ pub use sse::{
 };
 pub use versioning::{
     DeprecationNotice, format_http_date_utc,
-    ApiVersion, MediaType, deprecation_headers, negotiate_version, parse_media_type,
+    ApiVersion, MediaType, VersionRequirement, deprecation_headers, negotiate_version, parse_media_type,
 };
 pub use versioning_strategy::VersionStrategy;
 #[cfg(feature = "tls")]

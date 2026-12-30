@@ -40,6 +40,74 @@ impl fmt::Display for ApiVersion {
     }
 }
 
+/// Version requirement for a route, including version-neutral endpoints that omit `/vN`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum VersionRequirement {
+    /// Accepts any or no API version and omits `/vN` from formatted paths.
+    #[default]
+    Neutral,
+    /// Requires a single exact API version.
+    Exact(ApiVersion),
+    /// Accepts any version in the list.
+    AnyOf(Vec<ApiVersion>),
+}
+
+impl VersionRequirement {
+    /// Returns `true` when `resolved` satisfies this version requirement.
+    #[must_use]
+    pub fn matches(&self, resolved: Option<ApiVersion>) -> bool {
+        match self {
+            Self::Neutral => true,
+            Self::Exact(expected) => resolved == Some(*expected),
+            Self::AnyOf(allowed) => resolved.is_some_and(|v| allowed.contains(&v)),
+        }
+    }
+
+    /// Joins `global_prefix`, optional `/vN`, and `route_path` without double slashes.
+    #[must_use]
+    pub fn build_path(&self, global_prefix: &str, route_path: &str) -> String {
+        let mut segments: Vec<String> = Vec::new();
+        for seg in global_prefix.split('/').filter(|s| !s.is_empty()) {
+            segments.push(String::from(seg));
+        }
+        match self {
+            Self::Neutral => {}
+            Self::Exact(v) => segments.push(v.to_string()),
+            Self::AnyOf(list) => {
+                if let Some(first) = list.first() {
+                    segments.push(first.to_string());
+                }
+            }
+        }
+        for seg in route_path.split('/').filter(|s| !s.is_empty()) {
+            segments.push(String::from(seg));
+        }
+        if segments.is_empty() {
+            String::from("/")
+        } else {
+            format!("/{}", segments.join("/"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod requirement_tests {
+    use super::{ApiVersion, VersionRequirement};
+
+    #[test]
+    fn neutral_version_omits_vn_and_avoids_double_slashes() {
+        assert!(VersionRequirement::Neutral.matches(None));
+        assert!(VersionRequirement::Neutral.matches(Some(ApiVersion::new(2))));
+        assert_eq!(VersionRequirement::Neutral.build_path("/api", "/health"), "/api/health");
+        assert_eq!(VersionRequirement::Neutral.build_path("/", "/health"), "/health");
+        assert_eq!(VersionRequirement::Exact(ApiVersion::new(1)).build_path("/", "/users"), "/v1/users");
+        assert_eq!(VersionRequirement::Exact(ApiVersion::new(1)).build_path("", "users"), "/v1/users");
+        assert!(VersionRequirement::AnyOf(vec![ApiVersion::new(1), ApiVersion::new(2)]).matches(Some(ApiVersion::new(2))));
+        assert!(!VersionRequirement::Exact(ApiVersion::new(2)).matches(Some(ApiVersion::new(1))));
+    }
+}
+
 /// Canonical response media types accepted by the REST layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "closed media type set")]

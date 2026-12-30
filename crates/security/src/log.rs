@@ -408,7 +408,7 @@ mod redact_impl;
 pub use bounded_impl::{
     DEFAULT_TYPED_LOG_FIELD_BYTES, format_typed_log_bounded, format_typed_log_json_bounded,
 };
-pub use redact_impl::redact_secrets;
+pub use redact_impl::{redact_secrets, redact_url};
 
 /// Builds a structured log line from typed field values with bounded text fields.
 ///

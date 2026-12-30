@@ -353,6 +353,27 @@ impl ProviderCatalog {
         Ok(())
     }
 
+    /// Validates scopes, deferred slots, and dependency cycles without invoking any factory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] on scope capture, missing deferred provider, or cycle.
+    pub fn validate_graph(&self) -> Result<Vec<TypeId>, RuntimeError> {
+        self.validate_scopes()?;
+        self.validate_deferred_slots()?;
+        let ids: Vec<TypeId> = self.provider_ids();
+        let (mut temp, mut perm, mut order) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+        for id in ids { self.visit_provider(id, &mut temp, &mut perm, &mut order)?; }
+        Ok(order)
+    }
+
+    /// Counts all registered sync and async eager singletons.
+    #[must_use]
+    pub fn eager_provider_count(&self) -> usize {
+        self.singletons.values().filter(|e| e.eager).count()
+            + self.async_singletons.values().filter(|e| e.eager).count()
+    }
+
     /// Validates scopes and dependency cycles, then eagerly builds uncached eager singletons.
     ///
     /// Returns the number of eager singletons constructed during this call.
@@ -362,15 +383,7 @@ impl ProviderCatalog {
     /// Returns [`RuntimeError::SingletonRequestCapture`] on illegal scope capture or
     /// [`RuntimeError::DiCycleDetected`] on dependency cycles.
     pub fn build_eager(&mut self) -> Result<usize, RuntimeError> {
-        self.validate_scopes()?;
-        self.validate_deferred_slots()?;
-        let ids: Vec<TypeId> = self.provider_ids();
-        let mut temp = BTreeSet::new();
-        let mut perm = BTreeSet::new();
-        let mut order = Vec::new();
-        for id in ids {
-            self.visit_provider(id, &mut temp, &mut perm, &mut order)?;
-        }
+        let order = self.validate_graph()?;
         let mut constructed = 0_usize;
         for id in order {
             let built_opt = match self.singletons.get_mut(&id) {
@@ -398,11 +411,7 @@ impl ProviderCatalog {
     ///
     /// Returns [`RuntimeError`] on scope capture, cycle, or async factory failure.
     pub async fn build_eager_async(&mut self) -> Result<usize, RuntimeError> {
-        self.validate_scopes()?;
-        self.validate_deferred_slots()?;
-        let ids: Vec<TypeId> = self.provider_ids();
-        let (mut temp, mut perm, mut order) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
-        for id in ids { self.visit_provider(id, &mut temp, &mut perm, &mut order)?; }
+        let order = self.validate_graph()?;
         let (mut sync_constructed, mut async_constructed) = (Vec::new(), Vec::new());
         let mut pending_publish: Vec<(TypeId, Arc<dyn Any + Send + Sync>)> = Vec::new();
         for id in order {

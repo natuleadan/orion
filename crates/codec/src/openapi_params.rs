@@ -123,7 +123,11 @@ pub fn parameters_from_schema(
         .iter()
         .filter(|field| !matches!(field.sensitivity, Sensitivity::Secret))
         .map(|field| OperationParameter {
-            name: String::from(field.name),
+            name: if matches!(location, ParameterLocation::Header) {
+                field.name.to_ascii_lowercase()
+            } else {
+                String::from(field.name)
+            },
             location,
             required: matches!(field.presence, Presence::Required),
             schema: project_field(field),

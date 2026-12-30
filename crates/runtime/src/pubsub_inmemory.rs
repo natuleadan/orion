@@ -160,6 +160,36 @@ impl InMemoryPubSub {
             queue.push_front(stored);
         }
     }
+
+    fn enqueue(
+        &self,
+        topic: &str,
+        payload: &[u8],
+        headers: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), DomainError> {
+        if self.fail_publishes.load(Ordering::Relaxed) {
+            return Err(DomainError::new(
+                ErrorKind::Unavailable,
+                "PUBSUB_DOWN",
+                "broker unavailable",
+            ));
+        }
+        let mut inner = self.lock()?;
+        inner.seq = inner.seq.saturating_add(1);
+        let seq = inner.seq;
+        let message = BusMessage::new(
+            format!("m-{seq}"),
+            topic.to_string(),
+            payload.to_vec(),
+        )
+        .with_headers(headers.clone());
+        inner
+            .queues
+            .entry(topic.to_string())
+            .or_default()
+            .push_back(Stored { seq, message });
+        Ok(())
+    }
 }
 
 impl PubSubPort for InMemoryPubSub {
@@ -169,28 +199,17 @@ impl PubSubPort for InMemoryPubSub {
         payload: &'a [u8],
     ) -> BoxFuture<'a, Result<(), DomainError>> {
         Box::pin(async move {
-            if self.fail_publishes.load(Ordering::Relaxed) {
-                return Err(DomainError::new(
-                    ErrorKind::Unavailable,
-                    "PUBSUB_DOWN",
-                    "broker unavailable",
-                ));
-            }
-            let mut inner = self.lock()?;
-            inner.seq = inner.seq.saturating_add(1);
-            let seq = inner.seq;
-            let message = BusMessage {
-                id: format!("m-{seq}"),
-                topic: topic.to_string(),
-                payload: payload.to_vec(),
-            };
-            inner
-                .queues
-                .entry(topic.to_string())
-                .or_default()
-                .push_back(Stored { seq, message });
-            Ok(())
+            self.enqueue(topic, payload, &std::collections::BTreeMap::new())
         })
+    }
+
+    fn publish_with_headers<'a>(
+        &'a self,
+        topic: &'a str,
+        payload: &'a [u8],
+        headers: &'a std::collections::BTreeMap<String, String>,
+    ) -> BoxFuture<'a, Result<(), DomainError>> {
+        Box::pin(async move { self.enqueue(topic, payload, headers) })
     }
 
     fn pull<'a>(

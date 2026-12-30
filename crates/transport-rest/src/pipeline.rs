@@ -17,7 +17,7 @@ use crate::response::{ChunkSink, ResponseBody, ResponseBudget};
 use crate::redirect::https_redirect_response;
 use crate::router::{
     RouteGroup, RoutePolicy, Router, apply_rate_limit, check_header_block_limits,
-    check_max_response_bytes, etag_matches, if_match_precondition, require_content_type,
+    check_max_response_bytes, etag_matches, if_match_precondition,
 };
 pub use crate::http_types::{HttpRequest, HttpResponse};
 /// Builds the per-host rate-limit bucket key, falling back to the global bucket.
@@ -218,10 +218,7 @@ impl HttpPipeline {
         if !crate::extract::query_is_safe(request.query()) {
             return Self::error_response_for(request, &RestError::BadRequest("invalid query parameter"));
         }
-        if request.method().is_mutation()
-            && let Some(expected) = self.policy.mutation_content_type
-            && let Err(error) = require_content_type(request.header("content-type"), expected)
-        {
+        if let Err(error) = self.policy.check_request_content_type(request) {
             return Self::error_response_for(request, &error);
         }
         let skip = self
@@ -301,10 +298,7 @@ impl HttpPipeline {
         if !crate::extract::query_is_safe(request.query()) {
             return Self::error_response_for(request, &RestError::BadRequest("invalid query parameter"));
         }
-        if request.method().is_mutation()
-            && let Some(expected) = self.policy.mutation_content_type
-            && let Err(error) = require_content_type(request.header("content-type"), expected)
-        {
+        if let Err(error) = self.policy.check_request_content_type(request) {
             return Self::error_response_for(request, &error);
         }
         let mut fallback = String::new();

@@ -9,6 +9,7 @@
 
 #[cfg(target_has_atomic = "ptr")]
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -19,6 +20,7 @@ use crate::ports::BoxFuture;
 
 /// One message pulled from a topic.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BusMessage {
     /// Connection-assigned unique message id (ack/nack handle).
     pub id: String,
@@ -26,6 +28,28 @@ pub struct BusMessage {
     pub topic: String,
     /// Serialized payload bytes.
     pub payload: Vec<u8>,
+    /// Optional transport metadata headers (trace context, correlation, tenant).
+    pub headers: BTreeMap<String, String>,
+}
+
+impl BusMessage {
+    /// Creates a message with an empty header map.
+    #[must_use]
+    pub fn new(id: String, topic: String, payload: Vec<u8>) -> Self {
+        Self {
+            id,
+            topic,
+            payload,
+            headers: BTreeMap::new(),
+        }
+    }
+
+    /// Attaches transport metadata headers to this message.
+    #[must_use]
+    pub fn with_headers(mut self, headers: BTreeMap<String, String>) -> Self {
+        self.headers = headers;
+        self
+    }
 }
 
 /// Publish-subscribe port for distributed events and cache invalidation.
@@ -46,6 +70,23 @@ pub trait PubSubPort: Send + Sync {
         topic: &'a str,
         payload: &'a [u8],
     ) -> BoxFuture<'a, Result<(), DomainError>>;
+
+    /// Publishes a payload with metadata `headers` to `topic`.
+    ///
+    /// Default implementation delegates to [`Self::publish`] so existing
+    /// broker connections remain source-compatible.
+    ///
+    /// # Errors
+    /// Returns [`DomainError`] if the broker rejects the publish.
+    fn publish_with_headers<'a>(
+        &'a self,
+        topic: &'a str,
+        payload: &'a [u8],
+        headers: &'a BTreeMap<String, String>,
+    ) -> BoxFuture<'a, Result<(), DomainError>> {
+        let _ = headers;
+        self.publish(topic, payload)
+    }
 
  /// Pulls up to `max` available messages from `topic`, waiting at
  /// most `wait_ms` for work. Pulled messages stay unacked (and are

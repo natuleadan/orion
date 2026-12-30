@@ -287,6 +287,7 @@ pub struct HttpCacheMetadata<'a> {
 
 /// Parsed `Cache-Control` directives relevant to storage decisions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CacheControlDirectives {
     /// `no-store` directive present.
     pub no_store: bool,
@@ -298,6 +299,10 @@ pub struct CacheControlDirectives {
     pub max_age_secs: Option<u64>,
     /// `s-maxage` delta-seconds, when syntactically valid.
     pub s_maxage_secs: Option<u64>,
+    /// `stale-while-revalidate` delta-seconds (RFC 5861 / RFC 9111), when syntactically valid.
+    pub stale_while_revalidate_secs: Option<u64>,
+    /// `stale-if-error` delta-seconds (RFC 5861 / RFC 9111), when syntactically valid.
+    pub stale_if_error_secs: Option<u64>,
 }
 
 /// Parses `Cache-Control` tokens, honoring quoted strings, into the
@@ -326,6 +331,10 @@ pub fn parse_cache_control(value: &str) -> CacheControlDirectives {
             out.max_age_secs = parsed;
         } else if name.eq_ignore_ascii_case("s-maxage") {
             out.s_maxage_secs = parsed;
+        } else if name.eq_ignore_ascii_case("stale-while-revalidate") {
+            out.stale_while_revalidate_secs = parsed;
+        } else if name.eq_ignore_ascii_case("stale-if-error") {
+            out.stale_if_error_secs = parsed;
         }
     }
     out

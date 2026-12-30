@@ -45,9 +45,18 @@ impl HttpMethod {
             Self::Query => "QUERY",
         }
     }
- /// Returns `true` for methods that require `Content-Type: application/json`.
+ /// Returns `true` for methods that mutate state (`POST`, `PUT`, `PATCH`, `DELETE`).
     pub const fn is_mutation(self) -> bool {
         matches!(self, Self::Post | Self::Put | Self::Patch | Self::Delete)
+    }
+
+ /// Returns `true` for methods whose payload requires an explicit `Content-Type` (`POST`, `PUT`, `PATCH`, `DELETE`, `QUERY`).
+    #[must_use]
+    pub const fn requires_content_type(self) -> bool {
+        matches!(
+            self,
+            Self::Post | Self::Put | Self::Patch | Self::Delete | Self::Query
+        )
     }
 
  /// Returns `true` for safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`).

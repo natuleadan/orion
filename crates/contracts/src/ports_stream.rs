@@ -27,6 +27,14 @@ pub trait ResponseChunkSink: Send {
     /// Emits a single response payload chunk.
     fn write_chunk<'a>(&'a mut self, chunk: &'a [u8]) -> BoxFuture<'a, Result<(), DomainError>>;
 
+    /// Emits validated HTTP response trailers before the terminal empty line (chunked HTTP/1.1).
+    fn write_trailers(
+        &mut self,
+        _trailers: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<(), DomainError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Signals end-of-stream and flushes any terminal framing.
     fn finish(&mut self) -> BoxFuture<'_, Result<(), DomainError>>;
 }
@@ -112,6 +120,13 @@ impl ResponseChunkSink for BoundedChunkSink<'_> {
             self.written = next;
             self.inner.write_chunk(chunk).await
         })
+    }
+
+    fn write_trailers(
+        &mut self,
+        trailers: BTreeMap<String, String>,
+    ) -> BoxFuture<'_, Result<(), DomainError>> {
+        self.inner.write_trailers(trailers)
     }
 
     fn finish(&mut self) -> BoxFuture<'_, Result<(), DomainError>> {

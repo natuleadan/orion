@@ -241,6 +241,26 @@ impl PortableAtomicU64 {
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub use crate::context_cancel::CancellationToken;
 
+/// Protocol/transport discriminator carried by [`CallContext`] so shared guards and
+/// interceptors can branch cleanly without sniffing headers or operation strings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TransportKind {
+    /// HTTP/1.1, HTTP/2, or HTTP/3 request.
+    Http,
+    /// WebSocket frame/session dispatch.
+    WebSocket,
+    /// gRPC unary or streaming dispatch.
+    Grpc,
+    /// Model Context Protocol (JSON-RPC) dispatch.
+    Mcp,
+    /// Socket-free serverless/edge invocation.
+    Serverless,
+    /// In-process or internal worker dispatch (default).
+    #[default]
+    Internal,
+}
+
 /// Immutable per-request execution context.
 ///
 /// Never holds a consumable `UnitOfWork` or relies on thread-local state.
@@ -252,6 +272,7 @@ pub struct CallContext {
     cancellation: CancellationToken,
     consistency: ReadConsistency,
     role: ProjectionRole,
+    transport_kind: TransportKind,
     authenticated_subject: Option<alloc::sync::Arc<str>>,
     authenticated_roles: Option<alloc::sync::Arc<[alloc::string::String]>>,
     principal: Option<alloc::sync::Arc<crate::principal::AuthPrincipal>>,
@@ -278,6 +299,7 @@ impl CallContext {
             cancellation,
             consistency,
             role,
+            transport_kind: TransportKind::Internal,
             authenticated_subject: None,
             authenticated_roles: None,
             principal: None,
@@ -312,6 +334,19 @@ impl CallContext {
  /// Returns the active projection role.
     pub const fn role(&self) -> ProjectionRole {
         self.role
+    }
+
+    /// Returns the transport discriminator for this call (`Internal` by default).
+    #[must_use]
+    pub const fn transport_kind(&self) -> TransportKind {
+        self.transport_kind
+    }
+
+    /// Returns a copy of this context tagged with `transport_kind`.
+    #[must_use]
+    pub const fn with_transport_kind(mut self, transport_kind: TransportKind) -> Self {
+        self.transport_kind = transport_kind;
+        self
     }
 
     /// Returns the authenticated subject attached by the pipeline, if any.

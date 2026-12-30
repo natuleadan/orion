@@ -9,6 +9,10 @@ use std::sync::Arc;
 use crate::error::RestError;
 use crate::extract::query_is_safe;
 
+mod conflict;
+pub use conflict::{RouteConflict, RouteConflictKind, RouteConflictPolicy};
+mod route_constraint;
+pub use route_constraint::{ConstraintContext, HeaderConstraint, HostConstraint, RouteConstraint, VersionConstraint};
 mod group;
 mod index;
 mod url_build;

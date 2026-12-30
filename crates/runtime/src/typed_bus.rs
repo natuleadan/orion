@@ -12,13 +12,45 @@
 //! propagates. The concrete broker connection stays consumer code;
 //! [`InMemoryPubSub`](crate::InMemoryPubSub) is the reference.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 #[cfg(feature = "events")]
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use orion_contracts::{CancellationToken, DomainError, ErrorKind, PubSubPort};
+
+/// Symmetric dispatch and processing observability hook for [`TypedProducer`], [`TypedConsumer`],
+/// and [`TypedPushWorker`]. All methods default to no-ops.
+pub trait TypedBusHook: Send + Sync {
+    /// Called immediately before publishing; may inject trace/correlation metadata into `headers`.
+    fn on_before_publish(&self, _topic: &str, _headers: &mut BTreeMap<String, String>) {}
+    /// Called after publishing completes with the outcome.
+    fn on_after_publish(
+        &self,
+        _topic: &str,
+        _headers: &BTreeMap<String, String>,
+        _outcome: Result<(), &DomainError>,
+    ) {
+    }
+    /// Called immediately before a worker processes a pulled message.
+    fn on_before_process(
+        &self,
+        _topic: &str,
+        _message_id: &str,
+        _headers: &BTreeMap<String, String>,
+    ) {
+    }
+    /// Called after a worker finishes processing a pulled message.
+    fn on_after_process(
+        &self,
+        _topic: &str,
+        _message_id: &str,
+        _headers: &BTreeMap<String, String>,
+        _outcome: Result<(), &DomainError>,
+    ) {
+    }
+}
 
 #[cfg(feature = "events")]
 use crate::events::TopicBus;
@@ -74,6 +106,7 @@ pub struct TypedProducer<T> {
     topic: String,
     codec: Arc<dyn EventCodec<T>>,
     validator: Option<PayloadValidator>,
+    hook: Option<Arc<dyn TypedBusHook>>,
     #[cfg(feature = "events")]
     dlq: Option<Arc<Mutex<TopicBus>>>,
 }
@@ -87,9 +120,17 @@ impl<T> TypedProducer<T> {
             topic: topic.into(),
             codec,
             validator: None,
+            hook: None,
             #[cfg(feature = "events")]
             dlq: None,
         }
+    }
+
+    /// Installs an opt-in [`TypedBusHook`] around publish operations.
+    #[must_use]
+    pub fn with_hook(mut self, hook: Arc<dyn TypedBusHook>) -> Self {
+        self.hook = Some(hook);
+        self
     }
 
     /// Guards every outbound payload with `validator`.
@@ -122,11 +163,59 @@ impl<T> TypedProducer<T> {
     /// Codec and validator closures must not panic; panics
     /// propagate to the caller (nothing is isolated here).
     pub async fn publish(&self, value: &T) -> Result<(), DomainError> {
-        let payload = self.codec.encode(value)?;
-        if let Some(validator) = &self.validator {
-            validator(&payload)?;
+        self.publish_with_headers(value, &BTreeMap::new()).await
+    }
+
+    /// Serializes and publishes `value` with metadata `headers` (invoking any configured [`TypedBusHook`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns codec, validator, or port errors (recording in DLQ when configured).
+    pub async fn publish_with_headers(
+        &self,
+        value: &T,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<(), DomainError> {
+        let mut effective_headers = headers.clone();
+        if let Some(hook) = &self.hook {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hook.on_before_publish(&self.topic, &mut effective_headers);
+            }));
         }
-        match self.port.publish(&self.topic, &payload).await {
+        let encoded = self.codec.encode(value).and_then(|bytes| {
+            if let Some(validator) = &self.validator {
+                validator(&bytes)?;
+            }
+            Ok(bytes)
+        });
+        let payload = match encoded {
+            Ok(p) => p,
+            Err(err) => {
+                if let Some(hook) = &self.hook {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        hook.on_after_publish(&self.topic, &effective_headers, Err(&err));
+                    }));
+                }
+                return Err(err);
+            }
+        };
+        let outcome = if effective_headers.is_empty() {
+            self.port.publish(&self.topic, &payload).await
+        } else {
+            self.port
+                .publish_with_headers(&self.topic, &payload, &effective_headers)
+                .await
+        };
+        if let Some(hook) = &self.hook {
+            let hook_outcome = match &outcome {
+                Ok(()) => Ok(()),
+                Err(err) => Err(err),
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hook.on_after_publish(&self.topic, &effective_headers, hook_outcome);
+            }));
+        }
+        match outcome {
             Ok(()) => Ok(()),
             Err(error) => {
                 #[cfg(feature = "events")]
@@ -147,8 +236,9 @@ impl<T> std::fmt::Debug for TypedProducer<T> {
     }
 }
 
-/// One decoded message with its ack handle.
+/// One decoded message with its ack handle and propagated metadata headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TypedMessage<T> {
     /// Connection message id (ack/nack handle).
     pub id: String,
@@ -156,6 +246,8 @@ pub struct TypedMessage<T> {
     pub topic: String,
     /// Decoded value.
     pub value: T,
+    /// Propagated transport metadata headers.
+    pub headers: BTreeMap<String, String>,
 }
 
 /// Typed pull consumer over a [`PubSubPort`].
@@ -220,7 +312,12 @@ impl<T> TypedConsumer<T> {
             };
             let value = if valid { self.codec.decode(&message.payload).ok() } else { None };
             if let Some(value) = value {
-                decoded.push(TypedMessage { id: message.id, topic: message.topic, value });
+                decoded.push(TypedMessage {
+                    id: message.id,
+                    topic: message.topic,
+                    value,
+                    headers: message.headers,
+                });
             } else if self.port.ack(&self.topic, &message.id).await.is_ok() {
                 self.poisoned.fetch_add(1, Ordering::Relaxed);
             }
@@ -260,13 +357,21 @@ impl<T> std::fmt::Debug for TypedConsumer<T> {
 pub struct TypedPushWorker<T> {
     consumer: TypedConsumer<T>,
     batch: usize,
+    hook: Option<Arc<dyn TypedBusHook>>,
 }
 
 impl<T> TypedPushWorker<T> {
     /// Creates a worker pulling batches of `batch` (at least 1).
     #[must_use]
     pub fn new(consumer: TypedConsumer<T>, batch: usize) -> Self {
-        Self { consumer, batch: batch.max(1) }
+        Self { consumer, batch: batch.max(1), hook: None }
+    }
+
+    /// Installs an opt-in [`TypedBusHook`] around message processing.
+    #[must_use]
+    pub fn with_hook(mut self, hook: Arc<dyn TypedBusHook>) -> Self {
+        self.hook = Some(hook);
+        self
     }
 
     /// Runs at most `max_polls` pull cycles, invoking `handler` per
@@ -302,9 +407,34 @@ impl<T> TypedPushWorker<T> {
                 continue;
             }
             for message in &messages {
+                if let Some(hook) = &self.hook {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        hook.on_before_process(&message.topic, &message.id, &message.headers);
+                    }));
+                }
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     handler(message)
                 }));
+                let hook_err = DomainError::new(
+                    ErrorKind::Internal,
+                    "TYPED_BUS_HANDLER_PANIC",
+                    "typed bus handler panicked",
+                );
+                let hook_result: Result<(), &DomainError> = match &outcome {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Err(&hook_err),
+                };
+                if let Some(hook) = &self.hook {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        hook.on_after_process(
+                            &message.topic,
+                            &message.id,
+                            &message.headers,
+                            hook_result,
+                        );
+                    }));
+                }
                 match outcome {
                     Ok(Ok(())) => {
                         self.consumer.ack(message).await?;
@@ -326,165 +456,8 @@ impl<T> std::fmt::Debug for TypedPushWorker<T> {
     }
 }
 
-/// Request-reply over the port with correlation prefixes and a
-/// bounded timeout.
-///
-/// Requests carry an 8-byte little-endian correlation prefix;
-/// replies are published to `{topic}.reply.{corr}` with the same
-/// prefix, so concurrent requesters on one instance never cross
-/// replies. Correlation ids come from a per-instance counter
-/// starting at 1: exactly one requester instance may use a given
-/// (port, topic) base — in-process or across processes — because a
-/// second client on the same base reuses correlation ids and
-/// replies may cross. `serve_once` on any same-base instance
-/// serving requests is by design.
-pub struct TypedRequestReply<T, R> {
-    port: Arc<dyn PubSubPort>,
-    topic: String,
-    request_codec: Arc<dyn EventCodec<T>>,
-    reply_codec: Arc<dyn EventCodec<R>>,
-    counter: AtomicU64,
-}
+pub use crate::typed_req_reply::TypedRequestReply;
 
-impl<T, R> TypedRequestReply<T, R> {
-    /// Creates a request-reply pair for `topic`.
-    #[must_use]
-    pub fn new(
-        port: Arc<dyn PubSubPort>,
-        topic: impl Into<String>,
-        request_codec: Arc<dyn EventCodec<T>>,
-        reply_codec: Arc<dyn EventCodec<R>>,
-    ) -> Self {
-        Self {
-            port,
-            topic: topic.into(),
-            request_codec,
-            reply_codec,
-            counter: AtomicU64::new(0),
-        }
-    }
-
-    /// Sends one request and waits up to `timeout_ms` for its reply.
-    ///
-    /// # Errors
-    ///
-    /// Returns `PUBSUB_REPLY_TIMEOUT` (Unavailable) when no matching
-    /// reply arrives in bounds, `PUBSUB_REPLY_MALFORMED` for a
-    /// short/mismatched reply envelope, the reply decode error, or
-    /// the encode/port error.
-    pub async fn request(&self, value: &T, timeout_ms: u64) -> Result<R, DomainError> {
-        let corr = self.counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-        let mut payload = corr.to_le_bytes().to_vec();
-        payload.extend_from_slice(&self.request_codec.encode(value)?);
-        self.port.publish(&self.topic, &payload).await?;
-        let reply_topic = format!("{}.reply.{corr}", self.topic);
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(timeout_ms))
-            .unwrap_or_else(Instant::now);
-        loop {
-            let messages = self.port.pull(&reply_topic, 1, 25).await?;
-            if let Some(message) = messages.into_iter().next() {
-                let id = message.id.clone();
-                if message.payload.len() < 8 {
-                    let _ = self.port.ack(&reply_topic, &id).await;
-                    return Err(invalid("PUBSUB_REPLY_MALFORMED", "reply envelope too short"));
-                }
-                let echoed = u64::from_le_bytes(
-                    message.payload[..8].try_into().map_err(|_infallible| {
-                        invalid("PUBSUB_REPLY_MALFORMED", "reply envelope too short")
-                    })?,
-                );
-                if echoed != corr {
-                    let _ = self.port.ack(&reply_topic, &id).await;
-                    return Err(invalid("PUBSUB_REPLY_MALFORMED", "reply correlation mismatch"));
-                }
-                let decoded = self.reply_codec.decode(&message.payload[8..]);
-                let _ = self.port.ack(&reply_topic, &id).await;
-                return decoded;
-            }
-            if Instant::now() >= deadline {
-                return Err(DomainError::new(
-                    ErrorKind::Unavailable,
-                    "PUBSUB_REPLY_TIMEOUT",
-                    "no reply arrived within the timeout",
-                ));
-            }
-            // Yield cooperatively once: an immediately-ready empty
-            // pull must not starve a single-threaded executor. The
-            // pending-then-ready shape re-enters this loop on the
-            // next poll instead of parking forever.
-            let mut yielded = false;
-            std::future::poll_fn(|cx| {
-                if yielded {
-                    std::task::Poll::Ready(())
-                } else {
-                    yielded = true;
-                    cx.waker().wake_by_ref();
-                    std::task::Poll::Pending
-                }
-            })
-            .await;
-        }
-    }
-
-    /// Serves at most one request: pulls one message, runs
-    /// `handler`, publishes the reply, acks the request.
-    ///
-    /// Returns `Ok(false)` when no request was waiting (or a
-    /// poisoned envelope was dropped). A handler error nacks the
-    /// request for redelivery and propagates.
-    ///
-    /// # Errors
-    ///
-    /// Returns the handler error, or the port/codec error.
-    ///
-    /// # Panics
-    ///
-    /// The handler must not panic; a panic propagates (unlike
-    /// `run_polls`, single-shot serving does not isolate it) and
-    /// the request stays in flight until visibility expiry.
-    /// Handlers must be idempotent: side effects repeat if the
-    /// request is redelivered after a reply-then-crash.
-    pub async fn serve_once<F>(&self, handler: &F) -> Result<bool, DomainError>
-    where
-        F: Fn(&T) -> Result<R, DomainError> + Send + Sync,
-    {
-        let messages = self.port.pull(&self.topic, 1, 0).await?;
-        let Some(message) = messages.into_iter().next() else {
-            return Ok(false);
-        };
-        if message.payload.len() < 8 {
-            let _ = self.port.ack(&self.topic, &message.id).await;
-            return Ok(false);
-        }
-        let corr = u64::from_le_bytes(
-            message.payload[..8].try_into().map_err(|_infallible| {
-                invalid("PUBSUB_REQUEST_MALFORMED", "request envelope too short")
-            })?,
-        );
-        let Ok(request) = self.request_codec.decode(&message.payload[8..]) else {
-            let _ = self.port.ack(&self.topic, &message.id).await;
-            return Ok(false);
-        };
-        match handler(&request) {
-            Ok(reply) => {
-                let mut payload = corr.to_le_bytes().to_vec();
-                payload.extend_from_slice(&self.reply_codec.encode(&reply)?);
-                let reply_topic = format!("{}.reply.{corr}", self.topic);
-                self.port.publish(&reply_topic, &payload).await?;
-                self.port.ack(&self.topic, &message.id).await?;
-                Ok(true)
-            }
-            Err(error) => {
-                let _ = self.port.nack(&self.topic, &message.id).await;
-                Err(error)
-            }
-        }
-    }
-}
-
-impl<T, R> std::fmt::Debug for TypedRequestReply<T, R> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TypedRequestReply").field("topic", &self.topic).finish_non_exhaustive()
-    }
-}
+#[cfg(test)]
+#[path = "typed_bus_tests.rs"]
+mod tests;

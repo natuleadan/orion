@@ -26,6 +26,10 @@ pub enum SecurityError {
     InvalidCidr,
     /// More than eight trusted internal CIDRs were supplied.
     TooManyCidrs,
+    /// Signed cookie token is malformed or failed HMAC verification.
+    InvalidCookieSignature,
+    /// Non-safe RPC request carried a missing or disallowed `Content-Type`.
+    UnsupportedMediaType,
 }
 
 impl fmt::Display for SecurityError {
@@ -40,6 +44,8 @@ impl fmt::Display for SecurityError {
             Self::CsrfRejected => f.write_str("CSRF validation failed"),
             Self::InvalidCidr => f.write_str("invalid trusted internal cidr"),
             Self::TooManyCidrs => f.write_str("too many trusted internal cidrs"),
+            Self::InvalidCookieSignature => f.write_str("signed cookie signature rejected"),
+            Self::UnsupportedMediaType => f.write_str("unsupported content-type for rpc endpoint"),
         }
     }
 }
@@ -78,6 +84,16 @@ impl From<SecurityError> for DomainError {
             SecurityError::TooManyCidrs => {
                 (ErrorKind::InvalidInput, "SEC_TOO_MANY_CIDRS", "too many trusted internal cidrs")
             }
+            SecurityError::InvalidCookieSignature => (
+                ErrorKind::Forbidden,
+                "SEC_INVALID_COOKIE_SIGNATURE",
+                "signed cookie signature rejected",
+            ),
+            SecurityError::UnsupportedMediaType => (
+                ErrorKind::UnsupportedMediaType,
+                "SEC_UNSUPPORTED_MEDIA_TYPE",
+                "unsupported content-type for rpc endpoint",
+            ),
         };
         Self::new(kind, code, msg)
     }

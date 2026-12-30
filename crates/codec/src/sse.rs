@@ -44,9 +44,10 @@ impl SseFrameDecoder {
         }
     }
 
- /// Returns the most recent `id` seen across dispatched events.
+ /// Returns the most recent non-empty `id` seen across dispatched events.
+    #[must_use]
     pub fn last_event_id(&self) -> Option<&str> {
-        self.last_event_id.as_deref()
+        self.last_event_id.as_deref().filter(|id| !id.is_empty())
     }
 
  /// Feeds raw SSE stream bytes and emits any completed events.
@@ -91,7 +92,12 @@ impl SseFrameDecoder {
                 "data" if !value.contains('\0') => self.current_data.push(String::from(value)),
                 "id" => {
                     if !value.contains('\0') {
-                        self.current_id = Some(String::from(value));
+                        if value.is_empty() {
+                            self.current_id = None;
+                            self.last_event_id = None;
+                        } else {
+                            self.current_id = Some(String::from(value));
+                        }
                     }
                 }
                 "retry" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
@@ -132,5 +138,23 @@ pub fn fuzz_parse_sse(data: &[u8]) {
     let mut dec = SseFrameDecoder::new(65_536);
     for chunk in data.chunks(7) {
         let _ = dec.push(chunk);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SseFrameDecoder;
+
+    #[test]
+    fn empty_id_line_resets_last_event_id_instead_of_emitting_empty_header() {
+        let mut dec = SseFrameDecoder::new(4096);
+        let first = dec.push(b"id: 42\ndata: hello\n\n").expect("first");
+        assert_eq!(first.len(), 1);
+        assert_eq!(dec.last_event_id(), Some("42"));
+
+        let second = dec.push(b"id:\ndata: reset\n\n").expect("second");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, None);
+        assert_eq!(dec.last_event_id(), None);
     }
 }

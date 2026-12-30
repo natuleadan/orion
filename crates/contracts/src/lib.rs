@@ -12,6 +12,8 @@ pub mod context;
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub mod context_cancel;
 pub mod decimal;
+pub mod endpoint;
+pub use endpoint::{EndpointContract, EndpointMethod};
 #[path = "decimal_wide.rs"]
 mod decimal_wide;
 #[path = "decimal_parse.rs"]
@@ -83,12 +85,12 @@ pub use semver_req::{MAX_SEMVER_COMPARATORS, SemVerComparator, SemVerOp, SemVerR
 pub use decimal::RoundingMode;
 pub use uuid_seq::UuidV7Sequence;
 pub use audit::{SecurityAuditEvent, SecurityAuditKind};
-pub use context::{Clock, CorrelationId, EntropySource, MonotonicClockPort, ProjectionRole, ReadConsistency, TenantScope};
+pub use context::{Clock, CorrelationId, EntropySource, MonotonicClockPort, ProjectionRole, ReadConsistency, TenantScope, TransportKind};
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
 pub use context::{CallContext, CancellationToken};
 #[cfg(any(target_has_atomic = "64", feature = "std"))]
 pub use context::PortableAtomicU64;
-pub use error::{DomainError, ErrorKind, ErrorText, DomainErrorExt, error_codes};
+pub use error::{DomainError, DomainErrorExt, ErrorKind, ErrorText, RpcErrorClass, error_codes};
 pub use limits::{ByteQuota, KeysetCursor, MAX_OFFSET, MaxBytes, Offset64, PageRequest};
 pub use log_level::LogLevel;
 pub use pagination::{CursorEnvelope, PageEnvelope};

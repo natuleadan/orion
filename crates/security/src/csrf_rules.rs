@@ -255,6 +255,78 @@ pub fn is_exempt_path(path: &str, pattern: &str) -> bool {
     }
 }
 
+/// Opt-in pre-context `Content-Type` gate rejecting CORS-simple media types on RPC mutations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrictRpcContentType {
+    allowed: alloc::vec::Vec<String>,
+}
+
+impl Default for StrictRpcContentType {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StrictRpcContentType {
+    /// Creates a strict RPC content-type policy allowing `application/json` and `application/jsonl`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            allowed: alloc::vec![
+                String::from("application/json"),
+                String::from("application/jsonl"),
+            ],
+        }
+    }
+
+    /// Adds an extra allowed media-type essence (normalized to ASCII lowercase).
+    #[must_use]
+    pub fn with_allowed_media_type(mut self, media_type: impl Into<String>) -> Self {
+        let essence = media_type
+            .into()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !essence.is_empty() && !Self::is_simple_browser_type(&essence) && !self.allowed.contains(&essence) {
+            self.allowed.push(essence);
+        }
+        self
+    }
+
+    /// Verifies that non-safe HTTP methods carry an allowlisted, non-simple `Content-Type`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecurityError::UnsupportedMediaType`] (`415`) when the header is missing or disallowed.
+    pub fn verify(&self, method: &str, content_type: Option<&str>) -> Result<(), SecurityError> {
+        if method.eq_ignore_ascii_case("GET")
+            || method.eq_ignore_ascii_case("HEAD")
+            || method.eq_ignore_ascii_case("OPTIONS")
+        {
+            return Ok(());
+        }
+        let raw = content_type.ok_or(SecurityError::UnsupportedMediaType)?;
+        let essence = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if essence.is_empty() || Self::is_simple_browser_type(&essence) {
+            return Err(SecurityError::UnsupportedMediaType);
+        }
+        if self.allowed.iter().any(|allowed| allowed == &essence) {
+            Ok(())
+        } else {
+            Err(SecurityError::UnsupportedMediaType)
+        }
+    }
+
+    fn is_simple_browser_type(essence: &str) -> bool {
+        matches!(
+            essence,
+            "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data"
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +388,19 @@ mod tests {
         assert!(!lax.contains("Strict"), "{lax}");
         let strict = super::issue_csrf_cookie_with_max_age("0123456789abcdef0123456789abcdef", super::CsrfCookieMode::Secure, None).expect("strict cookie");
         assert!(strict.contains("SameSite=Strict; Secure"), "{strict}");
+    }
+
+    #[test]
+    fn strict_rpc_content_type_rejects_simple_requests_and_allows_json() {
+        let policy = super::StrictRpcContentType::new();
+        assert!(policy.verify("GET", None).is_ok());
+        assert!(policy.verify("POST", Some("application/json; charset=utf-8")).is_ok());
+        assert!(policy.verify("POST", Some("application/jsonl")).is_ok());
+        assert_eq!(policy.verify("POST", None), Err(SecurityError::UnsupportedMediaType));
+        assert_eq!(policy.verify("POST", Some("text/plain")), Err(SecurityError::UnsupportedMediaType));
+        assert_eq!(
+            policy.verify("POST", Some("application/x-www-form-urlencoded")),
+            Err(SecurityError::UnsupportedMediaType)
+        );
     }
 }

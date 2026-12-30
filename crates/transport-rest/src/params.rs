@@ -241,9 +241,55 @@ pub fn with_default<T>(fallback: i64) -> ValueTransformer<T, i64> {
     parse_int::<T>().with_default(fallback)
 }
 
+/// Parses a bounded delimited list (e.g. `"1,2,3"`), rejecting inputs exceeding `max_items`.
+///
+/// # Errors
+///
+/// Returns [`RestError::BadRequest`] if item count exceeds `max_items` or any element fails `item_parser`.
+pub fn parse_array<T, F>(
+    raw: &str,
+    delimiter: char,
+    max_items: usize,
+    item_parser: F,
+) -> Result<Vec<T>, RestError>
+where
+    F: Fn(&str) -> Result<T, RestError>,
+{
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cap = max_items.max(1);
+    let mut out = Vec::new();
+    for part in trimmed.split(delimiter) {
+        if out.len() >= cap {
+            return Err(RestError::BadRequest("array parameter exceeds maximum items"));
+        }
+        out.push(item_parser(part.trim())?);
+    }
+    Ok(out)
+}
+
+/// Validates that `raw` (trimmed, case-sensitive) matches one of `allowed` canonical variants.
+///
+/// # Errors
+///
+/// Returns [`RestError::BadRequest`] when `raw` is not in `allowed`.
+pub fn parse_enum<'a>(raw: &str, allowed: &[&'a str]) -> Result<&'a str, RestError> {
+    let trimmed = raw.trim();
+    allowed
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == trimmed)
+        .ok_or(RestError::BadRequest("invalid enum parameter"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ValueTransform, RestError, parse_bool, parse_float, parse_int, parse_uuid, trim, with_default};
+    use super::{
+        RestError, ValueTransform, parse_array, parse_bool, parse_enum, parse_float, parse_int,
+        parse_uuid, trim, with_default,
+    };
 
     #[test]
     fn parameter_pipes_apply_all_five_variants() {
@@ -269,5 +315,13 @@ mod tests {
         assert_eq!(bounded_port.apply(" 8080 "), Ok(8080));
         assert_eq!(bounded_port.apply("80"), Err(RestError::BadRequest("privileged")));
         assert_eq!(bounded_port.apply("abc"), Err(RestError::BadRequest("invalid integer parameter")));
+
+        assert_eq!(
+            parse_array("10, 20, 30", ',', 4, |s| parse_int::<&str>().apply(s)),
+            Ok(vec![10, 20, 30])
+        );
+        assert!(parse_array("1,2,3", ',', 2, |s| parse_int::<&str>().apply(s)).is_err());
+        assert_eq!(parse_enum(" active ", &["active", "paused"]), Ok("active"));
+        assert!(parse_enum("deleted", &["active", "paused"]).is_err());
     }
 }

@@ -272,11 +272,11 @@ fn hooks_dispatch_in_canonical_sequence() {
 
 #[test]
 fn all_hooks_dispatch_in_canonical_order_under_fixed_seed() {
-    const IDS: [&str; 19] = [
+    const IDS: [&str; 20] = [
         "h00", "h01", "h02", "h03", "h04", "h05", "h06", "h07", "h08", "h09", "h10", "h11", "h12",
-        "h13", "h14", "h15", "h16", "h17", "h18",
+        "h13", "h14", "h15", "h16", "h17", "h18", "h19",
     ];
-    const EXPECTED_ORDER: [LifecycleEvent; 19] = [
+    const EXPECTED_ORDER: [LifecycleEvent; 20] = [
         LifecycleEvent::ModuleConfigured,
         LifecycleEvent::ModulesAsyncInitialized,
         LifecycleEvent::ModuleInitialized,
@@ -284,6 +284,7 @@ fn all_hooks_dispatch_in_canonical_order_under_fixed_seed() {
         LifecycleEvent::ListenerReady,
         LifecycleEvent::RequestOpened,
         LifecycleEvent::RequestFaulted,
+        LifecycleEvent::RequestAborted,
         LifecycleEvent::AccessRefused { guard: orion_runtime::GuardRef::Named(String::new()) },
         LifecycleEvent::RequestClosed,
         LifecycleEvent::PreShutdown,

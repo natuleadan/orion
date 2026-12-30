@@ -124,6 +124,29 @@ impl TopicBus {
         id
     }
 
+    /// Registers a buffered subscriber matching hierarchical wildcard patterns
+    /// (`*` = one segment, `**` = zero or more dot-delimited segments).
+    pub fn subscribe_pattern(
+        &mut self,
+        name: impl Into<String>,
+        pattern: impl Into<String>,
+        capacity: usize,
+        policy: SlowConsumerPolicy,
+    ) -> SubscriptionId {
+        let id = SubscriptionId(self.next_sub_id);
+        self.next_sub_id = self.next_sub_id.saturating_add(1);
+        self.subscribers.push(Subscriber {
+            id,
+            name: name.into(),
+            topic: pattern.into(),
+            policy,
+            capacity: capacity.max(1),
+            inbox: VecDeque::new(),
+            handler: None,
+        });
+        id
+    }
+
  /// Registers a buffered subscriber for `topic` with a bounded `capacity` and [`SlowConsumerPolicy`].
     pub fn subscribe(
         &mut self,
@@ -201,7 +224,7 @@ impl TopicBus {
  }
 
  fn matches_topic(sub: &Subscriber, topic: &str) -> bool {
-     sub.topic == topic || sub.topic == "*"
+     sub.topic == topic || sub.topic == "*" || matches_topic_pattern(&sub.topic, topic)
  }
 
  fn is_block_full(sub: &Subscriber) -> bool {
@@ -314,5 +337,69 @@ impl TopicBus {
             sub.inbox.clear();
         }
         drained
+    }
+}
+
+const MAX_TOPIC_SEGMENTS: usize = 64;
+
+/// Matches dot-delimited hierarchical topic patterns (`*` = one segment, `**` = zero or more).
+///
+/// Linear-bounded DP without regex (immune to `ReDoS`); patterns/topics exceeding 64 segments
+/// fall back to exact equality.
+#[must_use]
+pub fn matches_topic_pattern(pattern: &str, topic: &str) -> bool {
+    if pattern == topic || pattern == "**" {
+        return true;
+    }
+    if pattern == "*" {
+        return !topic.is_empty() && !topic.contains('.');
+    }
+    let pat_segs: Vec<&str> = pattern.split('.').collect();
+    let top_segs: Vec<&str> = topic.split('.').collect();
+    if pat_segs.len() > MAX_TOPIC_SEGMENTS || top_segs.len() > MAX_TOPIC_SEGMENTS {
+        return pattern == topic;
+    }
+    let n = top_segs.len();
+    let mut prev = vec![false; n + 1];
+    let mut curr = vec![false; n + 1];
+    prev[0] = true;
+    for p in pat_segs {
+        curr.fill(false);
+        if p == "**" {
+            curr[0] = prev[0];
+            for j in 1..=n {
+                curr[j] = prev[j] || curr[j - 1];
+            }
+        } else {
+            for j in 1..=n {
+                if prev[j - 1] && (p == "*" && !top_segs[j - 1].is_empty() || p == top_segs[j - 1]) {
+                    curr[j] = true;
+                }
+            }
+        }
+        core::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n]
+}
+
+#[cfg(test)]
+mod wildcard_tests {
+    use super::{SlowConsumerPolicy, TopicBus, matches_topic_pattern};
+
+    #[test]
+    fn hierarchical_wildcard_pattern_matches_segments_accurately() {
+        assert!(matches_topic_pattern("order.*", "order.created"));
+        assert!(!matches_topic_pattern("order.*", "order.item.added"));
+        assert!(matches_topic_pattern("order.**", "order"));
+        assert!(matches_topic_pattern("order.**", "order.created"));
+        assert!(matches_topic_pattern("order.**", "order.item.added"));
+        assert!(matches_topic_pattern("*.failed", "payment.failed"));
+        assert!(!matches_topic_pattern("*.failed", "a.b.failed"));
+
+        let mut bus = TopicBus::new(16);
+        let _ = bus.subscribe_pattern("s1", "order.*", 8, SlowConsumerPolicy::DropNewest);
+        bus.publish("order.created", b"1").expect("pub1");
+        bus.publish("order.item.added", b"2").expect("pub2");
+        assert_eq!(bus.poll_subscriber("s1").len(), 1);
     }
 }

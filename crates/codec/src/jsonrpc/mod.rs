@@ -88,6 +88,36 @@ impl RpcError {
         self.data = Some(data);
         self
     }
+
+    /// Converts a [`orion_contracts::DomainError`] into a sanitized JSON-RPC 2.0 error
+    /// tagged with `{"class": "domain" | "internal", "code": ...}` in `data`.
+    #[must_use]
+    pub fn from_domain_sanitized(err: &orion_contracts::DomainError) -> Self {
+        let (class, wire_code, wire_msg) = err.rpc_sanitized();
+        let rpc_code = match err.kind() {
+            orion_contracts::ErrorKind::InvalidInput | orion_contracts::ErrorKind::BadRequest => {
+                ERR_INVALID_PARAMS
+            }
+            orion_contracts::ErrorKind::NotFound => ERR_METHOD_NOT_FOUND,
+            orion_contracts::ErrorKind::Internal
+            | orion_contracts::ErrorKind::Unavailable
+            | orion_contracts::ErrorKind::Timeout
+            | orion_contracts::ErrorKind::Cancelled => ERR_INTERNAL_ERROR,
+            _ => -32000,
+        };
+        let class_label = match class {
+            orion_contracts::RpcErrorClass::Domain => "domain",
+            orion_contracts::RpcErrorClass::Internal | _ => "internal",
+        };
+        let mut data = alloc::collections::BTreeMap::new();
+        data.insert(String::from("class"), JsonValue::String(String::from(class_label)));
+        data.insert(String::from("code"), JsonValue::String(String::from(wire_code)));
+        Self {
+            code: rpc_code,
+            message: String::from(wire_msg),
+            data: Some(JsonValue::Object(data)),
+        }
+    }
 }
 
 impl fmt::Display for RpcError {
@@ -177,4 +207,33 @@ pub enum RpcIncoming {
     Single(RpcMessage),
     /// Non-empty batch of entries.
     Batch(Vec<RpcMessage>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ERR_INTERNAL_ERROR, ERR_INVALID_PARAMS, RpcError};
+    use crate::json::JsonValue;
+    use orion_contracts::{DomainError, ErrorKind};
+
+    #[test]
+    fn from_domain_sanitized_tags_domain_and_scrubs_internal_errors() {
+        let internal = DomainError::new(ErrorKind::Internal, "DB_CRASH", "sql secret leaked");
+        let rpc_int = RpcError::from_domain_sanitized(&internal);
+        assert_eq!(rpc_int.code, ERR_INTERNAL_ERROR);
+        assert_eq!(rpc_int.message, "internal error");
+        let Some(JsonValue::Object(ref data)) = rpc_int.data else {
+            panic!("expected structured data");
+        };
+        assert_eq!(data.get("class"), Some(&JsonValue::String(alloc::string::String::from("internal"))));
+
+        let domain = DomainError::new(ErrorKind::InvalidInput, "BAD_QTY", "qty must be > 0");
+        let rpc_dom = RpcError::from_domain_sanitized(&domain);
+        assert_eq!(rpc_dom.code, ERR_INVALID_PARAMS);
+        assert_eq!(rpc_dom.message, "qty must be > 0");
+        let Some(JsonValue::Object(ref d2)) = rpc_dom.data else {
+            panic!("expected structured data");
+        };
+        assert_eq!(d2.get("class"), Some(&JsonValue::String(alloc::string::String::from("domain"))));
+        assert_eq!(d2.get("code"), Some(&JsonValue::String(alloc::string::String::from("BAD_QTY"))));
+    }
 }

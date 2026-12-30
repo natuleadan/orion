@@ -54,6 +54,14 @@ pub mod json5;
 #[cfg(feature = "json")]
 pub mod validate;
 #[cfg(feature = "json")]
+pub mod validate_all;
+#[cfg(feature = "json")]
+pub use validate_all::{BudgetStatus, ValidationBudget, ValidationIssue, ValidationReport, validate_json_all};
+#[cfg(feature = "json")]
+pub mod response_schema;
+#[cfg(feature = "json")]
+pub use response_schema::{ResponseSchemaMode, ResponseSchemaRegistry, normalize_header_schema_names};
+#[cfg(feature = "json")]
 pub mod safe;
 #[cfg(feature = "openapi")]
 pub mod openapi;
@@ -146,6 +154,10 @@ pub use json::{
     reject_unknown_fields, to_json_string, to_json_string_with_limits,
 };
 #[cfg(feature = "json")]
+pub mod json_redact;
+#[cfg(feature = "json")]
+pub use json_redact::JsonRedactor;
+#[cfg(feature = "json")]
 pub use json_pointer::{
     JsonPointerSegment, get_by_json_pointer, get_by_pointer, parse_json_pointer,
 };
@@ -173,6 +185,12 @@ pub use projection::project_for_context;
 pub use projection::{apply_schema_defaults, project_for_role};
 #[cfg(feature = "sse-decode")]
 pub use sse::{SseEvent, SseFrameDecoder, fuzz_parse_sse};
+#[cfg(feature = "jsonl")]
+pub mod jsonl;
+#[cfg(feature = "jsonl")]
+pub use jsonl::{
+    JsonlBatchDecoder, JsonlBatchEncoder, JsonlBatchFrame, JsonlBatchLimits, JsonlBatchSlot,
+};
 #[cfg(feature = "toml")]
 #[cfg(feature = "std")]
 pub use toml::OsEnvSource;

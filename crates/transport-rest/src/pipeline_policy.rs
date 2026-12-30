@@ -4,6 +4,25 @@ use crate::ceiling::MaxResponseBytes;
 
 use super::{CachePolicy, PipelinePolicy, RedirectPolicy};
 
+impl PipelinePolicy {
+    /// Enforces `Content-Type` on mutation methods and `QUERY` (RFC 10008).
+    pub(super) fn check_request_content_type(
+        &self,
+        request: &super::HttpRequest,
+    ) -> Result<(), crate::error::RestError> {
+        if !request.method().requires_content_type() {
+            return Ok(());
+        }
+        if request.method() == crate::method::HttpMethod::Query && request.header("content-type").is_none() {
+            return Err(crate::error::RestError::BadRequest("QUERY requires Content-Type"));
+        }
+        if let Some(expected_ct) = self.mutation_content_type {
+            crate::router::require_content_type(request.header("content-type"), expected_ct)?;
+        }
+        Ok(())
+    }
+}
+
 impl Default for PipelinePolicy {
     fn default() -> Self {
         Self::new()

@@ -45,6 +45,20 @@ impl SseEvent {
         self
     }
 
+    /// Validates and sets an event identifier, rejecting empty strings and `\r`/`\n`/`\0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RestError::BadRequest`] if `id` is empty or contains CR, LF, or NUL.
+    pub fn try_with_id(mut self, id: impl Into<String>) -> Result<Self, RestError> {
+        let candidate = id.into();
+        if candidate.is_empty() || candidate.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+            return Err(RestError::BadRequest("invalid sse event id"));
+        }
+        self.id = Some(candidate);
+        Ok(self)
+    }
+
     /// Adds an event type.
     #[must_use]
     pub fn with_event(mut self, event: impl Into<String>) -> Self {

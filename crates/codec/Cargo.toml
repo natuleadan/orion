@@ -16,6 +16,7 @@ default = ["alloc", "json"]
 alloc = ["natuleadan-orion-contracts/alloc"]
 std = ["alloc", "natuleadan-orion-contracts/std"]
 json = ["alloc"]
+jsonl = ["json"]
 json5 = ["json"]
 toml = ["alloc"]
 openapi = ["json"]
@@ -36,7 +37,7 @@ natuleadan-orion-contracts = { path = "../contracts", default-features = false }
 miniz_oxide = { version = "=0.9.1", optional = true, default-features = false, features = ["with-alloc"] }
 
 [dev-dependencies]
-natuleadan-orion-codec = { path = ".", features = ["toml", "openapi", "sse-decode", "jsonrpc", "compression", "protobuf", "cbor-native", "msgpack-native", "xml", "lz4", "snappy", "enc", "diff"] }
+natuleadan-orion-codec = { path = ".", features = ["jsonl", "toml", "openapi", "sse-decode", "jsonrpc", "compression", "protobuf", "cbor-native", "msgpack-native", "xml", "lz4", "snappy", "enc", "diff"] }
 natuleadan-orion-contracts = { path = "../contracts", features = ["test-util"] }
 
 [lints]

@@ -194,18 +194,25 @@ impl RoomHub {
  /// Emits `1001 Going Away` close frames for all active sessions during graceful shutdown.
     pub fn shutdown_drain(&mut self) -> Vec<(String, Vec<u8>)> {
         let codec = WssFrameCodec::new(WssRole::Server, 125);
-        let mut all_clients: BTreeSet<String> = self.sessions.keys().cloned().collect();
-        for members in self.rooms.values() {
-            for m in members {
-                all_clients.insert(m.clone());
-            }
-        }
+        let all_clients = self.active_client_ids();
         let mut frames = Vec::with_capacity(all_clients.len());
         for cid in all_clients {
             self.remove_client(&cid);
             frames.push((cid, codec.encode(&close_frame(1001, b"going away"), None)));
         }
         frames
+    }
+
+    /// Returns a sorted snapshot of all active client IDs without evicting them.
+    #[must_use]
+    pub fn active_client_ids(&self) -> Vec<String> {
+        let mut all_clients: BTreeSet<String> = self.sessions.keys().cloned().collect();
+        for members in self.rooms.values() {
+            for m in members {
+                all_clients.insert(m.clone());
+            }
+        }
+        all_clients.into_iter().collect()
     }
 
  /// Drains queued messages for `client_id`.

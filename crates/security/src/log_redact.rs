@@ -151,9 +151,37 @@ fn consume_quoted_or_bare(bytes: &[u8], mut pos: usize, quote: Option<u8>) -> us
     }
 }
 
+/// Scrubs `userinfo@` credentials and sensitive query-parameter values from a URL.
+///
+/// Reuses [`crate::log::redact_query_secrets`] for full query-key + PII coverage while
+/// preserving scheme, host (including IPv6 brackets), port, path, and fragment.
+#[must_use]
+pub fn redact_url(input: &str) -> String {
+    let Some(scheme_pos) = input.find("://") else {
+        return String::from(input);
+    };
+    let after_scheme = scheme_pos + 3;
+    let tail = &input[after_scheme..];
+    let auth_end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
+    let authority = &tail[..auth_end];
+    let rest = &tail[auth_end..];
+
+    let mut out = String::with_capacity(input.len());
+    out.push_str(&input[..after_scheme]);
+    if let Some(at_pos) = authority.rfind('@') {
+        out.push_str(PII_REDACTION);
+        out.push('@');
+        out.push_str(&authority[at_pos + 1..]);
+    } else {
+        out.push_str(authority);
+    }
+    out.push_str(&crate::log::redact_query_secrets(rest));
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::redact_secrets;
+    use super::{redact_secrets, redact_url};
 
     #[test]
     fn redacts_basic_bearer_compound_quoted_json_and_handles_multibyte_utf8() {
@@ -170,5 +198,18 @@ mod tests {
         let utf8_out = redact_secrets(utf8);
         assert!(!utf8_out.contains("secret_val"), "utf8 secret redacted: {utf8_out}");
         assert!(utf8_out.contains("café"), "utf8 preserved: {utf8_out}");
+    }
+
+    #[test]
+    fn redacts_url_userinfo_and_sensitive_query_params_including_ipv6() {
+        let url = "https://admin:s3cr3t@[::1]:8443/v1/items?page=2&access_token=abc&sig=xyz#top";
+        let scrubbed = redact_url(url);
+        assert!(!scrubbed.contains("admin:s3cr3t"));
+        assert!(!scrubbed.contains("abc"));
+        assert!(!scrubbed.contains("xyz"));
+        assert!(scrubbed.contains("[::1]:8443/v1/items?page=2&access_token=[REDACTED]&sig=[REDACTED]#top"), "{scrubbed}");
+
+        let path_at = "https://example.test/users/a@b?ok=1";
+        assert_eq!(redact_url(path_at), path_at);
     }
 }
