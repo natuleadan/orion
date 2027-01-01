@@ -8,6 +8,7 @@ Thank you for contributing to this repository.
    ```sh
    git config core.hooksPath .githooks
    ```
+   Install `cargo-audit` and `cargo-vet`; `.githooks/pre-push` runs `cargo audit --deny warnings` and `cargo vet check --locked` before the validation suite.
 2. Verify your toolchain and strict checks (`clippy.toml`, `[workspace.lints]`, and immutable tripwires in `crates/xtask/tests/architecture.rs`):
    ```sh
    cargo xtask validate
@@ -21,7 +22,7 @@ Validation checklist before opening a PR:
 
 ## Commit Message Specification
 
-Every commit is validated locally by `.githooks/commit-msg` and again before pushing by `.githooks/pre-push` (`cargo xtask commit-check --range`); CI runs the `Conventional Commits` job for pull requests and for pushes to `dev` and `main`. The validator requires the exact maintainer identity `Leonardo Jara <268038834+leojara95@users.noreply.github.com>` in both author and committer fields, an ASCII English message, and `- **Label**:` bullets whose labels have one to four words starting with an uppercase letter; trailers such as `Co-authored-by:` are forbidden. Push only from the local `dev` branch with `git push origin dev`: `.githooks/pre-push` rejects any local or remote ref other than `refs/heads/dev` and runs the validation suite after the commit check.
+Every commit is validated locally by `.githooks/commit-msg` and again before pushing by `.githooks/pre-push` (`cargo xtask commit-check --range`); CI runs the `Conventional Commits` job for pull requests and for pushes to `dev` and `main`. The validator requires the exact maintainer identity `Leonardo Jara <268038834+leojara95@users.noreply.github.com>` in both author and committer fields, an ASCII English message, and `- **Label**:` bullets whose labels have one to four words starting with an uppercase letter; trailers such as `Co-authored-by:` are forbidden. Push only from the local `dev` branch with `git push origin dev`: `.githooks/pre-push` rejects any local or remote ref other than `refs/heads/dev` and runs `cargo audit --deny warnings`, `cargo vet check --locked`, and the validation suite after the commit check.
 
 - **Header**: `type(scope): description` (lowercase English, 3 to 6 words, no trailing period).
 - **Allowed types**: `feat`, `fix`, `upgrade`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`, `ci`, `revert`. Note: `build` is not allowed, the `(scope)` is mandatory, and breaking-change `!` syntax is not supported. The description must be lowercase ASCII (no uppercase letters), 3 to 6 words, no trailing period; the full header is at most 100 characters (`validate_header` in `crates/xtask/src/commit.rs`).
