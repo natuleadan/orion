@@ -252,8 +252,15 @@ async fn assert_http1_head_parity(addr: std::net::SocketAddr) {
     raw.write_all(b"HEAD /orders HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await
         .expect("write head");
-    let mut head_wire = String::new();
-    let _ = raw.read_to_string(&mut head_wire).await;
+    let mut head_wire = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        raw.read_to_end(&mut head_wire),
+    )
+    .await
+    .expect("http1 head response deadline")
+    .expect("http1 head response read");
+    let head_wire = String::from_utf8_lossy(&head_wire);
     assert!(head_wire.starts_with("HTTP/1.1 200 OK"), "{head_wire}");
     let cl_count = head_wire.lines().filter(|l| l.to_ascii_lowercase().starts_with("content-length:")).count();
     assert_eq!(cl_count, 1, "single content-length line expected: {head_wire}");
@@ -321,13 +328,23 @@ async fn h2c_cookie_folding_pre_dispatch_access_log_and_head_content_length() {
         .expect("big req");
     assert_eq!(sender.send_request(big).await.expect("413 res").status(), hyper::StatusCode::PAYLOAD_TOO_LARGE);
 
-    let bad = hyper::Request::builder()
-        .method("GET")
-        .uri("/bad-hdr")
-        .header("x-evil", "a\u{202e}b")
-        .body(OwnedBody(VecDeque::new()))
-        .expect("bad req");
-    assert_eq!(sender.send_request(bad).await.expect("422 res").status(), hyper::StatusCode::UNPROCESSABLE_ENTITY);
+    // The HTTP client builder rejects non-visible header values, so send the hostile
+    // bidi header over a raw HTTP/1.1 connection to exercise server-side sanitization.
+    let mut raw_bad = tokio::net::TcpStream::connect(addr).await.expect("http1 bad-hdr connect");
+    raw_bad
+        .write_all(b"GET /bad-hdr HTTP/1.1\r\nHost: localhost\r\nx-evil: a\xe2\x80\xaeb\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write bad hdr");
+    let mut bad_wire = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        raw_bad.read_to_end(&mut bad_wire),
+    )
+    .await
+    .expect("bad-hdr response deadline")
+    .expect("bad-hdr response read");
+    let bad_wire = String::from_utf8_lossy(&bad_wire);
+    assert!(bad_wire.starts_with("HTTP/1.1 422"), "expected 422, got: {bad_wire}");
 
     // 3. HEAD fallback preserves GET Content-Length over both h2c and HTTP/1.1 without body bytes.
     assert_h2c_head_and_405(&mut sender).await;
@@ -469,4 +486,3 @@ fn mcp_adapter_serves_resources_prompts_and_per_tool_closures() {
         .expect("list_orders");
     assert!(String::from_utf8(ro.body).expect("utf8").contains('7'));
 }
-

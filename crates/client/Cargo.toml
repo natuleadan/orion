@@ -32,7 +32,7 @@ natuleadan-orion-crypto = { path = "../crypto", features = ["std"] }
 natuleadan-orion-resilience = { path = "../resilience" }
 natuleadan-orion-runtime = { path = "../runtime", features = ["events", "work"] }
 natuleadan-orion-security = { path = "../security", features = ["std"] }
-tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "io-util", "sync", "macros"] }
+tokio = { version = "=1.55.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "io-util", "sync", "macros"] }
 hyper = { version = "=1.12.0", optional = true, default-features = false, features = ["http1", "client"] }
 natuleadan-orion-transport-rest = { path = "../transport-rest", optional = true }
 natuleadan-orion-transport-wss = { path = "../transport-wss", optional = true }

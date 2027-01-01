@@ -104,10 +104,6 @@ criteria = "safe-to-deploy"
 version = "1.0.7"
 criteria = "safe-to-deploy"
 
-[[exemptions.futures]]
-version = "0.3.34"
-criteria = "safe-to-deploy"
-
 [[exemptions.futures-channel]]
 version = "0.3.34"
 criteria = "safe-to-deploy"
@@ -116,15 +112,7 @@ criteria = "safe-to-deploy"
 version = "0.3.34"
 criteria = "safe-to-deploy"
 
-[[exemptions.futures-executor]]
-version = "0.3.34"
-criteria = "safe-to-deploy"
-
 [[exemptions.futures-io]]
-version = "0.3.34"
-criteria = "safe-to-deploy"
-
-[[exemptions.futures-macro]]
 version = "0.3.34"
 criteria = "safe-to-deploy"
 
@@ -157,11 +145,11 @@ version = "0.4.21"
 criteria = "safe-to-deploy"
 
 [[exemptions.h3]]
-version = "0.0.8"
+version = "0.0.9"
 criteria = "safe-to-deploy"
 
 [[exemptions.h3-quinn]]
-version = "0.0.10"
+version = "0.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.hashbrown]]
@@ -173,7 +161,7 @@ version = "0.12.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.http]]
-version = "1.5.0"
+version = "1.6.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.http-body]]
@@ -365,7 +353,7 @@ version = "1.13.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.tokio]]
-version = "1.54.1"
+version = "1.55.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.tokio-macros]]
@@ -438,6 +426,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.windows-link]]
 version = "0.2.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.windows-link]]
+version = "0.101.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.windows-sys]]
