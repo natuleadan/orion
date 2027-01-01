@@ -23,7 +23,7 @@ natuleadan-orion-client = { path = "../client" }
 natuleadan-orion-codec = { path = "../codec", features = ["std", "json"] }
 natuleadan-orion-runtime = { path = "../runtime" }
 natuleadan-orion-security = { path = "../security", features = ["std"] }
-tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "io-util", "sync", "macros"] }
+tokio = { version = "=1.55.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "io-util", "sync", "macros"] }
 natuleadan-orion-transport-wss = { path = "../transport-wss", optional = true }
 natuleadan-orion-transport-grpc = { path = "../transport-grpc", optional = true }
 
